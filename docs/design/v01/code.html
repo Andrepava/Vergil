@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta content="width=device-width, initial-scale=1.0" name="viewport" />
+  <meta content="web_dashboard" name="shell-type" />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200"
+    rel="stylesheet" />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap"
+    rel="stylesheet" />
+  <style>
+    @layer base {
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+      }
+
+      body {
+        overscroll-behavior: none;
+      }
+
+      main> :first-child {
+        margin-top: 0 !important;
+      }
+
+      main> :last-child {
+        margin-bottom: 0 !important;
+      }
+    }
+
+    ::-webkit-scrollbar {
+      display: none;
+    }
+
+    .app-drag-region {
+      -webkit-app-region: drag;
+    }
+
+    .app-no-drag {
+      -webkit-app-region: no-drag;
+    }
+  </style>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script
+    id="tailwind-config">tailwind.config = { darkMode: "class", theme: { extend: { "colors": { "primary-fixed-dim": "#a2c9ff", "tertiary-fixed-dim": "#67df70", "surface-container-lowest": "#0a0e14", "on-surface-variant": "#c0c7d4", "secondary-fixed-dim": "#c1c7d0", "on-secondary-fixed-variant": "#41474f", "on-background": "#dfe2eb", "surface-tint": "#a2c9ff", "secondary": "#c1c7d0", "secondary-fixed": "#dde3ec", "outline-variant": "#414752", "surface-container-highest": "#31353c", "on-tertiary-fixed-variant": "#005317", "surface-container-low": "#181c22", "on-tertiary": "#00390d", "surface-variant": "#31353c", "on-error": "#690005", "outline": "#8b919d", "tertiary-fixed": "#83fc89", "on-secondary-fixed": "#161c23", "inverse-on-surface": "#2d3137", "on-primary-fixed-variant": "#004882", "surface-dim": "#10141a", "primary-container": "#58a6ff", "surface-container-high": "#262a31", "on-surface": "#dfe2eb", "error": "#ffb4ab", "error-container": "#93000a", "surface-container": "#1c2026", "on-primary": "#00315c", "on-tertiary-container": "#004411", "background": "#10141a", "on-error-container": "#ffdad6", "surface": "#10141a", "on-secondary-container": "#b0b5be", "primary-fixed": "#d3e4ff", "tertiary": "#67df70", "inverse-primary": "#0060aa", "on-secondary": "#2b3138", "on-primary-container": "#003a6b", "primary": "#a2c9ff", "inverse-surface": "#dfe2eb", "on-primary-fixed": "#001c38", "surface-bright": "#353940", "secondary-container": "#41474f", "tertiary-container": "#40ba51", "on-tertiary-fixed": "#002105" }, "borderRadius": { "DEFAULT": "0.125rem", "lg": "0.25rem", "xl": "0.5rem", "full": "0.75rem" }, "spacing": { "gutter": "0.5rem", "space-xl": "1rem", "space-lg": "0.75rem", "margin": "0.75rem", "space-xs": "0.25rem", "space-md": "0.5rem", "space-sm": "0.375rem" }, "fontFamily": { "metric-value": ["JetBrains Mono"], "headline-sm": ["Geist"], "headline-md": ["Geist"], "label-md": ["Geist"], "metric-display": ["JetBrains Mono"], "body-lg": ["Geist"], "headline-lg": ["Geist"], "body-sm": ["Geist"], "body-md": ["Geist"], "metric-unit": ["JetBrains Mono"], "label-sm": ["JetBrains Mono"] }, "fontSize": { "metric-value": ["13px", { "lineHeight": "16px", "fontWeight": "500" }], "headline-sm": ["14px", { "lineHeight": "20px", "fontWeight": "600" }], "headline-md": ["16px", { "lineHeight": "24px", "fontWeight": "600" }], "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }], "metric-display": ["22px", { "lineHeight": "26px", "fontWeight": "600" }], "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }], "headline-lg": ["20px", { "lineHeight": "28px", "fontWeight": "600" }], "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }], "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }], "metric-unit": ["11px", { "lineHeight": "14px", "fontWeight": "400" }], "label-sm": ["10px", { "lineHeight": "14px", "fontWeight": "500" }] } } } };</script>
+</head>
+
+<body class="bg-surface font-body-md text-on-surface antialiased select-none">
+  <header
+    class="fixed top-0 left-0 right-0 h-8 z-50 bg-surface-container-low app-drag-region flex items-center justify-between border-b border-outline-variant px-space-md">
+    <div class="flex items-center gap-space-sm app-no-drag"><img alt="VERGIL Icon" class="h-4 w-auto object-contain"
+        src="sanitized-external-logo-placeholder.png" /><span
+        class="font-headline-sm text-label-sm text-on-surface tracking-wider uppercase font-semibold">VERGIL Hardware
+        Monitor</span></div>
+    <div class="flex items-center h-full app-no-drag"><button aria-label="Minimize"
+        class="w-11 h-8 inline-flex items-center justify-center text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+        type="button"><span class="material-symbols-outlined text-[14px]">minimize</span></button><button
+        aria-label="Maximize"
+        class="w-11 h-8 inline-flex items-center justify-center text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+        type="button"><span class="material-symbols-outlined text-[13px]">check_box_outline_blank</span></button><button
+        aria-label="Close"
+        class="w-11 h-8 inline-flex items-center justify-center text-on-surface-variant hover:bg-error-container hover:text-on-error transition-colors"
+        type="button"><span class="material-symbols-outlined text-[15px]">close</span></button></div>
+  </header>
+  <aside
+    class="fixed left-0 top-8 bottom-0 w-64 bg-surface-container-low border-r border-outline-variant z-40 flex flex-col justify-between overflow-y-auto">
+    <div class="flex flex-col">
+      <div class="p-space-lg flex items-center gap-space-sm border-b border-outline-variant/60"><img alt="VERGIL Icon"
+          class="h-8 w-auto object-contain" src="sanitized-external-logo-placeholder.png" />
+        <div class="flex flex-col"><span
+            class="font-headline-sm text-headline-sm text-on-surface tracking-tight font-semibold">VERGIL</span><span
+            class="font-label-sm text-label-sm text-outline tracking-tight">v1.4.2 local-first</span></div>
+      </div>
+      <nav class="flex flex-col py-space-sm gap-px"
+        data-active-classes="bg-secondary-container text-on-surface font-semibold border-l-2 border-primary"><a
+          aria-current="page"
+          class="flex items-center gap-space-sm px-space-lg py-1.5 transition-colors bg-secondary-container text-on-surface font-semibold border-l-2 border-primary"
+          data-path="dashboard" href="#"><span
+            class="material-symbols-outlined text-[18px]">grid_view</span><span>Dashboard</span></a><a
+          class="flex items-center gap-space-sm px-space-lg py-1.5 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-sm transition-colors"
+          data-path="hardware" href="#"><span
+            class="material-symbols-outlined text-[18px]">memory</span><span>Hardware</span></a><a
+          class="flex items-center gap-space-sm px-space-lg py-1.5 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-sm transition-colors"
+          data-path="diagnostics" href="#"><span
+            class="material-symbols-outlined text-[18px]">troubleshoot</span><span>Diagnostics</span></a><a
+          class="flex items-center gap-space-sm px-space-lg py-1.5 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-sm transition-colors"
+          data-path="maintenance" href="#"><span
+            class="material-symbols-outlined text-[18px]">build</span><span>Maintenance</span></a><a
+          class="flex items-center gap-space-sm px-space-lg py-1.5 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-sm transition-colors"
+          data-path="security-and-updates" href="#"><span
+            class="material-symbols-outlined text-[18px]">shield</span><span>Security &amp; Updates</span></a><a
+          class="flex items-center gap-space-sm px-space-lg py-1.5 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-sm transition-colors"
+          data-path="activity-log" href="#"><span
+            class="material-symbols-outlined text-[18px]">list_alt</span><span>Activity Log</span></a><a
+          class="flex items-center gap-space-sm px-space-lg py-1.5 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-sm transition-colors"
+          data-path="settings" href="#"><span
+            class="material-symbols-outlined text-[18px]">settings</span><span>Settings</span></a></nav>
+    </div>
+    <div
+      class="p-space-md m-space-sm rounded bg-surface-container border border-outline-variant/60 flex flex-col gap-space-xs">
+      <div class="flex items-center justify-between"><span
+          class="font-label-sm text-label-sm uppercase tracking-wider text-outline">Daemon Status</span>
+        <div class="flex items-center gap-1.5"><span
+            class="w-1.5 h-1.5 rounded-full bg-tertiary inline-block"></span><span
+            class="font-label-sm text-label-sm text-tertiary">Active</span></div>
+      </div>
+      <div class="flex justify-between font-label-sm text-label-sm"><span class="text-outline">Poll Rate:</span><span
+          class="text-on-surface font-metric-value text-metric-value">1000ms</span></div>
+      <div class="flex justify-between font-label-sm text-label-sm"><span class="text-outline">Transport:</span><span
+          class="text-on-surface">Local IPC</span></div>
+      <div class="pt-space-xs mt-space-xs border-t border-outline-variant flex items-center justify-between"><button
+          class="text-outline hover:text-on-surface font-label-sm text-label-sm flex items-center gap-1 transition-colors"
+          type="button"><span class="material-symbols-outlined text-[14px]">vertical_align_bottom</span>Minimize to
+          Tray</button><span class="font-label-sm text-label-sm text-outline">v1.4</span></div>
+    </div>
+  </aside>
+  <div class="pl-64">
+    <header
+      class="fixed top-8 left-64 right-0 h-14 bg-surface-container-low border-b border-outline-variant z-30 flex items-center justify-between px-space-xl">
+      <div class="flex items-center gap-space-md"><span
+          class="font-headline-sm text-headline-sm text-on-surface uppercase tracking-wider">Host Monitoring
+          System</span></div>
+      <div class="flex items-center gap-space-md">
+        <div
+          class="flex items-center gap-space-xs px-space-sm py-1 rounded bg-surface border border-outline-variant text-outline font-label-sm text-label-sm">
+          <span class="material-symbols-outlined text-[16px]">search</span><span>Ctrl + K</span></div><button
+          aria-label="Notifications" class="text-on-surface-variant hover:text-on-surface transition-colors"
+          type="button"><span class="material-symbols-outlined text-[20px]">notifications</span></button>
+        <div class="w-8 h-8 rounded-full bg-primary flex items-center justify-center"><span
+            class="material-symbols-outlined text-on-primary text-[18px]">person</span></div>
+      </div>
+    </header>
+    <main class="relative pt-22 bg-surface min-h-screen px-space-xl py-space-lg">
+      <div class="flex flex-col w-full gap-space-md">
+        <!-- 1. Top Header Bar / System Meta Strip -->
+        <div
+          class="flex flex-wrap items-center justify-between gap-space-md bg-surface-container-low p-space-md rounded border border-outline-variant/50">
+          <div class="flex flex-wrap items-center gap-space-lg">
+            <div class="flex items-center gap-space-sm">
+              <span class="inline-block w-2 h-2 rounded-full bg-tertiary"></span>
+              <span
+                class="font-headline-sm text-headline-sm text-on-surface font-semibold tracking-tight">WORKSTATION-X13</span>
+              <span class="px-1.5 py-0.5 rounded bg-surface-container text-outline text-[11px] font-metric-value">Win 11
+                Pro 23H2 (22631.3447)</span>
+            </div>
+            <div class="h-4 w-px bg-outline-variant/60 hidden md:block"></div>
+            <div class="flex items-center gap-space-md text-[11px] font-metric-value text-outline">
+              <div>UPTIME: <span class="text-on-surface">4d 18h 32m</span></div>
+              <span class="text-outline-variant">•</span>
+              <div>POLL: <span class="text-on-surface">1.0s</span></div>
+              <span class="text-outline-variant">•</span>
+              <div>SYNC: <span class="text-on-surface" id="live-clock">14:42:09</span> <span
+                  class="text-outline text-[10px]">LOC</span></div>
+            </div>
+          </div>
+          <!-- Quick Telemetry Actions -->
+          <div class="flex items-center gap-space-xs font-label-sm text-label-sm">
+            <button
+              class="flex items-center gap-1 px-2.5 py-1 rounded bg-surface-container border border-outline-variant text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors"
+              id="pause-btn" type="button">
+              <span class="material-symbols-outlined text-[14px]">pause</span>
+              <span>Pause Sampling</span>
+            </button>
+            <button
+              class="flex items-center gap-1 px-2.5 py-1 rounded bg-surface-container border border-outline-variant text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors"
+              type="button">
+              <span class="material-symbols-outlined text-[14px]">download</span>
+              <span>Export CSV</span>
+            </button>
+            <button
+              class="p-1 rounded bg-surface-container border border-outline-variant text-on-surface-variant hover:text-primary transition-colors"
+              id="pin-btn" title="Toggle Always on Top" type="button">
+              <span class="material-symbols-outlined text-[16px]">push_pin</span>
+            </button>
+          </div>
+        </div>
+        <!-- 2. Quick Actions Strip -->
+        <div class="flex items-center gap-space-xs overflow-x-auto pb-0.5">
+          <button
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface-container-low border border-outline-variant/60 hover:border-primary/40 hover:bg-surface-container text-on-surface font-body-sm text-[12px] whitespace-nowrap transition-all"
+            type="button">
+            <span class="material-symbols-outlined text-[15px] text-primary">play_circle</span>
+            <span>Run System Diagnostics</span>
+          </button>
+          <button
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface-container-low border border-outline-variant/60 hover:border-primary/40 hover:bg-surface-container text-on-surface font-body-sm text-[12px] whitespace-nowrap transition-all"
+            type="button">
+            <span class="material-symbols-outlined text-[15px] text-tertiary">hard_drive</span>
+            <span>View Disk Health (S.M.A.R.T.)</span>
+          </button>
+          <button
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface-container-low border border-outline-variant/60 hover:border-primary/40 hover:bg-surface-container text-on-surface font-body-sm text-[12px] whitespace-nowrap transition-all"
+            type="button">
+            <span class="material-symbols-outlined text-[15px] text-primary-container">list</span>
+            <span>Running Processes <span class="font-metric-value text-[11px] text-outline ml-0.5">(142)</span></span>
+          </button>
+          <button
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface-container-low border border-outline-variant/60 hover:border-primary/40 hover:bg-surface-container text-on-surface font-body-sm text-[12px] whitespace-nowrap transition-all"
+            type="button">
+            <span class="material-symbols-outlined text-[15px] text-secondary">handyman</span>
+            <span>Maintenance Tasks</span>
+          </button>
+          <button
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface-container-low border border-outline-variant/60 hover:border-primary/40 hover:bg-surface-container text-on-surface font-body-sm text-[12px] whitespace-nowrap transition-all"
+            type="button">
+            <span class="material-symbols-outlined text-[15px] text-outline">verified_user</span>
+            <span>Export Audit Log</span>
+          </button>
+        </div>
+        <!-- 3. Active System Alerts / Status Banner -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-space-sm">
+          <!-- Thermal Warning Alert -->
+          <div
+            class="flex items-start gap-space-sm p-space-sm px-space-md rounded bg-[#1c1813] border border-[#d29922]/40 text-on-surface text-[12px]">
+            <span class="material-symbols-outlined text-[#d29922] text-[18px] mt-0.5 shrink-0">warning</span>
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="font-headline-sm font-semibold text-[#d29922] text-[12px] uppercase tracking-wider">Thermal
+                  Notice</span>
+                <span class="font-metric-value text-[11px] text-outline">Drive 1 [D:\]</span>
+              </div>
+              <p class="font-body-sm text-on-surface-variant truncate">
+                Crucial T700 NVMe operating at <span class="font-metric-value text-on-surface font-medium">62°C</span>
+                under sustained write operations (Warning ceiling: 65°C). Controller heatsink airflow optimal.
+              </p>
+            </div>
+          </div>
+          <!-- Daemon & System Integrity Indicator -->
+          <div
+            class="flex items-start gap-space-sm p-space-sm px-space-md rounded bg-surface-container-low border border-outline-variant/50 text-on-surface text-[12px]">
+            <span class="material-symbols-outlined text-tertiary text-[18px] mt-0.5 shrink-0">verified</span>
+            <div class="flex flex-col gap-0.5 min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="font-headline-sm font-semibold text-tertiary text-[12px] uppercase tracking-wider">Security
+                  &amp; Daemon Nominal</span>
+                <span class="font-metric-value text-[11px] text-outline">KB5036893 Applied</span>
+              </div>
+              <p class="font-body-sm text-on-surface-variant truncate">
+                Windows Defender security definitions current. Daemon overhead: <span
+                  class="font-metric-value text-on-surface">0.12% CPU</span> / <span
+                  class="font-metric-value text-on-surface">34.2 MB RAM</span> via local IPC socket.
+              </p>
+            </div>
+          </div>
+        </div>
+        <!-- 4. Primary Hardware Metric Cards Grid (4 Columns) -->
+        <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-space-md">
+          <!-- CPU Overview Card -->
+          <div
+            class="flex flex-col justify-between p-space-md rounded bg-surface-container-low border border-outline-variant/60 min-w-0">
+            <div>
+              <div class="flex items-center justify-between pb-space-xs border-b border-outline-variant/40">
+                <div class="flex items-center gap-1.5 truncate">
+                  <span class="material-symbols-outlined text-primary text-[16px]">memory</span>
+                  <span class="font-headline-sm text-headline-sm text-on-surface truncate">AMD Ryzen 9 7950X</span>
+                </div>
+                <span
+                  class="font-label-sm text-[10px] text-tertiary bg-tertiary/10 px-1 rounded uppercase tracking-wider font-mono">16C
+                  / 32T</span>
+              </div>
+              <!-- Metric Display Group -->
+              <div class="grid grid-cols-2 gap-space-sm my-space-md">
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Package Temp</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[22px] text-tertiary leading-none">58.4</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">°C</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Utilization</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[22px] text-on-surface leading-none">24.8</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">%</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Avg Core Clock</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[16px] text-on-surface font-semibold leading-none">4.72</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">GHz</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Package Power</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[16px] text-on-surface font-semibold leading-none">88.4</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">W</span>
+                  </div>
+                </div>
+              </div>
+              <!-- Real-time Sparkline (CPU Load & Frequency) -->
+              <div class="bg-surface-container rounded p-1 border border-outline-variant/40 mb-space-sm">
+                <div class="flex justify-between items-center px-1 text-[10px] font-metric-value text-outline">
+                  <span>60s Load History</span>
+                  <span class="text-primary">Peak: 48.2%</span>
+                </div>
+                <svg class="w-full h-9 text-primary overflow-visible" viewbox="0 0 160 36">
+                  <line stroke="currentColor" stroke-dasharray="2,2" stroke-opacity="0.2" stroke-width="1" x1="0"
+                    x2="160" y1="18" y2="18"></line>
+                  <path
+                    d="M0,28 L10,27 L20,29 L30,22 L40,24 L50,15 L60,18 L70,25 L80,26 L90,12 L100,16 L110,22 L120,20 L130,24 L140,18 L150,22 L160,20"
+                    fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"></path>
+                </svg>
+              </div>
+            </div>
+            <!-- Footer Spread Stats -->
+            <div
+              class="pt-space-xs border-t border-outline-variant/40 flex justify-between items-center text-[10px] font-metric-value text-outline">
+              <span>MIN: <strong class="text-on-surface font-normal">42°C</strong></span>
+              <span>AVG: <strong class="text-on-surface font-normal">56°C</strong></span>
+              <span>MAX: <strong class="text-error font-normal">74°C</strong></span>
+            </div>
+          </div>
+          <!-- GPU Overview Card -->
+          <div
+            class="flex flex-col justify-between p-space-md rounded bg-surface-container-low border border-outline-variant/60 min-w-0">
+            <div>
+              <div class="flex items-center justify-between pb-space-xs border-b border-outline-variant/40">
+                <div class="flex items-center gap-1.5 truncate">
+                  <span class="material-symbols-outlined text-tertiary text-[16px]">videocam</span>
+                  <span class="font-headline-sm text-headline-sm text-on-surface truncate">NVIDIA RTX 4080</span>
+                </div>
+                <span class="font-label-sm text-[10px] text-outline bg-surface-container px-1 rounded font-mono">16GB
+                  VRAM</span>
+              </div>
+              <!-- Metric Display Group -->
+              <div class="grid grid-cols-2 gap-space-sm my-space-md">
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">GPU Core Temp</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[22px] text-tertiary leading-none">51.0</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">°C</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Hotspot</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[22px] text-on-surface leading-none">61.2</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">°C</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Utilization</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[16px] text-on-surface font-semibold leading-none">14.2</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">%</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Acoustic / Fan</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[16px] text-tertiary font-semibold leading-none">0</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">RPM (0dB)</span>
+                  </div>
+                </div>
+              </div>
+              <!-- Real-time Sparkline (VRAM Allocation & GPU Load) -->
+              <div class="bg-surface-container rounded p-1 border border-outline-variant/40 mb-space-sm">
+                <div class="flex justify-between items-center px-1 text-[10px] font-metric-value text-outline">
+                  <span>VRAM: 4.2 / 16.0 GB</span>
+                  <span class="text-tertiary">26.3%</span>
+                </div>
+                <svg class="w-full h-9 text-tertiary overflow-visible" viewbox="0 0 160 36">
+                  <line stroke="currentColor" stroke-dasharray="2,2" stroke-opacity="0.2" stroke-width="1" x1="0"
+                    x2="160" y1="24" y2="24"></line>
+                  <path d="M0,28 L15,28 L30,28 L45,26 L60,26 L75,25 L90,25 L105,24 L120,24 L135,24 L150,24 L160,24"
+                    fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"></path>
+                </svg>
+              </div>
+            </div>
+            <!-- Footer Spread Stats / Discrete Status -->
+            <div
+              class="pt-space-xs border-t border-outline-variant/40 flex justify-between items-center text-[10px] font-metric-value text-outline truncate">
+              <span class="truncate">iGPU Radeon: <strong class="text-on-surface-variant font-normal">Idle /
+                  Disengaged</strong></span>
+              <span class="shrink-0 text-tertiary">PCIe 4.0 x16</span>
+            </div>
+          </div>
+          <!-- Memory (RAM) Overview Card -->
+          <div
+            class="flex flex-col justify-between p-space-md rounded bg-surface-container-low border border-outline-variant/60 min-w-0">
+            <div>
+              <div class="flex items-center justify-between pb-space-xs border-b border-outline-variant/40">
+                <div class="flex items-center gap-1.5 truncate">
+                  <span class="material-symbols-outlined text-primary-container text-[16px]">straighten</span>
+                  <span class="font-headline-sm text-headline-sm text-on-surface truncate">64 GB DDR5-6000</span>
+                </div>
+                <span class="font-label-sm text-[10px] text-outline bg-surface-container px-1 rounded font-mono">CL30
+                  Dual</span>
+              </div>
+              <!-- Metric Display Group -->
+              <div class="grid grid-cols-2 gap-space-sm my-space-md">
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">In Active Use</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[22px] text-on-surface leading-none">22.4</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">GB</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Memory Pressure</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[22px] text-primary-container leading-none">35.0</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">%</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Committed</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[16px] text-on-surface font-semibold leading-none">28.1</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">GB</span>
+                  </div>
+                </div>
+                <div class="flex flex-col">
+                  <span class="font-label-sm text-[10px] text-outline uppercase tracking-wider">Standby / Cached</span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[16px] text-on-surface font-semibold leading-none">14.8</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">GB</span>
+                  </div>
+                </div>
+              </div>
+              <!-- Segmented Memory Bar -->
+              <div class="space-y-1 mb-space-sm">
+                <div class="h-2 w-full bg-surface-container rounded-sm flex overflow-hidden">
+                  <div class="bg-primary h-full" style="width: 35%" title="Active: 22.4 GB"></div>
+                  <div class="bg-[#d29922] h-full" style="width: 4%" title="Modified: 2.6 GB"></div>
+                  <div class="bg-outline h-full" style="width: 23%" title="Standby / Cache: 14.8 GB"></div>
+                  <div class="bg-surface-container-high h-full" style="width: 38%" title="Free: 24.2 GB"></div>
+                </div>
+                <div class="flex justify-between items-center text-[9px] font-metric-value text-outline">
+                  <span class="flex items-center gap-1"><span
+                      class="w-1.5 h-1.5 rounded-full bg-primary inline-block"></span> Active (35%)</span>
+                  <span class="flex items-center gap-1"><span
+                      class="w-1.5 h-1.5 rounded-full bg-outline inline-block"></span> Cache (23%)</span>
+                  <span class="flex items-center gap-1"><span
+                      class="w-1.5 h-1.5 rounded-full bg-surface-container-high inline-block"></span> Free (38%)</span>
+                </div>
+              </div>
+            </div>
+            <!-- Footer Spread Stats -->
+            <div
+              class="pt-space-xs border-t border-outline-variant/40 flex justify-between items-center text-[10px] font-metric-value text-outline">
+              <span>AVAIL: <strong class="text-on-surface font-normal">41.6 GB</strong></span>
+              <span>SWAP: <strong class="text-on-surface font-normal">4.0 / 12.0 GB</strong></span>
+            </div>
+          </div>
+          <!-- Network & Power Overview Card -->
+          <div
+            class="flex flex-col justify-between p-space-md rounded bg-surface-container-low border border-outline-variant/60 min-w-0">
+            <div>
+              <div class="flex items-center justify-between pb-space-xs border-b border-outline-variant/40">
+                <div class="flex items-center gap-1.5 truncate">
+                  <span class="material-symbols-outlined text-primary text-[16px]">settings_ethernet</span>
+                  <span class="font-headline-sm text-headline-sm text-on-surface truncate">Intel I225-V 2.5G</span>
+                </div>
+                <span
+                  class="font-label-sm text-[10px] text-tertiary bg-tertiary/10 px-1 rounded uppercase tracking-wider font-mono">LINK
+                  OK</span>
+              </div>
+              <!-- Metric Display Group -->
+              <div class="grid grid-cols-2 gap-space-sm my-space-md">
+                <div class="flex flex-col">
+                  <span
+                    class="font-label-sm text-[10px] text-outline uppercase tracking-wider flex items-center gap-0.5">
+                    <span class="material-symbols-outlined text-[12px] text-primary">arrow_downward</span> RX Rate
+                  </span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[20px] text-on-surface leading-none">18.4</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">MB/s</span>
+                  </div>
+                  <span class="text-[10px] font-metric-value text-outline mt-0.5">147.2 Mbps</span>
+                </div>
+                <div class="flex flex-col">
+                  <span
+                    class="font-label-sm text-[10px] text-outline uppercase tracking-wider flex items-center gap-0.5">
+                    <span class="material-symbols-outlined text-[12px] text-secondary">arrow_upward</span> TX Rate
+                  </span>
+                  <div class="flex items-baseline gap-1 mt-0.5">
+                    <span class="font-metric-display text-[20px] text-on-surface leading-none">2.1</span>
+                    <span class="font-metric-unit text-metric-unit text-outline">MB/s</span>
+                  </div>
+                  <span class="text-[10px] font-metric-value text-outline mt-0.5">16.8 Mbps</span>
+                </div>
+              </div>
+              <!-- PSU Rail Voltage Telemetry -->
+              <div class="bg-surface-container rounded p-1.5 border border-outline-variant/40 mb-space-sm">
+                <div class="text-[10px] font-metric-value text-outline uppercase tracking-wider mb-1">Desktop ATX PSU
+                  Rails</div>
+                <div class="grid grid-cols-3 gap-1 text-[11px] font-metric-value">
+                  <div class="flex flex-col bg-surface-container-low p-1 rounded">
+                    <span class="text-[9px] text-outline">+12V Rail</span>
+                    <span class="text-tertiary font-medium">12.08V</span>
+                  </div>
+                  <div class="flex flex-col bg-surface-container-low p-1 rounded">
+                    <span class="text-[9px] text-outline">+5V Rail</span>
+                    <span class="text-tertiary font-medium">5.02V</span>
+                  </div>
+                  <div class="flex flex-col bg-surface-container-low p-1 rounded">
+                    <span class="text-[9px] text-outline">+3.3V Rail</span>
+                    <span class="text-tertiary font-medium">3.31V</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <!-- Footer Platform Indicator -->
+            <div
+              class="pt-space-xs border-t border-outline-variant/40 flex justify-between items-center text-[10px] font-metric-value text-outline">
+              <span>PWR SOURCE: <strong class="text-on-surface font-normal">Continuous AC</strong></span>
+              <span>BATTERY: <strong class="text-outline font-normal">N/A (Desktop)</strong></span>
+            </div>
+          </div>
+        </div>
+        <!-- 5. Storage Drives Matrix (Physical Disks) -->
+        <div class="flex flex-col rounded bg-surface-container-low border border-outline-variant/60 overflow-hidden">
+          <div class="p-space-md border-b border-outline-variant/50 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="material-symbols-outlined text-outline text-[18px]">dns</span>
+              <h3 class="font-headline-sm text-headline-sm text-on-surface">Physical Storage Disks</h3>
+              <span class="px-1.5 py-0.2 rounded bg-surface-container text-outline text-[11px] font-metric-value">3
+                Online</span>
+            </div>
+            <div class="flex items-center gap-space-md text-[11px] font-metric-value text-outline">
+              <span>Total Capacity: <strong class="text-on-surface font-normal">7.45 TB</strong></span>
+              <span>Total Allocated: <strong class="text-on-surface font-normal">4.78 TB (64.1%)</strong></span>
+            </div>
+          </div>
+          <!-- Drive Row Matrix -->
+          <div class="divide-y divide-outline-variant/30">
+            <!-- Drive 0 -->
+            <div
+              class="p-space-md flex flex-col md:flex-row md:items-center justify-between gap-space-md hover:bg-surface-container transition-colors">
+              <div class="flex items-start gap-space-md min-w-[280px]">
+                <div class="p-2 rounded bg-surface-container border border-outline-variant/60 text-primary shrink-0">
+                  <span class="material-symbols-outlined text-[20px]">speed</span>
+                </div>
+                <div class="flex flex-col">
+                  <div class="flex items-center gap-2">
+                    <span class="font-headline-sm text-headline-sm text-on-surface">Samsung 990 PRO 2TB</span>
+                    <span
+                      class="px-1.5 py-0.5 rounded bg-primary/10 text-primary text-[10px] font-metric-value font-semibold">NVMe
+                      PCIe 4.0 x4</span>
+                  </div>
+                  <div class="text-[11px] font-metric-value text-outline flex items-center gap-2 mt-0.5">
+                    <span>VOL: <strong class="text-on-surface font-normal">C:\ [OS]</strong></span>
+                    <span>•</span>
+                    <span>READ: <strong class="text-on-surface font-normal">7,450 MB/s Cap</strong></span>
+                  </div>
+                </div>
+              </div>
+              <div class="flex-1 max-w-md px-0 md:px-4">
+                <div class="flex justify-between items-center text-[11px] font-metric-value mb-1">
+                  <span class="text-outline">Used: 842 GB / 1,863 GB</span>
+                  <span class="text-on-surface font-medium">45.2%</span>
+                </div>
+                <div class="h-1.5 w-full bg-surface-container rounded-sm overflow-hidden">
+                  <div class="bg-primary h-full" style="width: 45.2%"></div>
+                </div>
+              </div>
+              <div class="flex items-center gap-space-lg text-right shrink-0">
+                <div class="flex flex-col">
+                  <span class="text-[10px] font-metric-value text-outline">THERMAL</span>
+                  <span class="font-metric-value text-[13px] text-tertiary">44°C</span>
+                </div>
+                <div class="flex flex-col items-end">
+                  <span class="text-[10px] font-metric-value text-outline">S.M.A.R.T. STATE</span>
+                  <span class="inline-flex items-center gap-1 text-[11px] font-metric-value text-tertiary">
+                    <span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> 100% (0 Bad Sectors)
+                  </span>
+                </div>
+              </div>
+            </div>
+            <!-- Drive 1 (Warning State) -->
+            <div
+              class="p-space-md flex flex-col md:flex-row md:items-center justify-between gap-space-md hover:bg-surface-container transition-colors bg-[#181512]/40">
+              <div class="flex items-start gap-space-md min-w-[280px]">
+                <div class="p-2 rounded bg-surface-container border border-[#d29922]/50 text-[#d29922] shrink-0">
+                  <span class="material-symbols-outlined text-[20px]">bolt</span>
+                </div>
+                <div class="flex flex-col">
+                  <div class="flex items-center gap-2">
+                    <span class="font-headline-sm text-headline-sm text-on-surface">Crucial T700 2TB</span>
+                    <span
+                      class="px-1.5 py-0.5 rounded bg-[#d29922]/15 text-[#d29922] text-[10px] font-metric-value font-semibold">NVMe
+                      PCIe 5.0 x4</span>
+                  </div>
+                  <div class="text-[11px] font-metric-value text-outline flex items-center gap-2 mt-0.5">
+                    <span>VOL: <strong class="text-on-surface font-normal">D:\ [Projects]</strong></span>
+                    <span>•</span>
+                    <span>READ: <strong class="text-on-surface font-normal">12,400 MB/s Cap</strong></span>
+                  </div>
+                </div>
+              </div>
+              <div class="flex-1 max-w-md px-0 md:px-4">
+                <div class="flex justify-between items-center text-[11px] font-metric-value mb-1">
+                  <span class="text-outline">Used: 1.14 TB / 1,863 GB</span>
+                  <span class="text-[#d29922] font-medium">61.2%</span>
+                </div>
+                <div class="h-1.5 w-full bg-surface-container rounded-sm overflow-hidden">
+                  <div class="bg-[#d29922] h-full" style="width: 61.2%"></div>
+                </div>
+              </div>
+              <div class="flex items-center gap-space-lg text-right shrink-0">
+                <div class="flex flex-col">
+                  <span class="text-[10px] font-metric-value text-[#d29922]">ELEVATED TEMP</span>
+                  <span class="font-metric-value text-[13px] text-[#d29922] font-bold">62°C</span>
+                </div>
+                <div class="flex flex-col items-end">
+                  <span class="text-[10px] font-metric-value text-outline">S.M.A.R.T. STATE</span>
+                  <span class="inline-flex items-center gap-1 text-[11px] font-metric-value text-tertiary">
+                    <span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> 99% Health OK
+                  </span>
+                </div>
+              </div>
+            </div>
+            <!-- Drive 2 -->
+            <div
+              class="p-space-md flex flex-col md:flex-row md:items-center justify-between gap-space-md hover:bg-surface-container transition-colors">
+              <div class="flex items-start gap-space-md min-w-[280px]">
+                <div class="p-2 rounded bg-surface-container border border-outline-variant/60 text-secondary shrink-0">
+                  <span class="material-symbols-outlined text-[20px]">hard_drive</span>
+                </div>
+                <div class="flex flex-col">
+                  <div class="flex items-center gap-2">
+                    <span class="font-headline-sm text-headline-sm text-on-surface">WD Black 4TB Enterprise</span>
+                    <span
+                      class="px-1.5 py-0.5 rounded bg-surface-container text-outline text-[10px] font-metric-value">SATA
+                      6Gbps (7200 RPM)</span>
+                  </div>
+                  <div class="text-[11px] font-metric-value text-outline flex items-center gap-2 mt-0.5">
+                    <span>VOL: <strong class="text-on-surface font-normal">E:\ [Backup]</strong></span>
+                    <span>•</span>
+                    <span>CACHE: <strong class="text-on-surface font-normal">256MB</strong></span>
+                  </div>
+                </div>
+              </div>
+              <div class="flex-1 max-w-md px-0 md:px-4">
+                <div class="flex justify-between items-center text-[11px] font-metric-value mb-1">
+                  <span class="text-outline">Used: 2.80 TB / 3,726 GB</span>
+                  <span class="text-on-surface font-medium">75.1%</span>
+                </div>
+                <div class="h-1.5 w-full bg-surface-container rounded-sm overflow-hidden">
+                  <div class="bg-secondary h-full" style="width: 75.1%"></div>
+                </div>
+              </div>
+              <div class="flex items-center gap-space-lg text-right shrink-0">
+                <div class="flex flex-col">
+                  <span class="text-[10px] font-metric-value text-outline">THERMAL</span>
+                  <span class="font-metric-value text-[13px] text-tertiary">36°C</span>
+                </div>
+                <div class="flex flex-col items-end">
+                  <span class="text-[10px] font-metric-value text-outline">S.M.A.R.T. STATE</span>
+                  <span class="inline-flex items-center gap-1 text-[11px] font-metric-value text-tertiary">
+                    <span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> 100% Health
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <!-- 6. Temperature History (Integrated multi-series visual telemetry chart) -->
+        <div class="flex flex-col p-space-md rounded bg-surface-container-low border border-outline-variant/60">
+          <div
+            class="flex flex-wrap items-center justify-between gap-space-sm pb-space-sm border-b border-outline-variant/40">
+            <div class="flex items-center gap-2">
+              <span class="material-symbols-outlined text-outline text-[18px]">show_chart</span>
+              <h3 class="font-headline-sm text-headline-sm text-on-surface">Integrated Thermal Telemetry Matrix</h3>
+            </div>
+            <!-- Time Range Selection Pills -->
+            <div
+              class="flex items-center gap-1 bg-surface-container p-0.5 rounded border border-outline-variant/40 font-label-sm text-[11px]">
+              <button class="px-2 py-0.5 rounded bg-secondary-container text-on-surface font-semibold" type="button">5
+                min</button>
+              <button class="px-2 py-0.5 rounded text-outline hover:text-on-surface" type="button">15 min</button>
+              <button class="px-2 py-0.5 rounded text-outline hover:text-on-surface" type="button">1 hr</button>
+              <button class="px-2 py-0.5 rounded text-outline hover:text-on-surface" type="button">24 hr</button>
+              <button class="px-2 py-0.5 rounded text-outline hover:text-on-surface" type="button">7 days</button>
+            </div>
+          </div>
+          <!-- Thermal Stats Pill Row -->
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-space-sm my-space-sm">
+            <div
+              class="p-2 rounded bg-surface-container border border-outline-variant/40 flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-sm bg-primary"></span>
+                <span class="font-body-sm text-[12px] font-semibold text-on-surface">CPU Core Package</span>
+              </div>
+              <div class="text-[11px] font-metric-value text-outline">
+                CUR: <span class="text-primary font-bold">58°C</span> | MIN: 42° | AVG: 56° | MAX: <span
+                  class="text-error">74°</span>
+              </div>
+            </div>
+            <div
+              class="p-2 rounded bg-surface-container border border-outline-variant/40 flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-sm bg-tertiary"></span>
+                <span class="font-body-sm text-[12px] font-semibold text-on-surface">GPU Core Sensor</span>
+              </div>
+              <div class="text-[11px] font-metric-value text-outline">
+                CUR: <span class="text-tertiary font-bold">51°C</span> | MIN: 38° | AVG: 48° | MAX: 68°
+              </div>
+            </div>
+            <div class="p-2 rounded bg-surface-container border border-[#d29922]/30 flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-sm bg-[#d29922]"></span>
+                <span class="font-body-sm text-[12px] font-semibold text-on-surface">NVMe Drive 1 [Projects]</span>
+              </div>
+              <div class="text-[11px] font-metric-value text-outline">
+                CUR: <span class="text-[#d29922] font-bold">62°C</span> | MIN: 41° | AVG: 53° | MAX: 64°
+              </div>
+            </div>
+          </div>
+          <!-- Multi-Series Vector SVG Chart -->
+          <div
+            class="relative w-full h-48 bg-surface-container-lowest rounded border border-outline-variant/40 p-2 mt-1">
+            <!-- Axis Reference Grid & Labels -->
+            <div
+              class="absolute left-2 top-2 bottom-6 w-8 flex flex-col justify-between text-[9px] font-metric-value text-outline">
+              <span>80°C</span>
+              <span>65°C</span>
+              <span>50°C</span>
+              <span>35°C</span>
+            </div>
+            <!-- Threshold Lines -->
+            <div class="absolute left-10 right-2 top-2 bottom-6 flex flex-col justify-between pointer-events-none">
+              <div class="w-full border-b border-error/30 border-dashed flex justify-end">
+                <span class="text-[8px] font-metric-value text-error pr-1 -mt-3.5">CRITICAL CEILING 80°C</span>
+              </div>
+              <div class="w-full border-b border-[#d29922]/20 border-dashed"></div>
+              <div class="w-full border-b border-outline-variant/30"></div>
+              <div class="w-full border-b border-outline-variant/30"></div>
+            </div>
+            <!-- Vector Curves -->
+            <div class="absolute left-10 right-2 top-2 bottom-6">
+              <svg class="w-full h-full overflow-visible" preserveaspectratio="none" viewbox="0 0 1000 160">
+                <!-- CPU Series (Blue #58A6FF) -->
+                <path d="M0,105 Q60,95 120,100 T240,70 T360,85 T480,45 T600,60 T720,78 T840,72 L1000,75" fill="none"
+                  stroke="#58a6ff" stroke-linecap="round" stroke-width="2"></path>
+                <!-- GPU Series (Green #3FB950) -->
+                <path d="M0,125 Q70,120 140,118 T280,115 T420,110 T560,112 T700,108 T840,104 L1000,105" fill="none"
+                  stroke="#3fb950" stroke-linecap="round" stroke-width="2"></path>
+                <!-- NVMe Drive 1 Series (Amber #D29922) -->
+                <path d="M0,135 Q90,130 180,125 T360,115 T540,90 T720,70 T900,68 L1000,64" fill="none" stroke="#d29922"
+                  stroke-linecap="round" stroke-width="2"></path>
+                <!-- Real-time Crosshair flag at current timestamp (1000px) -->
+                <line stroke="#8b919d" stroke-dasharray="3,3" stroke-width="1" x1="998" x2="998" y1="0" y2="160"></line>
+                <circle cx="1000" cy="75" fill="#58a6ff" r="3.5"></circle>
+                <circle cx="1000" cy="105" fill="#3fb950" r="3.5"></circle>
+                <circle cx="1000" cy="64" fill="#d29922" r="3.5"></circle>
+              </svg>
+            </div>
+            <!-- Time Axis Bottom Labels -->
+            <div
+              class="absolute left-10 right-2 bottom-1 flex justify-between text-[9px] font-metric-value text-outline">
+              <span>-05:00</span>
+              <span>-04:00</span>
+              <span>-03:00</span>
+              <span>-02:00</span>
+              <span>-01:00</span>
+              <span>Instant (0s)</span>
+            </div>
+          </div>
+        </div>
+        <!-- 7. Recent System Activity & Diagnostic Log -->
+        <div
+          class="flex flex-col rounded bg-surface-container-low border border-outline-variant/60 overflow-hidden mb-space-lg">
+          <div class="p-space-md border-b border-outline-variant/50 flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="material-symbols-outlined text-outline text-[18px]">terminal</span>
+              <h3 class="font-headline-sm text-headline-sm text-on-surface">Recent Diagnostic &amp; Telemetry Events
+              </h3>
+            </div>
+            <span class="text-[11px] font-metric-value text-outline">Real-time Stream: 4 Events Buffered</span>
+          </div>
+          <!-- Tabular Event Log -->
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-[12px]">
+              <thead>
+                <tr
+                  class="border-b border-outline-variant/40 bg-surface-container text-outline font-label-sm text-[11px]">
+                  <th class="py-2 px-space-md font-medium uppercase tracking-wider w-24">Timestamp</th>
+                  <th class="py-2 px-space-md font-medium uppercase tracking-wider w-40">Subsystem</th>
+                  <th class="py-2 px-space-md font-medium uppercase tracking-wider">Event Summary</th>
+                  <th class="py-2 px-space-md font-medium uppercase tracking-wider w-32">Status</th>
+                  <th class="py-2 px-space-md font-medium uppercase tracking-wider w-24 text-right">Severity</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-outline-variant/20 font-body-sm">
+                <tr class="hover:bg-surface-container/60 transition-colors">
+                  <td class="py-2 px-space-md font-metric-value text-outline text-[11px]">14:38:12</td>
+                  <td class="py-2 px-space-md font-medium text-on-surface">Storage Daemon</td>
+                  <td class="py-2 px-space-md text-on-surface-variant">S.M.A.R.T. background query completed: 3 drives
+                    normal (No reallocated sectors).</td>
+                  <td class="py-2 px-space-md">
+                    <span
+                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-metric-value bg-tertiary/10 text-tertiary border border-tertiary/20">
+                      <span class="w-1 h-1 rounded-full bg-tertiary"></span> NORMAL
+                    </span>
+                  </td>
+                  <td class="py-2 px-space-md text-right font-metric-value text-[10px] text-outline">LVL 0</td>
+                </tr>
+                <tr class="hover:bg-surface-container/60 transition-colors bg-[#1c1813]/25">
+                  <td class="py-2 px-space-md font-metric-value text-outline text-[11px]">14:15:00</td>
+                  <td class="py-2 px-space-md font-medium text-on-surface">Thermal Watchdog</td>
+                  <td class="py-2 px-space-md text-on-surface-variant">Drive 1 (Crucial T700) crossed 60°C warning
+                    threshold during sequential I/O batch.</td>
+                  <td class="py-2 px-space-md">
+                    <span
+                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-metric-value bg-[#d29922]/15 text-[#d29922] border border-[#d29922]/30">
+                      <span class="w-1 h-1 rounded-full bg-[#d29922]"></span> WARNING
+                    </span>
+                  </td>
+                  <td class="py-2 px-space-md text-right font-metric-value text-[10px] text-[#d29922]">LVL 2</td>
+                </tr>
+                <tr class="hover:bg-surface-container/60 transition-colors">
+                  <td class="py-2 px-space-md font-metric-value text-outline text-[11px]">12:00:22</td>
+                  <td class="py-2 px-space-md font-medium text-on-surface">Maintenance Engine</td>
+                  <td class="py-2 px-space-md text-on-surface-variant">Trim optimization dispatched on Drive 0 [C:\]
+                    &amp; Drive 1 [D:\]. Exec duration: 340ms.</td>
+                  <td class="py-2 px-space-md">
+                    <span
+                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-metric-value bg-tertiary/10 text-tertiary border border-tertiary/20">
+                      <span class="w-1 h-1 rounded-full bg-tertiary"></span> SUCCESS
+                    </span>
+                  </td>
+                  <td class="py-2 px-space-md text-right font-metric-value text-[10px] text-outline">LVL 0</td>
+                </tr>
+                <tr class="hover:bg-surface-container/60 transition-colors">
+                  <td class="py-2 px-space-md font-metric-value text-outline text-[11px]">09:41:18</td>
+                  <td class="py-2 px-space-md font-medium text-on-surface">Security &amp; Updates</td>
+                  <td class="py-2 px-space-md text-on-surface-variant">Windows Defender signature definitions updated
+                    via Windows Update (Ver: 1.409.82.0).</td>
+                  <td class="py-2 px-space-md">
+                    <span
+                      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-metric-value bg-primary/10 text-primary border border-primary/20">
+                      <span class="w-1 h-1 rounded-full bg-primary"></span> INFO
+                    </span>
+                  </td>
+                  <td class="py-2 px-space-md text-right font-metric-value text-[10px] text-outline">LVL 1</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <script>
+          (function initDashboard() {
+            // Local live clock updater
+            const clockEl = document.getElementById('live-clock');
+            if (clockEl) {
+              setInterval(() => {
+                const now = new Date();
+                const hh = String(now.getHours()).padStart(2, '0');
+                const mm = String(now.getMinutes()).padStart(2, '0');
+                const ss = String(now.getSeconds()).padStart(2, '0');
+                clockEl.textContent = `${hh}:${mm}:${ss}`;
+              }, 1000);
+            }
+
+            // Pause sampling toggle
+            const pauseBtn = document.getElementById('pause-btn');
+            let paused = false;
+            if (pauseBtn) {
+              pauseBtn.addEventListener('click', () => {
+                paused = !paused;
+                const textSpan = pauseBtn.querySelector('span:last-child');
+                const iconSpan = pauseBtn.querySelector('.material-symbols-outlined');
+                if (paused) {
+                  pauseBtn.classList.add('bg-error-container', 'text-on-error');
+                  textSpan.textContent = 'Sampling Paused';
+                  iconSpan.textContent = 'play_arrow';
+                } else {
+                  pauseBtn.classList.remove('bg-error-container', 'text-on-error');
+                  textSpan.textContent = 'Pause Sampling';
+                  iconSpan.textContent = 'pause';
+                }
+              });
+            }
+
+            // Pin button toggle
+            const pinBtn = document.getElementById('pin-btn');
+            let pinned = false;
+            if (pinBtn) {
+              pinBtn.addEventListener('click', () => {
+                pinned = !pinned;
+                if (pinned) {
+                  pinBtn.classList.add('text-primary', 'bg-surface-container-high');
+                  pinBtn.setAttribute('title', 'Pinned: Window Always on Top');
+                } else {
+                  pinBtn.classList.remove('text-primary', 'bg-surface-container-high');
+                  pinBtn.setAttribute('title', 'Toggle Always on Top');
+                }
+              });
+            }
+          })();
+        </script>
+      </div>
+    </main>
+  </div>
+</body>
+
+</html>
