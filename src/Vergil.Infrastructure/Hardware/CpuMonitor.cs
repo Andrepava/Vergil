@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Management;
 using System.Runtime.InteropServices;
+using Vergil.Core.Privilege;
 using Vergil.Core.Telemetry;
 
 namespace Vergil.Infrastructure.Hardware;
@@ -135,6 +136,7 @@ internal sealed class CpuMonitor : IDisposable
     public CpuTelemetry Sample(
         CpuInventory inventory,
         DateTimeOffset timestamp,
+        AdvancedSensorSnapshotPayload? advanced,
         ref int sensorErrorCount)
     {
         // 1. Per-logical-processor utilization via NtQuerySystemInformation
@@ -276,50 +278,93 @@ internal sealed class CpuMonitor : IDisposable
         }
 
         // 4. Primary CPU package temperature:
-        // Direct CPU thermal MSRs/SMU registers require kernel-level access outside VERGIL's standard-user
-        // guardrails. Unrelated Windows ACPI thermal zones (e.g., \_TZ.TZ01) are never substituted as CPU
-        // package temperature; they are reported separately under Cooling.
+        // In Standard Mode (advanced == null), CPU package thermal sensors are inaccessible.
+        // In Advanced Mode, readings are accepted ONLY from a verified official driverless vendor source
+        // (e.g., Official AMD ADL2 PMLog APU) or verified PawnIO backing, and strictly validated through TelemetryValidator
+        // (rejecting 0.0 °C, non-finite values, and ACPI thermal zones).
+        bool isVerifiedDriverlessCpuTemp = advanced is not null
+            && !string.IsNullOrWhiteSpace(advanced.CpuTemperatureSource)
+            && advanced.CpuTemperatureSource.Contains("AMD ADL2", StringComparison.OrdinalIgnoreCase);
+        bool hasVerifiedAdvancedCpuTemp = advanced is not null && (advanced.IsPawnIoAvailable || isVerifiedDriverlessCpuTemp);
+
+        string cpuTempUnavailableReason = advanced is null
+            ? "CPU package thermal sensors require Advanced Monitoring."
+            : (!hasVerifiedAdvancedCpuTemp
+                ? "No documented driverless Windows or vendor API exposed CPU package temperature without additional kernel drivers."
+                : "CPU package thermal sensor did not return a valid operating reading.");
+
         TelemetryMetric tempMetric = TelemetryValidator.ValidateCpuTemperature(
             deviceId: DeviceId,
             sensorId: "cpu:temperature:primary",
-            rawTempC: null,
+            rawTempC: hasVerifiedAdvancedCpuTemp ? advanced!.CpuTemperatureC : null,
             timestamp: timestamp,
-            dataSource: "CPU Thermal MSR / SMU",
-            isVerifiedCpuThermalSource: false,
-            unavailableState: MetricAvailabilityState.AccessDenied,
-            unavailableReason: "CPU package thermal sensors require kernel-level MSR/SMU access unavailable under standard user privileges.");
+            dataSource: hasVerifiedAdvancedCpuTemp && !string.IsNullOrWhiteSpace(advanced!.CpuTemperatureSource)
+                ? advanced.CpuTemperatureSource
+                : "CPU Thermal Sensor",
+            isVerifiedCpuThermalSource: hasVerifiedAdvancedCpuTemp,
+            unavailableState: advanced is null ? MetricAvailabilityState.AccessDenied : MetricAvailabilityState.Unsupported,
+            unavailableReason: cpuTempUnavailableReason);
 
-        // 5. Package Power (never inferred or substituted with 0.0 W)
+        string? primaryTempSource = tempMetric.Availability == MetricAvailabilityState.Available
+            ? tempMetric.DataSource
+            : null;
+
+        // 5. Package Power (strictly validated — never substituted with 0.0 W)
+        bool isVerifiedDriverlessCpuPower = advanced is not null
+            && !string.IsNullOrWhiteSpace(advanced.CpuPowerSource)
+            && advanced.CpuPowerSource.Contains("AMD ADL2", StringComparison.OrdinalIgnoreCase);
+        bool hasVerifiedAdvancedCpuPower = advanced is not null && (advanced.IsPawnIoAvailable || isVerifiedDriverlessCpuPower);
+
+        string cpuPowerUnavailableReason = advanced is null
+            ? "CPU package power requires Advanced Monitoring."
+            : (!hasVerifiedAdvancedCpuPower
+                ? "No documented driverless Windows or vendor API exposed CPU package power without additional kernel drivers."
+                : "CPU package power sensor did not return a valid positive reading.");
+
         TelemetryMetric powerMetric = TelemetryValidator.ValidateCpuPackagePower(
             deviceId: DeviceId,
             sensorId: "cpu:power:package",
-            rawPowerW: null,
+            rawPowerW: hasVerifiedAdvancedCpuPower ? advanced!.CpuPackagePowerW : null,
             timestamp: timestamp,
-            dataSource: "CPU RAPL MSR",
-            isVerifiedCpuPowerSource: false,
-            unavailableState: MetricAvailabilityState.AccessDenied,
-            unavailableReason: "CPU package power (RAPL MSR) requires kernel-level access unavailable under standard user privileges.");
+            dataSource: hasVerifiedAdvancedCpuPower && !string.IsNullOrWhiteSpace(advanced!.CpuPowerSource)
+                ? advanced.CpuPowerSource
+                : "CPU Package Power",
+            isVerifiedCpuPowerSource: hasVerifiedAdvancedCpuPower,
+            unavailableState: advanced is null ? MetricAvailabilityState.AccessDenied : MetricAvailabilityState.Unsupported,
+            unavailableReason: cpuPowerUnavailableReason);
 
-        // 6. Thermal throttling (requires processor thermal status MSR access)
-        TelemetryMetric throttleMetric = TelemetryMetric.Unavailable(
-            DeviceId,
-            "cpu:thermal:throttling",
-            "ThermalThrottling",
-            string.Empty,
-            timestamp,
-            "CPU Thermal Status MSR",
-            MetricAvailabilityState.AccessDenied,
-            "Thermal throttling status requires processor MSR access unavailable under standard user privileges.");
+        // 6. Thermal throttling
+        bool? isThrottling = (hasVerifiedAdvancedCpuTemp || hasVerifiedAdvancedCpuPower) ? advanced!.CpuThermalThrottling : null;
+        TelemetryMetric throttleMetric = isThrottling.HasValue
+            ? TelemetryMetric.FromReading(
+                DeviceId,
+                "cpu:thermal:throttling",
+                "ThermalThrottling",
+                isThrottling.Value ? 1 : 0,
+                string.Empty,
+                timestamp,
+                "Vergil.Elevated / LHM+PawnIO (Thermal Status)",
+                minValid: 0,
+                maxValid: 1)
+            : TelemetryMetric.Unavailable(
+                DeviceId,
+                "cpu:thermal:throttling",
+                "ThermalThrottling",
+                string.Empty,
+                timestamp,
+                "CPU Thermal Status MSR",
+                advanced is null ? MetricAvailabilityState.AccessDenied : MetricAvailabilityState.Unsupported,
+                "Thermal throttling status requires Advanced Monitoring with PawnIO MSR access.");
 
         return new CpuTelemetry(
             DeviceId: DeviceId,
             OverallUtilization: overallUtilMetric,
             Temperature: tempMetric,
-            PrimaryTemperatureSource: null,
+            PrimaryTemperatureSource: primaryTempSource,
             AverageFrequency: avgFreqMetric,
             PackagePower: powerMetric,
             ThermalThrottling: throttleMetric,
-            IsThermalThrottling: null,
+            IsThermalThrottling: isThrottling,
             PhysicalCores: physicalMetrics,
             LogicalProcessors: logicalMetrics);
     }

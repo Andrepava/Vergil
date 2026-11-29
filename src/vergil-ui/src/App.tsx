@@ -1,19 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ApplicationMetadata, NavigationSectionId } from './types/vergil';
 import type {
+  DefenderStatus,
   HistoryRange,
   HistorySamplePoint,
   MetricSessionStats,
+  MonitoringMode,
+  MonitoringModeStatus,
   ProcessTelemetry,
   TelemetrySnapshotEnvelope
 } from './types/telemetry';
 import {
   isWebViewHostAvailable,
   notifyHostNavigation,
+  requestDefenderStatus,
   requestHostMetadata,
+  requestMonitoringModeStatus,
   requestProcessSnapshot,
   requestTelemetryHistory,
   requestTelemetrySnapshot,
+  setMonitoringMode,
   subscribeTelemetrySnapshots
 } from './services/hostBridge';
 import { AppShell } from './components/AppShell';
@@ -104,6 +110,10 @@ export function App() {
   const [rangeUnavailableReason, setRangeUnavailableReason] = useState<string | null>(null);
   const [rangeStats, setRangeStats] = useState<Record<string, MetricSessionStats>>({});
   const [processes, setProcesses] = useState<ProcessTelemetry | null>(null);
+  const [modeStatus, setModeStatus] = useState<MonitoringModeStatus | null>(null);
+  const [modeBusy, setModeBusy] = useState(false);
+  const [defenderStatus, setDefenderStatus] = useState<DefenderStatus | null>(null);
+  const [defenderLoading, setDefenderLoading] = useState(false);
 
   const selectedRangeRef = useRef<HistoryRange>(selectedRange);
   selectedRangeRef.current = selectedRange;
@@ -143,6 +153,12 @@ export function App() {
     void requestTelemetrySnapshot().then((initial) => {
       if (initial) {
         setSnapshot(initial);
+      }
+    });
+
+    void requestMonitoringModeStatus().then((status) => {
+      if (status) {
+        setModeStatus(status);
       }
     });
 
@@ -213,6 +229,41 @@ export function App() {
     };
   }, [hostAvailable, activeSection, hardwareTab, sampleSequence]);
 
+  const refreshDefenderStatus = useCallback(async () => {
+    if (!hostAvailable) return;
+    setDefenderLoading(true);
+    try {
+      const result = await requestDefenderStatus();
+      if (result) {
+        setDefenderStatus(result);
+      }
+    } finally {
+      setDefenderLoading(false);
+    }
+  }, [hostAvailable]);
+
+  useEffect(() => {
+    if (hostAvailable && activeSection === 'security') {
+      void refreshDefenderStatus();
+    }
+  }, [hostAvailable, activeSection, refreshDefenderStatus]);
+
+  const handleChangeMonitoringMode = useCallback(
+    async (mode: MonitoringMode, allowActiveGpuPolling: boolean) => {
+      if (!hostAvailable) return;
+      setModeBusy(true);
+      try {
+        const updated = await setMonitoringMode(mode, allowActiveGpuPolling);
+        if (updated) {
+          setModeStatus(updated);
+        }
+      } finally {
+        setModeBusy(false);
+      }
+    },
+    [hostAvailable]
+  );
+
   const handleSelectSection = (section: NavigationSectionId, targetHardwareTab?: string) => {
     setActiveSection(section);
     if (section === 'hardware' && targetHardwareTab) {
@@ -260,9 +311,24 @@ export function App() {
       )}
       {activeSection === 'diagnostics' && <DiagnosticsPage />}
       {activeSection === 'maintenance' && <MaintenancePage />}
-      {activeSection === 'security' && <SecurityPage />}
+      {activeSection === 'security' && (
+        <SecurityPage
+          defenderStatus={defenderStatus}
+          defenderLoading={defenderLoading}
+          hostAvailable={hostAvailable}
+          onRefreshDefender={() => void refreshDefenderStatus()}
+        />
+      )}
       {activeSection === 'activity' && <ActivityPage />}
-      {activeSection === 'settings' && <SettingsPage metadata={metadata} />}
+      {activeSection === 'settings' && (
+        <SettingsPage
+          metadata={metadata}
+          modeStatus={modeStatus}
+          modeBusy={modeBusy}
+          hostAvailable={hostAvailable}
+          onChangeMonitoringMode={handleChangeMonitoringMode}
+        />
+      )}
     </AppShell>
   );
 }

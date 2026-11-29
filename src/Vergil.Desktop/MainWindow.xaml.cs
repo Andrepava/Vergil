@@ -9,6 +9,8 @@ using Vergil.Core.Telemetry;
 using Vergil.Desktop.Services;
 using Vergil.Infrastructure;
 using Vergil.Infrastructure.Hardware;
+using Vergil.Infrastructure.Privilege;
+using Vergil.Infrastructure.Security;
 
 namespace Vergil.Desktop;
 
@@ -16,6 +18,8 @@ public partial class MainWindow : Window
 {
     private const int DwmwaUseImmersiveDarkMode = 20;
 
+    private readonly IMonitoringModeController _modeController;
+    private readonly IDefenderStatusProvider _defenderProvider;
     private readonly IHardwareMonitoringService _monitoringService;
     private readonly WebViewHostSecurity _hostSecurity;
     private bool _isInitialized;
@@ -26,14 +30,19 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
+        _modeController = new ElevatedHelperClient();
+        _defenderProvider = new WindowsDefenderMonitor(_modeController);
+
         _monitoringService = new HardwareMonitoringService(
-            new WindowsHardwareTelemetryProvider(),
+            new WindowsHardwareTelemetryProvider(_modeController),
             samplingIntervalMs: HardwareMonitoringService.DefaultSamplingIntervalMs,
             maxHistorySamples: TelemetryHistoryTracker.DefaultMaxSamples);
 
         _hostSecurity = new WebViewHostSecurity(
             new FoundationMetadataProvider(),
-            _monitoringService);
+            _monitoringService,
+            _modeController,
+            _defenderProvider);
 
         _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
 
@@ -282,6 +291,7 @@ public partial class MainWindow : Window
         _isWebViewReady = false;
         _monitoringService.SnapshotUpdated -= OnSnapshotUpdated;
         _monitoringService.Dispose();
+        _modeController.Dispose();
         AppWebView.Dispose();
     }
 

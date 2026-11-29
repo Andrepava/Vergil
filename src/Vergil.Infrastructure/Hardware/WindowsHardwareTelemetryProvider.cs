@@ -2,14 +2,16 @@ using System.Diagnostics;
 using System.Management;
 using System.Runtime.InteropServices;
 using Vergil.Core.Contracts;
+using Vergil.Core.Privilege;
 using Vergil.Core.Telemetry;
 
 namespace Vergil.Infrastructure.Hardware;
 
 /// <summary>
 /// Coordinates one-time hardware inventory discovery and isolated 2-second read-only sampling
-/// across CPU, Memory, GPU, Storage, Cooling, Battery/Power, Network, and Processes using
-/// strictly standard-user Windows APIs (no kernel drivers, no PawnIO/WinRing0 access, no RWX memory stubs).
+/// across CPU, Memory, GPU, Storage, Cooling, Battery/Power, Network, and Processes.
+/// Defaults to Standard Mode (pure Windows user-mode APIs); optionally merges validated
+/// sensor readings from the isolated Vergil.Elevated helper when Advanced Monitoring is explicitly enabled.
 /// </summary>
 public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvider
 {
@@ -20,9 +22,15 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
     private readonly CoolingMonitor _coolingMonitor = new();
     private readonly BatteryMonitor _batteryMonitor = new();
     private readonly NetworkMonitor _networkMonitor = new();
+    private readonly IMonitoringModeController? _modeController;
 
     private ProcessMonitor? _processMonitor;
     private bool _disposed;
+
+    public WindowsHardwareTelemetryProvider(IMonitoringModeController? modeController = null)
+    {
+        _modeController = modeController;
+    }
 
     public HardwareInventory DiscoverInventory(CancellationToken cancellationToken)
     {
@@ -71,8 +79,19 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
         DateTimeOffset now = DateTimeOffset.UtcNow;
         int sensorErrorCount = 0;
 
+        // Query isolated Vergil.Elevated helper ONLY when Advanced Monitoring is active and connected.
+        AdvancedSensorSnapshotPayload? advanced = null;
+        try
+        {
+            advanced = _modeController?.TrySampleAdvancedSensors();
+        }
+        catch
+        {
+            sensorErrorCount++;
+        }
+
         CpuTelemetry cpu = SafeCollect(
-            () => _cpuMonitor.Sample(inventory.Cpu, now, ref sensorErrorCount),
+            () => _cpuMonitor.Sample(inventory.Cpu, now, advanced, ref sensorErrorCount),
             () => FallbackCpu(inventory.Cpu, now),
             ref sensorErrorCount);
 
@@ -82,12 +101,12 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
             ref sensorErrorCount);
 
         IReadOnlyList<GpuTelemetry> gpus = SafeCollect(
-            () => _gpuMonitor.Sample(inventory.Gpus, now, ref sensorErrorCount),
+            () => _gpuMonitor.Sample(inventory.Gpus, now, advanced, ref sensorErrorCount),
             () => Array.Empty<GpuTelemetry>(),
             ref sensorErrorCount);
 
         StorageTelemetry storage = SafeCollect(
-            () => _storageMonitor.Sample(inventory.Storage, now, ref sensorErrorCount),
+            () => _storageMonitor.Sample(inventory.Storage, now, advanced, ref sensorErrorCount),
             () => new StorageTelemetry(Array.Empty<PhysicalDriveTelemetry>(), Array.Empty<LogicalVolumeTelemetry>()),
             ref sensorErrorCount);
 
@@ -97,7 +116,7 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
             ref sensorErrorCount);
 
         CoolingTelemetry cooling = SafeCollect(
-            () => _coolingMonitor.Sample(now, thermalZones),
+            () => _coolingMonitor.Sample(now, thermalZones, advanced),
             () => new CoolingTelemetry(Array.Empty<CoolingSensorTelemetry>(), Array.Empty<CoolingSensorTelemetry>(), "Cooling sensor read failed."),
             ref sensorErrorCount);
 

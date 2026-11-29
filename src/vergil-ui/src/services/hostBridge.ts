@@ -4,7 +4,10 @@ import type {
   NavigationSectionId
 } from '../types/vergil';
 import type {
+  DefenderStatus,
   HistoryRange,
+  MonitoringMode,
+  MonitoringModeStatus,
   ProcessTelemetry,
   TelemetryHistoryResponse,
   TelemetrySnapshotEnvelope
@@ -104,7 +107,7 @@ function ensureDispatcherAttached(): void {
 }
 
 function sendHostRequest<T>(
-  payload: Record<string, string>,
+  payload: Record<string, string | boolean>,
   timeoutMs = 2500
 ): Promise<HostBridgeResponse<T> | null> {
   const webview = window.chrome?.webview;
@@ -171,6 +174,40 @@ export async function requestTelemetryHistory(range: HistoryRange): Promise<Tele
 
 export async function requestProcessSnapshot(): Promise<ProcessTelemetry | null> {
   const resp = await sendHostRequest<ProcessTelemetry>({ action: 'telemetry:getProcesses' }, 2500);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function requestMonitoringModeStatus(): Promise<MonitoringModeStatus | null> {
+  const resp = await sendHostRequest<MonitoringModeStatus>({ action: 'monitoring:getModeStatus' }, 2500);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function setMonitoringMode(
+  mode: MonitoringMode,
+  allowActiveGpuPolling: boolean
+): Promise<MonitoringModeStatus | null> {
+  const resp = await sendHostRequest<MonitoringModeStatus>(
+    {
+      action: 'monitoring:setMode',
+      mode,
+      allowActiveGpuPolling
+    },
+    15000
+  );
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function requestDefenderStatus(): Promise<DefenderStatus | null> {
+  const resp = await sendHostRequest<DefenderStatus>({ action: 'security:getDefenderStatus' }, 5000);
   if (resp?.ok && resp.payload) {
     return resp.payload;
   }

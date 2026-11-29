@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Management;
+using Vergil.Core.Privilege;
 using Vergil.Core.Telemetry;
 
 namespace Vergil.Infrastructure.Hardware;
@@ -151,6 +152,7 @@ internal sealed class StorageMonitor
     public StorageTelemetry Sample(
         StorageInventory inventory,
         DateTimeOffset timestamp,
+        AdvancedSensorSnapshotPayload? advanced,
         ref int sensorErrorCount)
     {
         if (timestamp - _lastReliabilityQueryUtc >= ReliabilityRefreshInterval)
@@ -159,36 +161,48 @@ internal sealed class StorageMonitor
             _reliabilityByDriveIndex = QueryReliabilityData();
         }
 
+        Dictionary<int, ElevatedStorageSmartReading>? elevatedSmartByIndex = advanced?.StorageSmart
+            .ToDictionary(s => s.DriveIndex);
+
         var (readRatesByIndex, writeRatesByIndex) = ReadPhysicalDiskRates(ref sensorErrorCount);
 
         var driveTelemetry = new List<PhysicalDriveTelemetry>(inventory.PhysicalDrives.Count);
         foreach (PhysicalDriveInfo drive in inventory.PhysicalDrives)
         {
             _reliabilityByDriveIndex.TryGetValue(drive.DriveIndex, out var rel);
+            ElevatedStorageSmartReading? elevSmart = null;
+            elevatedSmartByIndex?.TryGetValue(drive.DriveIndex, out elevSmart);
+
+            double? tempVal = elevSmart?.TemperatureC ?? rel?.TemperatureC;
+            double? wearVal = elevSmart?.WearPercent ?? rel?.WearPercent;
+            double? pohVal = elevSmart?.PowerOnHours ?? rel?.PowerOnHours;
+            double? rErrVal = elevSmart?.ReadErrorsTotal ?? rel?.ReadErrorsTotal;
+            double? wErrVal = elevSmart?.WriteErrorsTotal ?? rel?.WriteErrorsTotal;
+            string smartSource = elevSmart is not null ? elevSmart.DataSource : ReliabilityWmiSource;
 
             MetricAvailabilityState smartMissingState = (rel?.AccessDenied == true || _reliabilityAccessDenied)
                 ? MetricAvailabilityState.AccessDenied
                 : MetricAvailabilityState.Unsupported;
 
             string smartMissingReason = smartMissingState == MetricAvailabilityState.AccessDenied
-                ? "SMART reliability counters require administrative privileges unavailable to standard users."
-                : "SMART reliability attributes were not returned by Windows Storage WMI under standard user privileges.";
+                ? "SMART reliability counters require Advanced Monitoring (elevated access)."
+                : "SMART reliability attributes were not returned under standard user privileges. Enable Advanced Monitoring for elevated SMART access.";
 
             var tempMetric = TelemetryMetric.FromReading(
                 drive.DeviceId,
                 $"{drive.DeviceId}:temperature",
                 "Temperature",
-                rel?.TemperatureC,
+                tempVal,
                 "°C",
                 timestamp,
-                ReliabilityWmiSource,
+                smartSource,
                 minValid: 1,
                 maxValid: 120,
                 missingState: smartMissingState,
                 missingReason: smartMissingReason);
 
             // Health percentage is ONLY reported when genuine wear percentage is returned by storage reliability counters (Remaining Life = 100 - Wear).
-            double? remainingLife = rel?.WearPercent is double wear && wear >= 0 && wear <= 100
+            double? remainingLife = wearVal is double wear && wear >= 0 && wear <= 100
                 ? 100.0 - wear
                 : null;
 
@@ -199,7 +213,7 @@ internal sealed class StorageMonitor
                 remainingLife,
                 "%",
                 timestamp,
-                ReliabilityWmiSource,
+                smartSource,
                 minValid: 0,
                 maxValid: 100,
                 missingState: smartMissingState,
@@ -211,10 +225,10 @@ internal sealed class StorageMonitor
                 drive.DeviceId,
                 $"{drive.DeviceId}:operatingHours",
                 "OperatingHours",
-                rel?.PowerOnHours,
+                pohVal,
                 "h",
                 timestamp,
-                ReliabilityWmiSource,
+                smartSource,
                 minValid: 0,
                 maxValid: 1_000_000,
                 missingState: smartMissingState,
@@ -268,28 +282,25 @@ internal sealed class StorageMonitor
                 "Lifetime host writes require raw NVMe/SMART controller access.");
 
             var smartAttrs = new List<SmartAttributeTelemetry>();
-            if (rel is not null)
+            if (tempVal.HasValue)
             {
-                if (rel.TemperatureC.HasValue)
-                {
-                    smartAttrs.Add(new SmartAttributeTelemetry("TEMP", "Drive Temperature", Math.Round(rel.TemperatureC.Value, 1), "°C", ReliabilityWmiSource, MetricAvailabilityState.Available));
-                }
-                if (rel.WearPercent.HasValue)
-                {
-                    smartAttrs.Add(new SmartAttributeTelemetry("WEAR", "Media Wear Level", Math.Round(rel.WearPercent.Value, 1), "%", ReliabilityWmiSource, MetricAvailabilityState.Available));
-                }
-                if (rel.PowerOnHours.HasValue)
-                {
-                    smartAttrs.Add(new SmartAttributeTelemetry("POH", "Power-On Hours", Math.Round(rel.PowerOnHours.Value, 0), "h", ReliabilityWmiSource, MetricAvailabilityState.Available));
-                }
-                if (rel.ReadErrorsTotal.HasValue)
-                {
-                    smartAttrs.Add(new SmartAttributeTelemetry("RERR", "Read Errors Total", rel.ReadErrorsTotal.Value, "", ReliabilityWmiSource, MetricAvailabilityState.Available));
-                }
-                if (rel.WriteErrorsTotal.HasValue)
-                {
-                    smartAttrs.Add(new SmartAttributeTelemetry("WERR", "Write Errors Total", rel.WriteErrorsTotal.Value, "", ReliabilityWmiSource, MetricAvailabilityState.Available));
-                }
+                smartAttrs.Add(new SmartAttributeTelemetry("TEMP", "Drive Temperature", Math.Round(tempVal.Value, 1), "°C", smartSource, MetricAvailabilityState.Available));
+            }
+            if (wearVal.HasValue)
+            {
+                smartAttrs.Add(new SmartAttributeTelemetry("WEAR", "Media Wear Level", Math.Round(wearVal.Value, 1), "%", smartSource, MetricAvailabilityState.Available));
+            }
+            if (pohVal.HasValue)
+            {
+                smartAttrs.Add(new SmartAttributeTelemetry("POH", "Power-On Hours", Math.Round(pohVal.Value, 0), "h", smartSource, MetricAvailabilityState.Available));
+            }
+            if (rErrVal.HasValue)
+            {
+                smartAttrs.Add(new SmartAttributeTelemetry("RERR", "Read Errors Total", rErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
+            }
+            if (wErrVal.HasValue)
+            {
+                smartAttrs.Add(new SmartAttributeTelemetry("WERR", "Write Errors Total", wErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
             }
 
             MetricAvailabilityState smartAvailability = smartAttrs.Count > 0

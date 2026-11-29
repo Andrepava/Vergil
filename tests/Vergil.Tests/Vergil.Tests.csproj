@@ -19,6 +19,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Vergil.Core\Vergil.Core.csproj" />
     <ProjectReference Include="..\..\src\Vergil.Infrastructure\Vergil.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\Vergil.Elevated\Vergil.Elevated.csproj" />
     <ProjectReference Include="..\..\src\Vergil.Desktop\Vergil.Desktop.csproj" />
   </ItemGroup>
 </Project>

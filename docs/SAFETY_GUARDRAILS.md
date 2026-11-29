@@ -28,7 +28,8 @@ The application must **never** implement or perform:
 ## Mandatory Safety Behavior
 
 - **Read-only monitoring**: Hardware and process monitoring must remain strictly read-only.
-- **Least privilege**: Administrator privileges must be requested only when required.
+- **Least privilege & controlled elevation (Approved — Tasks 004C–004D)**: The WPF desktop host and WebView2 UI must always run as a standard user (`asInvoker`). By explicit approval of the project owner (November 29, 2026), controlled on-demand administrative elevation via Windows UAC is permitted **exclusively** through the native non-CLR `Vergil.Launcher` executable (`requireAdministrator`), which sanitizes the environment and spawns the fixed self-contained `Vergil.Elevated` worker (`asInvoker`) from an OS-protected read-only Program Files directory under explicit user consent and strictly allowlisted authenticated local IPC. Direct elevation of `Vergil.Elevated` is disabled.
+- **Verified third-party monitoring drivers (Approved with explicit consent — Task 004C)**: Verified signed third-party monitoring drivers (such as official signed `PawnIO`) are permitted for read-only Advanced Monitoring **only** when explicitly installed by the user; VERGIL must never bundle, automatically download, install, or activate kernel drivers.
 - **Explicit confirmation**: System-modifying operations require explicit user confirmation.
 - **No preselection**: Maintenance actions must never be preselected for automatic execution.
 - **Granular software updates**: Software updates must be individually selectable.

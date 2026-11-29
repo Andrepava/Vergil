@@ -360,3 +360,62 @@ export interface TelemetrySnapshotEnvelope {
   sessionStats: Record<string, MetricSessionStats>;
   latestHistoryPoint: HistorySamplePoint;
 }
+
+export type MonitoringMode = 'Standard' | 'Advanced';
+
+export type ElevationState =
+  | 'Inactive'
+  | 'PendingUac'
+  | 'Connected'
+  | 'DeniedByUser'
+  | 'BlockedUntrustedLocation'
+  | 'Unavailable'
+  | 'Error';
+
+export interface MonitoringModeStatus {
+  activeMode: MonitoringMode;
+  requestedMode: MonitoringMode;
+  activeGpuPollingOptIn: boolean;
+  elevationState: ElevationState;
+  isElevatedHelperRunning: boolean;
+  isTrustedDeploymentLocation: boolean;
+  isPawnIoInstalled: boolean;
+  pawnIoVersion: string | null;
+  statusMessage: string;
+  missingPrerequisites: string[];
+  trustedLocationGuidance?: string | null;
+}
+
+export type DefenderProtectionState =
+  | 'Active'
+  | 'Passive'
+  | 'ReplacedByThirdParty'
+  | 'Disabled'
+  | 'Unavailable';
+
+export interface RegisteredAntivirusProduct {
+  displayName: string;
+  isEnabled: boolean;
+  isUpToDate: boolean;
+  isWindowsDefender: boolean;
+}
+
+export interface DefenderStatus {
+  capturedAtUtc: string;
+  protectionState: DefenderProtectionState;
+  summary: string;
+  runningMode: string | null;
+  serviceEnabled: boolean | null;
+  antivirusEnabled: boolean | null;
+  realTimeProtectionEnabled: boolean | null;
+  behaviorMonitorEnabled: boolean | null;
+  tamperProtected: boolean | null;
+  signatureVersion: string | null;
+  signatureLastUpdatedUtc: string | null;
+  lastQuickScanUtc: string | null;
+  lastFullScanUtc: string | null;
+  registeredProducts: RegisteredAntivirusProduct[];
+  dataSource: string;
+  usedElevatedAccess: boolean;
+  unavailableReason?: string | null;
+}

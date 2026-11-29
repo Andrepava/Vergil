@@ -1,7 +1,7 @@
 # Architecture
 
 - **Baseline Date**: November 29, 2026
-- **Current Stage**: Hardware Engine & Live Monitoring (Task 004 / Task 004B Audit) — Audited read-only standard-user hardware monitoring engine integrated into Dashboard and Hardware views; Diagnostics, Maintenance, Security & Updates, and SQLite persistence remain unimplemented.
+- **Current Stage**: Secure Native Launcher & Advanced Monitoring Completion (Task 004D) — Standard Monitoring (`asInvoker`) remains default; opt-in Advanced Monitoring elevates exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated` using official vendor/Windows APIs (NVIDIA NVML, AMD ADL2, Windows Storage WMI + NVMe SMART IOCTL, and read-only Defender status) with zero PawnIO or third-party hardware drivers. Diagnostics, Maintenance, WinGet updates, and SQLite persistence remain unimplemented.
 
 ---
 
@@ -13,14 +13,16 @@
 | :--- | :--- | :--- |
 | **Desktop Host** | **C# / .NET 10 LTS + WPF** | Native Windows 10/11 desktop lifecycle, standard-user execution (`asInvoker`), PerMonitorV2 DPI awareness, and direct boundary to Windows native APIs. |
 | **Local UI Rendering** | **Microsoft WebView2 (`1.0.4370.26`)** | Hardware-accelerated modern Chromium rendering inside WPF without requiring a separate browser window or shipping an Electron runtime. |
-| **Hardware Monitoring** | **Standard-User Windows Native APIs + `System.Diagnostics.PerformanceCounter` (`10.0.15`) + `System.Management` (`10.0.2`)** | Strictly read-only standard-user telemetry with explicit availability states, metric-specific validation, and zero kernel-driver or PawnIO access. |
+| **Standard Monitoring & Security** | **Standard-User Windows Native APIs + `System.Diagnostics.PerformanceCounter` (`10.0.15`) + `System.Management` (`10.0.2`)** | Default read-only standard-user hardware telemetry and read-only Microsoft Defender / SecurityCenter2 status without elevation or kernel drivers. |
+| **Native Secure Launcher** | **`Vergil.Launcher` (x64 C++20 Win32, `/MT`, `/DEPENDENTLOADFLAG:0x800`, `requireAdministrator`)** | Zero-CLR UAC elevation boundary with KnownDLL-only static imports (`KERNEL32`, `ADVAPI32`, `SHELL32`, `ole32`). Verifies protected Program Files deployment, reparse points, NTFS ACLs, and fixed IPC arguments; launches fixed `Vergil.Elevated.exe` via `CreateProcessW` with `bInheritHandles = FALSE` and a clean allowlisted environment block (no inherited user CLR/profiler/JIT/diagnostic/PATH overrides). |
+| **Isolated Elevated Worker** | **`Vergil.Elevated` (self-contained `net10.0-windows` `win-x64`, `asInvoker`, `StartupHookSupport=false`)** | Launched exclusively by `Vergil.Launcher.exe` (enforces parent process identity, sanitized environment, `SetDefaultDllDirectories(APP_DIR \| SYSTEM32)`, and `[DefaultDllImportSearchPaths(System32)]`). Queries official System32 GPU vendor APIs (`nvml.dll`, `atiadlxx.dll`), documented Windows Storage WMI + NVMe SMART IOCTL, and read-only Defender WMI over authenticated Named Pipe IPC. Never loaded into WPF/WebView2. |
 | **Frontend UI** | **React 19 + TypeScript (`strict`)** | Componentized interface architecture matching the seven approved UI/UX designs with compile-time type safety. |
 | **Frontend Build & Assets** | **Vite 6 + CSS Design Tokens (`@fontsource`, `lucide-react`)** | Reproducible local production bundles (`wwwroot/`) with locally bundled `Inter` and `JetBrains Mono` fonts and inline SVG graphics—no runtime CDN dependencies. |
-| **Automated Tests** | **xUnit (`2.9.3`) / `Microsoft.NET.Test.Sdk` (`17.13.0`)** | Isolated unit and regression tests using synthetic fixtures for metric-specific validation, history bounds, concurrency prevention, network routing priority, process CPU deltas, and IPC security. |
+| **Automated Tests** | **xUnit (`2.9.3`) / `Microsoft.NET.Test.Sdk` (`17.13.0`)** | Isolated unit and regression tests using synthetic fixtures for privileged allowlists, IPC auth, elevation fallback, metric-specific validation, Defender state classification, and WebView2 IPC security. |
 
-### Third-Party Dependency & Audit Note
+### Controlled Elevation & Official Vendor API Note (Task 004D)
 
-During Task 004B, static inspection of `LibreHardwareMonitorLib 0.9.6` confirmed that although it removes `WinRing0` and installs no drivers, it embeds 12 PawnIO binary modules and attempts to open `\\?\GLOBALROOT\Device\PawnIO` (and silently zero-fills SMN/MSR buffers when PawnIO is absent, causing fabricated `0.0 °C` and `0.0 W` AMD CPU readings). `LibreHardwareMonitorLib` and its transitive dependencies were therefore removed from VERGIL; see [002_hardware_engine_validation.md](reviews/002_hardware_engine_validation.md) and [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+Following project owner approval (November 29, 2026), controlled administrative elevation is implemented exclusively through the two-stage boundary `Vergil.Launcher.exe` (native x64 C++ `requireAdministrator`, zero CLR) -> `Vergil.Elevated.exe` (self-contained `.NET 10` `win-x64`, `asInvoker`, `System.StartupHookProvider.IsSupported = false`) deployed inside an ACL-locked Program Files directory (`C:\Program Files\VERGIL\Elevated\`). `LibreHardwareMonitorLib` has been removed; advanced telemetry relies strictly on documented Windows APIs (Storage WMI `MSFT_StorageReliabilityCounter`, Win32 `IOCTL_STORAGE_QUERY_PROPERTY` NVMe SMART Log Page `0x02` & temperature, Defender WMI) and official signed GPU vendor libraries in `C:\Windows\System32` (`nvml.dll`, `atiadlxx.dll`), with PnP D0 sleep checks and explicit user opt-in. PawnIO remains uninstalled.
 
 ### Planned Future Integrations (Not Yet Implemented)
 
@@ -38,9 +40,11 @@ VERGIL/
 ├── Vergil.slnx
 ├── THIRD_PARTY_NOTICES.md
 ├── src/
-│   ├── Vergil.Core/            # Shared contracts, telemetry models, TelemetryValidator, history tracker, process CPU calculator, monitoring scheduler
-│   ├── Vergil.Infrastructure/  # Standard-user Windows native API read-only hardware collectors
-│   ├── Vergil.Desktop/         # Native WPF window, WebView2 host, hardened IPC security, local asset hosting
+│   ├── Vergil.Core/            # Shared contracts, telemetry/privilege/Defender models, TelemetryValidator, history tracker, monitoring scheduler
+│   ├── Vergil.Infrastructure/  # Standard-user Windows native API collectors, Defender status monitor, trusted deployment & elevated IPC client
+│   ├── Vergil.Launcher/        # Native x64 C++ Win32 UAC launcher (zero CLR, clean allowlisted env, fixed worker path)
+│   ├── Vergil.Elevated/        # Isolated self-contained worker (asInvoker, authenticated Named Pipe server, official NVML/ADL2/NVMe SMART & Defender)
+│   ├── Vergil.Desktop/         # Native WPF window (asInvoker), WebView2 host, hardened IPC security, local asset hosting
 │   └── vergil-ui/              # React + TypeScript + Vite frontend and centralized CSS design tokens
 └── tests/
     └── Vergil.Tests/           # Isolated xUnit automated & regression tests (synthetic fixtures)
@@ -108,9 +112,15 @@ VERGIL/
 - **Hardened IPC Allowlist (`WebViewHostSecurity`)**:
   - Verifies origin prefix (`https://app.vergil.local/`).
   - Enforces maximum inbound message size (`4,096` bytes) and sliding-window rate limiting (`40` requests per `10` seconds).
-  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, and `telemetry:getProcesses`.
-  - Validates section and history-range parameters against explicit allowlists; rejects malformed or unauthorized requests.
+  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, and `security:getDefenderStatus`.
+  - Validates section, history-range, and monitoring-mode parameters against explicit allowlists; rejects malformed or unauthorized requests.
   - Delivers live updates via structured JSON host-pushed `telemetry:snapshot` events without exposing native host objects or command execution.
+
+### Isolated Elevated Boundary (`Vergil.Launcher` -> `Vergil.Elevated`)
+
+- **Two-Stage Native Boundary**: Only native C++ `Vergil.Launcher.exe` uses `level="requireAdministrator"`. `Vergil.Elevated.exe` uses `level="asInvoker"`, rejects direct execution not parented by `Vergil.Launcher.exe`, and verifies its sanitized environment (`CORECLR_ENABLE_PROFILING=0`, `DOTNET_EnableDiagnostics=0`, `DOTNET_MULTILEVEL_LOOKUP=0`, no `DOTNET_ROOT`/`DOTNET_STARTUP_HOOKS`/`CORECLR_PROFILER*`). `Vergil.Desktop.exe` and WebView2 remain strictly `asInvoker`.
+- **Trusted Deployment Enforcement**: Both `TrustedDeploymentValidator` (desktop side) and `Vergil.Launcher.exe` (native side) block elevation unless `Vergil.Launcher.exe`, `Vergil.Elevated.exe`, and self-contained runtime files (`hostfxr.dll`, `hostpolicy.dll`, `coreclr.dll`, `Vergil.Elevated.runtimeconfig.json` with `System.StartupHookProvider.IsSupported = false`) reside in `C:\Program Files\VERGIL\Elevated\` without reparse points and with restrictive NTFS ACLs denying unprivileged write access.
+- **Authenticated Local IPC**: Uses a per-session Named Pipe with a strict `PipeSecurity` DACL (launching user SID + Administrators + SYSTEM), `GetNamedPipeClientProcessId` caller PID verification, a single-use owner-only NTFS session token file (never passed on CLI), constant-time token comparison, and a strict operation allowlist (`helper:ping`, `helper:shutdown`, `helper:getCapabilities`, `sensors:sampleAdvanced`, `security:getDefenderStatus`). Automatically terminates on `helper:shutdown` or when the launching desktop process exits.
 
 ---
 

@@ -3,6 +3,8 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Vergil.Core.Contracts;
 using Vergil.Core.Messaging;
+using Vergil.Core.Privilege;
+using Vergil.Core.Security;
 using Vergil.Core.Telemetry;
 
 namespace Vergil.Desktop.Services;
@@ -35,6 +37,8 @@ public sealed class WebViewHostSecurity
 
     private readonly IApplicationMetadataProvider _metadataProvider;
     private readonly IHardwareMonitoringService? _monitoringService;
+    private readonly IMonitoringModeController? _modeController;
+    private readonly IDefenderStatusProvider? _defenderProvider;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _rateSync = new();
     private readonly Queue<DateTimeOffset> _requestTimestamps = new();
@@ -42,10 +46,14 @@ public sealed class WebViewHostSecurity
     public WebViewHostSecurity(
         IApplicationMetadataProvider metadataProvider,
         IHardwareMonitoringService? monitoringService = null,
+        IMonitoringModeController? modeController = null,
+        IDefenderStatusProvider? defenderProvider = null,
         Func<DateTimeOffset>? clock = null)
     {
         _metadataProvider = metadataProvider;
         _monitoringService = monitoringService;
+        _modeController = modeController;
+        _defenderProvider = defenderProvider;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
@@ -144,6 +152,12 @@ public sealed class WebViewHostSecurity
 
             HostBridgeActions.GetProcesses => HandleGetProcesses(requestId),
 
+            HostBridgeActions.GetMonitoringModeStatus => HandleGetMonitoringModeStatus(requestId),
+
+            HostBridgeActions.SetMonitoringMode => HandleSetMonitoringMode(request.Mode, request.AllowActiveGpuPolling, requestId),
+
+            HostBridgeActions.GetDefenderStatus => HandleGetDefenderStatus(requestId),
+
             _ => SerializeResponse(new HostBridgeResponse(
                 Action: request.Action,
                 Ok: false,
@@ -234,6 +248,76 @@ public sealed class WebViewHostSecurity
             Action: HostBridgeActions.GetProcesses,
             Ok: true,
             Payload: processes,
+            RequestId: requestId));
+    }
+
+    private string HandleGetMonitoringModeStatus(string? requestId)
+    {
+        if (_modeController is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.GetMonitoringModeStatus,
+                Ok: false,
+                Error: "Monitoring mode controller is not initialized.",
+                RequestId: requestId));
+        }
+
+        MonitoringModeStatus status = _modeController.GetStatus();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.GetMonitoringModeStatus,
+            Ok: true,
+            Payload: status,
+            RequestId: requestId));
+    }
+
+    private string HandleSetMonitoringMode(string? modeText, bool? allowActiveGpuPolling, string? requestId)
+    {
+        if (_modeController is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.SetMonitoringMode,
+                Ok: false,
+                Error: "Monitoring mode controller is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (string.IsNullOrWhiteSpace(modeText)
+            || !HostBridgeActions.AllowedMonitoringModes.Contains(modeText)
+            || !Enum.TryParse<MonitoringMode>(modeText, ignoreCase: false, out MonitoringMode mode))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.SetMonitoringMode,
+                Ok: false,
+                Error: "Monitoring mode rejected: allowed values are 'Standard' or 'Advanced'.",
+                RequestId: requestId));
+        }
+
+        MonitoringModeStatus updated = _modeController.SetMode(
+            new MonitoringModeChangeRequest(mode, allowActiveGpuPolling ?? false));
+
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.SetMonitoringMode,
+            Ok: true,
+            Payload: updated,
+            RequestId: requestId));
+    }
+
+    private string HandleGetDefenderStatus(string? requestId)
+    {
+        if (_defenderProvider is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.GetDefenderStatus,
+                Ok: false,
+                Error: "Microsoft Defender status provider is not initialized.",
+                RequestId: requestId));
+        }
+
+        DefenderStatus status = _defenderProvider.GetDefenderStatus();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.GetDefenderStatus,
+            Ok: true,
+            Payload: status,
             RequestId: requestId));
     }
 

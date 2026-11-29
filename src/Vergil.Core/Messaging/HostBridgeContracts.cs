@@ -13,6 +13,9 @@ public static class HostBridgeActions
     public const string GetTelemetrySnapshot = "telemetry:getSnapshot";
     public const string GetTelemetryHistory = "telemetry:getHistory";
     public const string GetProcesses = "telemetry:getProcesses";
+    public const string GetMonitoringModeStatus = "monitoring:getModeStatus";
+    public const string SetMonitoringMode = "monitoring:setMode";
+    public const string GetDefenderStatus = "security:getDefenderStatus";
 
     // Host-pushed event action (not accepted as an inbound client request)
     public const string TelemetrySnapshotEvent = "telemetry:snapshot";
@@ -23,7 +26,16 @@ public static class HostBridgeActions
         NavigationChanged,
         GetTelemetrySnapshot,
         GetTelemetryHistory,
-        GetProcesses
+        GetProcesses,
+        GetMonitoringModeStatus,
+        SetMonitoringMode,
+        GetDefenderStatus
+    };
+
+    public static readonly IReadOnlySet<string> AllowedMonitoringModes = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "Standard",
+        "Advanced"
     };
 
     public static readonly IReadOnlySet<string> AllowedSections = new HashSet<string>(StringComparer.Ordinal)
@@ -54,6 +66,8 @@ public sealed record HostBridgeRequest(
     [property: JsonPropertyName("action")] string Action,
     [property: JsonPropertyName("section")] string? Section = null,
     [property: JsonPropertyName("range")] string? Range = null,
+    [property: JsonPropertyName("mode")] string? Mode = null,
+    [property: JsonPropertyName("allowActiveGpuPolling")] bool? AllowActiveGpuPolling = null,
     [property: JsonPropertyName("requestId")] string? RequestId = null);
 
 /// <summary>

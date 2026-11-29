@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Management;
 using System.Runtime.InteropServices;
+using Vergil.Core.Privilege;
 using Vergil.Core.Telemetry;
 
 namespace Vergil.Infrastructure.Hardware;
@@ -160,6 +161,7 @@ internal sealed class GpuMonitor
     public IReadOnlyList<GpuTelemetry> Sample(
         IReadOnlyList<GpuDeviceInfo> inventory,
         DateTimeOffset timestamp,
+        AdvancedSensorSnapshotPayload? advanced,
         ref int sensorErrorCount)
     {
         if (inventory.Count == 0)
@@ -175,13 +177,20 @@ internal sealed class GpuMonitor
         for (int i = 0; i < inventory.Count; i++)
         {
             GpuDeviceInfo gpu = inventory[i];
+            ElevatedGpuSensorReading? elev = MatchElevatedGpu(advanced?.Gpus, gpu);
             string luidKey = gpu.Luid ?? string.Empty;
 
-            // 1. Utilization via passive Windows PDH GPU Engine counters
+            // 1. Utilization via passive Windows PDH GPU Engine counters (or opt-in elevated vendor reading when active)
             double? utilVal = null;
+            string utilSource = PdhGpuEngineSource;
             if (!string.IsNullOrEmpty(luidKey) && pdhUtil.TryGetValue(luidKey, out double pdhU))
             {
                 utilVal = Math.Clamp(pdhU, 0.0, 100.0);
+            }
+            else if (elev is { WasSkippedAsAsleep: false, UtilizationPercent: double elevUtil })
+            {
+                utilVal = Math.Clamp(elevUtil, 0.0, 100.0);
+                utilSource = elev.DataSource;
             }
 
             var utilMetric = TelemetryMetric.FromReading(
@@ -191,7 +200,7 @@ internal sealed class GpuMonitor
                 utilVal,
                 "%",
                 timestamp,
-                PdhGpuEngineSource,
+                utilSource,
                 minValid: 0,
                 maxValid: 100,
                 missingState: MetricAvailabilityState.TemporarilyUnavailable,
@@ -247,9 +256,11 @@ internal sealed class GpuMonitor
                 missingState: MetricAvailabilityState.Unsupported,
                 missingReason: "Shared system GPU memory counter is unavailable.");
 
-            // 3. Vendor-dependent sensors (Temperature, Hotspot, Clocks, Power, Fan) remain unavailable under passive monitoring.
-            string passiveReason = gpu.MonitoringLimitationNote
-                ?? "Passive monitoring active; vendor-specific GPU sensors are not polled.";
+            // 3. Vendor-dependent sensors (available ONLY when Advanced Monitoring + Active GPU Polling opt-in returns validated active readings).
+            bool hasActiveElevatedReading = elev is not null && !elev.WasSkippedAsAsleep;
+            string passiveReason = elev?.WasSkippedAsAsleep == true
+                ? "Dedicated GPU is currently in low-power D3 sleep; skipped to avoid waking it."
+                : (gpu.MonitoringLimitationNote ?? "Passive monitoring active; enable Advanced Monitoring with active GPU opt-in for vendor sensors.");
 
             string fanReason = gpu.AdapterKind == GpuAdapterKind.Integrated
                 ? "Integrated GPUs do not expose an independent GPU fan sensor."
@@ -259,19 +270,36 @@ internal sealed class GpuMonitor
                 ? MetricAvailabilityState.Unsupported
                 : MetricAvailabilityState.TemporarilyUnavailable;
 
-            var tempMetric = BuildUnavailableVendorMetric(gpu, "temperature", "Temperature", "°C", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
-            var hotspotMetric = BuildUnavailableVendorMetric(gpu, "temperature:hotspot", "Temperature", "°C", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
-            var coreClockMetric = BuildUnavailableVendorMetric(gpu, "clock:core", "Frequency", "MHz", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
-            var memClockMetric = BuildUnavailableVendorMetric(gpu, "clock:memory", "Frequency", "MHz", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
-            var powerMetric = BuildUnavailableVendorMetric(gpu, "power", "Power", "W", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
-            var fanMetric = BuildUnavailableVendorMetric(gpu, "fan", "FanSpeed", "RPM", timestamp, fanMissingState, fanReason);
+            var tempMetric = hasActiveElevatedReading && elev!.TemperatureC.HasValue
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:temperature", "Temperature", elev.TemperatureC, "°C", timestamp, elev.DataSource, TelemetryValidator.MinValidCpuTemperatureC, TelemetryValidator.MaxValidCpuTemperatureC, MetricAvailabilityState.Unsupported, passiveReason)
+                : BuildUnavailableVendorMetric(gpu, "temperature", "Temperature", "°C", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+
+            var hotspotMetric = hasActiveElevatedReading && elev!.HotspotTemperatureC.HasValue
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:temperature:hotspot", "Temperature", elev.HotspotTemperatureC, "°C", timestamp, elev.DataSource, TelemetryValidator.MinValidCpuTemperatureC, TelemetryValidator.MaxValidCpuTemperatureC, MetricAvailabilityState.Unsupported, passiveReason)
+                : BuildUnavailableVendorMetric(gpu, "temperature:hotspot", "Temperature", "°C", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+
+            var coreClockMetric = hasActiveElevatedReading && elev!.CoreClockMHz.HasValue
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:clock:core", "Frequency", elev.CoreClockMHz, "MHz", timestamp, elev.DataSource, 1, 10000, MetricAvailabilityState.Unsupported, passiveReason)
+                : BuildUnavailableVendorMetric(gpu, "clock:core", "Frequency", "MHz", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+
+            var memClockMetric = hasActiveElevatedReading && elev!.MemoryClockMHz.HasValue
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:clock:memory", "Frequency", elev.MemoryClockMHz, "MHz", timestamp, elev.DataSource, 1, 20000, MetricAvailabilityState.Unsupported, passiveReason)
+                : BuildUnavailableVendorMetric(gpu, "clock:memory", "Frequency", "MHz", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+
+            var powerMetric = hasActiveElevatedReading && elev!.PowerW.HasValue
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:power", "Power", elev.PowerW, "W", timestamp, elev.DataSource, 0.05, 1500, MetricAvailabilityState.Unsupported, passiveReason)
+                : BuildUnavailableVendorMetric(gpu, "power", "Power", "W", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+
+            var fanMetric = hasActiveElevatedReading && elev!.FanSpeedRpm.HasValue
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:fan", "FanSpeed", elev.FanSpeedRpm, "RPM", timestamp, elev.DataSource, 0, 20000, fanMissingState, fanReason)
+                : BuildUnavailableVendorMetric(gpu, "fan", "FanSpeed", "RPM", timestamp, fanMissingState, fanReason);
 
             results.Add(new GpuTelemetry(
                 DeviceId: gpu.DeviceId,
                 Name: gpu.Name,
                 AdapterKind: gpu.AdapterKind,
-                PassiveMonitoringOnly: gpu.PassiveMonitoringOnly,
-                MonitoringLimitationNote: gpu.MonitoringLimitationNote,
+                PassiveMonitoringOnly: !hasActiveElevatedReading,
+                MonitoringLimitationNote: hasActiveElevatedReading ? null : passiveReason,
                 Utilization: utilMetric,
                 Temperature: tempMetric,
                 HotspotTemperature: hotspotMetric,
@@ -285,6 +313,29 @@ internal sealed class GpuMonitor
         }
 
         return results;
+    }
+
+    private static ElevatedGpuSensorReading? MatchElevatedGpu(
+        IReadOnlyList<ElevatedGpuSensorReading>? readings,
+        GpuDeviceInfo gpu)
+    {
+        if (readings is null || readings.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (var r in readings)
+        {
+            if (r.Name.Equals(gpu.Name, StringComparison.OrdinalIgnoreCase)
+                || r.Name.Contains(gpu.Name, StringComparison.OrdinalIgnoreCase)
+                || gpu.Name.Contains(r.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                return r;
+            }
+        }
+
+        var vendorMatches = readings.Where(r => r.Vendor.Equals(gpu.Vendor, StringComparison.OrdinalIgnoreCase)).ToList();
+        return vendorMatches.Count == 1 ? vendorMatches[0] : null;
     }
 
     private static TelemetryMetric BuildUnavailableVendorMetric(
