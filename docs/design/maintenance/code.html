@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>VERGIL — Maintenance</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+  tailwind.config = {
+    darkMode: "class",
+    theme: {
+      extend: {
+        "colors": {
+          "tertiary-container": "#d29922",
+          "secondary-container": "#27a640",
+          "outline-variant": "#414752",
+          "primary-container": "#58a6ff",
+          "secondary-fixed": "#83fc89",
+          "surface-container": "#182028",
+          "on-error": "#690005",
+          "surface-variant": "#2d363e",
+          "surface-container-highest": "#2d363e",
+          "inverse-surface": "#dae3ee",
+          "inverse-primary": "#0060aa",
+          "outline": "#8b919d",
+          "secondary": "#67df70",
+          "secondary-fixed-dim": "#67df70",
+          "on-error-container": "#ffdad6",
+          "primary": "#a2c9ff",
+          "primary-fixed-dim": "#a2c9ff",
+          "on-tertiary-container": "#4d3500",
+          "inverse-on-surface": "#29313a",
+          "error-container": "#93000a",
+          "on-secondary-container": "#00320a",
+          "surface-tint": "#a2c9ff",
+          "on-primary-fixed-variant": "#004882",
+          "on-secondary-fixed-variant": "#005317",
+          "error": "#ffb4ab",
+          "on-tertiary": "#422c00",
+          "on-tertiary-fixed": "#271900",
+          "surface-container-high": "#222b33",
+          "surface-container-low": "#141c24",
+          "on-secondary-fixed": "#002105",
+          "surface-dim": "#0b141c",
+          "on-surface-variant": "#c0c7d4",
+          "surface": "#0b141c",
+          "on-primary": "#00315c",
+          "on-background": "#dae3ee",
+          "on-surface": "#dae3ee",
+          "on-tertiary-fixed-variant": "#5f4100",
+          "tertiary-fixed": "#ffdeaa",
+          "primary-fixed": "#d3e4ff",
+          "background": "#0b141c",
+          "on-primary-container": "#003a6b",
+          "surface-bright": "#313a43",
+          "tertiary-fixed-dim": "#fabc45",
+          "on-primary-fixed": "#001c38",
+          "tertiary": "#fabc45",
+          "surface-container-lowest": "#060f16",
+          "on-secondary": "#00390d"
+        },
+        "borderRadius": {
+          "DEFAULT": "0.25rem",
+          "lg": "0.5rem",
+          "xl": "0.75rem",
+          "full": "9999px"
+        },
+        "spacing": {
+          "space-xl": "1.5rem",
+          "space-xs": "0.25rem",
+          "space-md": "0.75rem",
+          "space-lg": "1rem",
+          "gutter-compact": "0.5rem",
+          "space-sm": "0.5rem",
+          "margin": "1.5rem",
+          "gutter": "1rem"
+        },
+        "fontFamily": {
+          "mono-data": ["JetBrains Mono"],
+          "body-sm": ["Inter"],
+          "mono-label": ["JetBrains Mono"],
+          "headline-md": ["Inter"],
+          "headline-xl": ["Inter"],
+          "metric-label": ["Inter"],
+          "body-md": ["Inter"],
+          "metric-display": ["Inter"],
+          "headline-lg": ["Inter"]
+        },
+        "fontSize": {
+          "mono-data": ["12px", {"lineHeight": "18px", "fontWeight": "400"}],
+          "body-sm": ["12px", {"lineHeight": "16px", "fontWeight": "400"}],
+          "mono-label": ["11px", {"lineHeight": "14px", "fontWeight": "500"}],
+          "headline-md": ["18px", {"lineHeight": "26px", "fontWeight": "500"}],
+          "headline-xl": ["32px", {"lineHeight": "40px", "fontWeight": "600"}],
+          "metric-label": ["11px", {"lineHeight": "14px", "fontWeight": "500"}],
+          "body-md": ["13px", {"lineHeight": "20px", "fontWeight": "400"}],
+          "metric-display": ["28px", {"lineHeight": "32px", "fontWeight": "600"}],
+          "headline-lg": ["24px", {"lineHeight": "32px", "fontWeight": "600"}]
+        }
+      }
+    }
+  };
+</script>
+<style>
+  @layer base {
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overscroll-behavior: none;
+    }
+    .font-mono-code {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #21262D;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #30363D;
+    }
+    .app-drag-region {
+      -webkit-app-region: drag;
+    }
+    .app-no-drag {
+      -webkit-app-region: no-drag;
+    }
+  }
+</style>
+<meta content="web_dashboard" name="shell-type"/>
+</head>
+<body class="bg-[#0D1117] text-[#C9D1D9] antialiased select-none h-screen overflow-hidden flex flex-col">
+<!-- Desktop App Window Chrome / Header -->
+<header class="h-10 bg-[#0D1117] border-b border-[#21262D] flex items-center justify-between px-3 select-none app-drag-region shrink-0 z-50">
+<!-- Window Title & Drag region -->
+<div class="flex items-center gap-2 app-no-drag">
+<div class="flex items-center gap-1.5 pl-1 text-[12px] font-medium text-[#8B949E]">
+<svg class="w-3.5 h-3.5 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-width="2.5" viewbox="0 0 24 24">
+<path d="M4 4L12 20L20 4" stroke-linecap="round" stroke-linejoin="round"></path>
+<path d="M9 12L12 17L15 12" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+<span class="tracking-wide text-[#E6EDF3] font-semibold">VERGIL</span>
+</div>
+</div>
+<!-- Quick Search Command bar -->
+<div class="flex items-center app-no-drag">
+<button class="flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#161B22] border border-[#30363D] hover:border-[#8B949E]/50 text-[#8B949E] text-[12px] transition-colors w-72 justify-between group">
+<div class="flex items-center gap-2">
+<svg class="w-3.5 h-3.5 text-[#8B949E] group-hover:text-[#C9D1D9] transition-colors" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<circle cx="11" cy="11" r="8"></circle>
+<path d="m21 21-4.3-4.3"></path>
+</svg>
+<span class="group-hover:text-[#C9D1D9] transition-colors text-[12px]">Search or jump to...</span>
+</div>
+<kbd class="px-1.5 py-0.5 rounded bg-[#21262D] border border-[#30363D] text-[10px] text-[#8B949E] font-medium font-mono-code leading-none">Ctrl K</kbd>
+</button>
+</div>
+<!-- Window System Buttons -->
+<div class="flex items-center h-full -mr-3 app-no-drag">
+<button aria-label="Notifications" class="h-10 w-9 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+<path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+</svg>
+</button>
+<button aria-label="Minimize" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3 h-3" fill="currentColor" viewbox="0 0 24 24">
+<rect height="2" rx="1" width="16" x="4" y="11"></rect>
+</svg>
+</button>
+<button aria-label="Maximize" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<rect height="16" rx="2" width="16" x="4" y="4"></rect>
+</svg>
+</button>
+<button aria-label="Close" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-white hover:bg-[#DA3633] transition-colors">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M18 6 6 18M6 6l12 12" stroke-linecap="round"></path>
+</svg>
+</button>
+</div>
+</header>
+<!-- Main Body Layout -->
+<div class="flex-1 flex overflow-hidden">
+<!-- Sidebar -->
+<aside class="w-[240px] bg-[#0D1117] border-r border-[#21262D] flex flex-col justify-between shrink-0 select-none">
+<div class="flex flex-col">
+<!-- Logo & Branding -->
+<div class="px-4 pt-4 pb-3 flex items-center gap-3">
+<div class="w-8 h-8 rounded-lg bg-[#161B22] border border-[#30363D] flex items-center justify-center shrink-0 shadow-sm">
+<svg class="w-5 h-5 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-width="2.3" viewbox="0 0 24 24">
+<path d="M4 4L12 20L20 4" stroke-linecap="round" stroke-linejoin="round"></path>
+<path d="M8.5 11.5L12 16.5L15.5 11.5" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+</div>
+<div class="flex flex-col min-w-0">
+<span class="text-[13px] font-bold text-[#F0F6FC] tracking-tight leading-tight">VERGIL</span>
+<span class="text-[10px] text-[#8B949E] truncate leading-normal">Hardware Monitoring &amp; System Management</span>
+</div>
+</div>
+<!-- Navigation Menu -->
+<nav class="px-2 pt-2 space-y-0.5" data-active-classes="bg-[#1C2128] text-[#F0F6FC] font-medium">
+<!-- 1. Dashboard -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors group" data-path="dashboard" href="#">
+<svg class="w-4 h-4 text-[#8B949E] group-hover:text-[#F0F6FC] transition-colors" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<rect height="9" rx="1" width="7" x="3" y="3"></rect>
+<rect height="5" rx="1" width="7" x="14" y="3"></rect>
+<rect height="9" rx="1" width="7" x="14" y="12"></rect>
+<rect height="5" rx="1" width="7" x="3" y="16"></rect>
+</svg>
+<span class="flex-1">Dashboard</span>
+</a>
+<!-- 2. Hardware -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors group" data-path="hardware" href="#">
+<svg class="w-4 h-4 text-[#8B949E] group-hover:text-[#F0F6FC] transition-colors" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<rect height="16" rx="2" width="16" x="4" y="4"></rect>
+<rect height="6" rx="1" width="6" x="9" y="9"></rect>
+<path d="M15 2v2M9 2v2M15 20v2M9 20v2M20 15h2M20 9h2M2 15h2M2 9h2"></path>
+</svg>
+<span class="flex-1">Hardware</span>
+</a>
+<!-- 3. Diagnostics -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors group" data-path="diagnostics" href="#">
+<svg class="w-4 h-4 text-[#8B949E] group-hover:text-[#F0F6FC] transition-colors" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+</svg>
+<span class="flex-1">Diagnostics</span>
+</a>
+<!-- 4. Maintenance (Active State) -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-medium bg-[#1C2128] text-[#F0F6FC] transition-colors group" data-path="maintenance" href="#">
+<svg class="w-4 h-4 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path>
+</svg>
+<span class="flex-1">Maintenance</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#58A6FF]"></span>
+</a>
+<!-- 5. Security & Updates -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors group" data-path="security-and-updates" href="#">
+<svg class="w-4 h-4 text-[#8B949E] group-hover:text-[#F0F6FC] transition-colors" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"></path>
+<path d="m9 12 2 2 4-4"></path>
+</svg>
+<span class="flex-1">Security &amp; Updates</span>
+</a>
+<!-- 6. Activity Log -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors group" data-path="activity-log" href="#">
+<svg class="w-4 h-4 text-[#8B949E] group-hover:text-[#F0F6FC] transition-colors" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"></path>
+</svg>
+<span class="flex-1">Activity Log</span>
+</a>
+<!-- 7. Settings -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors group" data-path="settings" href="#">
+<svg class="w-4 h-4 text-[#8B949E] group-hover:text-[#F0F6FC] transition-colors" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
+<circle cx="12" cy="12" r="3"></circle>
+</svg>
+<span class="flex-1">Settings</span>
+</a>
+</nav>
+</div>
+<!-- Sidebar Footer Status Indicator -->
+<div class="px-4 py-3 border-t border-[#21262D]">
+<div class="flex items-center gap-2">
+<span class="relative flex h-2 w-2">
+<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#3FB950] opacity-75"></span>
+<span class="relative inline-flex rounded-full h-2 w-2 bg-[#3FB950]"></span>
+</span>
+<span class="text-[11px] text-[#8B949E] font-medium">Monitoring active</span>
+</div>
+</div>
+</aside>
+<!-- Main Content Area: Strict Vertical Architecture -->
+<main class="flex-1 bg-[#0D1117] flex flex-col overflow-y-auto p-8"><div class="flex flex-col w-full max-w-[1440px] mx-auto gap-6 select-none"><!-- Top Level Header: Simplified Title & Description --><div class="flex flex-col gap-1 shrink-0"><h1 class="text-2xl font-semibold text-[#F0F6FC] tracking-tight">Maintenance</h1><p class="text-sm text-[#8B949E]">Inspect, clean, and repair Windows components with manual confirmation.</p></div><!-- Guided Maintenance Anchor Banner --><div class="rounded-lg bg-[#161B22]/70 border border-[#30363D] p-6 shadow-sm shrink-0 min-h-[96px] flex items-center justify-between gap-5"><div class="flex items-center gap-4 min-w-0"><div class="w-10 h-10 rounded-md bg-[#21262D] border border-[#30363D] flex items-center justify-center text-[#58A6FF] shrink-0"><span class="material-symbols-outlined text-[20px]">tune</span></div><div class="flex flex-col min-w-0"><h3 class="text-base font-medium text-[#E6EDF3]">Guided maintenance</h3><p class="text-sm text-[#8B949E]">Step-by-step assistance to review safe cleanup and integrity checks with clear impact estimates.</p></div></div><button class="shrink-0 inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-[#58A6FF] hover:bg-[#79B8FF] active:bg-[#4394F0] text-[#0B141C] font-medium text-sm transition-colors shadow-sm" id="btn-guided-configure" type="button"><span class="material-symbols-outlined text-[16px]">play_arrow</span><span>Configure</span></button></div><!-- Major Section Panels --><div class="flex flex-col gap-6"><!-- Panel 1: System Cleanup --><section class="rounded-lg bg-[#161B22]/70 border border-[#30363D] p-6 shadow-sm"><div class="flex items-center gap-2.5 pb-4 border-b border-[#21262D]"><span class="material-symbols-outlined text-[18px] text-[#8B949E]">delete_sweep</span><h2 class="text-base font-medium text-[#E6EDF3]">System Cleanup</h2></div><div class="divide-y divide-[#21262D]"><div class="py-4 flex items-center justify-between gap-4 min-h-[56px]"><div class="flex flex-col min-w-0"><span class="text-sm font-medium text-[#E6EDF3]">Temporary files</span><p class="text-sm text-[#8B949E]">Scans user and system temp folders for superseded cache files</p></div><div class="shrink-0"><button class="btn-preview-temp px-4 py-2 rounded-md bg-[#21262D] border border-[#30363D] hover:bg-[#30363D] text-[#C9D1D9] text-xs font-medium transition-colors" type="button">Preview</button></div></div><div class="py-4 flex items-center justify-between gap-4 min-h-[56px]"><div class="flex flex-col min-w-0"><span class="text-sm font-medium text-[#E6EDF3]">Recycle Bin</span><p class="text-sm text-[#8B949E]">Review deleted items across local drives</p></div><div class="shrink-0"><button class="btn-review-recycle px-4 py-2 rounded-md bg-[#21262D] border border-[#30363D] hover:bg-[#30363D] text-[#C9D1D9] text-xs font-medium transition-colors" type="button">Review</button></div></div></div></section><!-- Panel 2: Windows Maintenance --><section class="rounded-lg bg-[#161B22]/70 border border-[#30363D] p-6 shadow-sm"><div class="flex items-center gap-2.5 pb-4 border-b border-[#21262D]"><span class="material-symbols-outlined text-[18px] text-[#8B949E]">layers</span><h2 class="text-base font-medium text-[#E6EDF3]">Windows Maintenance</h2></div><div class="py-4 flex items-center justify-between gap-4 min-h-[56px]"><div class="flex flex-col min-w-0"><span class="text-sm font-medium text-[#E6EDF3]">Component store cleanup</span><p class="text-sm text-[#8B949E]">Analyzes Windows Component Store to reclaim disk space</p></div><div class="shrink-0"><button class="btn-review-winsxs px-4 py-2 rounded-md bg-[#21262D] border border-[#30363D] hover:bg-[#30363D] text-[#C9D1D9] text-xs font-medium transition-colors" type="button">Review</button></div></div></section><!-- Panel 3: System Repair --><section class="rounded-lg bg-[#161B22]/70 border border-[#30363D] p-6 shadow-sm"><div class="flex items-center gap-2.5 pb-4 border-b border-[#21262D]"><span class="material-symbols-outlined text-[18px] text-[#8B949E]">verified_user</span><h2 class="text-base font-medium text-[#E6EDF3]">System Repair</h2></div><div class="divide-y divide-[#21262D]"><div class="py-4 flex items-center justify-between gap-4 min-h-[56px]"><div class="flex flex-col min-w-0"><span class="text-sm font-medium text-[#E6EDF3]">Windows image repair (DISM)</span><p class="text-sm text-[#8B949E]">Inspects and repairs Windows Component Store using local component payload sources</p></div><div class="shrink-0"><button class="btn-review-dism px-4 py-2 rounded-md bg-[#21262D] border border-[#30363D] hover:bg-[#30363D] text-[#C9D1D9] text-xs font-medium transition-colors" type="button">Review</button></div></div><div class="py-4 flex items-center justify-between gap-4 min-h-[56px]"><div class="flex flex-col min-w-0"><span class="text-sm font-medium text-[#E6EDF3]">System file repair (SFC)</span><p class="text-sm text-[#8B949E]">Verifies protected system file hashes against known good store signatures</p></div><div class="shrink-0"><button class="btn-review-sfc px-4 py-2 rounded-md bg-[#21262D] border border-[#30363D] hover:bg-[#30363D] text-[#C9D1D9] text-xs font-medium transition-colors" type="button">Review</button></div></div></div></section></div><!-- Interactive Inspection Modal --><div class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" id="inspector-modal"><div class="w-[520px] rounded-lg bg-[#161B22] border border-[#30363D] p-5 shadow-2xl flex flex-col gap-4"><div class="flex items-center justify-between border-b border-[#21262D] pb-3"><div class="flex items-center gap-2"><span class="material-symbols-outlined text-[#58A6FF] text-[20px]" id="modal-icon">rule</span><span class="text-[15px] font-semibold text-[#F0F6FC]" id="modal-title">Inspection Summary</span></div><button class="text-[#8B949E] hover:text-white" id="modal-close"><span class="material-symbols-outlined text-[18px]">close</span></button></div><div class="flex flex-col gap-2.5 py-1"><div class="flex items-center justify-between font-mono-code text-[12px] bg-[#0D1117] p-2.5 rounded border border-[#21262D]"><span class="text-[#8B949E]">Status:</span><span class="text-[#83FC89]" id="modal-status">Target analyzed</span></div><p class="text-sm text-[#8B949E]" id="modal-desc">No automated modifications have been queued. Review the detailed item list prior to requesting an elevated dry run.</p><div class="font-mono-code text-[11px] text-[#8B949E] bg-[#060F16] p-2 rounded max-h-32 overflow-y-auto space-y-1" id="modal-code">&gt; Verification checksums verified.<br/>&gt; Zero lock files present on candidate blocks.<br/>&gt; Manual user elevation required to execute.</div></div><div class="flex items-center justify-end gap-2 pt-2 border-t border-[#21262D]"><button class="px-4 py-2 rounded-md border border-[#30363D] text-[#C9D1D9] hover:bg-[#1C2128] text-xs font-medium transition-colors" id="modal-cancel-btn">Dismiss</button><button class="px-4 py-2 rounded-md bg-[#58A6FF] text-[#0B141C] font-medium text-xs flex items-center gap-1.5 hover:bg-[#79B8FF] transition-colors" id="modal-proceed-btn"><span class="material-symbols-outlined text-[16px]">verified</span><span>Generate Plan</span></button></div></div></div></div></main>
+</div>
+</body></html>

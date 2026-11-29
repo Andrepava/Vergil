@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>VERGIL — Hardware Monitoring</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overscroll-behavior: none;
+    }
+    .font-mono-code {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    ::-webkit-scrollbar {
+      display: none;
+    }
+    .app-drag-region {
+      -webkit-app-region: drag;
+    }
+    .app-no-drag {
+      -webkit-app-region: no-drag;
+    }
+  </style>
+</head>
+<body class="bg-[#0D1117] text-[#C9D1D9] antialiased select-none h-screen overflow-hidden flex flex-col">
+<!-- Desktop App Window Chrome / Header -->
+<header class="h-10 bg-[#0D1117] border-b border-[#21262D] flex items-center justify-between px-3 select-none app-drag-region shrink-0 z-50">
+<!-- Window Title & Drag region -->
+<div class="flex items-center gap-2 app-no-drag">
+<div class="flex items-center gap-1.5 pl-1 text-[12px] font-medium text-[#8B949E]">
+<svg class="w-3.5 h-3.5 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-width="2.5" viewbox="0 0 24 24">
+<path d="M4 4L12 20L20 4" stroke-linecap="round" stroke-linejoin="round"></path>
+<path d="M9 12L12 17L15 12" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+<span>VERGIL</span>
+</div>
+</div>
+<!-- Quick Search Command bar -->
+<div class="flex items-center app-no-drag">
+<button class="flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#161B22] border border-[#30363D] hover:border-[#8B949E]/50 text-[#8B949E] text-[12px] transition-colors w-72 justify-between group">
+<div class="flex items-center gap-2">
+<svg class="w-3.5 h-3.5 text-[#8B949E] group-hover:text-[#C9D1D9] transition-colors" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<circle cx="11" cy="11" r="8"></circle>
+<path d="m21 21-4.3-4.3"></path>
+</svg>
+<span class="group-hover:text-[#C9D1D9] transition-colors text-[12px]">Search or jump to...</span>
+</div>
+<kbd class="px-1.5 py-0.5 rounded bg-[#21262D] border border-[#30363D] text-[10px] text-[#8B949E] font-medium font-mono-code leading-none">Ctrl K</kbd>
+</button>
+</div>
+<!-- Window System Buttons -->
+<div class="flex items-center h-full -mr-3 app-no-drag">
+<button aria-label="Notifications" class="h-10 w-9 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+<path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+</svg>
+</button>
+<button aria-label="Minimize" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3 h-3" fill="currentColor" viewbox="0 0 24 24">
+<rect height="2" rx="1" width="16" x="4" y="11"></rect>
+</svg>
+</button>
+<button aria-label="Maximize" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<rect height="16" rx="2" width="16" x="4" y="4"></rect>
+</svg>
+</button>
+<button aria-label="Close" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-white hover:bg-[#DA3633] transition-colors">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M18 6 6 18M6 6l12 12" stroke-linecap="round"></path>
+</svg>
+</button>
+</div>
+</header>
+<!-- Main Body Layout -->
+<div class="flex-1 flex overflow-hidden">
+<!-- Sidebar (Narrower, refined Linear style: 230px) -->
+<aside class="w-[232px] bg-[#0D1117] border-r border-[#21262D] flex flex-col justify-between shrink-0 select-none">
+<div class="flex flex-col">
+<!-- Logo & Branding -->
+<div class="px-4 pt-4 pb-3 flex items-center gap-3">
+<div class="w-8 h-8 rounded-lg bg-[#161B22] border border-[#30363D] flex items-center justify-center shrink-0 shadow-sm">
+<svg class="w-5 h-5 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-width="2.3" viewbox="0 0 24 24">
+<path d="M4 4L12 20L20 4" stroke-linecap="round" stroke-linejoin="round"></path>
+<path d="M8.5 11.5L12 16.5L15.5 11.5" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+</div>
+<div class="flex flex-col min-w-0">
+<span class="text-[13px] font-bold text-[#F0F6FC] tracking-tight leading-tight">VERGIL</span>
+<span class="text-[10px] text-[#8B949E] truncate leading-normal">Hardware &amp; System</span>
+</div>
+</div>
+<!-- Navigation Menu -->
+<nav class="px-2 pt-2 space-y-0.5">
+<!-- 1. Dashboard (Active) -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-medium bg-[#1C2128] text-[#F0F6FC] transition-colors group" href="#">
+<svg class="w-4 h-4 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<rect height="9" rx="1" width="7" x="3" y="3"></rect>
+<rect height="5" rx="1" width="7" x="14" y="3"></rect>
+<rect height="9" rx="1" width="7" x="14" y="12"></rect>
+<rect height="5" rx="1" width="7" x="3" y="16"></rect>
+</svg>
+<span class="flex-1">Dashboard</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#58A6FF]"></span>
+</a>
+<!-- 2. Hardware -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<rect height="16" rx="2" width="16" x="4" y="4"></rect>
+<rect height="6" rx="1" width="6" x="9" y="9"></rect>
+<path d="M15 2v2M9 2v2M15 20v2M9 20v2M20 15h2M20 9h2M2 15h2M2 9h2"></path>
+</svg>
+<span>Hardware</span>
+</a>
+<!-- 3. Diagnostics -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+</svg>
+<span>Diagnostics</span>
+</a>
+<!-- 4. Maintenance -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path>
+</svg>
+<span>Maintenance</span>
+</a>
+<!-- 5. Security & Updates -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"></path>
+<path d="m9 12 2 2 4-4"></path>
+</svg>
+<span>Security &amp; Updates</span>
+</a>
+<!-- 6. Activity Log -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"></path>
+</svg>
+<span>Activity Log</span>
+</a>
+<!-- 7. Settings -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
+<circle cx="12" cy="12" r="3"></circle>
+</svg>
+<span>Settings</span>
+</a>
+</nav>
+</div>
+<!-- Sidebar Footer Status Indicator -->
+<div class="px-4 py-3 border-t border-[#21262D]">
+<div class="flex items-center gap-2">
+<span class="relative flex h-2 w-2">
+<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#3FB950] opacity-75"></span>
+<span class="relative inline-flex rounded-full h-2 w-2 bg-[#3FB950]"></span>
+</span>
+<span class="text-[11px] text-[#8B949E] font-medium">Monitoring active</span>
+</div>
+</div>
+</aside>
+<!-- Main Content Area (Fitted cleanly into 1440x900 viewport) -->
+<main class="flex-1 bg-[#0D1117] flex flex-col overflow-y-auto px-6 py-4">
+<div class="max-w-[1180px] w-full mx-auto flex flex-col gap-3.5">
+<!-- Page Title & Meta Header -->
+<div class="flex items-center justify-between">
+<div class="flex items-baseline gap-2.5">
+<h1 class="text-[17px] font-semibold text-[#F0F6FC] tracking-tight">Dashboard</h1>
+<span class="text-[12px] text-[#8B949E]">Desktop PC — Windows 11 Pro</span>
+</div>
+<div class="flex items-center gap-2">
+<div class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#161B22] border border-[#21262D] text-[11px] font-mono-code tabular-nums text-[#8B949E]">
+<span class="w-1.5 h-1.5 rounded-full bg-[#3FB950]"></span>
+<span>Uptime: 4d 18h</span>
+</div>
+<div class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#161B22] border border-[#21262D] text-[11px] text-[#8B949E]">
+<svg class="w-3 h-3 text-[#3FB950]" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path>
+</svg>
+<span>Power: AC Connected</span>
+</div>
+</div>
+</div>
+<!-- A. Compact Notification Banner -->
+<div class="flex items-center justify-between px-3 py-2 rounded-lg bg-[#161B22] border border-[#D29922]/30 border-l-4 border-l-[#D29922] text-[12px]">
+<div class="flex items-center gap-2 min-w-0">
+<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#D29922]/15 text-[#D29922] shrink-0 uppercase tracking-wider font-mono-code">Warning</span>
+<span class="text-[#F0F6FC] font-medium truncate">Crucial T700 NVMe (Drive D:)</span>
+<span class="text-[#8B949E] truncate">elevated operating temperature under sustained workload (<span class="text-[#D29922] font-semibold tabular-nums">62°C</span>). Airflow optimal.</span>
+</div>
+<div class="flex items-center gap-3 shrink-0 ml-3 text-[11px]">
+<a class="text-[#58A6FF] hover:underline font-medium" href="#">View diagnostics</a>
+<button aria-label="Dismiss alert" class="text-[#8B949E] hover:text-[#F0F6FC] transition-colors">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M18 6 6 18M6 6l12 12" stroke-linecap="round"></path>
+</svg>
+</button>
+</div>
+</div>
+<!-- B. Four Compact Hardware Overview Cards -->
+<div class="grid grid-cols-4 gap-3">
+<!-- 1. CPU Card -->
+<div class="bg-[#161B22] border border-[#21262D] hover:border-[#30363D] transition-colors rounded-lg p-3.5 flex flex-col justify-between">
+<div class="flex items-start justify-between">
+<div>
+<span class="text-[12px] font-medium text-[#8B949E] block">CPU</span>
+<span class="text-[11px] text-[#8B949E]/75 truncate block mt-0.5">AMD Ryzen 9 7950X</span>
+</div>
+<div class="p-1 rounded bg-[#21262D]/60 text-[#58A6FF]">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<rect height="16" rx="2" width="16" x="4" y="4"></rect>
+<rect height="6" rx="1" width="6" x="9" y="9"></rect>
+</svg>
+</div>
+</div>
+<div class="mt-3">
+<div class="flex items-baseline justify-between">
+<div class="flex items-baseline gap-1">
+<span class="text-[20px] font-semibold text-[#F0F6FC] tracking-tight tabular-nums">48°C</span>
+<span class="text-[11px] text-[#8B949E]">temp</span>
+</div>
+<div class="flex items-baseline gap-1">
+<span class="text-[16px] font-medium text-[#F0F6FC] tabular-nums">18%</span>
+<span class="text-[11px] text-[#8B949E]">load</span>
+</div>
+</div>
+<div class="mt-2 h-1.5 w-full bg-[#21262D] rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 18%"></div>
+</div>
+</div>
+</div>
+<!-- 2. GPU Card -->
+<div class="bg-[#161B22] border border-[#21262D] hover:border-[#30363D] transition-colors rounded-lg p-3.5 flex flex-col justify-between">
+<div class="flex items-start justify-between">
+<div>
+<span class="text-[12px] font-medium text-[#8B949E] block">GPU</span>
+<span class="text-[11px] text-[#8B949E]/75 truncate block mt-0.5">NVIDIA GeForce RTX 4080</span>
+</div>
+<div class="p-1 rounded bg-[#21262D]/60 text-[#3FB950]">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<rect height="12" rx="2" width="20" x="2" y="6"></rect>
+<circle cx="8" cy="12" r="2"></circle>
+<circle cx="16" cy="12" r="2"></circle>
+</svg>
+</div>
+</div>
+<div class="mt-3">
+<div class="flex items-baseline justify-between">
+<div class="flex items-baseline gap-1">
+<span class="text-[20px] font-semibold text-[#F0F6FC] tracking-tight tabular-nums">44°C</span>
+<span class="text-[11px] text-[#8B949E]">temp</span>
+</div>
+<div class="flex items-baseline gap-1">
+<span class="text-[16px] font-medium text-[#F0F6FC] tabular-nums">12%</span>
+<span class="text-[11px] text-[#8B949E]">load</span>
+</div>
+</div>
+<div class="mt-2 h-1.5 w-full bg-[#21262D] rounded-full overflow-hidden">
+<div class="bg-[#3FB950] h-full rounded-full" style="width: 12%"></div>
+</div>
+</div>
+</div>
+<!-- 3. RAM Card -->
+<div class="bg-[#161B22] border border-[#21262D] hover:border-[#30363D] transition-colors rounded-lg p-3.5 flex flex-col justify-between">
+<div class="flex items-start justify-between">
+<div>
+<span class="text-[12px] font-medium text-[#8B949E] block">Memory</span>
+<span class="text-[11px] text-[#8B949E]/75 truncate block mt-0.5">64 GB DDR5</span>
+</div>
+<div class="p-1 rounded bg-[#21262D]/60 text-[#58A6FF]">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M2 8h20M2 16h20M6 4v16M18 4v16"></path>
+</svg>
+</div>
+</div>
+<div class="mt-3">
+<div class="flex items-baseline justify-between">
+<div class="flex items-baseline gap-1">
+<span class="text-[20px] font-semibold text-[#F0F6FC] tracking-tight tabular-nums">21.4 <span class="text-[13px] font-normal text-[#8B949E]">GB</span></span>
+<span class="text-[11px] text-[#8B949E]">used</span>
+</div>
+<div class="flex items-baseline gap-1">
+<span class="text-[16px] font-medium text-[#F0F6FC] tabular-nums">33%</span>
+<span class="text-[11px] text-[#8B949E]">total</span>
+</div>
+</div>
+<div class="mt-2 h-1.5 w-full bg-[#21262D] rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 33%"></div>
+</div>
+</div>
+</div>
+<!-- 4. Storage Card -->
+<div class="bg-[#161B22] border border-[#21262D] hover:border-[#30363D] transition-colors rounded-lg p-3.5 flex flex-col justify-between">
+<div class="flex items-start justify-between">
+<div>
+<span class="text-[12px] font-medium text-[#8B949E] block">Storage</span>
+<span class="text-[11px] text-[#8B949E]/75 truncate block mt-0.5">Primary SSD (C:)</span>
+</div>
+<div class="p-1 rounded bg-[#21262D]/60 text-[#D29922]">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"></path>
+<circle cx="6" cy="12" r="1"></circle>
+<circle cx="10" cy="12" r="1"></circle>
+</svg>
+</div>
+</div>
+<div class="mt-3">
+<div class="flex items-baseline justify-between">
+<div class="flex items-baseline gap-1">
+<span class="text-[20px] font-semibold text-[#F0F6FC] tracking-tight tabular-nums">842 <span class="text-[13px] font-normal text-[#8B949E]">GB</span></span>
+<span class="text-[11px] text-[#8B949E]">of 1.8 TB</span>
+</div>
+<div class="flex items-baseline gap-1">
+<span class="text-[16px] font-medium text-[#F0F6FC] tabular-nums">45%</span>
+<span class="text-[11px] text-[#8B949E]">cap</span>
+</div>
+</div>
+<div class="mt-2 h-1.5 w-full bg-[#21262D] rounded-full overflow-hidden">
+<div class="bg-[#D29922] h-full rounded-full" style="width: 45%"></div>
+</div>
+</div>
+</div>
+</div>
+<!-- C. Prominent Temperature History Section -->
+<div class="bg-[#161B22] border border-[#21262D] rounded-lg p-4 flex flex-col">
+<div class="flex items-center justify-between pb-3 border-b border-[#21262D]">
+<div class="flex items-center gap-3">
+<h2 class="text-[14px] font-semibold text-[#F0F6FC] tracking-tight">Temperature history</h2>
+<!-- Series Legend Pills -->
+<div class="flex items-center gap-3 ml-2 text-[11px]">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#58A6FF]"></span>
+<span class="text-[#C9D1D9]">CPU</span>
+<span class="text-[#8B949E] font-mono-code tabular-nums">(48°C)</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#3FB950]"></span>
+<span class="text-[#C9D1D9]">GPU</span>
+<span class="text-[#8B949E] font-mono-code tabular-nums">(44°C)</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#D29922]"></span>
+<span class="text-[#C9D1D9]">Storage</span>
+<span class="text-[#8B949E] font-mono-code tabular-nums">(62°C)</span>
+</div>
+</div>
+</div>
+<!-- Time Range Filter Pills -->
+<div class="flex items-center bg-[#0D1117] p-0.5 rounded-md border border-[#30363D] text-[11px]">
+<button class="px-2 py-0.5 rounded text-[#8B949E] hover:text-[#C9D1D9] transition-colors">5m</button>
+<button class="px-2 py-0.5 rounded text-[#8B949E] hover:text-[#C9D1D9] transition-colors">15m</button>
+<button class="px-2 py-0.5 rounded bg-[#21262D] text-[#F0F6FC] font-medium shadow-xs">1h</button>
+<button class="px-2 py-0.5 rounded text-[#8B949E] hover:text-[#C9D1D9] transition-colors">24h</button>
+<button class="px-2 py-0.5 rounded text-[#8B949E] hover:text-[#C9D1D9] transition-colors">7d</button>
+</div>
+</div>
+<!-- Summary Metric Chips -->
+<div class="flex items-center gap-4 py-2 text-[11px] text-[#8B949E] border-b border-[#21262D]/60 font-mono-code tabular-nums">
+<span class="text-[#C9D1D9] font-sans font-medium">Stats (1h):</span>
+<span>CPU: <strong class="text-[#F0F6FC] font-normal">Cur 48°C</strong> • Avg 52°C • Max 71°C</span>
+<span class="text-[#30363D]">•</span>
+<span>GPU: <strong class="text-[#F0F6FC] font-normal">Cur 44°C</strong> • Avg 46°C • Max 62°C</span>
+<span class="text-[#30363D]">•</span>
+<span>Storage: <strong class="text-[#D29922] font-normal">Cur 62°C</strong> • Avg 54°C • Max 64°C</span>
+</div>
+<!-- Multi-Series Vector SVG Chart (height ~140px) -->
+<div class="relative w-full h-[140px] pt-3 pb-1">
+<!-- Y-Axis labels -->
+<div class="absolute left-0 top-3 bottom-5 w-7 flex flex-col justify-between text-[9px] font-mono-code tabular-nums text-[#8B949E]/70 select-none">
+<span>90°C</span>
+<span>70°C</span>
+<span>50°C</span>
+<span>30°C</span>
+</div>
+<!-- Horizontal Grid lines -->
+<div class="absolute left-8 right-0 top-3 bottom-5 flex flex-col justify-between pointer-events-none">
+<div class="w-full border-b border-[#D29922]/20 border-dashed"></div>
+<div class="w-full border-b border-[#21262D]"></div>
+<div class="w-full border-b border-[#21262D]"></div>
+<div class="w-full border-b border-[#21262D]"></div>
+</div>
+<!-- Chart Curves -->
+<div class="absolute left-8 right-0 top-3 bottom-5">
+<svg class="w-full h-full overflow-visible" preserveaspectratio="none" viewbox="0 0 1000 120">
+<!-- CPU Series (Steel Blue #58A6FF) -->
+<path d="M0,75 C100,72 200,65 300,68 C400,72 500,40 600,45 C700,52 800,82 900,78 L1000,75" fill="none" stroke="#58A6FF" stroke-linecap="round" stroke-width="2"></path>
+<!-- GPU Series (Emerald Green #3FB950) -->
+<path d="M0,90 C120,88 240,86 360,84 C480,82 600,85 720,84 C840,83 920,82 L1000,82" fill="none" stroke="#3FB950" stroke-linecap="round" stroke-width="2"></path>
+<!-- Storage Series (Amber #D29922) -->
+<path d="M0,105 C150,102 300,95 450,85 C600,65 750,52 900,48 L1000,46" fill="none" stroke="#D29922" stroke-linecap="round" stroke-width="2"></path>
+<!-- Live End Dots -->
+<circle cx="1000" cy="75" fill="#58A6FF" r="3"></circle>
+<circle cx="1000" cy="82" fill="#3FB950" r="3"></circle>
+<circle cx="1000" cy="46" fill="#D29922" r="3"></circle>
+</svg>
+</div>
+<!-- X-Axis time markers -->
+<div class="absolute left-8 right-0 bottom-0 flex justify-between text-[9px] font-mono-code text-[#8B949E]/70 select-none">
+<span>-60m</span>
+<span>-45m</span>
+<span>-30m</span>
+<span>-15m</span>
+<span>Now</span>
+</div>
+</div>
+</div>
+<!-- D. Bottom Row: Quick Actions & Recent Activity (Side-by-side) -->
+<div class="grid grid-cols-12 gap-3.5">
+<!-- Left: Quick Actions (5 cols) -->
+<div class="col-span-5 bg-[#161B22] border border-[#21262D] rounded-lg p-3.5 flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-2.5 border-b border-[#21262D]">
+<h2 class="text-[13px] font-semibold text-[#F0F6FC]">Quick actions</h2>
+<span class="text-[11px] text-[#8B949E]">System shortcuts</span>
+</div>
+<div class="grid grid-cols-2 gap-2 mt-3">
+<button class="flex items-center gap-2 p-2 rounded-md bg-[#0D1117] border border-[#30363D] hover:border-[#58A6FF]/50 hover:bg-[#21262D]/50 text-left transition-colors group" type="button">
+<svg class="w-4 h-4 text-[#58A6FF] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<circle cx="12" cy="12" r="10"></circle>
+<polygon points="10 8 16 12 10 16 10 8"></polygon>
+</svg>
+<span class="text-[12px] text-[#C9D1D9] group-hover:text-[#F0F6FC] font-medium leading-tight">Run Diagnostics</span>
+</button>
+<button class="flex items-center gap-2 p-2 rounded-md bg-[#0D1117] border border-[#30363D] hover:border-[#3FB950]/50 hover:bg-[#21262D]/50 text-left transition-colors group" type="button">
+<svg class="w-4 h-4 text-[#3FB950] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"></path>
+<path d="M6 12h.01M10 12h.01"></path>
+</svg>
+<span class="text-[12px] text-[#C9D1D9] group-hover:text-[#F0F6FC] font-medium leading-tight">Disk Health</span>
+</button>
+<button class="flex items-center gap-2 p-2 rounded-md bg-[#0D1117] border border-[#30363D] hover:border-[#58A6FF]/50 hover:bg-[#21262D]/50 text-left transition-colors group" type="button">
+<svg class="w-4 h-4 text-[#58A6FF] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<rect height="18" rx="2" width="18" x="3" y="3"></rect>
+<path d="M7 8h10M7 12h10M7 16h6"></path>
+</svg>
+<span class="text-[12px] text-[#C9D1D9] group-hover:text-[#F0F6FC] font-medium leading-tight">Processes (142)</span>
+</button>
+<button class="flex items-center gap-2 p-2 rounded-md bg-[#0D1117] border border-[#30363D] hover:border-[#D29922]/50 hover:bg-[#21262D]/50 text-left transition-colors group" type="button">
+<svg class="w-4 h-4 text-[#D29922] shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path>
+</svg>
+<span class="text-[12px] text-[#C9D1D9] group-hover:text-[#F0F6FC] font-medium leading-tight">Maintenance</span>
+</button>
+</div>
+</div>
+<div class="mt-3 pt-2.5 border-t border-[#21262D] flex items-center justify-between text-[11px] text-[#8B949E]">
+<span>Hardware polling: 1000ms</span>
+<span class="text-[#3FB950] font-mono-code">Local IPC</span>
+</div>
+</div>
+<!-- Right: Recent Activity (7 cols) -->
+<div class="col-span-7 bg-[#161B22] border border-[#21262D] rounded-lg p-3.5 flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-2.5 border-b border-[#21262D]">
+<h2 class="text-[13px] font-semibold text-[#F0F6FC]">Recent activity</h2>
+<a class="text-[11px] text-[#58A6FF] hover:underline font-medium" href="#">View full log</a>
+</div>
+<div class="space-y-2 mt-2.5">
+<!-- Log Item 1 -->
+<div class="flex items-center justify-between text-[12px] py-1 border-b border-[#21262D]/40">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#3FB950] shrink-0"></span>
+<span class="text-[#C9D1D9] truncate">Background SMART diagnostic query passed</span>
+</div>
+<span class="text-[11px] font-mono-code text-[#8B949E] shrink-0 ml-2">14:38:12</span>
+</div>
+<!-- Log Item 2 -->
+<div class="flex items-center justify-between text-[12px] py-1 border-b border-[#21262D]/40">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#D29922] shrink-0"></span>
+<span class="text-[#C9D1D9] truncate">Thermal watchdog flagged NVMe Drive 1 threshold (62°C)</span>
+</div>
+<span class="text-[11px] font-mono-code text-[#8B949E] shrink-0 ml-2">14:15:00</span>
+</div>
+<!-- Log Item 3 -->
+<div class="flex items-center justify-between text-[12px] py-1 border-b border-[#21262D]/40">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#3FB950] shrink-0"></span>
+<span class="text-[#C9D1D9] truncate">Trim optimization completed on Drive C: (340ms)</span>
+</div>
+<span class="text-[11px] font-mono-code text-[#8B949E] shrink-0 ml-2">12:00:22</span>
+</div>
+<!-- Log Item 4 -->
+<div class="flex items-center justify-between text-[12px] py-1">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#58A6FF] shrink-0"></span>
+<span class="text-[#C9D1D9] truncate">Security definitions updated via Windows Defender</span>
+</div>
+<span class="text-[11px] font-mono-code text-[#8B949E] shrink-0 ml-2">09:41:18</span>
+</div>
+</div>
+</div>
+<div class="mt-2 pt-2 border-t border-[#21262D] flex items-center justify-between text-[11px] text-[#8B949E]">
+<span>Real-time diagnostic event stream</span>
+<span class="font-mono-code text-[#C9D1D9]">4 events buffered</span>
+</div>
+</div>
+</div>
+</div>
+</main>
+</div>
+</body></html>

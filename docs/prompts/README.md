@@ -1,6 +1,6 @@
 # Prompt Engineering Archive
 
-> **Planning Baseline:** November 28, 2026  
+> **Consolidation Baseline:** November 29, 2026  
 > **Scope:** Index and archival conventions for AI prompts used in the VERGIL project.
 
 ## Archival Conventions
@@ -19,10 +19,21 @@ All archived prompts in `docs/prompts/` follow these rules:
 
 ## Google Stitch Prompts (UI/UX Design & Prototyping)
 
-| ID | Target AI Tool | Objective | Methodology | Execution Status | Prompt File | Design Output & Review |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `01` | Google Stitch | Initial Dashboard UI/UX design | C.A.S.P.E.R. | Executed *(archived & verified; initial design reviewed and requires refinement)* | [01_dashboard_initial.md](01_dashboard_initial.md) | [v01/](../design/v01/) / [DESIGN_REVIEW_01.md](../design/DESIGN_REVIEW_01.md) *(completed)* |
-| `02` | Google Stitch | Dashboard refinement addressing visual hierarchy, typography, branding, information density, and safety constraints | Refinement iteration | Unconfirmed *(prompt archived & verified; execution not confirmed)* | [02_dashboard_refinement.md](02_dashboard_refinement.md) | Not yet imported |
+| ID | Screen / Scope | Target AI Tool | Objective | Methodology | Execution Status | Prompt File | Design Output & Review |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `01` | Dashboard (`v01`) | Google Stitch | Initial Dashboard UI/UX design and visual system | C.A.S.P.E.R. | Executed *(superseded by `v02`)* | [01_dashboard_initial.md](01_dashboard_initial.md) | [dashboard/v01/](../design/dashboard/v01/) / [DESIGN_REVIEW_01.md](../design/DESIGN_REVIEW_01.md) |
+| `02` | Dashboard (`v02`) | Google Stitch | Dashboard refinement (typography, branding, visual hierarchy, density, safety constraints) | Refinement iteration | Executed *(approved visual reference)* | [02_dashboard_refinement.md](02_dashboard_refinement.md) | [dashboard/v02/](../design/dashboard/v02/) / [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `03` | Hardware | Google Stitch | Initial Hardware monitoring UI (CPU reference & sub-navigation) | C.A.S.P.E.R. | Executed *(superseded by `04`; intermediate export not retained)* | [03_hardware.md](03_hardware.md) | [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `04` | Hardware | Google Stitch | Hardware CPU layout refinement (metric cards, thermal history, core utilization, expandable details) | Refinement iteration | Executed *(approved visual reference)* | [04_hardware_refinement.md](04_hardware_refinement.md) | [hardware/](../design/hardware/) / [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `05` | Diagnostics | Google Stitch | Initial System Diagnostics UI | C.A.S.P.E.R. | Executed *(superseded by `06`; intermediate export not retained)* | [05_diagnostics.md](05_diagnostics.md) | [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `06` | Diagnostics | Google Stitch | Diagnostics layout refinement (alignment, panel boundaries, hierarchy, information density) | Refinement iteration | Executed *(approved visual reference)* | [06_diagnostics_refinement.md](06_diagnostics_refinement.md) | [diagnostics/](../design/diagnostics/) / [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `07` | Maintenance | Google Stitch | Initial Maintenance UI | Structured UI prompt *(Context & audience, Style & platform, Elements, Requirements)* | Executed *(superseded by `08`; intermediate export not retained)* | [07_maintenance.md](07_maintenance.md) | [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `08` | Maintenance | Google Stitch | Maintenance refinement (canvas parity with Hardware CPU, typography, spacing, review controls) | Refinement iteration | Executed *(approved visual reference)* | [08_maintenance_refinement.md](08_maintenance_refinement.md) | [maintenance/](../design/maintenance/) / [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `09` | Security & Updates | Google Stitch | Initial Security & Updates UI | Structured UI prompt *(Context & audience, Style & platform, Elements, Requirements)* | Executed *(superseded by `10`; intermediate export not retained)* | [09_security_updates.md](09_security_updates.md) | [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `10` | Security & Updates | Google Stitch | Security & Updates refinement (navigation, update selection, version columns) | Refinement iteration | Executed *(approved visual reference)* | [10_security_updates_refinement.md](10_security_updates_refinement.md) | [security/](../design/security/) / [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `11` | Activity Log | Google Stitch | Activity Log UI (filters, chronological log, separate severity and result columns) | Structured UI prompt *(Context & audience, Style & platform, Elements, Requirements)* | Executed *(approved on first iteration)* | [11_activity.md](11_activity.md) | [activity/](../design/activity/) / [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `12` | Settings | Google Stitch | Initial Settings UI | Structured UI prompt *(Context & audience, Style & platform, Elements, Requirements)* | Executed *(superseded by `13`; intermediate export not retained)* | [12_settings.md](12_settings.md) | [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
+| `13` | Settings | Google Stitch | Settings refinement (simplified terminology, removed invented implementation indicators) | Refinement iteration | Executed *(approved visual reference)* | [13_settings_refinement.md](13_settings_refinement.md) | [settings/](../design/settings/) / [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) |
 
 ---
 
@@ -38,6 +49,5 @@ All archived prompts in `docs/prompts/` follow these rules:
 
 ## Archive Status
 
-- **Google Stitch prompt files**: Both original prompts ([01_dashboard_initial.md](01_dashboard_initial.md) and [02_dashboard_refinement.md](02_dashboard_refinement.md)) have been archived and verified.
-- **Initial design iteration (`v01`)**: The initial Dashboard prototype has been imported into [docs/design/v01/](../design/v01/) (`DESIGN.md`, `code.html`, `screen.png`), and [DESIGN_REVIEW_01.md](../design/DESIGN_REVIEW_01.md) has been completed. The initial design is marked as reviewed and requiring refinement before final approval.
-- **Second design iteration (`v02`)**: Execution status of [02_dashboard_refinement.md](02_dashboard_refinement.md) remains unconfirmed, and its corresponding design output has not yet been imported into the repository.
+- **Google Stitch UI/UX phase complete**: All 13 Stitch prompts (`01` through `13`) have been executed, archived verbatim, and mapped to the seven approved screen designs documented in [DESIGN_REVIEW_02.md](../design/DESIGN_REVIEW_02.md) and [DESIGN_SYSTEM.md](../design/DESIGN_SYSTEM.md).
+- **Prototype retention**: The initial Dashboard prototype ([dashboard/v01/](../design/dashboard/v01/)) is retained alongside [DESIGN_REVIEW_01.md](../design/DESIGN_REVIEW_01.md) as the baseline iteration; intermediate rejected prototypes for other sections were intentionally not all retained to reduce documentation overhead.
