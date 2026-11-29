@@ -4,4 +4,7 @@
     <Project Path="src/Vergil.Infrastructure/Vergil.Infrastructure.csproj" />
     <Project Path="src/Vergil.Desktop/Vergil.Desktop.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Vergil.Tests/Vergil.Tests.csproj" />
+  </Folder>
 </Solution>

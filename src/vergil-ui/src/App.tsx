@@ -1,6 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ApplicationMetadata, NavigationSectionId } from './types/vergil';
-import { notifyHostNavigation, requestHostMetadata } from './services/hostBridge';
+import type {
+  HistoryRange,
+  HistorySamplePoint,
+  MetricSessionStats,
+  ProcessTelemetry,
+  TelemetrySnapshotEnvelope
+} from './types/telemetry';
+import {
+  isWebViewHostAvailable,
+  notifyHostNavigation,
+  requestHostMetadata,
+  requestProcessSnapshot,
+  requestTelemetryHistory,
+  requestTelemetrySnapshot,
+  subscribeTelemetrySnapshots
+} from './services/hostBridge';
 import { AppShell } from './components/AppShell';
 import { DashboardPage } from './pages/DashboardPage';
 import { HardwarePage, type HardwareTabId } from './pages/HardwarePage';
@@ -13,9 +28,9 @@ import { SettingsPage } from './pages/SettingsPage';
 const INITIAL_METADATA: ApplicationMetadata = {
   productName: 'VERGIL',
   description: 'Hardware Monitoring & System Management',
-  milestoneStage: 'Application Foundation',
+  milestoneStage: 'Hardware Engine & Live Monitoring',
   hostRuntime: 'Initializing...',
-  isMonitoringImplemented: false,
+  isMonitoringImplemented: true,
   isDiagnosticsImplemented: false,
   isMaintenanceImplemented: false,
   isSecurityUpdatesImplemented: false,
@@ -23,14 +38,180 @@ const INITIAL_METADATA: ApplicationMetadata = {
   subsystems: []
 };
 
+const RANGE_WINDOW_MS: Record<string, number> = {
+  '5m': 5 * 60 * 1000,
+  '15m': 15 * 60 * 1000,
+  '1h': 60 * 60 * 1000
+};
+
+function computeWindowStats(points: HistorySamplePoint[]): Record<string, MetricSessionStats> {
+  const calc = (key: string, unit: string, accessor: (p: HistorySamplePoint) => number | null): MetricSessionStats => {
+    let current: number | null = null;
+    let min = Infinity;
+    let max = -Infinity;
+    let sum = 0;
+    let count = 0;
+
+    for (const p of points) {
+      const v = accessor(p);
+      if (v !== null && Number.isFinite(v)) {
+        current = v;
+        if (v < min) min = v;
+        if (v > max) max = v;
+        sum += v;
+        count++;
+      } else {
+        current = null;
+      }
+    }
+
+    if (count === 0) {
+      return { sensorKey: key, unit, current: null, min: null, avg: null, max: null, validSampleCount: 0 };
+    }
+
+    return {
+      sensorKey: key,
+      unit,
+      current,
+      min,
+      avg: sum / count,
+      max,
+      validSampleCount: count
+    };
+  };
+
+  return {
+    'cpu:temperature': calc('cpu:temperature', '°C', (p) => p.cpuTemperature),
+    'cpu:utilization': calc('cpu:utilization', '%', (p) => p.cpuUtilization),
+    'gpu:primary:temperature': calc('gpu:primary:temperature', '°C', (p) => p.primaryGpuTemperature),
+    'gpu:primary:utilization': calc('gpu:primary:utilization', '%', (p) => p.primaryGpuUtilization),
+    'memory:utilization': calc('memory:utilization', '%', (p) => p.memoryUtilization)
+  };
+}
+
 export function App() {
+  const hostAvailable = isWebViewHostAvailable();
+
   const [activeSection, setActiveSection] = useState<NavigationSectionId>('dashboard');
   const [hardwareTab, setHardwareTab] = useState<HardwareTabId>('cpu');
   const [metadata, setMetadata] = useState<ApplicationMetadata>(INITIAL_METADATA);
 
+  // Single shared telemetry state across all views (zero duplicate polling)
+  const [snapshot, setSnapshot] = useState<TelemetrySnapshotEnvelope | null>(null);
+  const [selectedRange, setSelectedRange] = useState<HistoryRange>('15m');
+  const [historyPoints, setHistoryPoints] = useState<HistorySamplePoint[]>([]);
+  const [isRangeAvailable, setIsRangeAvailable] = useState<boolean>(true);
+  const [rangeUnavailableReason, setRangeUnavailableReason] = useState<string | null>(null);
+  const [rangeStats, setRangeStats] = useState<Record<string, MetricSessionStats>>({});
+  const [processes, setProcesses] = useState<ProcessTelemetry | null>(null);
+
+  const selectedRangeRef = useRef<HistoryRange>(selectedRange);
+  selectedRangeRef.current = selectedRange;
+
+  const loadHistoryRange = useCallback(async (range: HistoryRange) => {
+    if (range === '24h' || range === '7d') {
+      setIsRangeAvailable(false);
+      setRangeUnavailableReason(
+        `Historical range '${range}' requires local SQLite persistence, which is not yet implemented.`
+      );
+      setHistoryPoints([]);
+      setRangeStats({});
+      return;
+    }
+
+    const resp = await requestTelemetryHistory(range);
+    if (!resp) {
+      setIsRangeAvailable(true);
+      setRangeUnavailableReason(null);
+      return;
+    }
+
+    setIsRangeAvailable(resp.isAvailable);
+    setRangeUnavailableReason(resp.unavailableReason);
+    setHistoryPoints(resp.points);
+    setRangeStats(resp.stats);
+  }, []);
+
+  // Single mount-time subscription for metadata, initial snapshot, and pushed 2-second snapshots
   useEffect(() => {
     void requestHostMetadata().then(setMetadata);
-  }, []);
+
+    if (!hostAvailable) {
+      return;
+    }
+
+    void requestTelemetrySnapshot().then((initial) => {
+      if (initial) {
+        setSnapshot(initial);
+      }
+    });
+
+    void loadHistoryRange(selectedRangeRef.current);
+
+    const unsubscribe = subscribeTelemetrySnapshots((incoming) => {
+      setSnapshot(incoming);
+
+      const range = selectedRangeRef.current;
+      const windowMs = RANGE_WINDOW_MS[range];
+      if (!windowMs || !incoming.latestHistoryPoint) {
+        return;
+      }
+
+      setHistoryPoints((prev) => {
+        const point = incoming.latestHistoryPoint;
+        if (prev.length > 0 && prev[prev.length - 1].timestamp === point.timestamp) {
+          return prev;
+        }
+        const cutoffMs = new Date(point.timestamp).getTime() - windowMs;
+        const next = [...prev, point].filter((p) => new Date(p.timestamp).getTime() >= cutoffMs);
+        // Hard client-side cap matching backend 1-hour buffer (1800 samples)
+        const bounded = next.length > 1800 ? next.slice(next.length - 1800) : next;
+        setRangeStats(computeWindowStats(bounded));
+        return bounded;
+      });
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [hostAvailable, loadHistoryRange]);
+
+  const handleSelectRange = useCallback(
+    (range: HistoryRange) => {
+      setSelectedRange(range);
+      if (hostAvailable) {
+        void loadHistoryRange(range);
+      } else if (range === '24h' || range === '7d') {
+        setIsRangeAvailable(false);
+        setRangeUnavailableReason(
+          `Historical range '${range}' requires local SQLite persistence, which is not yet implemented.`
+        );
+      } else {
+        setIsRangeAvailable(true);
+        setRangeUnavailableReason(null);
+      }
+    },
+    [hostAvailable, loadHistoryRange]
+  );
+
+  // Fetch cached read-only process snapshot from the single monitoring service only when Processes tab is visible
+  const sampleSequence = snapshot?.sampleSequence ?? 0;
+  useEffect(() => {
+    if (!hostAvailable || activeSection !== 'hardware' || hardwareTab !== 'processes') {
+      return;
+    }
+
+    let cancelled = false;
+    void requestProcessSnapshot().then((result) => {
+      if (!cancelled && result) {
+        setProcesses(result);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hostAvailable, activeSection, hardwareTab, sampleSequence]);
 
   const handleSelectSection = (section: NavigationSectionId, targetHardwareTab?: string) => {
     setActiveSection(section);
@@ -45,12 +226,37 @@ export function App() {
       activeSection={activeSection}
       onSelectSection={(section) => handleSelectSection(section)}
       metadata={metadata}
+      monitoringState={snapshot?.serviceState ?? null}
+      samplingIntervalMs={snapshot?.samplingIntervalMs}
+      hostAvailable={hostAvailable}
     >
       {activeSection === 'dashboard' && (
-        <DashboardPage onNavigate={handleSelectSection} />
+        <DashboardPage
+          onNavigate={handleSelectSection}
+          snapshot={snapshot}
+          hostAvailable={hostAvailable}
+          selectedRange={selectedRange}
+          onSelectRange={handleSelectRange}
+          historyPoints={historyPoints}
+          isRangeAvailable={isRangeAvailable}
+          rangeUnavailableReason={rangeUnavailableReason}
+          rangeStats={rangeStats}
+        />
       )}
       {activeSection === 'hardware' && (
-        <HardwarePage activeTab={hardwareTab} onChangeTab={setHardwareTab} />
+        <HardwarePage
+          activeTab={hardwareTab}
+          onChangeTab={setHardwareTab}
+          snapshot={snapshot}
+          hostAvailable={hostAvailable}
+          selectedRange={selectedRange}
+          onSelectRange={handleSelectRange}
+          historyPoints={historyPoints}
+          isRangeAvailable={isRangeAvailable}
+          rangeUnavailableReason={rangeUnavailableReason}
+          rangeStats={rangeStats}
+          processes={processes}
+        />
       )}
       {activeSection === 'diagnostics' && <DiagnosticsPage />}
       {activeSection === 'maintenance' && <MaintenancePage />}
@@ -60,4 +266,5 @@ export function App() {
     </AppShell>
   );
 }
+
 export default App;

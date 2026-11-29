@@ -3,8 +3,12 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using Microsoft.Web.WebView2.Core;
+using Vergil.Core.Contracts;
+using Vergil.Core.Services;
+using Vergil.Core.Telemetry;
 using Vergil.Desktop.Services;
 using Vergil.Infrastructure;
+using Vergil.Infrastructure.Hardware;
 
 namespace Vergil.Desktop;
 
@@ -12,13 +16,27 @@ public partial class MainWindow : Window
 {
     private const int DwmwaUseImmersiveDarkMode = 20;
 
+    private readonly IHardwareMonitoringService _monitoringService;
     private readonly WebViewHostSecurity _hostSecurity;
     private bool _isInitialized;
+    private volatile bool _isWebViewReady;
+    private volatile bool _isClosing;
 
     public MainWindow()
     {
         InitializeComponent();
-        _hostSecurity = new WebViewHostSecurity(new FoundationMetadataProvider());
+
+        _monitoringService = new HardwareMonitoringService(
+            new WindowsHardwareTelemetryProvider(),
+            samplingIntervalMs: HardwareMonitoringService.DefaultSamplingIntervalMs,
+            maxHistorySamples: TelemetryHistoryTracker.DefaultMaxSamples);
+
+        _hostSecurity = new WebViewHostSecurity(
+            new FoundationMetadataProvider(),
+            _monitoringService);
+
+        _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
+
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
         Closed += OnClosed;
@@ -49,6 +67,10 @@ public partial class MainWindow : Window
         }
 
         _isInitialized = true;
+
+        // Start centralized background monitoring off the UI thread immediately.
+        _ = _monitoringService.StartAsync();
+
         await InitializeWebViewAsync();
     }
 
@@ -176,8 +198,16 @@ public partial class MainWindow : Window
     {
         if (e.IsSuccess)
         {
+            _isWebViewReady = true;
             FallbackPanel.Visibility = Visibility.Collapsed;
             AppWebView.Visibility = Visibility.Visible;
+
+            // Immediately push latest snapshot if monitoring already completed its first cycle.
+            TelemetrySnapshotEnvelope? existing = _monitoringService.GetLatestSnapshot();
+            if (existing is not null)
+            {
+                PushSnapshotToWebView(existing);
+            }
         }
         else
         {
@@ -186,6 +216,46 @@ public partial class MainWindow : Window
                 "VERGIL could not render the local frontend page.",
                 $"WebView2 error status: {e.WebErrorStatus}");
         }
+    }
+
+    private void OnSnapshotUpdated(object? sender, TelemetrySnapshotEnvelope snapshot)
+    {
+        if (_isClosing || !_isWebViewReady)
+        {
+            return;
+        }
+
+        PushSnapshotToWebView(snapshot);
+    }
+
+    private void PushSnapshotToWebView(TelemetrySnapshotEnvelope snapshot)
+    {
+        string json;
+        try
+        {
+            json = _hostSecurity.SerializeTelemetryPushEvent(snapshot);
+        }
+        catch
+        {
+            return;
+        }
+
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (_isClosing || !_isWebViewReady)
+            {
+                return;
+            }
+
+            try
+            {
+                AppWebView.CoreWebView2?.PostWebMessageAsString(json);
+            }
+            catch
+            {
+                // Ignore transient WebView teardown races.
+            }
+        });
     }
 
     private void ShowFallback(string title, string message, string? details = null)
@@ -208,6 +278,10 @@ public partial class MainWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _isClosing = true;
+        _isWebViewReady = false;
+        _monitoringService.SnapshotUpdated -= OnSnapshotUpdated;
+        _monitoringService.Dispose();
         AppWebView.Dispose();
     }
 

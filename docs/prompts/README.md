@@ -44,6 +44,9 @@ All archived prompts in `docs/prompts/` follow these rules:
 | `001` | Google Antigravity | Repository foundation initialization | T.A.G. | Executed *(confirmed completion report)* | [antigravity/001_repository_foundation.md](antigravity/001_repository_foundation.md) | N/A |
 | `002` | Google Antigravity | Product foundation documentation | T.A.G. | Executed *(confirmed completion report)* | [antigravity/002_product_foundation.md](antigravity/002_product_foundation.md) | [001_product_specification_review.md](../reviews/001_product_specification_review.md) |
 | `002B` | Google Antigravity | Product specifications consistency review and refinement | T.A.G. | Executed *(confirmed completion report)* | [antigravity/002B_specifications_review.md](antigravity/002B_specifications_review.md) | [001_product_specification_review.md](../reviews/001_product_specification_review.md) |
+| `003` | Google Antigravity | Application foundation shell (WPF + WebView2 + React + TypeScript) | Structured prompt | Executed *(recorded in Git commit `f5cc183`)* | [antigravity/003_application_foundation.md](antigravity/003_application_foundation.md) | N/A |
+| `004` | Google Antigravity | Hardware monitoring engine & live Dashboard/Hardware integration | Phased execution prompt | Executed *(subsequently audited in `004B`)* | [antigravity/004_hardware_engine.md](antigravity/004_hardware_engine.md) | [002_hardware_engine_validation.md](../reviews/002_hardware_engine_validation.md) |
+| `004B` | Google Antigravity | Hardware monitoring audit, safety remediation, and measurement corrections | T.A.G. + Guardrails | Executed *(built, regression-tested, and standard-user runtime observed)* | [antigravity/004b_hardware_audit.md](antigravity/004b_hardware_audit.md) | [002_hardware_engine_validation.md](../reviews/002_hardware_engine_validation.md) |
 
 ---
 

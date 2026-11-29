@@ -4,8 +4,7 @@ using Vergil.Core.Models;
 namespace Vergil.Infrastructure;
 
 /// <summary>
-/// Provides honest foundation-stage metadata before LibreHardwareMonitor, SQLite,
-/// and Windows native integrations are implemented in future milestones.
+/// Provides accurate runtime application metadata and subsystem availability states.
 /// </summary>
 public sealed class FoundationMetadataProvider : IApplicationMetadataProvider
 {
@@ -13,8 +12,8 @@ public sealed class FoundationMetadataProvider : IApplicationMetadataProvider
     {
         SectionDescriptor[] sections =
         [
-            new(NavigationSection.Dashboard, "dashboard", "Dashboard", FeatureImplementationState.NotImplemented),
-            new(NavigationSection.Hardware, "hardware", "Hardware", FeatureImplementationState.NotImplemented),
+            new(NavigationSection.Dashboard, "dashboard", "Dashboard", FeatureImplementationState.Available),
+            new(NavigationSection.Hardware, "hardware", "Hardware", FeatureImplementationState.Available),
             new(NavigationSection.Diagnostics, "diagnostics", "Diagnostics", FeatureImplementationState.NotImplemented),
             new(NavigationSection.Maintenance, "maintenance", "Maintenance", FeatureImplementationState.NotImplemented),
             new(NavigationSection.SecurityAndUpdates, "security", "Security & Updates", FeatureImplementationState.NotImplemented),
@@ -24,24 +23,24 @@ public sealed class FoundationMetadataProvider : IApplicationMetadataProvider
 
         SubsystemCapability[] subsystems =
         [
-            new("hardware-monitoring", "Hardware Monitoring", FeatureImplementationState.NotImplemented,
-                "Sensor integration (planned: LibreHardwareMonitor) is not implemented in this foundation release."),
+            new("hardware-monitoring", "Hardware Monitoring", FeatureImplementationState.Available,
+                "Read-only standard-user hardware monitoring (Windows APIs + LibreHardwareMonitorLib 0.9.6) with 2-second sampling and in-memory session history."),
             new("system-diagnostics", "System Diagnostics", FeatureImplementationState.NotImplemented,
-                "Read-only Windows diagnostic workflows are not implemented in this foundation release."),
+                "Read-only Windows diagnostic workflows are not implemented yet."),
             new("system-maintenance", "System Maintenance", FeatureImplementationState.NotImplemented,
-                "Confirmed cleanup and repair workflows are disabled and not implemented in this foundation release."),
+                "Confirmed cleanup and repair workflows are disabled and not implemented yet."),
             new("security-updates", "Security & Updates", FeatureImplementationState.NotImplemented,
-                "Microsoft Defender and WinGet integrations are disabled and not implemented in this foundation release."),
+                "Microsoft Defender and WinGet integrations are disabled and not implemented yet."),
             new("local-persistence", "Local Activity & History Storage", FeatureImplementationState.NotImplemented,
-                "Local database persistence (planned: SQLite) is not implemented in this foundation release.")
+                "SQLite persistence (required for 24h/7d history and activity logs) is not implemented yet.")
         ];
 
         return new ApplicationMetadata(
             ProductName: "VERGIL",
             Description: "Hardware Monitoring & System Management",
-            MilestoneStage: "Application Foundation",
+            MilestoneStage: "Hardware Engine & Live Monitoring",
             HostRuntime: ".NET 10 / WPF / WebView2",
-            IsMonitoringImplemented: false,
+            IsMonitoringImplemented: true,
             IsDiagnosticsImplemented: false,
             IsMaintenanceImplemented: false,
             IsSecurityUpdatesImplemented: false,

@@ -1,8 +1,5 @@
-import { useState } from 'react';
 import {
   BatteryCharging,
-  ChevronDown,
-  ChevronRight,
   Cpu,
   Fan,
   HardDrive,
@@ -11,9 +8,25 @@ import {
   Monitor,
   Network
 } from 'lucide-react';
+import type {
+  HistoryRange,
+  HistorySamplePoint,
+  MetricSessionStats,
+  ProcessTelemetry,
+  TelemetrySnapshotEnvelope
+} from '../types/telemetry';
 import { PageHeader } from '../components/PageHeader';
-import { MetricPlaceholderCard } from '../components/MetricPlaceholderCard';
 import { StatusBadge } from '../components/StatusBadge';
+import { CpuHardwareView } from '../components/hardware/CpuHardwareView';
+import { GpuHardwareView } from '../components/hardware/GpuHardwareView';
+import { MemoryHardwareView, StorageHardwareView } from '../components/hardware/MemoryStorageViews';
+import {
+  CoolingHardwareView,
+  NetworkHardwareView,
+  PowerHardwareView,
+  ProcessesHardwareView
+} from '../components/hardware/SystemPeripheralViews';
+import { formatTimestampTime } from '../utils/formatters';
 
 export type HardwareTabId =
   | 'cpu'
@@ -28,6 +41,15 @@ export type HardwareTabId =
 interface HardwarePageProps {
   activeTab: HardwareTabId;
   onChangeTab: (tab: HardwareTabId) => void;
+  snapshot: TelemetrySnapshotEnvelope | null;
+  hostAvailable: boolean;
+  selectedRange: HistoryRange;
+  onSelectRange: (range: HistoryRange) => void;
+  historyPoints: HistorySamplePoint[];
+  isRangeAvailable: boolean;
+  rangeUnavailableReason?: string | null;
+  rangeStats: Record<string, MetricSessionStats>;
+  processes: ProcessTelemetry | null;
 }
 
 const HARDWARE_TABS: { id: HardwareTabId; label: string; icon: typeof Cpu }[] = [
@@ -41,61 +63,38 @@ const HARDWARE_TABS: { id: HardwareTabId; label: string; icon: typeof Cpu }[] = 
   { id: 'processes', label: 'Processes', icon: List }
 ];
 
-const TAB_DESCRIPTIONS: Record<HardwareTabId, { heading: string; subheading: string; detailNote: string }> = {
-  cpu: {
-    heading: 'Processor telemetry',
-    subheading: 'Hardware identification, temperatures, utilization, frequencies, and power (when supported)',
-    detailNote: 'Architecture, cache topology, instruction sets, and thermal limits will appear here once hardware discovery is implemented.'
-  },
-  gpu: {
-    heading: 'Graphics adapters',
-    subheading: 'Integrated and dedicated GPUs, temperatures, VRAM, clocks, fan speed, and driver metadata',
-    detailNote: 'Supports multiple GPUs when present; unavailable sensor channels remain explicitly marked.'
-  },
-  memory: {
-    heading: 'System memory',
-    subheading: 'Installed modules, capacity breakdown, memory type, frequency, and per-process usage',
-    detailNote: 'Module inventory and real-time memory allocation require local hardware/OS integration.'
-  },
-  storage: {
-    heading: 'Physical storage drives',
-    subheading: 'Drive health, S.M.A.R.T. metrics, capacity, operating hours, and real-time I/O throughput',
-    detailNote: 'Multi-drive telemetry and S.M.A.R.T. queries are strictly read-only and remain unimplemented.'
-  },
-  cooling: {
-    heading: 'Cooling & thermal sensors',
-    subheading: 'Read-only fan speeds (RPM), auxiliary thermal sensors, and validated anomaly indicators',
-    detailNote: 'Fan curve modification and hardware tuning are permanently prohibited by VERGIL safety guardrails.'
-  },
-  power: {
-    heading: 'Battery & power',
-    subheading: 'Conditional section — displayed only when compatible battery hardware is detected',
-    detailNote: 'Design capacity, full-charge capacity, battery wear, charge cycles, and AC events remain unimplemented.'
-  },
-  network: {
-    heading: 'Network interfaces',
-    subheading: 'Active adapter status, real-time upload/download throughput, and session traffic totals',
-    detailNote: 'Network adapter statistics remain unimplemented in this foundation shell.'
-  },
-  processes: {
-    heading: 'Running processes (Read-only)',
-    subheading: 'Searchable, sortable process inventory with CPU and memory consumption — no termination controls',
-    detailNote: 'Both manual and automatic process termination are outside the approved VERGIL product scope.'
-  }
-};
-
-export function HardwarePage({ activeTab, onChangeTab }: HardwarePageProps) {
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const current = TAB_DESCRIPTIONS[activeTab];
+export function HardwarePage({
+  activeTab,
+  onChangeTab,
+  snapshot,
+  hostAvailable,
+  selectedRange,
+  onSelectRange,
+  historyPoints,
+  isRangeAvailable,
+  rangeUnavailableReason,
+  rangeStats,
+  processes
+}: HardwarePageProps) {
+  const hasBattery = snapshot?.battery.hasBattery ?? false;
+  const visibleTabs = snapshot
+    ? HARDWARE_TABS.filter((tab) => tab.id !== 'power' || hasBattery || activeTab === 'power')
+    : HARDWARE_TABS;
 
   return (
     <>
       <PageHeader
         title="Hardware"
-        subtitle="Read-only component telemetry — hardware discovery is not yet implemented"
+        subtitle={
+          snapshot
+            ? `Live read-only telemetry · Last sample ${formatTimestampTime(snapshot.capturedAtUtc)} (${snapshot.samplingDurationMs.toFixed(0)} ms)`
+            : hostAvailable
+              ? 'Initializing read-only hardware discovery...'
+              : 'Desktop host unavailable — live hardware telemetry requires running inside VERGIL Desktop'
+        }
         rightSlot={
           <div className="vergil-tabs" role="tablist" aria-label="Hardware categories">
-            {HARDWARE_TABS.map((tab) => {
+            {visibleTabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = tab.id === activeTab;
               return (
@@ -116,80 +115,49 @@ export function HardwarePage({ activeTab, onChangeTab }: HardwarePageProps) {
         }
       />
 
-      {/* Component Identification Header (Hardware CPU Reference Proportion) */}
-      <section style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
-        <div>
-          <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 600, color: 'var(--text-primary)' }}>
-            {current.heading}
-          </h2>
-          <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--text-secondary)' }}>
-            {current.subheading}
-          </p>
-        </div>
-        <StatusBadge label="Read-only" tone="accent" />
-      </section>
-
-      {/* Four Equally Sized Primary Metric Cards */}
-      <section className="vergil-grid-4">
-        <MetricPlaceholderCard label="Primary Metric 1" subtitle="Awaiting sensor binding" unit="°C" />
-        <MetricPlaceholderCard label="Primary Metric 2" subtitle="Awaiting sensor binding" unit="%" />
-        <MetricPlaceholderCard label="Primary Metric 3" subtitle="Awaiting sensor binding" />
-        <MetricPlaceholderCard label="Primary Metric 4" subtitle="Awaiting sensor binding" />
-      </section>
-
-      {/* Detail / History Area */}
-      <section className="vergil-panel">
-        <div className="vergil-panel-header">
-          <h3 className="vergil-panel-title">Telemetry &amp; history</h3>
-          <StatusBadge label="Not implemented" tone="neutral" />
-        </div>
-        <div className="vergil-empty-state" style={{ padding: '36px 16px' }}>
-          {current.detailNote}
-        </div>
-      </section>
-
-      {/* Progressive Disclosure Expandable Section (Reference from Hardware CPU) */}
-      <section className="vergil-panel" style={{ padding: 0, overflow: 'hidden' }}>
-        <button
-          type="button"
-          onClick={() => setAdvancedOpen((prev) => !prev)}
-          aria-expanded={advancedOpen}
-          style={{
-            width: '100%',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '14px 16px',
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--text-primary)',
-            fontFamily: 'inherit',
-            cursor: 'pointer',
-            textAlign: 'left'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            {advancedOpen ? <ChevronDown size={16} color="#8B949E" /> : <ChevronRight size={16} color="#8B949E" />}
-            <div>
-              <div style={{ fontSize: '13.5px', fontWeight: 600 }}>Advanced component details</div>
-              <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                Progressive disclosure container for hardware topology, driver metadata, and extended capabilities
-              </div>
-            </div>
+      {!snapshot ? (
+        <section className="vergil-panel">
+          <div className="vergil-panel-header">
+            <h2 className="vergil-panel-title">Hardware discovery</h2>
+            <StatusBadge
+              label={hostAvailable ? 'Initializing' : 'Host unavailable'}
+              tone={hostAvailable ? 'accent' : 'neutral'}
+            />
           </div>
-          <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-            {advancedOpen ? 'Collapse' : 'Expand'}
-          </span>
-        </button>
-
-        {advancedOpen && (
-          <div style={{ padding: '0 16px 16px', borderTop: '1px solid var(--border-muted)' }}>
-            <div className="vergil-empty-state" style={{ marginTop: '12px' }}>
-              Extended hardware details will be populated after LibreHardwareMonitor and Windows OS capability discovery are implemented.
-            </div>
+          <div className="vergil-empty-state" style={{ padding: '40px 16px' }}>
+            {hostAvailable
+              ? 'Discovering installed CPU, GPU, memory, storage, network, and power sensors...'
+              : 'Live telemetry is only available when launched via Vergil.Desktop. Simulated measurements are never displayed.'}
           </div>
-        )}
-      </section>
+        </section>
+      ) : (
+        <>
+          {activeTab === 'cpu' && (
+            <CpuHardwareView
+              snapshot={snapshot}
+              selectedRange={selectedRange}
+              onSelectRange={onSelectRange}
+              historyPoints={historyPoints}
+              isRangeAvailable={isRangeAvailable}
+              rangeUnavailableReason={rangeUnavailableReason}
+              rangeStats={rangeStats}
+            />
+          )}
+          {activeTab === 'gpu' && <GpuHardwareView snapshot={snapshot} />}
+          {activeTab === 'memory' && <MemoryHardwareView snapshot={snapshot} />}
+          {activeTab === 'storage' && <StorageHardwareView snapshot={snapshot} />}
+          {activeTab === 'cooling' && <CoolingHardwareView snapshot={snapshot} />}
+          {activeTab === 'power' && <PowerHardwareView snapshot={snapshot} />}
+          {activeTab === 'network' && <NetworkHardwareView snapshot={snapshot} />}
+          {activeTab === 'processes' && (
+            <ProcessesHardwareView
+              processes={processes}
+              totalCount={snapshot.totalProcessCount}
+              inaccessibleCount={snapshot.inaccessibleProcessCount}
+            />
+          )}
+        </>
+      )}
     </>
   );
 }

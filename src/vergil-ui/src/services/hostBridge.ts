@@ -3,6 +3,12 @@ import type {
   HostBridgeResponse,
   NavigationSectionId
 } from '../types/vergil';
+import type {
+  HistoryRange,
+  ProcessTelemetry,
+  TelemetryHistoryResponse,
+  TelemetrySnapshotEnvelope
+} from '../types/telemetry';
 
 interface WebView2Bridge {
   postMessage: (message: string) => void;
@@ -27,15 +33,15 @@ declare global {
 const FALLBACK_METADATA: ApplicationMetadata = {
   productName: 'VERGIL',
   description: 'Hardware Monitoring & System Management',
-  milestoneStage: 'Application Foundation',
-  hostRuntime: 'Standalone Browser Preview',
+  milestoneStage: 'Hardware Engine & Live Monitoring',
+  hostRuntime: 'Standalone Browser Preview (No Desktop Host)',
   isMonitoringImplemented: false,
   isDiagnosticsImplemented: false,
   isMaintenanceImplemented: false,
   isSecurityUpdatesImplemented: false,
   sections: [
-    { section: 'Dashboard', routeKey: 'dashboard', title: 'Dashboard', implementationState: 'NotImplemented' },
-    { section: 'Hardware', routeKey: 'hardware', title: 'Hardware', implementationState: 'NotImplemented' },
+    { section: 'Dashboard', routeKey: 'dashboard', title: 'Dashboard', implementationState: 'Unavailable' },
+    { section: 'Hardware', routeKey: 'hardware', title: 'Hardware', implementationState: 'Unavailable' },
     { section: 'Diagnostics', routeKey: 'diagnostics', title: 'Diagnostics', implementationState: 'NotImplemented' },
     { section: 'Maintenance', routeKey: 'maintenance', title: 'Maintenance', implementationState: 'NotImplemented' },
     { section: 'SecurityAndUpdates', routeKey: 'security', title: 'Security & Updates', implementationState: 'NotImplemented' },
@@ -45,38 +51,130 @@ const FALLBACK_METADATA: ApplicationMetadata = {
   subsystems: []
 };
 
+type SnapshotListener = (snapshot: TelemetrySnapshotEnvelope) => void;
+
+interface PendingRequest {
+  resolve: (response: HostBridgeResponse) => void;
+  timeoutId: number;
+}
+
+let listenerAttached = false;
+let requestCounter = 0;
+const snapshotListeners = new Set<SnapshotListener>();
+const pendingRequests = new Map<string, PendingRequest>();
+
+function ensureDispatcherAttached(): void {
+  if (listenerAttached) {
+    return;
+  }
+
+  const webview = window.chrome?.webview;
+  if (!webview) {
+    return;
+  }
+
+  listenerAttached = true;
+  webview.addEventListener('message', (event: MessageEvent<string>) => {
+    let parsed: HostBridgeResponse & { requestId?: string | null };
+    try {
+      parsed = JSON.parse(event.data) as HostBridgeResponse & { requestId?: string | null };
+    } catch {
+      return;
+    }
+
+    if (parsed.action === 'telemetry:snapshot' && parsed.ok && parsed.payload) {
+      const snapshot = parsed.payload as TelemetrySnapshotEnvelope;
+      snapshotListeners.forEach((cb) => {
+        try {
+          cb(snapshot);
+        } catch {
+          // Isolate UI subscriber exceptions.
+        }
+      });
+      return;
+    }
+
+    if (parsed.requestId && pendingRequests.has(parsed.requestId)) {
+      const pending = pendingRequests.get(parsed.requestId)!;
+      pendingRequests.delete(parsed.requestId);
+      window.clearTimeout(pending.timeoutId);
+      pending.resolve(parsed);
+    }
+  });
+}
+
+function sendHostRequest<T>(
+  payload: Record<string, string>,
+  timeoutMs = 2500
+): Promise<HostBridgeResponse<T> | null> {
+  const webview = window.chrome?.webview;
+  if (!webview) {
+    return Promise.resolve(null);
+  }
+
+  ensureDispatcherAttached();
+  const requestId = `req-${++requestCounter}`;
+
+  return new Promise((resolve) => {
+    const timeoutId = window.setTimeout(() => {
+      pendingRequests.delete(requestId);
+      resolve(null);
+    }, timeoutMs);
+
+    pendingRequests.set(requestId, {
+      resolve: (resp) => resolve(resp as HostBridgeResponse<T>),
+      timeoutId
+    });
+
+    webview.postMessage(JSON.stringify({ ...payload, requestId }));
+  });
+}
+
 export function isWebViewHostAvailable(): boolean {
   return typeof window !== 'undefined' && Boolean(window.chrome?.webview);
 }
 
-export function requestHostMetadata(): Promise<ApplicationMetadata> {
-  const webview = window.chrome?.webview;
-  if (!webview) {
-    return Promise.resolve(FALLBACK_METADATA);
+export function subscribeTelemetrySnapshots(listener: SnapshotListener): () => void {
+  ensureDispatcherAttached();
+  snapshotListeners.add(listener);
+  return () => {
+    snapshotListeners.delete(listener);
+  };
+}
+
+export async function requestHostMetadata(): Promise<ApplicationMetadata> {
+  const resp = await sendHostRequest<ApplicationMetadata>({ action: 'app:getMetadata' }, 2000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
   }
+  return FALLBACK_METADATA;
+}
 
-  return new Promise((resolve) => {
-    const timeoutId = window.setTimeout(() => {
-      webview.removeEventListener('message', handleMessage);
-      resolve(FALLBACK_METADATA);
-    }, 1500);
+export async function requestTelemetrySnapshot(): Promise<TelemetrySnapshotEnvelope | null> {
+  const resp = await sendHostRequest<TelemetrySnapshotEnvelope>({ action: 'telemetry:getSnapshot' }, 2500);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
 
-    const handleMessage = (event: MessageEvent<string>) => {
-      try {
-        const parsed = JSON.parse(event.data) as HostBridgeResponse<ApplicationMetadata>;
-        if (parsed.action === 'app:getMetadata' && parsed.ok && parsed.payload) {
-          window.clearTimeout(timeoutId);
-          webview.removeEventListener('message', handleMessage);
-          resolve(parsed.payload);
-        }
-      } catch {
-        // Ignore malformed host responses cleanly.
-      }
-    };
+export async function requestTelemetryHistory(range: HistoryRange): Promise<TelemetryHistoryResponse | null> {
+  const resp = await sendHostRequest<TelemetryHistoryResponse>(
+    { action: 'telemetry:getHistory', range },
+    2500
+  );
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
 
-    webview.addEventListener('message', handleMessage);
-    webview.postMessage(JSON.stringify({ action: 'app:getMetadata' }));
-  });
+export async function requestProcessSnapshot(): Promise<ProcessTelemetry | null> {
+  const resp = await sendHostRequest<ProcessTelemetry>({ action: 'telemetry:getProcesses' }, 2500);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
 }
 
 export function notifyHostNavigation(section: NavigationSectionId): void {

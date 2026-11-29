@@ -11,6 +11,7 @@ import {
   Wrench
 } from 'lucide-react';
 import type { ApplicationMetadata, NavigationSectionId } from '../types/vergil';
+import type { MonitoringServiceState } from '../types/telemetry';
 import { VergilLogo } from './VergilLogo';
 import { QuickJumpModal, type NavItemDefinition } from './QuickJumpModal';
 import { StatusBadge } from './StatusBadge';
@@ -19,43 +20,43 @@ export const NAV_ITEMS: (NavItemDefinition & { icon: ReactNode })[] = [
   {
     id: 'dashboard',
     label: 'Dashboard',
-    description: 'System overview and status summary',
+    description: 'System overview and live telemetry summary',
     icon: <LayoutGrid size={16} />
   },
   {
     id: 'hardware',
     label: 'Hardware',
-    description: 'CPU, GPU, memory, storage, cooling, network, processes',
+    description: 'CPU, GPU, memory, storage, cooling, power, network, processes',
     icon: <Cpu size={16} />
   },
   {
     id: 'diagnostics',
     label: 'Diagnostics',
-    description: 'Read-only system and storage checks',
+    description: 'Read-only system and storage checks (planned)',
     icon: <Activity size={16} />
   },
   {
     id: 'maintenance',
     label: 'Maintenance',
-    description: 'Confirmed cleanup and Windows repair workflows',
+    description: 'Confirmed cleanup and Windows repair workflows (planned)',
     icon: <Wrench size={16} />
   },
   {
     id: 'security',
     label: 'Security & Updates',
-    description: 'Microsoft Defender status and WinGet updates',
+    description: 'Microsoft Defender status and WinGet updates (planned)',
     icon: <ShieldCheck size={16} />
   },
   {
     id: 'activity',
     label: 'Activity Log',
-    description: 'Operation history, alerts, and report exports',
+    description: 'Operation history, alerts, and report exports (planned)',
     icon: <ListChecks size={16} />
   },
   {
     id: 'settings',
     label: 'Settings',
-    description: 'Language, behavior, and application foundation info',
+    description: 'Language, behavior, and application subsystem status',
     icon: <Settings size={16} />
   }
 ];
@@ -64,6 +65,9 @@ interface AppShellProps {
   activeSection: NavigationSectionId;
   onSelectSection: (section: NavigationSectionId) => void;
   metadata: ApplicationMetadata;
+  monitoringState: MonitoringServiceState | null;
+  samplingIntervalMs?: number;
+  hostAvailable: boolean;
   children: ReactNode;
 }
 
@@ -71,6 +75,9 @@ export function AppShell({
   activeSection,
   onSelectSection,
   metadata,
+  monitoringState,
+  samplingIntervalMs,
+  hostAvailable,
   children
 }: AppShellProps) {
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
@@ -88,14 +95,44 @@ export function AppShell({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
+  const footerStatus = (() => {
+    if (!hostAvailable) {
+      return { dot: 'neutral', text: 'Desktop host unavailable' };
+    }
+    if (monitoringState === 'Running') {
+      const intervalSec = samplingIntervalMs ? `${(samplingIntervalMs / 1000).toFixed(0)}s` : '2s';
+      return { dot: 'normal', text: `Monitoring active (${intervalSec})` };
+    }
+    if (monitoringState === 'Degraded') {
+      return { dot: 'warning', text: 'Monitoring active (degraded)' };
+    }
+    if (monitoringState === 'Initializing' || monitoringState === null) {
+      return { dot: 'neutral', text: 'Initializing sensors...' };
+    }
+    return { dot: 'neutral', text: `Monitoring ${monitoringState.toLowerCase()}` };
+  })();
+
+  const topBadge = (() => {
+    if (!hostAvailable) {
+      return <StatusBadge label="Preview Only" tone="neutral" />;
+    }
+    if (monitoringState === 'Running') {
+      return <StatusBadge label="Live Monitoring" tone="normal" />;
+    }
+    if (monitoringState === 'Degraded') {
+      return <StatusBadge label="Degraded" tone="warning" />;
+    }
+    return <StatusBadge label="Initializing" tone="accent" />;
+  })();
+
   return (
     <div className="vergil-shell">
-      {/* Top Utility Bar (Native window frame handles minimize/maximize/close/resize) */}
+      {/* Top Utility Bar */}
       <header className="vergil-topbar">
         <div className="vergil-topbar-brand">
           <VergilLogo size={15} />
           <span>{metadata.productName}</span>
-          <StatusBadge label="Foundation Shell" tone="accent" />
+          {topBadge}
         </div>
 
         <button
@@ -138,7 +175,7 @@ export function AppShell({
                 <StatusBadge label="Empty" tone="neutral" />
               </div>
               <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)' }}>
-                No hardware warnings or notifications. Monitoring and alerting are not implemented in this foundation build.
+                No active hardware alerts. Hardware-specific thermal alerting and persistent notification history are scheduled for a later milestone.
               </p>
             </div>
           )}
@@ -185,8 +222,8 @@ export function AppShell({
           </div>
 
           <div className="vergil-sidebar-footer">
-            <span className="vergil-status-dot neutral" aria-hidden="true" />
-            <span>Monitoring not active</span>
+            <span className={`vergil-status-dot ${footerStatus.dot}`} aria-hidden="true" />
+            <span>{footerStatus.text}</span>
           </div>
         </aside>
 

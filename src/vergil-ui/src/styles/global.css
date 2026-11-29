@@ -662,3 +662,178 @@ body,
   box-shadow: 0 16px 32px rgba(0, 0, 0, 0.5);
   overflow: hidden;
 }
+
+/* Live Telemetry Extensions */
+.vergil-metric-card-clickable {
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.vergil-metric-card-clickable:hover {
+  border-color: var(--accent-primary);
+  background-color: var(--bg-panel-elevated);
+}
+
+.vergil-progress-track {
+  width: 100%;
+  height: 5px;
+  margin-top: 8px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-muted);
+  overflow: hidden;
+}
+
+.vergil-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent-primary);
+  transition: width 0.25s ease;
+}
+
+.vergil-stats-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: var(--space-3);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-muted);
+}
+
+.vergil-stat-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.vergil-stat-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.vergil-stat-value {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.vergil-metric-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.vergil-metric-footer-text {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.vergil-core-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 6px;
+}
+
+.vergil-core-tile {
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-muted);
+}
+
+.vergil-table tr.vergil-row-selectable {
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.vergil-table tr.vergil-row-selectable:hover td {
+  background-color: var(--bg-panel-elevated);
+}
+
+.vergil-table tr.vergil-row-selected td {
+  background-color: rgba(88, 166, 255, 0.08);
+}
+
+.vergil-accordion-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.15s ease;
+}
+
+.vergil-accordion-trigger:hover {
+  background-color: var(--bg-panel-elevated);
+}
+
+.vergil-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-3);
+}
+
+.vergil-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-muted);
+}
+
+.vergil-kv-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-muted);
+}
+
+.vergil-kv-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.vergil-kv-value {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.vergil-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+
+.vergil-sort-btn:hover {
+  color: var(--text-primary);
+}

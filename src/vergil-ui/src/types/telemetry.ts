@@ -1,0 +1,362 @@
+export type MetricAvailabilityState =
+  | 'Available'
+  | 'Unsupported'
+  | 'AccessDenied'
+  | 'TemporarilyUnavailable'
+  | 'Stale'
+  | 'Error';
+
+export type MonitoringServiceState =
+  | 'Initializing'
+  | 'Running'
+  | 'Degraded'
+  | 'Stopped'
+  | 'Error';
+
+export type GpuAdapterKind = 'Unknown' | 'Integrated' | 'Dedicated';
+
+export type HistoryRange = '5m' | '15m' | '1h' | '24h' | '7d';
+
+export interface TelemetryMetric {
+  deviceId: string;
+  sensorId: string;
+  metricType: string;
+  value: number | null;
+  unit: string;
+  timestamp: string;
+  dataSource: string;
+  availability: MetricAvailabilityState;
+  reason?: string | null;
+}
+
+export interface CpuCoreMapping {
+  physicalCoreIndex: number;
+  logicalProcessorIndices: number[];
+}
+
+export interface CpuInventory {
+  deviceId: string;
+  name: string;
+  manufacturer: string;
+  architecture: string;
+  physicalCoreCount: number;
+  logicalProcessorCount: number;
+  baseClockMHz: number | null;
+  l1CacheKB: number | null;
+  l2CacheKB: number | null;
+  l3CacheKB: number | null;
+  socketDesignation: string | null;
+  virtualizationSupported: boolean | null;
+  coreTopology: CpuCoreMapping[];
+}
+
+export interface MemoryModuleInfo {
+  deviceLocator: string;
+  bankLabel: string | null;
+  manufacturer: string | null;
+  capacityBytes: number;
+  memoryType: string;
+  configuredSpeed: number | null;
+  speedUnit: string;
+  formFactor: string | null;
+}
+
+export interface MemoryInventory {
+  deviceId: string;
+  totalPhysicalBytes: number;
+  installedPhysicalBytes: number | null;
+  totalSlotCount: number | null;
+  modules: MemoryModuleInfo[];
+  modulesLimitationNote?: string | null;
+}
+
+export interface GpuDeviceInfo {
+  deviceId: string;
+  name: string;
+  vendor: string;
+  adapterKind: GpuAdapterKind;
+  luid: string | null;
+  dedicatedVramBytes: number | null;
+  sharedSystemMemoryBytes: number | null;
+  driverVersion: string | null;
+  driverDate: string | null;
+  passiveMonitoringOnly: boolean;
+  monitoringLimitationNote?: string | null;
+}
+
+export interface PhysicalDriveInfo {
+  deviceId: string;
+  driveIndex: number;
+  model: string;
+  mediaType: string;
+  interfaceType: string;
+  sizeBytes: number | null;
+  busType: string | null;
+}
+
+export interface LogicalVolumeInfo {
+  volumeId: string;
+  driveLetter: string;
+  label: string;
+  fileSystem: string;
+  driveType: string;
+  totalBytes: number;
+  physicalDriveIndex: number | null;
+}
+
+export interface StorageInventory {
+  physicalDrives: PhysicalDriveInfo[];
+  logicalVolumes: LogicalVolumeInfo[];
+}
+
+export interface BatteryInventory {
+  hasBattery: boolean;
+  deviceId: string | null;
+  name: string | null;
+  chemistry: string | null;
+  designCapacityMWh: number | null;
+}
+
+export interface NetworkAdapterInfo {
+  deviceId: string;
+  name: string;
+  description: string;
+  interfaceType: string;
+  isVirtual: boolean;
+  linkSpeedMbps: number | null;
+}
+
+export interface OsInventory {
+  osName: string;
+  osVersion: string;
+  architecture: string;
+  bootTimeUtc: string | null;
+}
+
+export interface HardwareInventory {
+  discoveredAtUtc: string;
+  os: OsInventory;
+  cpu: CpuInventory;
+  memory: MemoryInventory;
+  gpus: GpuDeviceInfo[];
+  storage: StorageInventory;
+  battery: BatteryInventory;
+  networkAdapters: NetworkAdapterInfo[];
+  isHybridGpuSystem: boolean;
+  discoveryNotes: string[];
+}
+
+export interface CpuCoreTelemetry {
+  physicalCoreIndex: number;
+  logicalProcessorIndices: number[];
+  utilization: TelemetryMetric;
+  frequency: TelemetryMetric;
+}
+
+export interface CpuLogicalTelemetry {
+  logicalProcessorIndex: number;
+  physicalCoreIndex: number;
+  utilization: TelemetryMetric;
+  frequency: TelemetryMetric;
+}
+
+export interface CpuTelemetry {
+  deviceId: string;
+  overallUtilization: TelemetryMetric;
+  temperature: TelemetryMetric;
+  primaryTemperatureSource: string | null;
+  averageFrequency: TelemetryMetric;
+  packagePower: TelemetryMetric;
+  thermalThrottling: TelemetryMetric;
+  isThermalThrottling: boolean | null;
+  physicalCores: CpuCoreTelemetry[];
+  logicalProcessors: CpuLogicalTelemetry[];
+}
+
+export interface MemoryTelemetry {
+  deviceId: string;
+  totalMemory: TelemetryMetric;
+  usedMemory: TelemetryMetric;
+  availableMemory: TelemetryMetric;
+  utilization: TelemetryMetric;
+}
+
+export interface GpuTelemetry {
+  deviceId: string;
+  name: string;
+  adapterKind: GpuAdapterKind;
+  passiveMonitoringOnly: boolean;
+  monitoringLimitationNote?: string | null;
+  utilization: TelemetryMetric;
+  temperature: TelemetryMetric;
+  hotspotTemperature: TelemetryMetric;
+  coreFrequency: TelemetryMetric;
+  memoryFrequency: TelemetryMetric;
+  dedicatedVramUsed: TelemetryMetric;
+  dedicatedVramTotal: TelemetryMetric;
+  sharedMemoryUsed: TelemetryMetric;
+  power: TelemetryMetric;
+  fanSpeed: TelemetryMetric;
+}
+
+export interface SmartAttributeTelemetry {
+  id: string;
+  name: string;
+  value: number | null;
+  unit: string;
+  dataSource: string;
+  availability: MetricAvailabilityState;
+  reason?: string | null;
+}
+
+export interface PhysicalDriveTelemetry {
+  deviceId: string;
+  driveIndex: number;
+  model: string;
+  mediaType: string;
+  temperature: TelemetryMetric;
+  health: TelemetryMetric;
+  healthSummary: string;
+  smartAvailability: MetricAvailabilityState;
+  smartAvailabilityReason?: string | null;
+  operatingHours: TelemetryMetric;
+  readRate: TelemetryMetric;
+  writeRate: TelemetryMetric;
+  totalDataRead: TelemetryMetric;
+  totalDataWritten: TelemetryMetric;
+  smartAttributes: SmartAttributeTelemetry[];
+}
+
+export interface LogicalVolumeTelemetry {
+  volumeId: string;
+  driveLetter: string;
+  label: string;
+  fileSystem: string;
+  physicalDriveIndex: number | null;
+  totalCapacity: TelemetryMetric;
+  usedSpace: TelemetryMetric;
+  availableSpace: TelemetryMetric;
+  utilization: TelemetryMetric;
+}
+
+export interface StorageTelemetry {
+  physicalDrives: PhysicalDriveTelemetry[];
+  logicalVolumes: LogicalVolumeTelemetry[];
+}
+
+export interface CoolingSensorTelemetry {
+  name: string;
+  deviceName: string;
+  metric: TelemetryMetric;
+}
+
+export interface CoolingTelemetry {
+  fans: CoolingSensorTelemetry[];
+  thermalSensors: CoolingSensorTelemetry[];
+  limitationNote?: string | null;
+}
+
+export interface BatteryTelemetry {
+  hasBattery: boolean;
+  acAdapterStatus: string;
+  chargeState: string;
+  chargePercent: TelemetryMetric;
+  designCapacity: TelemetryMetric;
+  fullChargeCapacity: TelemetryMetric;
+  batteryWear: TelemetryMetric;
+  chargeCycles: TelemetryMetric;
+  estimatedRemainingTime: TelemetryMetric;
+  powerRate: TelemetryMetric;
+}
+
+export interface NetworkInterfaceTelemetry {
+  deviceId: string;
+  name: string;
+  description: string;
+  interfaceType: string;
+  isVirtual: boolean;
+  hasDefaultRoute: boolean;
+  connectionStatus: string;
+  isActive: boolean;
+  linkSpeedMbps: number | null;
+  uploadRate: TelemetryMetric;
+  downloadRate: TelemetryMetric;
+  sessionSent: TelemetryMetric;
+  sessionReceived: TelemetryMetric;
+}
+
+export interface NetworkTelemetry {
+  primaryAdapterId: string | null;
+  interfaces: NetworkInterfaceTelemetry[];
+}
+
+export interface ProcessSample {
+  processId: number;
+  name: string;
+  cpuPercent: number | null;
+  cpuAvailability: MetricAvailabilityState;
+  workingSetBytes: number | null;
+  memoryAvailability: MetricAvailabilityState;
+  note?: string | null;
+}
+
+export interface ProcessTelemetry {
+  capturedAtUtc: string;
+  totalProcessCount: number;
+  inaccessibleProcessCount: number;
+  processes: ProcessSample[];
+}
+
+export interface MetricSessionStats {
+  sensorKey: string;
+  unit: string;
+  current: number | null;
+  min: number | null;
+  avg: number | null;
+  max: number | null;
+  validSampleCount: number;
+}
+
+export interface HistorySamplePoint {
+  timestamp: string;
+  cpuTemperature: number | null;
+  cpuUtilization: number | null;
+  primaryGpuTemperature: number | null;
+  primaryGpuUtilization: number | null;
+  memoryUtilization: number | null;
+}
+
+export interface TelemetryHistoryResponse {
+  range: string;
+  isAvailable: boolean;
+  unavailableReason: string | null;
+  sessionStartedUtc: string;
+  windowStartUtc: string | null;
+  windowEndUtc: string | null;
+  points: HistorySamplePoint[];
+  stats: Record<string, MetricSessionStats>;
+}
+
+export interface TelemetrySnapshotEnvelope {
+  capturedAtUtc: string;
+  sampleSequence: number;
+  samplingDurationMs: number;
+  samplingIntervalMs: number;
+  serviceState: MonitoringServiceState;
+  systemUptimeSeconds: number | null;
+  sensorErrorCount: number;
+  inventory: HardwareInventory;
+  cpu: CpuTelemetry;
+  memory: MemoryTelemetry;
+  gpus: GpuTelemetry[];
+  storage: StorageTelemetry;
+  cooling: CoolingTelemetry;
+  battery: BatteryTelemetry;
+  network: NetworkTelemetry;
+  totalProcessCount: number;
+  inaccessibleProcessCount: number;
+  sessionStartedUtc: string;
+  historySampleCount: number;
+  sessionStats: Record<string, MetricSessionStats>;
+  latestHistoryPoint: HistorySamplePoint;
+}
