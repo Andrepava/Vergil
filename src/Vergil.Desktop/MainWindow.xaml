@@ -1,0 +1,58 @@
+<Window x:Class="Vergil.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="VERGIL — Hardware Monitoring &amp; System Management"
+        Width="1440"
+        Height="900"
+        MinWidth="1024"
+        MinHeight="680"
+        WindowStartupLocation="CenterScreen"
+        Background="#0D1117"
+        Foreground="#E6EDF3">
+    <Grid Background="#0D1117">
+        <wv2:WebView2 x:Name="AppWebView"
+                      DefaultBackgroundColor="#FF0D1117"
+                      Visibility="Collapsed" />
+
+        <!-- Fallback status panel shown while loading or when WebView2 / local assets are unavailable -->
+        <Border x:Name="FallbackPanel"
+                Background="#161B22"
+                BorderBrush="#30363D"
+                BorderThickness="1"
+                CornerRadius="8"
+                MaxWidth="560"
+                Padding="24"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center">
+            <StackPanel>
+                <TextBlock Text="VERGIL"
+                           FontSize="20"
+                           FontWeight="SemiBold"
+                           Foreground="#E6EDF3" />
+                <TextBlock Text="Hardware Monitoring &amp; System Management"
+                           FontSize="12"
+                           Foreground="#8B949E"
+                           Margin="0,2,0,16" />
+                <TextBlock x:Name="FallbackTitle"
+                           Text="Initializing desktop interface..."
+                           FontSize="15"
+                           FontWeight="Medium"
+                           Foreground="#58A6FF"
+                           Margin="0,0,0,8" />
+                <TextBlock x:Name="FallbackMessage"
+                           Text="Loading locally packaged WebView2 resources."
+                           FontSize="13"
+                           Foreground="#E6EDF3"
+                           TextWrapping="Wrap"
+                           LineHeight="20" />
+                <TextBlock x:Name="FallbackDetails"
+                           FontSize="12"
+                           Foreground="#8B949E"
+                           TextWrapping="Wrap"
+                           Margin="0,12,0,0"
+                           Visibility="Collapsed" />
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

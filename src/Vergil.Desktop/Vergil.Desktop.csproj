@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>Vergil.Desktop</AssemblyName>
+    <RootNamespace>Vergil.Desktop</RootNamespace>
+    <FrontendProjectDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\vergil-ui'))</FrontendProjectDir>
+    <FrontendDistDir>$(MSBuildProjectDirectory)\wwwroot</FrontendDistDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Vergil.Core\Vergil.Core.csproj" />
+    <ProjectReference Include="..\Vergil.Infrastructure\Vergil.Infrastructure.csproj" />
+  </ItemGroup>
+
+  <Target Name="BuildVergilFrontend" BeforeTargets="CoreCompile" Condition="'$(SkipFrontendBuild)' != 'true' and Exists('$(FrontendProjectDir)\package.json')">
+    <Message Importance="high" Text="Building VERGIL frontend assets in $(FrontendProjectDir)..." />
+    <Exec Command="npm ci" WorkingDirectory="$(FrontendProjectDir)" Condition="!Exists('$(FrontendProjectDir)\node_modules') and Exists('$(FrontendProjectDir)\package-lock.json')" />
+    <Exec Command="npm install" WorkingDirectory="$(FrontendProjectDir)" Condition="!Exists('$(FrontendProjectDir)\node_modules') and !Exists('$(FrontendProjectDir)\package-lock.json')" />
+    <Exec Command="npm run build" WorkingDirectory="$(FrontendProjectDir)" />
+  </Target>
+
+  <Target Name="CopyFrontendAssets" AfterTargets="Build" Condition="Exists('$(FrontendDistDir)')">
+    <ItemGroup>
+      <FrontendOutputFiles Include="$(FrontendDistDir)\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(FrontendOutputFiles)"
+          DestinationFiles="@(FrontendOutputFiles->'$(OutputPath)wwwroot\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="PublishFrontendAssets" AfterTargets="Publish" Condition="Exists('$(FrontendDistDir)')">
+    <ItemGroup>
+      <FrontendPublishFiles Include="$(FrontendDistDir)\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(FrontendPublishFiles)"
+          DestinationFiles="@(FrontendPublishFiles->'$(PublishDir)wwwroot\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+</Project>

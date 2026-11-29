@@ -2,14 +2,43 @@
 
 **Hardware Monitoring & System Management**
 
-> **Project Status:** Product planning and primary UI/UX design completed (7 reference screens approved on November 29, 2026).  
-> **Implementation Status:** Technical architecture, implementation, and functional validation remain **pending**. Application source code has not been written yet; all described system capabilities remain **planned**.
+> **Project Status:** Application Foundation (Task 006) — Executable WPF + WebView2 + React desktop shell implemented.  
+> **Implementation Status:** All seven UI sections are navigable in the desktop shell. Hardware monitoring, diagnostics, maintenance, security/updates, and local persistence remain **unimplemented** and are explicitly disabled or shown as unavailable.
 
 ## Overview
 
-VERGIL is a planned local-first Windows desktop application designed to centralize hardware monitoring, system diagnostics, maintenance, security, and software updates.
+VERGIL is a local-first Windows desktop application designed to centralize hardware monitoring, system diagnostics, maintenance, security, and software updates.
 
 The project originated as an educational Vibe Coding project during the Boolean AI Web Developer course.
+
+## Technology Stack (Application Foundation)
+
+- **Desktop Host**: C#, .NET 10 LTS, WPF, Microsoft WebView2
+- **Frontend**: React, TypeScript (strict), Vite, centralized CSS design tokens
+- **Planned Future Integrations**: LibreHardwareMonitor, SQLite, Windows native APIs, controlled PowerShell operations, and a separate privilege elevation mechanism
+
+## Build & Launch Instructions
+
+### Prerequisites
+
+- Windows 10 or Windows 11
+- .NET 10 SDK
+- Node.js and npm
+- Microsoft Edge WebView2 Runtime
+
+### Build & Run
+
+From the repository root:
+
+```powershell
+cd src/vergil-ui
+npm ci
+cd ../..
+dotnet build Vergil.slnx -c Release
+dotnet run --project src/Vergil.Desktop/Vergil.Desktop.csproj -c Release --no-build
+```
+
+For full architectural, security-boundary, and build details, see [Architecture](docs/ARCHITECTURE.md).
 
 ## Development Methodology
 
@@ -28,7 +57,8 @@ The project originated as an educational Vibe Coding project during the Boolean 
 
 ## Project Documentation
 
-### Foundational Specifications
+### Architecture & Foundational Specifications
+- [Architecture](docs/ARCHITECTURE.md) — Technology stack, solution structure, security boundaries, build/launch guide, and current status
 - [Project Vision](docs/PROJECT_VISION.md) — Purpose, target audience, core principles, and visual identity
 - [Requirements](docs/REQUIREMENTS.md) — Planned platform scope, application sections, and functional specifications
 - [Safety Guardrails](docs/SAFETY_GUARDRAILS.md) — Prohibited actions and mandatory safety constraints

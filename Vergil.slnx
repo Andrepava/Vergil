@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Vergil.Core/Vergil.Core.csproj" />
+    <Project Path="src/Vergil.Infrastructure/Vergil.Infrastructure.csproj" />
+    <Project Path="src/Vergil.Desktop/Vergil.Desktop.csproj" />
+  </Folder>
+</Solution>

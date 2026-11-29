@@ -1,0 +1,60 @@
+@import '@fontsource/inter/400.css';
+@import '@fontsource/inter/500.css';
+@import '@fontsource/inter/600.css';
+@import '@fontsource/inter/700.css';
+@import '@fontsource/jetbrains-mono/400.css';
+@import '@fontsource/jetbrains-mono/500.css';
+@import '@fontsource/jetbrains-mono/600.css';
+
+:root {
+  /* Canonical VERGIL Color Palette (docs/design/DESIGN_SYSTEM.md) */
+  --bg-canvas: #0D1117;
+  --bg-panel: #161B22;
+  --bg-panel-elevated: #1C2128;
+  --bg-panel-hover: #21262D;
+  --border-subtle: #30363D;
+  --border-muted: #21262D;
+
+  --text-primary: #E6EDF3;
+  --text-secondary: #8B949E;
+  --text-muted: #6E7681;
+
+  --accent-primary: #58A6FF;
+  --accent-primary-hover: #79B8FF;
+  --accent-on-primary: #0D1117;
+
+  --status-normal: #3FB950;
+  --status-normal-bg: rgba(63, 185, 80, 0.12);
+  --status-normal-border: rgba(63, 185, 80, 0.35);
+
+  --status-warning: #D29922;
+  --status-warning-bg: rgba(210, 153, 34, 0.12);
+  --status-warning-border: rgba(210, 153, 34, 0.35);
+
+  --status-critical: #F85149;
+  --status-critical-bg: rgba(248, 81, 73, 0.12);
+  --status-critical-border: rgba(248, 81, 73, 0.35);
+
+  --status-neutral-bg: rgba(139, 148, 158, 0.12);
+  --status-neutral-border: rgba(139, 148, 158, 0.30);
+
+  /* Typography */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace;
+
+  /* Spacing & Layout */
+  --sidebar-width: 256px;
+  --topbar-height: 44px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  /* Corner Radii */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-pill: 9999px;
+}

@@ -57,3 +57,26 @@ appdata/
 local_data/
 *.local
 *.local.*
+
+# .NET / Visual Studio / MSBuild generated files
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+[Tt]est[Rr]esult*/
+[Bb]uild[Ll]og.*
+*.nupkg
+*.snupkg
+publish/
+
+# Node.js / Vite / compiled frontend output
+node_modules/
+dist/
+dist-ssr/
+.vite/
+npm-debug.log*
+src/Vergil.Desktop/wwwroot/
+
