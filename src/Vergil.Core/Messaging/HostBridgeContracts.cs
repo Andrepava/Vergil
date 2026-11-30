@@ -24,6 +24,9 @@ public static class HostBridgeActions
     public const string StartDiagnosticsRun = "diagnostics:startRun";
     public const string CancelDiagnosticsRun = "diagnostics:cancelRun";
     public const string ExportBatteryReport = "diagnostics:exportBatteryReport";
+    public const string GetMaintenanceState = "maintenance:getState";
+    public const string PreviewMaintenanceOperation = "maintenance:preview";
+    public const string ExecuteMaintenanceOperation = "maintenance:execute";
 
     // Host-pushed event action (not accepted as an inbound client request)
     public const string TelemetrySnapshotEvent = "telemetry:snapshot";
@@ -45,7 +48,10 @@ public static class HostBridgeActions
         GetDiagnosticsState,
         StartDiagnosticsRun,
         CancelDiagnosticsRun,
-        ExportBatteryReport
+        ExportBatteryReport,
+        GetMaintenanceState,
+        PreviewMaintenanceOperation,
+        ExecuteMaintenanceOperation
     };
 
     public static readonly IReadOnlySet<string> AllowedExportFormats = new HashSet<string>(StringComparer.Ordinal)
@@ -134,6 +140,8 @@ public sealed record HostBridgeRequest(
     [property: JsonPropertyName("confirmed")] bool? Confirmed = null,
     [property: JsonPropertyName("checkIds")] IReadOnlyList<string>? CheckIds = null,
     [property: JsonPropertyName("volumeLetter")] string? VolumeLetter = null,
+    [property: JsonPropertyName("operationId")] string? OperationId = null,
+    [property: JsonPropertyName("previewId")] string? PreviewId = null,
     [property: JsonPropertyName("requestId")] string? RequestId = null);
 
 /// <summary>

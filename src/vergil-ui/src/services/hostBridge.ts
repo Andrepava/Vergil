@@ -14,6 +14,9 @@ import type {
   DiagnosticRunStartResponse,
   DiagnosticsStateSnapshot,
   HistoryRange,
+  MaintenanceExecuteResponse,
+  MaintenancePreviewResponse,
+  MaintenanceStateSnapshot,
   MonitoringMode,
   MonitoringModeStatus,
   ProcessTelemetry,
@@ -336,6 +339,53 @@ export async function exportBatteryReport(): Promise<BatteryReportExportResult> 
     exported: false,
     canceled: false,
     message: resp?.error ?? 'Failed to export Windows Battery Report.'
+  };
+}
+
+export async function requestMaintenanceState(): Promise<MaintenanceStateSnapshot | null> {
+  const resp = await sendHostRequest<MaintenanceStateSnapshot>({ action: 'maintenance:getState' }, 4000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function previewMaintenanceOperation(operationId: string): Promise<MaintenancePreviewResponse> {
+  const resp = await sendHostRequest<MaintenancePreviewResponse>(
+    { action: 'maintenance:preview', operationId },
+    15000
+  );
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    ok: false,
+    operationId,
+    message: resp?.error ?? 'Unable to generate maintenance preview.'
+  };
+}
+
+export async function executeMaintenanceOperation(
+  operationId: string,
+  confirmed: boolean,
+  previewId?: string
+): Promise<MaintenanceExecuteResponse> {
+  const payload: Record<string, string | number | boolean | string[]> = {
+    action: 'maintenance:execute',
+    operationId,
+    confirmed
+  };
+  if (previewId) {
+    payload.previewId = previewId;
+  }
+  const resp = await sendHostRequest<MaintenanceExecuteResponse>(payload, 8000);
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    started: false,
+    operationId,
+    message: resp?.error ?? 'Unable to start maintenance operation.'
   };
 }
 

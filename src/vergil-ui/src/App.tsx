@@ -328,7 +328,12 @@ export function App() {
           onRunCompleted={() => void refreshRecentEvents()}
         />
       )}
-      {activeSection === 'maintenance' && <MaintenancePage />}
+      {activeSection === 'maintenance' && (
+        <MaintenancePage
+          hostAvailable={hostAvailable}
+          onOperationCompleted={() => void refreshRecentEvents()}
+        />
+      )}
       {activeSection === 'security' && (
         <SecurityPage
           defenderStatus={defenderStatus}

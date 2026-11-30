@@ -6,6 +6,7 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
+using Vergil.Core.Maintenance;
 using Vergil.Core.Persistence;
 using Vergil.Core.Services;
 using Vergil.Core.Telemetry;
@@ -13,6 +14,7 @@ using Vergil.Desktop.Services;
 using Vergil.Infrastructure;
 using Vergil.Infrastructure.Diagnostics;
 using Vergil.Infrastructure.Hardware;
+using Vergil.Infrastructure.Maintenance;
 using Vergil.Infrastructure.Persistence;
 using Vergil.Infrastructure.Privilege;
 using Vergil.Infrastructure.Security;
@@ -28,6 +30,7 @@ public partial class MainWindow : Window
     private readonly IDefenderStatusProvider _defenderProvider;
     private readonly IHardwareMonitoringService _monitoringService;
     private readonly IDiagnosticsService _diagnosticsService;
+    private readonly IMaintenanceService _maintenanceService;
     private readonly WebViewHostSecurity _hostSecurity;
     private bool _isInitialized;
     private volatile bool _isWebViewReady;
@@ -63,6 +66,12 @@ public partial class MainWindow : Window
             _persistenceStore,
             _persistenceStore);
 
+        _maintenanceService = new MaintenanceService(
+            _modeController,
+            _diagnosticsService,
+            _persistenceStore,
+            _persistenceStore);
+
         _hostSecurity = new WebViewHostSecurity(
             new FoundationMetadataProvider(),
             _monitoringService,
@@ -70,7 +79,8 @@ public partial class MainWindow : Window
             _defenderProvider,
             persistenceStore: _persistenceStore,
             selectExportDestination: ShowExportSaveDialog,
-            diagnosticsService: _diagnosticsService);
+            diagnosticsService: _diagnosticsService,
+            maintenanceService: _maintenanceService);
 
         _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
 
@@ -346,6 +356,7 @@ public partial class MainWindow : Window
             "VERGIL closed",
             "Application shut down cleanly and flushed local SQLite storage.",
             ActivityResult.Success));
+        _maintenanceService.Dispose();
         _diagnosticsService.Dispose();
         _monitoringService.Dispose();
         _modeController.Dispose();

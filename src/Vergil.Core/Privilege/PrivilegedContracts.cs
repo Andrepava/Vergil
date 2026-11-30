@@ -61,6 +61,11 @@ public static class PrivilegedOperations
     public const string DiagPollJob = "diagnostics:pollJob";
     public const string DiagCancelJob = "diagnostics:cancelJob";
 
+    // Strictly allowlisted user-confirmed Windows maintenance/repair servicing operations (never /ResetBase or arbitrary commands).
+    public const string MaintDismStartComponentCleanup = "maintenance:dismStartComponentCleanup";
+    public const string MaintDismRestoreHealth = "maintenance:dismRestoreHealth";
+    public const string MaintSfcScanNow = "maintenance:sfcScanNow";
+
     public static readonly IReadOnlySet<string> AllowedOperations = new HashSet<string>(StringComparer.Ordinal)
     {
         Ping,
@@ -75,7 +80,10 @@ public static class PrivilegedOperations
         DiagChkdskReadOnly,
         DiagQueryVolumeDirtyBit,
         DiagPollJob,
-        DiagCancelJob
+        DiagCancelJob,
+        MaintDismStartComponentCleanup,
+        MaintDismRestoreHealth,
+        MaintSfcScanNow
     };
 }
 
@@ -108,7 +116,8 @@ public sealed record ElevatedDiagnosticJobStatusPayload(
     string? StdOut,
     string? StdErr,
     long DurationMs,
-    string? Error = null);
+    string? Error = null,
+    int? ProgressPercent = null);
 
 public sealed record ElevatedDiagnosticCancelPayload(
     string JobId,

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
+using Vergil.Core.Maintenance;
 using Vergil.Core.Messaging;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
@@ -44,6 +45,7 @@ public sealed class WebViewHostSecurity
     private readonly IDefenderStatusProvider? _defenderProvider;
     private readonly IPersistenceStore? _persistenceStore;
     private readonly IDiagnosticsService? _diagnosticsService;
+    private readonly IMaintenanceService? _maintenanceService;
     private readonly Func<string, string, string?>? _selectExportDestination;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _rateSync = new();
@@ -57,7 +59,8 @@ public sealed class WebViewHostSecurity
         Func<DateTimeOffset>? clock = null,
         IPersistenceStore? persistenceStore = null,
         Func<string, string, string?>? selectExportDestination = null,
-        IDiagnosticsService? diagnosticsService = null)
+        IDiagnosticsService? diagnosticsService = null,
+        IMaintenanceService? maintenanceService = null)
     {
         _metadataProvider = metadataProvider;
         _monitoringService = monitoringService;
@@ -65,6 +68,7 @@ public sealed class WebViewHostSecurity
         _defenderProvider = defenderProvider;
         _persistenceStore = persistenceStore;
         _diagnosticsService = diagnosticsService;
+        _maintenanceService = maintenanceService;
         _selectExportDestination = selectExportDestination;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
@@ -185,6 +189,12 @@ public sealed class WebViewHostSecurity
             HostBridgeActions.CancelDiagnosticsRun => HandleCancelDiagnosticsRun(requestId),
 
             HostBridgeActions.ExportBatteryReport => HandleExportBatteryReport(requestId),
+
+            HostBridgeActions.GetMaintenanceState => HandleGetMaintenanceState(requestId),
+
+            HostBridgeActions.PreviewMaintenanceOperation => HandlePreviewMaintenanceOperation(request.OperationId, requestId),
+
+            HostBridgeActions.ExecuteMaintenanceOperation => HandleExecuteMaintenanceOperation(request.OperationId, request.Confirmed, request.PreviewId, requestId),
 
             _ => SerializeResponse(new HostBridgeResponse(
                 Action: request.Action,
@@ -713,6 +723,103 @@ public sealed class WebViewHostSecurity
                 Error: $"Failed to export battery report: {ex.Message}",
                 RequestId: requestId));
         }
+    }
+
+    private string HandleGetMaintenanceState(string? requestId)
+    {
+        if (_maintenanceService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.GetMaintenanceState,
+                Ok: false,
+                Error: "Maintenance service is not initialized.",
+                RequestId: requestId));
+        }
+
+        MaintenanceStateSnapshot state = _maintenanceService.GetStateSnapshot();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.GetMaintenanceState,
+            Ok: true,
+            Payload: state,
+            RequestId: requestId));
+    }
+
+    private string HandlePreviewMaintenanceOperation(string? operationId, string? requestId)
+    {
+        if (_maintenanceService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.PreviewMaintenanceOperation,
+                Ok: false,
+                Error: "Maintenance service is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (string.IsNullOrWhiteSpace(operationId) || !MaintenanceOperationIds.PreviewableOperations.Contains(operationId))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.PreviewMaintenanceOperation,
+                Ok: false,
+                Error: "Preview rejected: unsupported maintenance preview operation.",
+                RequestId: requestId));
+        }
+
+        MaintenancePreviewResponse resp = _maintenanceService.GeneratePreview(operationId);
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.PreviewMaintenanceOperation,
+            Ok: resp.Ok,
+            Payload: resp,
+            Error: resp.Ok ? null : resp.Message,
+            RequestId: requestId));
+    }
+
+    private string HandleExecuteMaintenanceOperation(string? operationId, bool? confirmed, string? previewId, string? requestId)
+    {
+        if (_maintenanceService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExecuteMaintenanceOperation,
+                Ok: false,
+                Error: "Maintenance service is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (string.IsNullOrWhiteSpace(operationId) || !MaintenanceOperationIds.AllAllowed.Contains(operationId))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExecuteMaintenanceOperation,
+                Ok: false,
+                Error: "Maintenance rejected: operation is not in the VERGIL allowlist.",
+                RequestId: requestId));
+        }
+
+        if (confirmed != true)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExecuteMaintenanceOperation,
+                Ok: false,
+                Error: "Maintenance rejected: explicit user confirmation is required.",
+                RequestId: requestId));
+        }
+
+        if (!string.IsNullOrEmpty(previewId) && previewId.Length > 64)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExecuteMaintenanceOperation,
+                Ok: false,
+                Error: "Maintenance rejected: invalid previewId.",
+                RequestId: requestId));
+        }
+
+        MaintenanceExecuteResponse resp = _maintenanceService.ExecuteOperation(
+            new MaintenanceExecuteRequest(operationId, Confirmed: true, PreviewId: previewId));
+
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.ExecuteMaintenanceOperation,
+            Ok: resp.Started,
+            Payload: resp,
+            Error: resp.Started ? null : resp.Message,
+            RequestId: requestId));
     }
 
     private static bool TryBuildValidatedActivityQuery(

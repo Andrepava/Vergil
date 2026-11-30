@@ -1,19 +1,28 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using Vergil.Core.Diagnostics;
+using Vergil.Core.Maintenance;
 using Vergil.Core.Privilege;
 
 namespace Vergil.Elevated;
 
 /// <summary>
-/// Strictly allowlisted, read-only elevated Windows diagnostic runner inside Vergil.Elevated.
-/// - Resolves trusted Windows system binaries strictly from GetSystemDirectoryW (Environment.SystemDirectory).
-/// - Uses fixed argument templates only (zero arbitrary commands, PowerShell, or repair flags).
-/// - Serializes expensive diagnostic jobs so overlapping scans cannot conflict.
-/// - Supports safe cancellation for non-servicing operations only; NEVER forcibly kills SFC or DISM servicing processes.
+/// Strictly allowlisted elevated runner inside Vergil.Elevated for:
+/// - Read-only Windows diagnostics (SFC /verifyonly, DISM CheckHealth/ScanHealth/AnalyzeComponentStore, read-only CHKDSK, fsutil dirty query)
+/// - Confirmed Windows maintenance/repair servicing (DISM /StartComponentCleanup, DISM /RestoreHealth, SFC /scannow)
+///
+/// Servicing Lifecycle Safety:
+/// - All SFC/DISM operations are launched via ServicingProcessLauncher.StartDetached (CREATE_BREAKAWAY_FROM_JOB +
+///   PROC_THREAD_ATTRIBUTE_HANDLE_LIST + file-backed stdout/stderr in ACL-protected ProgramData\VERGIL\servicing).
+/// - Closing VERGIL, switching monitoring modes, IPC disconnect, or worker/launcher exit NEVER kills active servicing.
+/// - Non-servicing operations (chkdsk.exe, fsutil.exe) do NOT break away and remain contained inside Vergil.Launcher's Job Object.
+/// - Prevents overlapping servicing operations both in-process and against any active sfc.exe / dism.exe processes.
 /// </summary>
 internal sealed class ElevatedDiagnosticRunner : IDisposable
 {
@@ -25,9 +34,12 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         public required string JobId { get; init; }
         public required string Operation { get; init; }
         public required bool IsServicingOperation { get; init; }
+        public required bool IsUtf16Output { get; init; }
         public required DateTimeOffset StartedAtUtc { get; init; }
         public readonly object Sync = new();
-        public Process? Process;
+        public Process? ContainedProcess;
+        public ServicingProcessLauncher.DetachedServicingHandle? DetachedServicing;
+        public string? ServicingOutputFilePath;
         public bool IsCompleted;
         public bool WasCancelled;
         public int? ExitCode;
@@ -39,8 +51,23 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
 
     private readonly object _activeSync = new();
     private readonly ConcurrentDictionary<string, JobState> _jobs = new(StringComparer.Ordinal);
+    private readonly string _servicingLogDirectory;
+    private readonly Func<bool> _externalServicingActiveCheck;
     private JobState? _activeJob;
     private bool _disposed;
+
+    public ElevatedDiagnosticRunner(
+        string? servicingLogDirectory = null,
+        Func<bool>? externalServicingActiveCheck = null)
+    {
+        _servicingLogDirectory = string.IsNullOrWhiteSpace(servicingLogDirectory)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "VERGIL",
+                "servicing")
+            : servicingLogDirectory;
+        _externalServicingActiveCheck = externalServicingActiveCheck ?? IsExternalWindowsServicingRunning;
+    }
 
     public ElevatedDiagnosticJobStartPayload StartJob(string operation, string? volumeLetter)
     {
@@ -60,6 +87,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             JobId = jobId,
             Operation = operation,
             IsServicingOperation = isServicing,
+            IsUtf16Output = isUtf16Output,
             StartedAtUtc = startedAt
         };
 
@@ -68,14 +96,23 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             if (_activeJob is not null && !_activeJob.IsCompleted)
             {
                 throw new InvalidOperationException(
-                    $"Another elevated diagnostic operation ('{_activeJob.Operation}') is already running. Wait for it to finish before starting another scan.");
+                    $"Another elevated operation ('{_activeJob.Operation}') is already running. Wait for it to finish before starting another operation.");
             }
+
+            if (isServicing && _externalServicingActiveCheck())
+            {
+                throw new InvalidOperationException(
+                    "Another Windows servicing process (sfc.exe or dism.exe) is currently active on this system. Wait for it to complete before starting a new servicing operation.");
+            }
+
             _activeJob = state;
             _jobs[jobId] = state;
             PruneCompletedJobsLocked();
         }
 
-        _ = Task.Run(() => ExecuteJobAsync(state, exePath, arguments, isUtf16Output));
+        _ = Task.Run(() => isServicing
+            ? ExecuteDetachedServicingJobAsync(state, exePath, arguments)
+            : ExecuteContainedJobAsync(state, exePath, arguments));
 
         return new ElevatedDiagnosticJobStartPayload(jobId, operation, isServicing, startedAt);
     }
@@ -84,7 +121,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
     {
         if (!_jobs.TryGetValue(jobId, out JobState? state))
         {
-            throw new InvalidOperationException("Diagnostic job ID not found.");
+            throw new InvalidOperationException("Elevated job ID not found.");
         }
 
         lock (state.Sync)
@@ -92,6 +129,20 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             long elapsed = state.IsCompleted
                 ? state.DurationMs
                 : (long)Math.Max(0, (DateTimeOffset.UtcNow - state.StartedAtUtc).TotalMilliseconds);
+
+            int? progressPercent = null;
+            if (state.IsCompleted)
+            {
+                progressPercent = state.ExitCode == 0 ? 100 : null;
+            }
+            else if (state.IsServicingOperation && !string.IsNullOrWhiteSpace(state.ServicingOutputFilePath))
+            {
+                string liveText = ServicingProcessLauncher.ReadBoundedCaptureFile(
+                    state.ServicingOutputFilePath,
+                    state.IsUtf16Output,
+                    maxChars: 4096);
+                progressPercent = MaintenanceOutputClassifier.TryParseServicingProgressPercent(liveText);
+            }
 
             return new ElevatedDiagnosticJobStatusPayload(
                 JobId: state.JobId,
@@ -103,7 +154,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 StdOut: state.StdOut,
                 StdErr: state.StdErr,
                 DurationMs: elapsed,
-                Error: state.Error);
+                Error: state.Error,
+                ProgressPercent: progressPercent);
         }
     }
 
@@ -111,14 +163,14 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
     {
         if (!_jobs.TryGetValue(jobId, out JobState? state))
         {
-            return new ElevatedDiagnosticCancelPayload(jobId, false, false, "Diagnostic job not found.");
+            return new ElevatedDiagnosticCancelPayload(jobId, false, false, "Elevated job not found.");
         }
 
         lock (state.Sync)
         {
             if (state.IsCompleted)
             {
-                return new ElevatedDiagnosticCancelPayload(jobId, false, false, "Diagnostic job has already completed.");
+                return new ElevatedDiagnosticCancelPayload(jobId, false, false, "Elevated job has already completed.");
             }
 
             // Mandatory guardrail: NEVER forcibly terminate Windows servicing processes (SFC / DISM).
@@ -128,15 +180,15 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                     jobId,
                     Cancelled: false,
                     DeferredForServicing: true,
-                    Message: "Windows servicing operations (SFC / DISM) cannot be forcibly terminated safely. VERGIL will let the active read-only servicing check finish cleanly.");
+                    Message: "Windows servicing operations (SFC / DISM) cannot be forcibly terminated safely. VERGIL will let the active servicing operation finish cleanly.");
             }
 
             state.WasCancelled = true;
             try
             {
-                if (state.Process is not null && !state.Process.HasExited)
+                if (state.ContainedProcess is not null && !state.ContainedProcess.HasExited)
                 {
-                    state.Process.Kill(entireProcessTree: false);
+                    state.ContainedProcess.Kill(entireProcessTree: false);
                 }
             }
             catch
@@ -164,6 +216,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
 
         switch (operation)
         {
+            // Read-only Windows Diagnostics
             case PrivilegedOperations.DiagSfcVerifyOnly:
                 return (Path.Combine(sys32, "sfc.exe"), "/verifyonly", true, true);
 
@@ -189,8 +242,18 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 return (Path.Combine(sys32, "fsutil.exe"), $"dirty query {drive}", false, false);
             }
 
+            // Confirmed Windows Maintenance / Repair Servicing (NEVER /ResetBase, NEVER automatic restart)
+            case PrivilegedOperations.MaintDismStartComponentCleanup:
+                return (Path.Combine(sys32, "dism.exe"), "/Online /Cleanup-Image /StartComponentCleanup", true, false);
+
+            case PrivilegedOperations.MaintDismRestoreHealth:
+                return (Path.Combine(sys32, "dism.exe"), "/Online /Cleanup-Image /RestoreHealth", true, false);
+
+            case PrivilegedOperations.MaintSfcScanNow:
+                return (Path.Combine(sys32, "sfc.exe"), "/scannow", true, true);
+
             default:
-                throw new InvalidOperationException($"Diagnostic operation '{operation}' is not allowlisted.");
+                throw new InvalidOperationException($"Privileged operation '{operation}' is not allowlisted.");
         }
     }
 
@@ -211,7 +274,77 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         return drive;
     }
 
-    private async Task ExecuteJobAsync(JobState state, string exePath, string arguments, bool isUtf16Output)
+    private Task ExecuteDetachedServicingJobAsync(JobState state, string exePath, string arguments)
+    {
+        var sw = Stopwatch.StartNew();
+        ServicingProcessLauncher.DetachedServicingHandle? detached = null;
+        try
+        {
+            EnsureProtectedServicingLogDirectory(_servicingLogDirectory);
+            detached = ServicingProcessLauncher.StartDetached(
+                executablePath: exePath,
+                arguments: arguments,
+                workingDirectory: Environment.SystemDirectory,
+                outputDirectory: _servicingLogDirectory,
+                jobId: state.JobId);
+
+            lock (state.Sync)
+            {
+                state.DetachedServicing = detached;
+                state.ServicingOutputFilePath = detached.OutputFilePath;
+            }
+
+            // Wait on handle without blocking ThreadPool unnecessarily (poll wait so Dispose exits cleanly WITHOUT killing child).
+            while (!_disposed && !detached.WaitForExit(250))
+            {
+            }
+
+            if (_disposed)
+            {
+                // Worker is shutting down while servicing continues independently in Windows.
+                // Release only our handle — NEVER terminate the detached servicing process!
+                return Task.CompletedTask;
+            }
+
+            _ = detached.TryGetExitCode(out int exitCode);
+            string captured = ServicingProcessLauncher.ReadBoundedCaptureFile(
+                detached.OutputFilePath,
+                state.IsUtf16Output,
+                MaxCapturedOutputChars);
+            sw.Stop();
+
+            lock (state.Sync)
+            {
+                state.DetachedServicing = null;
+                state.ExitCode = exitCode;
+                state.StdOut = DiagnosticOutputClassifier.NormalizeConsoleOutput(captured);
+                state.StdErr = null;
+                state.DurationMs = sw.ElapsedMilliseconds;
+                state.IsCompleted = true;
+            }
+
+            TryDeleteFileQuietly(detached.OutputFilePath);
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            lock (state.Sync)
+            {
+                state.DetachedServicing = null;
+                state.DurationMs = sw.ElapsedMilliseconds;
+                state.Error = ex.Message;
+                state.IsCompleted = true;
+            }
+        }
+        finally
+        {
+            detached?.Dispose();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private async Task ExecuteContainedJobAsync(JobState state, string exePath, string arguments)
     {
         var sw = Stopwatch.StartNew();
         try
@@ -225,8 +358,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                StandardOutputEncoding = isUtf16Output ? Encoding.Unicode : Encoding.UTF8,
-                StandardErrorEncoding = isUtf16Output ? Encoding.Unicode : Encoding.UTF8
+                StandardOutputEncoding = state.IsUtf16Output ? Encoding.Unicode : Encoding.UTF8,
+                StandardErrorEncoding = state.IsUtf16Output ? Encoding.Unicode : Encoding.UTF8
             };
 
             using var process = new Process { StartInfo = psi };
@@ -237,8 +370,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
 
             lock (state.Sync)
             {
-                state.Process = process;
-                if (state.WasCancelled && !state.IsServicingOperation)
+                state.ContainedProcess = process;
+                if (state.WasCancelled)
                 {
                     try { process.Kill(entireProcessTree: false); } catch { }
                 }
@@ -254,7 +387,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
 
             lock (state.Sync)
             {
-                state.Process = null;
+                state.ContainedProcess = null;
                 state.ExitCode = process.ExitCode;
                 state.StdOut = DiagnosticOutputClassifier.NormalizeConsoleOutput(stdout);
                 state.StdErr = DiagnosticOutputClassifier.NormalizeConsoleOutput(stderr);
@@ -267,12 +400,65 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             sw.Stop();
             lock (state.Sync)
             {
-                state.Process = null;
+                state.ContainedProcess = null;
                 state.DurationMs = sw.ElapsedMilliseconds;
                 state.Error = ex.Message;
                 state.IsCompleted = true;
             }
         }
+    }
+
+    private static void EnsureProtectedServicingLogDirectory(string directory)
+    {
+        DirectoryInfo dir = Directory.CreateDirectory(directory);
+        if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new InvalidOperationException("Servicing log directory cannot be a reparse point.");
+        }
+
+        // Lock directory ACL to Administrators + SYSTEM when running elevated.
+        try
+        {
+            var ds = new DirectorySecurity();
+            ds.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            ds.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            ds.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            dir.SetAccessControl(ds);
+        }
+        catch
+        {
+            // Non-fatal in unprivileged unit test runs; elevated runs always hold SeSecurity/Admin ownership.
+        }
+    }
+
+    private static bool IsExternalWindowsServicingRunning()
+    {
+        try
+        {
+            if (Process.GetProcessesByName("sfc").Length > 0)
+            {
+                return true;
+            }
+            if (Process.GetProcessesByName("dism").Length > 0)
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // Process enumeration best-effort.
+        }
+        return false;
     }
 
     private static async Task<string> ReadBoundedAsync(StreamReader reader, int maxChars)
@@ -284,19 +470,13 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         while (true)
         {
             int read = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
-            if (read <= 0)
-            {
-                break;
-            }
+            if (read <= 0) break;
 
             if (sb.Length < maxChars)
             {
                 int toAppend = Math.Min(read, maxChars - sb.Length);
                 sb.Append(buffer, 0, toAppend);
-                if (toAppend < read)
-                {
-                    truncated = true;
-                }
+                if (toAppend < read) truncated = true;
             }
             else
             {
@@ -314,11 +494,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
 
     private void PruneCompletedJobsLocked()
     {
-        if (_jobs.Count <= 16)
-        {
-            return;
-        }
-
+        if (_jobs.Count <= 16) return;
         foreach (var kv in _jobs.OrderBy(k => k.Value.StartedAtUtc))
         {
             if (kv.Value.IsCompleted && _jobs.Count > 16)
@@ -328,10 +504,16 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         }
     }
 
+    private static void TryDeleteFileQuietly(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
+    }
+
     public void Dispose()
     {
         _disposed = true;
-        // Never force-kill active Windows servicing processes on dispose; only release references.
+        // Never force-kill active Windows servicing processes on dispose; detached servicing completes safely on its own.
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]

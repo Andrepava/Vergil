@@ -108,7 +108,10 @@ internal sealed class PrivilegedRequestDispatcher
                 or PrivilegedOperations.DiagDismScanHealth
                 or PrivilegedOperations.DiagDismAnalyzeStore
                 or PrivilegedOperations.DiagChkdskReadOnly
-                or PrivilegedOperations.DiagQueryVolumeDirtyBit => Serialize(new PrivilegedResponse(
+                or PrivilegedOperations.DiagQueryVolumeDirtyBit
+                or PrivilegedOperations.MaintDismStartComponentCleanup
+                or PrivilegedOperations.MaintDismRestoreHealth
+                or PrivilegedOperations.MaintSfcScanNow => Serialize(new PrivilegedResponse(
                     Operation: req.Operation,
                     Ok: true,
                     RequestId: req.RequestId,

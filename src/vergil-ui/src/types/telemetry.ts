@@ -596,3 +596,130 @@ export interface BatteryReportExportResult {
   filePath?: string | null;
   message: string;
 }
+
+export type MaintenanceCategory = 'Cleanup' | 'WindowsMaintenance' | 'SystemRepair';
+
+export type MaintenanceOperationStatus =
+  | 'NotRun'
+  | 'PreviewReady'
+  | 'Running'
+  | 'Completed'
+  | 'PartiallyCompleted'
+  | 'Failed'
+  | 'Skipped'
+  | 'Unavailable'
+  | 'Inconclusive';
+
+export interface MaintenanceOperationDefinition {
+  operationId: string;
+  category: MaintenanceCategory;
+  displayName: string;
+  purpose: string;
+  consequences: string;
+  expectedDuration: string;
+  requiresElevation: boolean;
+  isServicingOperation: boolean;
+  supportsPreview: boolean;
+  isIrreversible: boolean;
+  usesWindowsUpdate: boolean;
+  mayRequireRestart: boolean;
+  exactCommandOrScope: string;
+}
+
+export interface TempFileCandidate {
+  candidateId: string;
+  directoryLabel: string;
+  relativeName: string;
+  canonicalPath: string;
+  sizeBytes: number;
+  lastWriteUtc: string;
+  volumeSerial: number;
+  fileIndex: number;
+}
+
+export interface TempCleanupPreview {
+  previewId: string;
+  createdAtUtc: string;
+  scannedRoots: string[];
+  eligibleFileCount: number;
+  estimatedRecoverableBytes: number;
+  excludedActiveOrRecentCount: number;
+  excludedLockedCount: number;
+  excludedReparseOrHardLinkCount: number;
+  excludedProtectedCount: number;
+  sampleCandidates: TempFileCandidate[];
+  notes: string[];
+}
+
+export interface RecycleBinPreview {
+  previewId: string;
+  createdAtUtc: string;
+  itemCount: number;
+  estimatedRecoverableBytes: number;
+  isAvailable: boolean;
+  unavailableReason?: string | null;
+}
+
+export interface MaintenanceRecommendation {
+  operationId: string;
+  title: string;
+  reason: string;
+  sourceDiagnosticCheckId: string;
+  sourceCompletedAtUtc: string;
+}
+
+export interface MaintenanceExecutionResult {
+  id: number;
+  operationId: string;
+  category: MaintenanceCategory;
+  displayName: string;
+  status: MaintenanceOperationStatus;
+  startedAtUtc: string;
+  completedAtUtc: string;
+  durationMs: number;
+  usedElevation: boolean;
+  exitCode?: number | null;
+  deletedFileCount: number;
+  deletedBytes: number;
+  skippedCount: number;
+  failedCount: number;
+  restartRecommended: boolean;
+  dataSource: string;
+  summary: string;
+  details: string[];
+  rawOutputExcerpt?: string | null;
+}
+
+export interface MaintenanceProgress {
+  isRunning: boolean;
+  activeOperationId?: string | null;
+  activeOperationName?: string | null;
+  isServicingOperation: boolean;
+  progressPercent?: number | null;
+  statusMessage?: string | null;
+  startedAtUtc?: string | null;
+}
+
+export interface MaintenanceStateSnapshot {
+  catalog: MaintenanceOperationDefinition[];
+  progress: MaintenanceProgress;
+  latestTempPreview?: TempCleanupPreview | null;
+  latestRecycleBinPreview?: RecycleBinPreview | null;
+  recommendations: MaintenanceRecommendation[];
+  latestByOperationId: Record<string, MaintenanceExecutionResult>;
+  recentResults: MaintenanceExecutionResult[];
+}
+
+export interface MaintenancePreviewResponse {
+  ok: boolean;
+  operationId: string;
+  message: string;
+  tempPreview?: TempCleanupPreview | null;
+  recycleBinPreview?: RecycleBinPreview | null;
+}
+
+export interface MaintenanceExecuteResponse {
+  started: boolean;
+  operationId: string;
+  message: string;
+}

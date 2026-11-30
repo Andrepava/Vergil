@@ -269,7 +269,7 @@ public sealed class DiagnosticsTests
             using (var store = new SqlitePersistenceStore(dbPath))
             {
                 Assert.True(store.IsHealthy);
-                Assert.Equal(2, store.GetStorageStatistics().SchemaVersion);
+                Assert.Equal(SqlitePersistenceStore.CurrentSchemaVersion, store.GetStorageStatistics().SchemaVersion);
 
                 store.RecordDiagnosticResult(sampleResult);
                 await store.FlushAsync();

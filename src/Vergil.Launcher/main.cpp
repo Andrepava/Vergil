@@ -129,12 +129,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     std::vector<wchar_t> cleanEnv = vergil::launcher::BuildCleanEnvironmentBlock(
         sys32, winDir, pfDir, pf86Dir, progDataDir);
 
-    // 8. Bind child worker lifetime to a Job Object so it terminates automatically if the launcher exits.
+    // 8. Bind child worker lifetime to a Job Object so Vergil.Elevated and any non-servicing children
+    //    terminate automatically if the launcher exits. JOB_OBJECT_LIMIT_BREAKAWAY_OK allows ONLY
+    //    authorized Windows servicing children (SFC/DISM) explicitly spawned with CREATE_BREAKAWAY_FROM_JOB
+    //    to survive launcher/worker shutdown without leaving Windows servicing corrupted mid-operation.
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     if (job != nullptr)
     {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limitInfo{};
-        limitInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limitInfo.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limitInfo, sizeof(limitInfo));
     }
 
