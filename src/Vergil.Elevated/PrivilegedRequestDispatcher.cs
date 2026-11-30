@@ -10,6 +10,9 @@ internal interface IElevatedOperationHandlers
     HelperCapabilitiesPayload GetCapabilities();
     AdvancedSensorSnapshotPayload SampleAdvancedSensors(bool allowActiveGpuPolling, bool includeMotherboardFans);
     DefenderStatus GetDefenderStatus();
+    ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter);
+    ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId);
+    ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId);
     void RequestShutdown();
 }
 
@@ -99,6 +102,35 @@ internal sealed class PrivilegedRequestDispatcher
                     Ok: true,
                     RequestId: req.RequestId,
                     PayloadJson: JsonSerializer.Serialize(_handlers.GetDefenderStatus(), SerializerOptions))),
+
+                PrivilegedOperations.DiagSfcVerifyOnly
+                or PrivilegedOperations.DiagDismCheckHealth
+                or PrivilegedOperations.DiagDismScanHealth
+                or PrivilegedOperations.DiagDismAnalyzeStore
+                or PrivilegedOperations.DiagChkdskReadOnly
+                or PrivilegedOperations.DiagQueryVolumeDirtyBit => Serialize(new PrivilegedResponse(
+                    Operation: req.Operation,
+                    Ok: true,
+                    RequestId: req.RequestId,
+                    PayloadJson: JsonSerializer.Serialize(
+                        _handlers.StartDiagnosticJob(req.Operation, req.VolumeLetter),
+                        SerializerOptions))),
+
+                PrivilegedOperations.DiagPollJob => Serialize(new PrivilegedResponse(
+                    Operation: PrivilegedOperations.DiagPollJob,
+                    Ok: true,
+                    RequestId: req.RequestId,
+                    PayloadJson: JsonSerializer.Serialize(
+                        _handlers.PollDiagnosticJob(req.JobId!),
+                        SerializerOptions))),
+
+                PrivilegedOperations.DiagCancelJob => Serialize(new PrivilegedResponse(
+                    Operation: PrivilegedOperations.DiagCancelJob,
+                    Ok: true,
+                    RequestId: req.RequestId,
+                    PayloadJson: JsonSerializer.Serialize(
+                        _handlers.CancelDiagnosticJob(req.JobId!),
+                        SerializerOptions))),
 
                 PrivilegedOperations.Shutdown => HandleShutdown(req.RequestId),
 

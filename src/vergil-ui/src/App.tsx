@@ -321,7 +321,13 @@ export function App() {
           processes={processes}
         />
       )}
-      {activeSection === 'diagnostics' && <DiagnosticsPage />}
+      {activeSection === 'diagnostics' && (
+        <DiagnosticsPage
+          snapshot={snapshot}
+          hostAvailable={hostAvailable}
+          onRunCompleted={() => void refreshRecentEvents()}
+        />
+      )}
       {activeSection === 'maintenance' && <MaintenancePage />}
       {activeSection === 'security' && (
         <SecurityPage

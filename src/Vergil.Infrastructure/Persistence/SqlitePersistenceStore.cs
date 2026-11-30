@@ -1,8 +1,10 @@
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Data.Sqlite;
+using Vergil.Core.Diagnostics;
 using Vergil.Core.Persistence;
 using Vergil.Core.Telemetry;
 
@@ -16,7 +18,7 @@ namespace Vergil.Infrastructure.Persistence;
 /// </summary>
 public sealed class SqlitePersistenceStore : IPersistenceStore
 {
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
     public const int DefaultTelemetryRetentionDays = 7;
     public const int DefaultActivityRetentionDays = 90;
 
@@ -225,6 +227,55 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
             tx.Commit();
             currentVersion = 1;
+        }
+
+        if (currentVersion < 2)
+        {
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using var mig2 = conn.CreateCommand();
+            mig2.Transaction = tx;
+            mig2.CommandText = """
+                CREATE TABLE IF NOT EXISTS diagnostic_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_group_id TEXT NOT NULL,
+                    check_id TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at_utc TEXT NOT NULL,
+                    completed_at_utc TEXT NOT NULL,
+                    completed_at_ms INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    used_elevation INTEGER NOT NULL,
+                    exit_code INTEGER NULL,
+                    data_source TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    findings_json TEXT NOT NULL,
+                    raw_output_excerpt TEXT NULL,
+                    report_file_path TEXT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_diag_completed
+                    ON diagnostic_runs (completed_at_ms DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_diag_check_completed
+                    ON diagnostic_runs (check_id, completed_at_ms DESC);
+                """;
+            mig2.ExecuteNonQuery();
+
+            using var recordMig2 = conn.CreateCommand();
+            recordMig2.Transaction = tx;
+            recordMig2.CommandText = """
+                INSERT INTO schema_migrations (version, applied_at_utc, description)
+                VALUES (@ver, @ts, @desc);
+                """;
+            recordMig2.Parameters.AddWithValue("@ver", 2);
+            recordMig2.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToString("O"));
+            recordMig2.Parameters.AddWithValue("@desc", "Add Windows diagnostic_runs persistence table and indexes");
+            recordMig2.ExecuteNonQuery();
+
+            tx.Commit();
+            currentVersion = 2;
         }
 
         lock (_statusSync)
@@ -888,6 +939,128 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         }
     }
 
+    public void RecordDiagnosticResult(DiagnosticCheckResult result)
+    {
+        if (result is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        _writeChannel.Writer.TryWrite(() =>
+        {
+            WriteDiagnosticResultSync(result);
+            return Task.CompletedTask;
+        });
+    }
+
+    private void WriteDiagnosticResultSync(DiagnosticCheckResult result)
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO diagnostic_runs (
+                    run_group_id, check_id, domain, display_name, status,
+                    started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
+                    used_elevation, exit_code, data_source, summary,
+                    findings_json, raw_output_excerpt, report_file_path)
+                VALUES (
+                    @groupId, @checkId, @domain, @name, @status,
+                    @startedUtc, @completedUtc, @completedMs, @durationMs,
+                    @usedElev, @exitCode, @source, @summary,
+                    @findingsJson, @rawOutput, @reportPath);
+                """;
+            cmd.Parameters.AddWithValue("@groupId", result.RunGroupId);
+            cmd.Parameters.AddWithValue("@checkId", result.CheckId);
+            cmd.Parameters.AddWithValue("@domain", result.Domain.ToString());
+            cmd.Parameters.AddWithValue("@name", result.DisplayName);
+            cmd.Parameters.AddWithValue("@status", result.Status.ToString());
+            cmd.Parameters.AddWithValue("@startedUtc", result.StartedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@completedUtc", result.CompletedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@completedMs", result.CompletedAtUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
+            cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
+            cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@source", result.DataSource);
+            cmd.Parameters.AddWithValue("@summary", result.Summary);
+            cmd.Parameters.AddWithValue("@findingsJson", JsonSerializer.Serialize(result.Findings));
+            cmd.Parameters.AddWithValue("@rawOutput", (object?)result.RawOutputExcerpt ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@reportPath", (object?)result.ReportFilePath ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+
+            tx.Commit();
+            MarkHealthy();
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Diagnostic result write failed", ex, attemptEventLog: true);
+        }
+    }
+
+    public IReadOnlyList<DiagnosticCheckResult> QueryRecentDiagnosticResults(int maxRows = 50)
+    {
+        int capped = Math.Clamp(maxRows, 1, 500);
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            var list = new List<DiagnosticCheckResult>(capped);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT id, run_group_id, check_id, domain, display_name, status,
+                       started_at_utc, completed_at_utc, duration_ms, used_elevation,
+                       exit_code, data_source, summary, findings_json, raw_output_excerpt, report_file_path
+                FROM diagnostic_runs
+                ORDER BY completed_at_ms DESC, id DESC
+                LIMIT @limit;
+                """;
+            cmd.Parameters.AddWithValue("@limit", capped);
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                long id = reader.GetInt64(0);
+                string groupId = reader.GetString(1);
+                string checkId = reader.GetString(2);
+                DiagnosticDomain domain = Enum.TryParse<DiagnosticDomain>(reader.GetString(3), true, out var d) ? d : DiagnosticDomain.System;
+                string name = reader.GetString(4);
+                DiagnosticCheckStatus status = Enum.TryParse<DiagnosticCheckStatus>(reader.GetString(5), true, out var st) ? st : DiagnosticCheckStatus.Inconclusive;
+                DateTimeOffset started = DateTimeOffset.TryParse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var sDt) ? sDt : DateTimeOffset.UtcNow;
+                DateTimeOffset completed = DateTimeOffset.TryParse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var cDt) ? cDt : DateTimeOffset.UtcNow;
+                long durationMs = reader.GetInt64(8);
+                bool usedElev = reader.GetInt64(9) != 0;
+                int? exitCode = reader.IsDBNull(10) ? null : reader.GetInt32(10);
+                string source = reader.GetString(11);
+                string summary = reader.GetString(12);
+                string findingsJson = reader.GetString(13);
+                string? rawOut = reader.IsDBNull(14) ? null : reader.GetString(14);
+                string? reportPath = reader.IsDBNull(15) ? null : reader.GetString(15);
+
+                IReadOnlyList<DiagnosticFinding> findings;
+                try
+                {
+                    findings = JsonSerializer.Deserialize<List<DiagnosticFinding>>(findingsJson) ?? [];
+                }
+                catch
+                {
+                    findings = [];
+                }
+
+                list.Add(new DiagnosticCheckResult(
+                    id, groupId, checkId, domain, name, status, started, completed,
+                    durationMs, usedElev, exitCode, source, summary, findings, rawOut, reportPath));
+            }
+            return list;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Diagnostic results query failed", ex, attemptEventLog: false);
+            return Array.Empty<DiagnosticCheckResult>();
+        }
+    }
+
     public StorageStatistics GetStorageStatistics()
     {
         long fileSize = ComputeTotalDatabaseBytes(_databasePath);
@@ -1070,6 +1243,14 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             delEvents.CommandText = "DELETE FROM activity_events WHERE timestamp_ms < @cutoff;";
             delEvents.Parameters.AddWithValue("@cutoff", activityCutoffMs);
             removed += delEvents.ExecuteNonQuery();
+        }
+
+        using (var delDiags = conn.CreateCommand())
+        {
+            delDiags.Transaction = tx;
+            delDiags.CommandText = "DELETE FROM diagnostic_runs WHERE completed_at_ms < @cutoff;";
+            delDiags.Parameters.AddWithValue("@cutoff", activityCutoffMs);
+            removed += delDiags.ExecuteNonQuery();
         }
 
         tx.Commit();

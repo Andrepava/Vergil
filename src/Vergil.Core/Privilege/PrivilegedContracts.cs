@@ -51,13 +51,31 @@ public static class PrivilegedOperations
     public const string SampleAdvancedSensors = "sensors:sampleAdvanced";
     public const string GetDefenderStatus = "security:getDefenderStatus";
 
+    // Strictly allowlisted read-only Windows diagnostic operations (never repair, dismount, or arbitrary command execution).
+    public const string DiagSfcVerifyOnly = "diagnostics:sfcVerifyOnly";
+    public const string DiagDismCheckHealth = "diagnostics:dismCheckHealth";
+    public const string DiagDismScanHealth = "diagnostics:dismScanHealth";
+    public const string DiagDismAnalyzeStore = "diagnostics:dismAnalyzeStore";
+    public const string DiagChkdskReadOnly = "diagnostics:chkdskReadOnly";
+    public const string DiagQueryVolumeDirtyBit = "diagnostics:queryVolumeDirtyBit";
+    public const string DiagPollJob = "diagnostics:pollJob";
+    public const string DiagCancelJob = "diagnostics:cancelJob";
+
     public static readonly IReadOnlySet<string> AllowedOperations = new HashSet<string>(StringComparer.Ordinal)
     {
         Ping,
         Shutdown,
         GetCapabilities,
         SampleAdvancedSensors,
-        GetDefenderStatus
+        GetDefenderStatus,
+        DiagSfcVerifyOnly,
+        DiagDismCheckHealth,
+        DiagDismScanHealth,
+        DiagDismAnalyzeStore,
+        DiagChkdskReadOnly,
+        DiagQueryVolumeDirtyBit,
+        DiagPollJob,
+        DiagCancelJob
     };
 }
 
@@ -70,7 +88,33 @@ public sealed record PrivilegedRequest(
     string RequestId,
     string AuthToken,
     bool AllowActiveGpuPolling = false,
-    bool IncludeMotherboardFans = false);
+    bool IncludeMotherboardFans = false,
+    string? VolumeLetter = null,
+    string? JobId = null);
+
+public sealed record ElevatedDiagnosticJobStartPayload(
+    string JobId,
+    string Operation,
+    bool IsServicingOperation,
+    DateTimeOffset StartedAtUtc);
+
+public sealed record ElevatedDiagnosticJobStatusPayload(
+    string JobId,
+    string Operation,
+    bool IsCompleted,
+    bool WasCancelled,
+    bool IsServicingOperation,
+    int? ExitCode,
+    string? StdOut,
+    string? StdErr,
+    long DurationMs,
+    string? Error = null);
+
+public sealed record ElevatedDiagnosticCancelPayload(
+    string JobId,
+    bool Cancelled,
+    bool DeferredForServicing,
+    string Message);
 
 public sealed record PrivilegedResponse(
     string Operation,
@@ -206,7 +250,47 @@ public static class PrivilegedRequestValidator
             return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid requestId.");
         }
 
+        // Strict parameter validation for volume-targeted diagnostic operations (single ASCII drive letter A-Z only).
+        if (req.Operation is PrivilegedOperations.DiagChkdskReadOnly or PrivilegedOperations.DiagQueryVolumeDirtyBit)
+        {
+            if (!Vergil.Core.Diagnostics.DiagnosticCatalog.TryNormalizeVolumeLetter(req.VolumeLetter, out _))
+            {
+                return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid or missing volume letter (expected single local drive letter such as 'C:').");
+            }
+        }
+        else if (!string.IsNullOrEmpty(req.VolumeLetter))
+        {
+            return new PrivilegedValidationResult(false, null, "IPC request rejected: unexpected volumeLetter parameter for this operation.");
+        }
+
+        // Strict parameter validation for diagnostic job polling/cancellation (32-char hex jobId only).
+        if (req.Operation is PrivilegedOperations.DiagPollJob or PrivilegedOperations.DiagCancelJob)
+        {
+            if (!IsValidHexJobId(req.JobId))
+            {
+                return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid or missing diagnostic jobId.");
+            }
+        }
+        else if (!string.IsNullOrEmpty(req.JobId))
+        {
+            return new PrivilegedValidationResult(false, null, "IPC request rejected: unexpected jobId parameter for this operation.");
+        }
+
         return new PrivilegedValidationResult(true, req, null);
+    }
+
+    private static bool IsValidHexJobId(string? jobId)
+    {
+        if (string.IsNullOrEmpty(jobId) || jobId.Length != 32)
+        {
+            return false;
+        }
+        foreach (char c in jobId)
+        {
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
     }
 
     public static bool FixedTimeEquals(string a, string b)

@@ -7,8 +7,12 @@ import type {
   ActivityExportResult,
   ActivityLogPageResult,
   ActivityLogQuery,
+  BatteryReportExportResult,
   ClearDataResult,
   DefenderStatus,
+  DiagnosticCancelResponse,
+  DiagnosticRunStartResponse,
+  DiagnosticsStateSnapshot,
   HistoryRange,
   MonitoringMode,
   MonitoringModeStatus,
@@ -112,7 +116,7 @@ function ensureDispatcherAttached(): void {
 }
 
 function sendHostRequest<T>(
-  payload: Record<string, string | number | boolean>,
+  payload: Record<string, string | number | boolean | string[]>,
   timeoutMs = 2500
 ): Promise<HostBridgeResponse<T> | null> {
   const webview = window.chrome?.webview;
@@ -284,6 +288,55 @@ export async function clearStorageData(
     return resp.payload;
   }
   return null;
+}
+
+export async function requestDiagnosticsState(): Promise<DiagnosticsStateSnapshot | null> {
+  const resp = await sendHostRequest<DiagnosticsStateSnapshot>({ action: 'diagnostics:getState' }, 4000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function startDiagnosticsRun(
+  checkIds: string[],
+  volumeLetter?: string
+): Promise<DiagnosticRunStartResponse> {
+  const payload: Record<string, string | number | boolean | string[]> = {
+    action: 'diagnostics:startRun',
+    checkIds
+  };
+  if (volumeLetter && volumeLetter.trim().length > 0) {
+    payload.volumeLetter = volumeLetter.trim();
+  }
+  const resp = await sendHostRequest<DiagnosticRunStartResponse>(payload, 6000);
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    started: false,
+    message: resp?.error ?? 'Unable to reach desktop host to start diagnostic run.'
+  };
+}
+
+export async function cancelDiagnosticsRun(): Promise<DiagnosticCancelResponse | null> {
+  const resp = await sendHostRequest<DiagnosticCancelResponse>({ action: 'diagnostics:cancelRun' }, 5000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function exportBatteryReport(): Promise<BatteryReportExportResult> {
+  const resp = await sendHostRequest<BatteryReportExportResult>({ action: 'diagnostics:exportBatteryReport' }, 120000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return {
+    exported: false,
+    canceled: false,
+    message: resp?.error ?? 'Failed to export Windows Battery Report.'
+  };
 }
 
 export function notifyHostNavigation(section: NavigationSectionId): void {

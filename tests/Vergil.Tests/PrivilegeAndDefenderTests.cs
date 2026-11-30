@@ -47,6 +47,15 @@ public sealed class PrivilegeAndDefenderTests
             new(DateTimeOffset.UtcNow, DefenderProtectionState.Active, "Active", "Normal",
                 true, true, true, true, true, "1.0", DateTimeOffset.UtcNow, null, null, [], "Fixture", true);
 
+        public ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter) =>
+            new("0123456789abcdef0123456789abcdef", operation, false, DateTimeOffset.UtcNow);
+
+        public ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId) =>
+            new(jobId, PrivilegedOperations.DiagSfcVerifyOnly, true, false, false, 0, "ok", null, 10, null);
+
+        public ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId) =>
+            new(jobId, true, false, "Cancelled");
+
         public void RequestShutdown() => ShutdownRequested = true;
     }
 
@@ -236,6 +245,12 @@ public sealed class PrivilegeAndDefenderTests
             new(DateTimeOffset.UtcNow, false, null, null, null, null, null, [], [], [], []);
         public DefenderStatus GetDefenderStatus() =>
             new(DateTimeOffset.UtcNow, DefenderProtectionState.Active, "Active", "Normal", true, true, true, true, true, null, null, null, null, [], "Test", true);
+        public ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter) =>
+            new("0123456789abcdef0123456789abcdef", operation, false, DateTimeOffset.UtcNow);
+        public ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId) =>
+            new(jobId, PrivilegedOperations.DiagSfcVerifyOnly, true, false, false, 0, "ok", null, 10, null);
+        public ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId) =>
+            new(jobId, true, false, "Cancelled");
         public void RequestShutdown() { try { cts.Cancel(); } catch { } }
     }
 

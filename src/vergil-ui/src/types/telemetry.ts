@@ -505,3 +505,94 @@ export interface ClearDataResult {
   deletedRecords: number;
   message: string;
 }
+
+export type DiagnosticDomain = 'System' | 'Storage' | 'Integrity' | 'Power';
+
+export type DiagnosticCheckSpeed = 'Quick' | 'Comprehensive';
+
+export type DiagnosticCheckStatus =
+  | 'NotRun'
+  | 'Running'
+  | 'Passed'
+  | 'FindingsDetected'
+  | 'Failed'
+  | 'Cancelled'
+  | 'Unavailable'
+  | 'Inconclusive';
+
+export interface DiagnosticCheckDefinition {
+  checkId: string;
+  domain: DiagnosticDomain;
+  displayName: string;
+  description: string;
+  speed: DiagnosticCheckSpeed;
+  requiresElevation: boolean;
+  requiresVolumeSelection: boolean;
+  isServicingOperation: boolean;
+  caveatNote?: string | null;
+}
+
+export interface DiagnosticFinding {
+  title: string;
+  detail: string;
+  severity: string;
+  recommendation?: string | null;
+}
+
+export interface DiagnosticCheckResult {
+  id: number;
+  runGroupId: string;
+  checkId: string;
+  domain: DiagnosticDomain;
+  displayName: string;
+  status: DiagnosticCheckStatus;
+  startedAtUtc: string;
+  completedAtUtc: string;
+  durationMs: number;
+  usedElevation: boolean;
+  exitCode?: number | null;
+  dataSource: string;
+  summary: string;
+  findings: DiagnosticFinding[];
+  rawOutputExcerpt?: string | null;
+  reportFilePath?: string | null;
+}
+
+export interface DiagnosticRunProgress {
+  isRunning: boolean;
+  activeRunGroupId?: string | null;
+  activeCheckId?: string | null;
+  activeCheckName?: string | null;
+  activeCheckIsServicing: boolean;
+  cancellationRequested: boolean;
+  completedCount: number;
+  totalCount: number;
+  statusMessage?: string | null;
+  startedAtUtc?: string | null;
+}
+
+export interface DiagnosticsStateSnapshot {
+  catalog: DiagnosticCheckDefinition[];
+  progress: DiagnosticRunProgress;
+  latestByCheckId: Record<string, DiagnosticCheckResult>;
+  recentResults: DiagnosticCheckResult[];
+}
+
+export interface DiagnosticRunStartResponse {
+  started: boolean;
+  runGroupId?: string | null;
+  message: string;
+}
+
+export interface DiagnosticCancelResponse {
+  accepted: boolean;
+  deferredForServicing: boolean;
+  message: string;
+}
+
+export interface BatteryReportExportResult {
+  exported: boolean;
+  canceled: boolean;
+  filePath?: string | null;
+  message: string;
+}

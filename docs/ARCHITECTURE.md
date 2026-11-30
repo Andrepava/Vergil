@@ -1,7 +1,7 @@
 # Architecture
 
 - **Baseline Date**: November 29, 2026
-- **Current Stage**: Local Persistence & Activity Log (Task 005) — Standard Monitoring (`asInvoker`) remains default; opt-in Advanced Monitoring elevates exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated` using official vendor/Windows APIs; local SQLite (WAL) persistence active under `%LOCALAPPDATA%\VERGIL\vergil.db` for 30-second hardware history (`24h`/`7d` ranges + restart hydration), persisted Activity Log with CSV/TXT/HTML export, and Settings Data & Storage management. Diagnostics, Maintenance, and WinGet updates remain unimplemented.
+- **Current Stage**: Windows Diagnostics (Task 006) — Standard Monitoring (`asInvoker`) remains default; opt-in Advanced Monitoring and administrative diagnostics elevate exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated`; local SQLite (WAL, schema v2) persists 30-second hardware history (`24h`/`7d`), Activity Log (CSV/TXT/HTML export), and diagnostic run results; guided strictly read-only Windows Diagnostics is active across System, Storage, Windows Integrity (`SFC /verifyonly`, `DISM /CheckHealth`, `/ScanHealth`, `/AnalyzeComponentStore`), and Battery & Power (`powercfg /batteryreport`). Maintenance and WinGet updates remain unimplemented.
 
 ---
 
@@ -15,7 +15,7 @@
 | **Local UI Rendering** | **Microsoft WebView2 (`1.0.4370.26`)** | Hardware-accelerated modern Chromium rendering inside WPF without requiring a separate browser window or shipping an Electron runtime. |
 | **Standard Monitoring & Security** | **Standard-User Windows Native APIs + `System.Diagnostics.PerformanceCounter` (`10.0.15`) + `System.Management` (`10.0.2`)** | Default read-only standard-user hardware telemetry and read-only Microsoft Defender / SecurityCenter2 status without elevation or kernel drivers. |
 | **Native Secure Launcher** | **`Vergil.Launcher` (x64 C++20 Win32, `/MT`, `/DEPENDENTLOADFLAG:0x800`, `requireAdministrator`)** | Zero-CLR UAC elevation boundary with KnownDLL-only static imports (`KERNEL32`, `ADVAPI32`, `SHELL32`, `ole32`). Verifies protected Program Files deployment, reparse points, NTFS ACLs, and fixed IPC arguments; launches fixed `Vergil.Elevated.exe` via `CreateProcessW` with `bInheritHandles = FALSE` and a clean allowlisted environment block (no inherited user CLR/profiler/JIT/diagnostic/PATH overrides). |
-| **Isolated Elevated Worker** | **`Vergil.Elevated` (self-contained `net10.0-windows` `win-x64`, `asInvoker`, `StartupHookSupport=false`)** | Launched exclusively by `Vergil.Launcher.exe` (enforces parent process identity, sanitized environment, `SetDefaultDllDirectories(APP_DIR \| SYSTEM32)`, and `[DefaultDllImportSearchPaths(System32)]`). Queries official System32 GPU vendor APIs (`nvml.dll`, `atiadlxx.dll`), documented Windows Storage WMI + NVMe SMART IOCTL, and read-only Defender WMI over authenticated Named Pipe IPC. Never loaded into WPF/WebView2. |
+| **Isolated Elevated Worker** | **`Vergil.Elevated` (self-contained `net10.0-windows` `win-x64`, `asInvoker`, `StartupHookSupport=false`)** | Launched exclusively by `Vergil.Launcher.exe` (enforces parent process identity, sanitized environment, `SetDefaultDllDirectories(APP_DIR \| SYSTEM32)`, and `[DefaultDllImportSearchPaths(System32)]`). Queries official System32 GPU vendor APIs (`nvml.dll`, `atiadlxx.dll`), documented Windows Storage WMI + NVMe SMART IOCTL, read-only Defender WMI, and fixed read-only System32 diagnostic templates (`sfc.exe /verifyonly`, `dism.exe /CheckHealth|/ScanHealth|/AnalyzeComponentStore`, read-only `chkdsk.exe`, `fsutil.exe dirty query`) over authenticated Named Pipe IPC. Never loaded into WPF/WebView2. |
 | **Frontend UI** | **React 19 + TypeScript (`strict`)** | Componentized interface architecture matching the seven approved UI/UX designs with compile-time type safety. |
 | **Frontend Build & Assets** | **Vite 6 + CSS Design Tokens (`@fontsource`, `lucide-react`)** | Reproducible local production bundles (`wwwroot/`) with locally bundled `Inter` and `JetBrains Mono` fonts and inline SVG graphics—no runtime CDN dependencies. |
 | **Local Persistence** | **`Microsoft.Data.Sqlite` (`10.0.0`) + `SQLitePCLRaw.lib.e_sqlite3` (`2.1.14`)** | Standard-user WAL-mode SQLite database at `%LOCALAPPDATA%\VERGIL\vergil.db` with versioned `schema_migrations`, async serialized transactional writes, 7-day telemetry / 90-day activity retention, bounded downsampled `24h`/`7d` history, and safe CSV/TXT/HTML Activity Log exports. |
@@ -110,15 +110,15 @@ VERGIL/
 - **Hardened IPC Allowlist (`WebViewHostSecurity`)**:
   - Verifies origin prefix (`https://app.vergil.local/`).
   - Enforces maximum inbound message size (`4,096` bytes) and sliding-window rate limiting (`40` requests per `10` seconds).
-  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, and `security:getDefenderStatus`.
-  - Validates section, history-range, and monitoring-mode parameters against explicit allowlists; rejects malformed or unauthorized requests.
+  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, `security:getDefenderStatus`, `activity:query`, `activity:export`, `storage:getStats`, `storage:clearData`, `diagnostics:getState`, `diagnostics:startRun`, `diagnostics:cancelRun`, and `diagnostics:exportBatteryReport`.
+  - Validates section, history-range, monitoring-mode, diagnostic check ID, and local volume letter parameters against explicit allowlists; rejects malformed or unauthorized requests.
   - Delivers live updates via structured JSON host-pushed `telemetry:snapshot` events without exposing native host objects or command execution.
 
 ### Isolated Elevated Boundary (`Vergil.Launcher` -> `Vergil.Elevated`)
 
 - **Two-Stage Native Boundary**: Only native C++ `Vergil.Launcher.exe` uses `level="requireAdministrator"`. `Vergil.Elevated.exe` uses `level="asInvoker"`, rejects direct execution not parented by `Vergil.Launcher.exe`, and verifies its sanitized environment (`CORECLR_ENABLE_PROFILING=0`, `DOTNET_EnableDiagnostics=0`, `DOTNET_MULTILEVEL_LOOKUP=0`, no `DOTNET_ROOT`/`DOTNET_STARTUP_HOOKS`/`CORECLR_PROFILER*`). `Vergil.Desktop.exe` and WebView2 remain strictly `asInvoker`.
 - **Trusted Deployment Enforcement**: Both `TrustedDeploymentValidator` (desktop side) and `Vergil.Launcher.exe` (native side) block elevation unless `Vergil.Launcher.exe`, `Vergil.Elevated.exe`, and self-contained runtime files (`hostfxr.dll`, `hostpolicy.dll`, `coreclr.dll`, `Vergil.Elevated.runtimeconfig.json` with `System.StartupHookProvider.IsSupported = false`) reside in `C:\Program Files\VERGIL\Elevated\` without reparse points and with restrictive NTFS ACLs denying unprivileged write access.
-- **Authenticated Local IPC**: Uses a per-session Named Pipe with a strict `PipeSecurity` DACL (launching user SID + Administrators + SYSTEM), `GetNamedPipeClientProcessId` caller PID verification, a single-use owner-only NTFS session token file (never passed on CLI), constant-time token comparison, and a strict operation allowlist (`helper:ping`, `helper:shutdown`, `helper:getCapabilities`, `sensors:sampleAdvanced`, `security:getDefenderStatus`). Automatically terminates on `helper:shutdown` or when the launching desktop process exits.
+- **Authenticated Local IPC**: Uses a per-session Named Pipe with a strict `PipeSecurity` DACL (launching user SID + Administrators + SYSTEM), `GetNamedPipeClientProcessId` caller PID verification, a single-use owner-only NTFS session token file (never passed on CLI), constant-time token comparison, and a strict operation allowlist (`helper:ping`, `helper:shutdown`, `helper:getCapabilities`, `sensors:sampleAdvanced`, `security:getDefenderStatus`, `diagnostics:sfcVerifyOnly`, `diagnostics:dismCheckHealth`, `diagnostics:dismScanHealth`, `diagnostics:dismAnalyzeStore`, `diagnostics:chkdskReadOnly`, `diagnostics:queryVolumeDirtyBit`, `diagnostics:pollJob`, `diagnostics:cancelJob`). Elevated diagnostics execute asynchronously as non-overlapping background jobs resolved strictly from `System32` with fixed read-only templates and bounded output capture; servicing processes (`sfc.exe`/`dism.exe`) are never forcibly terminated on cancellation. Automatically terminates on `helper:shutdown` or when the launching desktop process exits.
 
 ---
 
@@ -139,9 +139,7 @@ Verified on Windows 11 (x64) under standard user privileges (`Elevated: False`) 
 
 ## 6. Remaining Implementation Tasks
 
-- Local SQLite persistence (`24h`/`7d` historical telemetry, Activity Log, notification history, and settings persistence).
-- Read-only System Diagnostics (`CHKDSK` flag validation, `DISM` check, battery report, startup/error inspection).
 - Previewed, user-confirmed System Maintenance workflows with canonical path safety and separate on-demand privilege elevation.
-- Microsoft Defender & WinGet Security & Updates workflows.
+- Microsoft Defender scans/updates & WinGet software updates workflows.
 - Hardware-specific thermal alerting criteria, Italian localization, and optional system tray mode.
 - Cross-hardware validation on Intel/AMD/NVIDIA desktop and non-hybrid laptop configurations.

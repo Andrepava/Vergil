@@ -5,11 +5,13 @@ using System.Windows.Interop;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 using Vergil.Core.Contracts;
+using Vergil.Core.Diagnostics;
 using Vergil.Core.Persistence;
 using Vergil.Core.Services;
 using Vergil.Core.Telemetry;
 using Vergil.Desktop.Services;
 using Vergil.Infrastructure;
+using Vergil.Infrastructure.Diagnostics;
 using Vergil.Infrastructure.Hardware;
 using Vergil.Infrastructure.Persistence;
 using Vergil.Infrastructure.Privilege;
@@ -22,9 +24,10 @@ public partial class MainWindow : Window
     private const int DwmwaUseImmersiveDarkMode = 20;
 
     private readonly IPersistenceStore _persistenceStore;
-    private readonly IMonitoringModeController _modeController;
+    private readonly ElevatedHelperClient _modeController;
     private readonly IDefenderStatusProvider _defenderProvider;
     private readonly IHardwareMonitoringService _monitoringService;
+    private readonly IDiagnosticsService _diagnosticsService;
     private readonly WebViewHostSecurity _hostSecurity;
     private bool _isInitialized;
     private volatile bool _isWebViewReady;
@@ -54,13 +57,20 @@ public partial class MainWindow : Window
             persistenceStore: _persistenceStore,
             persistenceInterval: HardwareMonitoringService.DefaultPersistenceInterval);
 
+        _diagnosticsService = new DiagnosticsService(
+            _monitoringService,
+            _modeController,
+            _persistenceStore,
+            _persistenceStore);
+
         _hostSecurity = new WebViewHostSecurity(
             new FoundationMetadataProvider(),
             _monitoringService,
             _modeController,
             _defenderProvider,
             persistenceStore: _persistenceStore,
-            selectExportDestination: ShowExportSaveDialog);
+            selectExportDestination: ShowExportSaveDialog,
+            diagnosticsService: _diagnosticsService);
 
         _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
 
@@ -336,6 +346,7 @@ public partial class MainWindow : Window
             "VERGIL closed",
             "Application shut down cleanly and flushed local SQLite storage.",
             ActivityResult.Success));
+        _diagnosticsService.Dispose();
         _monitoringService.Dispose();
         _modeController.Dispose();
         try

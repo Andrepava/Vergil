@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Vergil.Core.Contracts;
+using Vergil.Core.Diagnostics;
 using Vergil.Core.Messaging;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
@@ -42,6 +43,7 @@ public sealed class WebViewHostSecurity
     private readonly IMonitoringModeController? _modeController;
     private readonly IDefenderStatusProvider? _defenderProvider;
     private readonly IPersistenceStore? _persistenceStore;
+    private readonly IDiagnosticsService? _diagnosticsService;
     private readonly Func<string, string, string?>? _selectExportDestination;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _rateSync = new();
@@ -54,13 +56,15 @@ public sealed class WebViewHostSecurity
         IDefenderStatusProvider? defenderProvider = null,
         Func<DateTimeOffset>? clock = null,
         IPersistenceStore? persistenceStore = null,
-        Func<string, string, string?>? selectExportDestination = null)
+        Func<string, string, string?>? selectExportDestination = null,
+        IDiagnosticsService? diagnosticsService = null)
     {
         _metadataProvider = metadataProvider;
         _monitoringService = monitoringService;
         _modeController = modeController;
         _defenderProvider = defenderProvider;
         _persistenceStore = persistenceStore;
+        _diagnosticsService = diagnosticsService;
         _selectExportDestination = selectExportDestination;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
@@ -173,6 +177,14 @@ public sealed class WebViewHostSecurity
             HostBridgeActions.GetStorageStatistics => HandleGetStorageStatistics(requestId),
 
             HostBridgeActions.ClearStorageData => HandleClearStorageData(request.Target, request.Confirmed, requestId),
+
+            HostBridgeActions.GetDiagnosticsState => HandleGetDiagnosticsState(requestId),
+
+            HostBridgeActions.StartDiagnosticsRun => HandleStartDiagnosticsRun(request.CheckIds, request.VolumeLetter, requestId),
+
+            HostBridgeActions.CancelDiagnosticsRun => HandleCancelDiagnosticsRun(requestId),
+
+            HostBridgeActions.ExportBatteryReport => HandleExportBatteryReport(requestId),
 
             _ => SerializeResponse(new HostBridgeResponse(
                 Action: request.Action,
@@ -532,6 +544,175 @@ public sealed class WebViewHostSecurity
             _monitoringService?.ClearSessionHistory();
         }
         return result;
+    }
+
+    private string HandleGetDiagnosticsState(string? requestId)
+    {
+        if (_diagnosticsService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.GetDiagnosticsState,
+                Ok: false,
+                Error: "Diagnostics service is not initialized.",
+                RequestId: requestId));
+        }
+
+        DiagnosticsStateSnapshot state = _diagnosticsService.GetStateSnapshot();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.GetDiagnosticsState,
+            Ok: true,
+            Payload: state,
+            RequestId: requestId));
+    }
+
+    private string HandleStartDiagnosticsRun(IReadOnlyList<string>? checkIds, string? volumeLetter, string? requestId)
+    {
+        if (_diagnosticsService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.StartDiagnosticsRun,
+                Ok: false,
+                Error: "Diagnostics service is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (checkIds is null || checkIds.Count == 0 || checkIds.Count > DiagnosticCheckIds.AllAllowed.Count)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.StartDiagnosticsRun,
+                Ok: false,
+                Error: "Diagnostic run rejected: select between 1 and 14 allowlisted diagnostic checks.",
+                RequestId: requestId));
+        }
+
+        foreach (string id in checkIds)
+        {
+            if (string.IsNullOrWhiteSpace(id) || !DiagnosticCheckIds.AllAllowed.Contains(id))
+            {
+                return SerializeResponse(new HostBridgeResponse(
+                    Action: HostBridgeActions.StartDiagnosticsRun,
+                    Ok: false,
+                    Error: $"Diagnostic run rejected: check '{id}' is not in the read-only allowlist.",
+                    RequestId: requestId));
+            }
+        }
+
+        string? validatedVolume = null;
+        if (!string.IsNullOrWhiteSpace(volumeLetter))
+        {
+            if (!DiagnosticCatalog.TryNormalizeVolumeLetter(volumeLetter, out string normalized))
+            {
+                return SerializeResponse(new HostBridgeResponse(
+                    Action: HostBridgeActions.StartDiagnosticsRun,
+                    Ok: false,
+                    Error: "Diagnostic run rejected: volumeLetter must be a single Windows drive letter (for example C:).",
+                    RequestId: requestId));
+            }
+            validatedVolume = normalized;
+        }
+
+        DiagnosticRunStartResponse startResp = _diagnosticsService.StartChecks(
+            new DiagnosticRunStartRequest(checkIds, validatedVolume));
+
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.StartDiagnosticsRun,
+            Ok: startResp.Started,
+            Payload: startResp,
+            Error: startResp.Started ? null : startResp.Message,
+            RequestId: requestId));
+    }
+
+    private string HandleCancelDiagnosticsRun(string? requestId)
+    {
+        if (_diagnosticsService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.CancelDiagnosticsRun,
+                Ok: false,
+                Error: "Diagnostics service is not initialized.",
+                RequestId: requestId));
+        }
+
+        DiagnosticCancelResponse resp = _diagnosticsService.CancelActiveRun();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.CancelDiagnosticsRun,
+            Ok: true,
+            Payload: resp,
+            RequestId: requestId));
+    }
+
+    private string HandleExportBatteryReport(string? requestId)
+    {
+        if (_diagnosticsService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportBatteryReport,
+                Ok: false,
+                Error: "Diagnostics service is not initialized.",
+                RequestId: requestId));
+        }
+
+        string? sourceReportPath = _diagnosticsService.GetLatestBatteryReportPath();
+        if (string.IsNullOrWhiteSpace(sourceReportPath) || !File.Exists(sourceReportPath))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportBatteryReport,
+                Ok: false,
+                Error: "No generated Windows Battery Report is available yet. Run the Battery Report diagnostic first.",
+                RequestId: requestId));
+        }
+
+        if (_selectExportDestination is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportBatteryReport,
+                Ok: false,
+                Error: "Export destination dialog is unavailable in this host.",
+                RequestId: requestId));
+        }
+
+        DateTimeOffset now = _clock();
+        string defaultFileName = $"vergil-battery-report-{now:yyyyMMdd-HHmmss}.html";
+        string? destinationPath = _selectExportDestination("html", defaultFileName);
+
+        if (string.IsNullOrWhiteSpace(destinationPath))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportBatteryReport,
+                Ok: true,
+                Payload: new BatteryReportExportResult(false, true, null, "Battery report export canceled by user."),
+                RequestId: requestId));
+        }
+
+        try
+        {
+            File.Copy(sourceReportPath, destinationPath, overwrite: true);
+            _persistenceStore?.RecordEvent(new ActivityEventCreateRequest(
+                ActivityCategory.Diagnostics,
+                ActivitySeverity.Info,
+                "diagnostics:batteryReportExported",
+                "Windows Battery Report exported",
+                $"Exported generated Windows HTML battery report to user-selected path '{Path.GetFileName(destinationPath)}'.",
+                ActivityResult.Success));
+
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportBatteryReport,
+                Ok: true,
+                Payload: new BatteryReportExportResult(
+                    Exported: true,
+                    Canceled: false,
+                    FilePath: destinationPath,
+                    Message: $"Battery report exported to {Path.GetFileName(destinationPath)}."),
+                RequestId: requestId));
+        }
+        catch (Exception ex)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportBatteryReport,
+                Ok: false,
+                Error: $"Failed to export battery report: {ex.Message}",
+                RequestId: requestId));
+        }
     }
 
     private static bool TryBuildValidatedActivityQuery(

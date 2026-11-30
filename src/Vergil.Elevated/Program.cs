@@ -112,7 +112,8 @@ internal static class Program
 
         using var cts = new CancellationTokenSource();
         using var sensorProvider = new AdvancedSensorProvider();
-        var handlers = new LiveElevatedHandlers(sensorProvider, cts);
+        using var diagnosticRunner = new ElevatedDiagnosticRunner();
+        var handlers = new LiveElevatedHandlers(sensorProvider, diagnosticRunner, cts);
         var dispatcher = new PrivilegedRequestDispatcher(authToken, callerPid, handlers);
         var pipeServer = new ElevatedPipeServer(pipeName, callerSid, dispatcher);
 
@@ -416,11 +417,16 @@ internal static class Program
     private sealed class LiveElevatedHandlers : IElevatedOperationHandlers
     {
         private readonly AdvancedSensorProvider _sensors;
+        private readonly ElevatedDiagnosticRunner _diagnostics;
         private readonly CancellationTokenSource _cts;
 
-        public LiveElevatedHandlers(AdvancedSensorProvider sensors, CancellationTokenSource cts)
+        public LiveElevatedHandlers(
+            AdvancedSensorProvider sensors,
+            ElevatedDiagnosticRunner diagnostics,
+            CancellationTokenSource cts)
         {
             _sensors = sensors;
+            _diagnostics = diagnostics;
             _cts = cts;
         }
 
@@ -440,6 +446,15 @@ internal static class Program
 
         public DefenderStatus GetDefenderStatus() =>
             ElevatedDefenderProvider.QueryReadOnly();
+
+        public ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter) =>
+            _diagnostics.StartJob(operation, volumeLetter);
+
+        public ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId) =>
+            _diagnostics.PollJob(jobId);
+
+        public ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId) =>
+            _diagnostics.CancelJob(jobId);
 
         public void RequestShutdown()
         {

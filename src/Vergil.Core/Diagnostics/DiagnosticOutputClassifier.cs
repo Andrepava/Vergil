@@ -1,0 +1,380 @@
+using System.Text.RegularExpressions;
+
+namespace Vergil.Core.Diagnostics;
+
+public sealed record ClassifiedDiagnosticOutput(
+    DiagnosticCheckStatus Status,
+    string Summary,
+    IReadOnlyList<DiagnosticFinding> Findings);
+
+/// <summary>
+/// Locale-aware, conservative classifier for Windows diagnostic tools (SFC, DISM, CHKDSK, fsutil).
+/// Never falsely classifies unrecognized or ambiguous localized output as Passed — returns Inconclusive instead.
+/// </summary>
+public static partial class DiagnosticOutputClassifier
+{
+    public static string NormalizeConsoleOutput(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return string.Empty;
+        }
+
+        // sfc.exe emits UTF-16LE bytes (interleaved NUL chars when read as UTF-8/OEM); strip NULs cleanly.
+        string cleaned = raw.Replace("\0", string.Empty, StringComparison.Ordinal);
+        return cleaned.Trim();
+    }
+
+    public static ClassifiedDiagnosticOutput ClassifySfcVerifyOnly(int exitCode, string? rawStdOut, string? rawStdErr)
+    {
+        string text = Combine(rawStdOut, rawStdErr);
+        string lower = text.ToLowerInvariant();
+
+        bool explicitClean =
+            lower.Contains("did not find any integrity violations", StringComparison.Ordinal)
+            || lower.Contains("nessuna violazione di integrit", StringComparison.Ordinal) // it-IT
+            || lower.Contains("keine integritätsverletzungen gefunden", StringComparison.Ordinal) // de-DE
+            || lower.Contains("n'a trouvé aucune violation d'intégrité", StringComparison.Ordinal) // fr-FR
+            || lower.Contains("no encontró ninguna infracción de integridad", StringComparison.Ordinal); // es-ES
+
+        bool explicitViolations =
+            lower.Contains("found integrity violations", StringComparison.Ordinal)
+            || lower.Contains("violazioni di integrit", StringComparison.Ordinal)
+            || lower.Contains("integritätsverletzungen gefunden", StringComparison.Ordinal)
+            || lower.Contains("a trouvé des violations d'intégrité", StringComparison.Ordinal)
+            || lower.Contains("encontró infracciones de integridad", StringComparison.Ordinal);
+
+        bool couldNotPerform =
+            lower.Contains("could not perform the requested operation", StringComparison.Ordinal)
+            || lower.Contains("impossibile eseguire l'operazione richiesta", StringComparison.Ordinal)
+            || lower.Contains("must be an administrator", StringComparison.Ordinal)
+            || lower.Contains("amministratore", StringComparison.Ordinal) && lower.Contains("console", StringComparison.Ordinal);
+
+        if (explicitViolations)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.FindingsDetected,
+                "Windows Resource Protection detected system file integrity violations (read-only verification).",
+                [
+                    new DiagnosticFinding(
+                        "System file integrity violations found",
+                        "SFC /verifyonly reported integrity violations in protected Windows files. Review C:\\Windows\\Logs\\CBS\\CBS.log for details.",
+                        "Warning",
+                        "Run DISM /ScanHealth first, then consider a user-initiated repair workflow when ready. VERGIL never runs automatic repairs.")
+                ]);
+        }
+
+        if (couldNotPerform || exitCode != 0)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Failed,
+                $"SFC /verifyonly did not complete cleanly (exit code {exitCode}).",
+                [
+                    new DiagnosticFinding(
+                        "SFC verification failed",
+                        string.IsNullOrWhiteSpace(text) ? $"Process exited with code {exitCode}." : Truncate(text, 400),
+                        "Error",
+                        "Verify no pending restart or other Windows servicing operation is blocking CBS, then retry.")
+                ]);
+        }
+
+        if (explicitClean)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Passed,
+                "Windows Resource Protection did not find any integrity violations.",
+                [
+                    new DiagnosticFinding(
+                        "Protected system files verified",
+                        "SFC /verifyonly completed with exit code 0 and confirmed no integrity violations.",
+                        "Info")
+                ]);
+        }
+
+        // Conservative handling of localized or ambiguous output: exit code 0 alone is not treated as Passed.
+        return new ClassifiedDiagnosticOutput(
+            DiagnosticCheckStatus.Inconclusive,
+            "SFC /verifyonly exited with code 0, but localized output could not be conclusively matched as clean.",
+            [
+                new DiagnosticFinding(
+                    "Inconclusive localized SFC output",
+                    "Review the captured command output excerpt or C:\\Windows\\Logs\\CBS\\CBS.log directly to confirm results.",
+                    "Warning")
+            ]);
+    }
+
+    public static ClassifiedDiagnosticOutput ClassifyDismHealthCheck(bool isDeepScan, int exitCode, string? rawStdOut, string? rawStdErr)
+    {
+        string opLabel = isDeepScan ? "DISM /ScanHealth" : "DISM /CheckHealth";
+        string text = Combine(rawStdOut, rawStdErr);
+        string lower = text.ToLowerInvariant();
+
+        bool explicitClean =
+            lower.Contains("no component store corruption detected", StringComparison.Ordinal)
+            || lower.Contains("nessun danneggiamento dell'archivio componenti rilevato", StringComparison.Ordinal)
+            || lower.Contains("nessun danneggiamento dell'archivio dei componenti rilevato", StringComparison.Ordinal)
+            || lower.Contains("es wurde keine komponentenspeicherbeschädigung erkannt", StringComparison.Ordinal)
+            || lower.Contains("aucun endommagement du magasin de composants n'a été détecté", StringComparison.Ordinal)
+            || lower.Contains("no se detectaron daños en el almacén de componentes", StringComparison.Ordinal);
+
+        bool explicitRepairable =
+            lower.Contains("component store is repairable", StringComparison.Ordinal)
+            || lower.Contains("archivio componenti è ripristinabile", StringComparison.Ordinal)
+            || lower.Contains("archivio componenti e ripristinabile", StringComparison.Ordinal)
+            || lower.Contains("archivio dei componenti è ripristinabile", StringComparison.Ordinal)
+            || lower.Contains("archivio dei componenti e ripristinabile", StringComparison.Ordinal)
+            || lower.Contains("komponentenspeicher kann repariert werden", StringComparison.Ordinal)
+            || lower.Contains("magasin de composants est réparable", StringComparison.Ordinal)
+            || lower.Contains("almacén de componentes se puede reparar", StringComparison.Ordinal);
+
+        bool explicitUnrepairable =
+            lower.Contains("not repairable", StringComparison.Ordinal)
+            || lower.Contains("non è ripristinabile", StringComparison.Ordinal)
+            || lower.Contains("component store corruption", StringComparison.Ordinal) && !explicitClean;
+
+        if (explicitRepairable || explicitUnrepairable)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.FindingsDetected,
+                $"{opLabel} detected Windows component store corruption (read-only check).",
+                [
+                    new DiagnosticFinding(
+                        explicitUnrepairable ? "Component store corruption detected" : "Component store is repairable",
+                        $"{opLabel} reported image health findings. No repairs were executed.",
+                        "Warning",
+                        "Review the DISM output excerpt and consider a user-confirmed DISM RestoreHealth operation in Maintenance once available.")
+                ]);
+        }
+
+        if (exitCode != 0)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Failed,
+                $"{opLabel} exited with error code {exitCode}.",
+                [
+                    new DiagnosticFinding(
+                        $"{opLabel} failed",
+                        string.IsNullOrWhiteSpace(text) ? $"DISM exited with code {exitCode}." : Truncate(text, 400),
+                        "Error",
+                        "Ensure Windows Update / TrustedInstaller servicing is not busy and check C:\\Windows\\Logs\\DISM\\dism.log.")
+                ]);
+        }
+
+        if (explicitClean)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Passed,
+                $"{opLabel} detected no component store corruption.",
+                [
+                    new DiagnosticFinding(
+                        "Windows image health verified",
+                        $"{opLabel} completed with exit code 0 and confirmed no component store corruption.",
+                        "Info")
+                ]);
+        }
+
+        return new ClassifiedDiagnosticOutput(
+            DiagnosticCheckStatus.Inconclusive,
+            $"{opLabel} exited with code 0, but localized output could not be conclusively verified as clean.",
+            [
+                new DiagnosticFinding(
+                    $"Inconclusive localized {opLabel} output",
+                    "Inspect the captured command output excerpt directly to confirm the component store state.",
+                    "Warning")
+            ]);
+    }
+
+    public static ClassifiedDiagnosticOutput ClassifyDismAnalyzeComponentStore(int exitCode, string? rawStdOut, string? rawStdErr)
+    {
+        string text = Combine(rawStdOut, rawStdErr);
+        string lower = text.ToLowerInvariant();
+
+        if (exitCode != 0)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Failed,
+                $"DISM /AnalyzeComponentStore exited with error code {exitCode}.",
+                [
+                    new DiagnosticFinding(
+                        "Component store analysis failed",
+                        string.IsNullOrWhiteSpace(text) ? $"DISM exited with code {exitCode}." : Truncate(text, 400),
+                        "Error")
+                ]);
+        }
+
+        bool cleanupRecommendedYes =
+            CleanupYesRegex().IsMatch(lower)
+            || lower.Contains("pulizia dell'archivio componenti consigliata : s", StringComparison.Ordinal)
+            || lower.Contains("pulizia archivio componenti consigliata : s", StringComparison.Ordinal);
+
+        bool cleanupRecommendedNo =
+            CleanupNoRegex().IsMatch(lower)
+            || lower.Contains("pulizia dell'archivio componenti consigliata : no", StringComparison.Ordinal)
+            || lower.Contains("pulizia archivio componenti consigliata : no", StringComparison.Ordinal);
+
+        if (cleanupRecommendedYes)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.FindingsDetected,
+                "DISM /AnalyzeComponentStore recommends component store cleanup (read-only analysis).",
+                [
+                    new DiagnosticFinding(
+                        "Component store cleanup recommended",
+                        "Windows reported reclaimable packages in WinSxS. VERGIL performed analysis only and did not modify the component store.",
+                        "Info",
+                        "Consider running user-confirmed DISM /StartComponentCleanup in a future Maintenance workflow (never /ResetBase automatically).")
+                ]);
+        }
+
+        if (cleanupRecommendedNo)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Passed,
+                "DISM /AnalyzeComponentStore completed: no component store cleanup is currently recommended.",
+                [
+                    new DiagnosticFinding(
+                        "Component store within normal bounds",
+                        "Windows reported that component store cleanup is not currently recommended.",
+                        "Info")
+                ]);
+        }
+
+        return new ClassifiedDiagnosticOutput(
+            DiagnosticCheckStatus.Inconclusive,
+            "DISM /AnalyzeComponentStore exited with code 0, but cleanup recommendation could not be conclusively parsed from localized output.",
+            [
+                new DiagnosticFinding(
+                    "Inconclusive component store analysis output",
+                    "Review the captured DISM output excerpt to inspect WinSxS size and cleanup recommendation.",
+                    "Warning")
+            ]);
+    }
+
+    public static ClassifiedDiagnosticOutput ClassifyChkdskReadOnly(string volumeDrive, int exitCode, string? rawStdOut, string? rawStdErr)
+    {
+        string text = Combine(rawStdOut, rawStdErr);
+        string lower = text.ToLowerInvariant();
+
+        const string activeVolumeCaveat =
+            "Note: Read-only CHKDSK on a live mounted volume can report transient inconsistencies caused by active writes. VERGIL never runs repair, dismount, or reboot-scheduled CHKDSK flags.";
+
+        bool explicitErrorsFound =
+            lower.Contains("found problems", StringComparison.Ordinal)
+            || lower.Contains("errors found", StringComparison.Ordinal)
+            || lower.Contains("errori trovati", StringComparison.Ordinal)
+            || lower.Contains("rilevati problemi", StringComparison.Ordinal)
+            || lower.Contains("cannot continue in read-only mode", StringComparison.Ordinal)
+            || lower.Contains("modalità di sola lettura", StringComparison.Ordinal) && lower.Contains("errori", StringComparison.Ordinal);
+
+        bool explicitClean =
+            lower.Contains("found no problems", StringComparison.Ordinal)
+            || lower.Contains("no further action is required", StringComparison.Ordinal)
+            || lower.Contains("nessun problema rilevato", StringComparison.Ordinal)
+            || lower.Contains("non sono necessarie ulteriori azioni", StringComparison.Ordinal)
+            || lower.Contains("keine probleme festgestellt", StringComparison.Ordinal)
+            || lower.Contains("n'a détecté aucun problème", StringComparison.Ordinal);
+
+        if (exitCode == 0 && explicitClean && !explicitErrorsFound)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Passed,
+                $"Read-only CHKDSK on {volumeDrive} completed with no file system problems found.",
+                [
+                    new DiagnosticFinding(
+                        $"No file system errors detected on {volumeDrive}",
+                        activeVolumeCaveat,
+                        "Info")
+                ]);
+        }
+
+        if (explicitErrorsFound || exitCode is 1 or 2 or 3)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.FindingsDetected,
+                $"Read-only CHKDSK on {volumeDrive} reported potential file system findings (exit code {exitCode}).",
+                [
+                    new DiagnosticFinding(
+                        $"Read-only CHKDSK reported findings on {volumeDrive}",
+                        $"{activeVolumeCaveat} Exit code: {exitCode}.",
+                        "Warning",
+                        "Back up important data before running any offline Windows disk check. Repeat check when disk activity is idle to rule out active-volume false positives.")
+                ]);
+        }
+
+        if (exitCode != 0)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Failed,
+                $"Read-only CHKDSK on {volumeDrive} failed (exit code {exitCode}).",
+                [
+                    new DiagnosticFinding(
+                        $"CHKDSK failed on {volumeDrive}",
+                        string.IsNullOrWhiteSpace(text) ? $"Process exited with code {exitCode}." : Truncate(text, 400),
+                        "Error")
+                ]);
+        }
+
+        return new ClassifiedDiagnosticOutput(
+            DiagnosticCheckStatus.Inconclusive,
+            $"Read-only CHKDSK on {volumeDrive} exited with code 0, but localized output could not be conclusively classified.",
+            [
+                new DiagnosticFinding(
+                    $"Inconclusive localized CHKDSK output on {volumeDrive}",
+                    activeVolumeCaveat,
+                    "Warning")
+            ]);
+    }
+
+    /// <summary>
+    /// Classifies output from `fsutil.exe dirty query X:`.
+    /// Returns true = Dirty, false = Clean, null = Inconclusive/localized unknown.
+    /// </summary>
+    public static bool? ClassifyFsutilDirtyQuery(int exitCode, string? rawStdOut, string? rawStdErr)
+    {
+        if (exitCode != 0)
+        {
+            return null;
+        }
+
+        string lower = Combine(rawStdOut, rawStdErr).ToLowerInvariant();
+        if (lower.Contains("is not dirty", StringComparison.Ordinal)
+            || lower.Contains("non è danneggiato", StringComparison.Ordinal)
+            || lower.Contains("non e danneggiato", StringComparison.Ordinal)
+            || lower.Contains("non è contrassegnato come danneggiato", StringComparison.Ordinal)
+            || lower.Contains("ist nicht fehlerhaft", StringComparison.Ordinal)
+            || lower.Contains("n'est pas intègre", StringComparison.Ordinal) == false && lower.Contains("est intègre", StringComparison.Ordinal)
+            || lower.Contains("no está dañado", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (lower.Contains("is dirty", StringComparison.Ordinal)
+            || lower.Contains("è danneggiato", StringComparison.Ordinal)
+            || lower.Contains("è contrassegnato come danneggiato", StringComparison.Ordinal)
+            || lower.Contains("ist fehlerhaft", StringComparison.Ordinal)
+            || lower.Contains("está dañado", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return null;
+    }
+
+    private static string Combine(string? a, string? b)
+    {
+        string na = NormalizeConsoleOutput(a);
+        string nb = NormalizeConsoleOutput(b);
+        if (string.IsNullOrEmpty(na)) return nb;
+        if (string.IsNullOrEmpty(nb)) return na;
+        return na + "\n" + nb;
+    }
+
+    private static string Truncate(string s, int maxLen) =>
+        s.Length <= maxLen ? s : s[..maxLen] + "...";
+
+    [GeneratedRegex(@"component\s+store\s+cleanup\s+recommended\s*:\s*yes", RegexOptions.IgnoreCase)]
+    private static partial Regex CleanupYesRegex();
+
+    [GeneratedRegex(@"component\s+store\s+cleanup\s+recommended\s*:\s*no", RegexOptions.IgnoreCase)]
+    private static partial Regex CleanupNoRegex();
+}

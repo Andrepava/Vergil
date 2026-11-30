@@ -75,7 +75,7 @@ internal sealed class WindowsUacProcessLauncher : IElevatedProcessLauncher
 /// Defaults strictly to Standard Monitoring and falls back cleanly whenever elevation is denied,
 /// blocked by untrusted deployment location, or disconnected.
 /// </summary>
-public sealed class ElevatedHelperClient : IMonitoringModeController
+public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedDiagnosticsClient
 {
     private static readonly JsonSerializerOptions SerializerOptions = PrivilegedJson.SerializerOptions;
 
@@ -174,110 +174,11 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 return BuildStatusLocked();
             }
 
-            // 2. Enforce trusted read-only deployment location before ever invoking UAC.
-            TrustedDeploymentCheckResult trustCheck = _deploymentPolicy.ValidateElevatedExecutable(_helperExecutablePath);
-            if (!trustCheck.IsTrusted || string.IsNullOrWhiteSpace(trustCheck.ResolvedExecutablePath))
-            {
-                ShutdownHelperLocked();
-                _activeMode = MonitoringMode.Standard;
-                _elevationState = ElevationState.BlockedUntrustedLocation;
-                _statusMessage = trustCheck.Reason;
-                RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:blocked",
-                    "Elevation blocked by trusted deployment policy",
-                    trustCheck.Reason,
-                    ActivityResult.Denied);
-                return BuildStatusLocked();
-            }
-
-            // 2b. Verify neither the current process environment nor HKCU\Environment contains pre-Main CLR/loader overrides.
-            LaunchEnvironmentCheckResult envCheck = _environmentPolicy.ValidateLaunchEnvironment();
-            if (!envCheck.IsSafe)
-            {
-                ShutdownHelperLocked();
-                _activeMode = MonitoringMode.Standard;
-                _elevationState = ElevationState.Error;
-                _statusMessage = envCheck.Reason;
-                RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:blocked",
-                    "Elevation blocked by launch environment guard",
-                    envCheck.Reason,
-                    ActivityResult.Denied);
-                return BuildStatusLocked();
-            }
-
-            // 3. Generate per-session 256-bit random token stored in an owner-only NTFS file (never passed on CLI).
-            string pipeName = $"vergil-elevated-{Guid.NewGuid():N}";
-            string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-            string callerSid = WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;
-            int callerPid = Environment.ProcessId;
-
-            string? tokenFile = null;
-            try
-            {
-                tokenFile = WriteProtectedSessionTokenFile(token);
-            }
-            catch (Exception ex)
+            if (!LaunchAndConnectHelperLocked("Advanced Monitoring", out ElevationState failureState, out string failureReason))
             {
                 _activeMode = MonitoringMode.Standard;
-                _elevationState = ElevationState.Error;
-                _statusMessage = $"Unable to create protected IPC authentication token: {ex.Message}";
-                RecordActivity(ActivityCategory.Security, ActivitySeverity.Critical, "elevation:failed",
-                    "Elevated session setup failed",
-                    "Unable to create owner-only IPC authentication token file.",
-                    ActivityResult.Failed, ex.Message);
-                return BuildStatusLocked();
-            }
-
-            _elevationState = ElevationState.PendingUac;
-            RecordActivity(ActivityCategory.Security, ActivitySeverity.Info, "elevation:requested",
-                "Advanced Monitoring UAC elevation requested",
-                "Requesting controlled administrative elevation via Vergil.Launcher for Advanced Monitoring.",
-                ActivityResult.Info);
-
-            string args = $"--pipe \"{pipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenFile}\"";
-            ElevatedLaunchResult launch = _launcher.LaunchElevated(trustCheck.ResolvedExecutablePath, args);
-
-            if (launch.Outcome == ElevatedLaunchOutcome.DeniedByUser)
-            {
-                TryDeleteFile(tokenFile);
-                _activeMode = MonitoringMode.Standard;
-                _elevationState = ElevationState.DeniedByUser;
-                _statusMessage = "Elevation was declined in UAC. Standard Monitoring remains active.";
-                RecordActivity(ActivityCategory.Security, ActivitySeverity.Info, "elevation:denied",
-                    "UAC elevation declined by user",
-                    "User declined the UAC prompt. VERGIL remained in Standard Monitoring.",
-                    ActivityResult.Denied);
-                return BuildStatusLocked();
-            }
-
-            if (launch.Outcome != ElevatedLaunchOutcome.Started || launch.Process is null)
-            {
-                TryDeleteFile(tokenFile);
-                _activeMode = MonitoringMode.Standard;
-                _elevationState = ElevationState.Unavailable;
-                _statusMessage = $"Unable to launch Vergil.Launcher ({launch.ErrorMessage ?? "unknown error"}). Standard Monitoring remains active.";
-                RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:failed",
-                    "Failed to start Vergil.Launcher",
-                    _statusMessage,
-                    ActivityResult.Failed);
-                return BuildStatusLocked();
-            }
-
-            _helperProcess = launch.Process;
-            _pipeName = pipeName;
-            _sessionToken = token;
-
-            // 4. Verify pipe handshake with timeout and concise secret-free stage diagnostics.
-            if (!WaitForHelperHandshakeLocked(TimeSpan.FromSeconds(8), out string handshakeDiagnostic))
-            {
-                TryDeleteFile(tokenFile);
-                ShutdownHelperLocked();
-                _activeMode = MonitoringMode.Standard;
-                _elevationState = ElevationState.Error;
-                _statusMessage = $"Authenticated IPC handshake failed ({handshakeDiagnostic}). Reverted to Standard Monitoring.";
-                RecordActivity(ActivityCategory.Security, ActivitySeverity.Critical, "elevation:failed",
-                    "Elevated IPC handshake failed",
-                    _statusMessage,
-                    ActivityResult.Failed);
+                _elevationState = failureState;
+                _statusMessage = failureReason;
                 return BuildStatusLocked();
             }
 
@@ -294,6 +195,314 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
 
             return BuildStatusLocked();
         }
+    }
+
+    public bool IsElevatedHelperConnected
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return !_disposed && IsHelperRunningLocked();
+            }
+        }
+    }
+
+    public bool EnsureElevatedForDiagnostics(out string? failureReason)
+    {
+        failureReason = null;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                failureReason = "Elevated helper client has been disposed.";
+                return false;
+            }
+
+            if (IsHelperRunningLocked() && TrySendRequestLocked(PrivilegedOperations.Ping, false, false, out _))
+            {
+                return true;
+            }
+
+            if (!LaunchAndConnectHelperLocked("Windows Diagnostics", out ElevationState failureState, out string reason))
+            {
+                if (_activeMode != MonitoringMode.Advanced)
+                {
+                    _elevationState = failureState;
+                }
+                failureReason = reason;
+                return false;
+            }
+
+            _elevationState = ElevationState.Connected;
+            RecordActivity(ActivityCategory.Diagnostics, ActivitySeverity.Info, "elevation:connected",
+                "Elevated helper connected for Windows Diagnostics",
+                "Authenticated Vergil.Elevated session established for read-only administrative diagnostics.",
+                ActivityResult.Success);
+            return true;
+        }
+    }
+
+    public bool TryStartDiagnosticJob(
+        string operation,
+        string? volumeLetter,
+        out ElevatedDiagnosticJobStartPayload? payload,
+        out string? error)
+    {
+        payload = null;
+        error = null;
+        lock (_sync)
+        {
+            if (_disposed || !IsHelperRunningLocked())
+            {
+                error = "Vergil.Elevated helper is not connected.";
+                return false;
+            }
+
+            if (!TrySendRequestLocked(
+                    operation,
+                    allowActiveGpuPolling: false,
+                    includeMotherboardFans: false,
+                    out PrivilegedResponse? resp,
+                    out string? stage,
+                    volumeLetter: volumeLetter))
+            {
+                error = stage ?? "Failed to communicate with Vergil.Elevated.";
+                return false;
+            }
+
+            if (resp is null || !resp.Ok || string.IsNullOrWhiteSpace(resp.PayloadJson))
+            {
+                error = resp?.Error ?? "Vergil.Elevated rejected the diagnostic request.";
+                return false;
+            }
+
+            try
+            {
+                payload = JsonSerializer.Deserialize<ElevatedDiagnosticJobStartPayload>(resp.PayloadJson, DeserializerOptions);
+                if (payload is null)
+                {
+                    error = "Failed to parse diagnostic job start response.";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"Failed to parse diagnostic job start response: {ex.Message}";
+                return false;
+            }
+        }
+    }
+
+    public bool TryPollDiagnosticJob(
+        string jobId,
+        out ElevatedDiagnosticJobStatusPayload? payload,
+        out string? error)
+    {
+        payload = null;
+        error = null;
+        lock (_sync)
+        {
+            if (_disposed || !IsHelperRunningLocked())
+            {
+                error = "Vergil.Elevated helper disconnected while diagnostic job was running.";
+                return false;
+            }
+
+            if (!TrySendRequestLocked(
+                    PrivilegedOperations.DiagPollJob,
+                    allowActiveGpuPolling: false,
+                    includeMotherboardFans: false,
+                    out PrivilegedResponse? resp,
+                    out string? stage,
+                    jobId: jobId))
+            {
+                error = stage ?? "Failed to poll diagnostic job status.";
+                return false;
+            }
+
+            if (resp is null || !resp.Ok || string.IsNullOrWhiteSpace(resp.PayloadJson))
+            {
+                error = resp?.Error ?? "Vergil.Elevated rejected the diagnostic poll request.";
+                return false;
+            }
+
+            try
+            {
+                payload = JsonSerializer.Deserialize<ElevatedDiagnosticJobStatusPayload>(resp.PayloadJson, DeserializerOptions);
+                if (payload is null)
+                {
+                    error = "Failed to parse diagnostic job status response.";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"Failed to parse diagnostic job status response: {ex.Message}";
+                return false;
+            }
+        }
+    }
+
+    public bool TryCancelDiagnosticJob(
+        string jobId,
+        out ElevatedDiagnosticCancelPayload? payload,
+        out string? error)
+    {
+        payload = null;
+        error = null;
+        lock (_sync)
+        {
+            if (_disposed || !IsHelperRunningLocked())
+            {
+                error = "Vergil.Elevated helper is not connected.";
+                return false;
+            }
+
+            if (!TrySendRequestLocked(
+                    PrivilegedOperations.DiagCancelJob,
+                    allowActiveGpuPolling: false,
+                    includeMotherboardFans: false,
+                    out PrivilegedResponse? resp,
+                    out string? stage,
+                    jobId: jobId))
+            {
+                error = stage ?? "Failed to send diagnostic cancellation request.";
+                return false;
+            }
+
+            if (resp is null || !resp.Ok || string.IsNullOrWhiteSpace(resp.PayloadJson))
+            {
+                error = resp?.Error ?? "Vergil.Elevated rejected the cancellation request.";
+                return false;
+            }
+
+            try
+            {
+                payload = JsonSerializer.Deserialize<ElevatedDiagnosticCancelPayload>(resp.PayloadJson, DeserializerOptions);
+                if (payload is null)
+                {
+                    error = "Failed to parse diagnostic cancellation response.";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"Failed to parse diagnostic cancellation response: {ex.Message}";
+                return false;
+            }
+        }
+    }
+
+    private bool LaunchAndConnectHelperLocked(string purposeLabel, out ElevationState failureState, out string failureReason)
+    {
+        // 1. Enforce trusted read-only deployment location before ever invoking UAC.
+        TrustedDeploymentCheckResult trustCheck = _deploymentPolicy.ValidateElevatedExecutable(_helperExecutablePath);
+        if (!trustCheck.IsTrusted || string.IsNullOrWhiteSpace(trustCheck.ResolvedExecutablePath))
+        {
+            ShutdownHelperLocked();
+            failureState = ElevationState.BlockedUntrustedLocation;
+            failureReason = trustCheck.Reason;
+            RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:blocked",
+                "Elevation blocked by trusted deployment policy",
+                trustCheck.Reason,
+                ActivityResult.Denied);
+            return false;
+        }
+
+        // 2. Verify neither the current process environment nor HKCU\Environment contains pre-Main CLR/loader overrides.
+        LaunchEnvironmentCheckResult envCheck = _environmentPolicy.ValidateLaunchEnvironment();
+        if (!envCheck.IsSafe)
+        {
+            ShutdownHelperLocked();
+            failureState = ElevationState.Error;
+            failureReason = envCheck.Reason;
+            RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:blocked",
+                "Elevation blocked by launch environment guard",
+                envCheck.Reason,
+                ActivityResult.Denied);
+            return false;
+        }
+
+        // 3. Generate per-session 256-bit random token stored in an owner-only NTFS file (never passed on CLI).
+        string pipeName = $"vergil-elevated-{Guid.NewGuid():N}";
+        string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        string callerSid = WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;
+        int callerPid = Environment.ProcessId;
+
+        string? tokenFile;
+        try
+        {
+            tokenFile = WriteProtectedSessionTokenFile(token);
+        }
+        catch (Exception ex)
+        {
+            failureState = ElevationState.Error;
+            failureReason = $"Unable to create protected IPC authentication token: {ex.Message}";
+            RecordActivity(ActivityCategory.Security, ActivitySeverity.Critical, "elevation:failed",
+                "Elevated session setup failed",
+                "Unable to create owner-only IPC authentication token file.",
+                ActivityResult.Failed, ex.Message);
+            return false;
+        }
+
+        _elevationState = ElevationState.PendingUac;
+        RecordActivity(ActivityCategory.Security, ActivitySeverity.Info, "elevation:requested",
+            $"{purposeLabel} UAC elevation requested",
+            $"Requesting controlled administrative elevation via Vergil.Launcher for {purposeLabel}.",
+            ActivityResult.Info);
+
+        string args = $"--pipe \"{pipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenFile}\"";
+        ElevatedLaunchResult launch = _launcher.LaunchElevated(trustCheck.ResolvedExecutablePath, args);
+
+        if (launch.Outcome == ElevatedLaunchOutcome.DeniedByUser)
+        {
+            TryDeleteFile(tokenFile);
+            failureState = ElevationState.DeniedByUser;
+            failureReason = "Elevation was declined in UAC. Standard Monitoring remains active.";
+            RecordActivity(ActivityCategory.Security, ActivitySeverity.Info, "elevation:denied",
+                "UAC elevation declined by user",
+                $"User declined the UAC prompt for {purposeLabel}.",
+                ActivityResult.Denied);
+            return false;
+        }
+
+        if (launch.Outcome != ElevatedLaunchOutcome.Started || launch.Process is null)
+        {
+            TryDeleteFile(tokenFile);
+            failureState = ElevationState.Unavailable;
+            failureReason = $"Unable to launch Vergil.Launcher ({launch.ErrorMessage ?? "unknown error"}).";
+            RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:failed",
+                "Failed to start Vergil.Launcher",
+                failureReason,
+                ActivityResult.Failed);
+            return false;
+        }
+
+        _helperProcess = launch.Process;
+        _pipeName = pipeName;
+        _sessionToken = token;
+
+        // 4. Verify pipe handshake with timeout and concise secret-free stage diagnostics.
+        if (!WaitForHelperHandshakeLocked(TimeSpan.FromSeconds(8), out string handshakeDiagnostic))
+        {
+            TryDeleteFile(tokenFile);
+            ShutdownHelperLocked();
+            failureState = ElevationState.Error;
+            failureReason = $"Authenticated IPC handshake failed ({handshakeDiagnostic}).";
+            RecordActivity(ActivityCategory.Security, ActivitySeverity.Critical, "elevation:failed",
+                "Elevated IPC handshake failed",
+                failureReason,
+                ActivityResult.Failed);
+            return false;
+        }
+
+        failureState = ElevationState.Connected;
+        failureReason = string.Empty;
+        return true;
     }
 
     public AdvancedSensorSnapshotPayload? TrySampleAdvancedSensors()
@@ -500,7 +709,9 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
         bool allowActiveGpuPolling,
         bool includeMotherboardFans,
         out PrivilegedResponse? response,
-        out string? failureStage)
+        out string? failureStage,
+        string? volumeLetter = null,
+        string? jobId = null)
     {
         response = null;
         failureStage = null;
@@ -534,7 +745,9 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 RequestId: Guid.NewGuid().ToString("N"),
                 AuthToken: _sessionToken,
                 AllowActiveGpuPolling: allowActiveGpuPolling,
-                IncludeMotherboardFans: includeMotherboardFans);
+                IncludeMotherboardFans: includeMotherboardFans,
+                VolumeLetter: volumeLetter,
+                JobId: jobId);
 
             string reqJson = JsonSerializer.Serialize(req, SerializerOptions);
             using var writer = new StreamWriter(client, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };

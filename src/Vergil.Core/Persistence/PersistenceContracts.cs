@@ -126,6 +126,9 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
     ActivityLogPageResult QueryActivityEvents(ActivityLogQuery query);
     IReadOnlyList<ActivityEventRecord> QueryActivityEventsForExport(ActivityLogQuery query, int maxRows = 10000);
 
+    void RecordDiagnosticResult(Vergil.Core.Diagnostics.DiagnosticCheckResult result);
+    IReadOnlyList<Vergil.Core.Diagnostics.DiagnosticCheckResult> QueryRecentDiagnosticResults(int maxRows = 50);
+
     StorageStatistics GetStorageStatistics();
     ClearDataResult ClearTelemetryHistory();
     ClearDataResult ClearActivityLog();
