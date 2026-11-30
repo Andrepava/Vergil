@@ -30,15 +30,15 @@ public sealed class FoundationMetadataProvider : IApplicationMetadataProvider
             new("system-maintenance", "System Maintenance", FeatureImplementationState.Available,
                 "Previewed, explicitly confirmed temporary files cleanup, Recycle Bin emptying, and detached elevated Windows servicing (DISM /StartComponentCleanup, DISM /RestoreHealth, SFC /scannow)."),
             new("security-updates", "Security & Updates", FeatureImplementationState.Available,
-                "Read-only Microsoft Defender status active; scans, signature updates, and WinGet updates remain unimplemented."),
+                "Microsoft Defender status, manual signature updates & quick scans (with third-party AV guardrails), and standard-user WinGet software update discovery & confirmed installation."),
             new("local-persistence", "Local Activity & History Storage", FeatureImplementationState.Available,
-                "Local SQLite (WAL) persistence active under LocalApplicationData: 30-second telemetry history (7d retention), diagnostics, maintenance runs, and Activity Log (90d retention).")
+                "Local SQLite (WAL) persistence active under LocalApplicationData: 30-second telemetry history (7d retention), diagnostics, maintenance, security/updates, and Activity Log (90d retention).")
         ];
 
         return new ApplicationMetadata(
             ProductName: "VERGIL",
             Description: "Hardware Monitoring & System Management",
-            MilestoneStage: "Windows Maintenance",
+            MilestoneStage: "Security & Software Updates",
             HostRuntime: ".NET 10 / WPF / WebView2",
             IsMonitoringImplemented: true,
             IsDiagnosticsImplemented: true,

@@ -521,7 +521,7 @@ public sealed class MaintenanceTests
             using (var store = new SqlitePersistenceStore(dbPath))
             {
                 Assert.True(store.IsHealthy);
-                Assert.Equal(3, store.GetStorageStatistics().SchemaVersion);
+                Assert.Equal(SqlitePersistenceStore.CurrentSchemaVersion, store.GetStorageStatistics().SchemaVersion);
 
                 store.RecordMaintenanceResult(sample);
                 await store.FlushAsync();

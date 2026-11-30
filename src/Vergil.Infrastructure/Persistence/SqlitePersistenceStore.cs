@@ -7,6 +7,7 @@ using Microsoft.Data.Sqlite;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
 using Vergil.Core.Persistence;
+using Vergil.Core.Security;
 using Vergil.Core.Telemetry;
 
 namespace Vergil.Infrastructure.Persistence;
@@ -19,7 +20,7 @@ namespace Vergil.Infrastructure.Persistence;
 /// </summary>
 public sealed class SqlitePersistenceStore : IPersistenceStore
 {
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
     public const int DefaultTelemetryRetentionDays = 7;
     public const int DefaultActivityRetentionDays = 90;
 
@@ -329,6 +330,57 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
             tx.Commit();
             currentVersion = 3;
+        }
+
+        if (currentVersion < 4)
+        {
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using var mig4 = conn.CreateCommand();
+            mig4.Transaction = tx;
+            mig4.CommandText = """
+                CREATE TABLE IF NOT EXISTS security_update_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    operation_kind TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at_utc TEXT NOT NULL,
+                    completed_at_utc TEXT NOT NULL,
+                    completed_at_ms INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    used_elevation INTEGER NOT NULL,
+                    exit_code INTEGER NULL,
+                    installed_version_before TEXT NULL,
+                    target_version TEXT NULL,
+                    installed_version_after TEXT NULL,
+                    restart_required INTEGER NOT NULL,
+                    data_source TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    details_json TEXT NOT NULL,
+                    raw_output_excerpt TEXT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sec_completed
+                    ON security_update_runs (completed_at_ms DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_sec_target_completed
+                    ON security_update_runs (target_id, completed_at_ms DESC);
+                """;
+            mig4.ExecuteNonQuery();
+
+            using var recordMig4 = conn.CreateCommand();
+            recordMig4.Transaction = tx;
+            recordMig4.CommandText = """
+                INSERT INTO schema_migrations (version, applied_at_utc, description)
+                VALUES (@ver, @ts, @desc);
+                """;
+            recordMig4.Parameters.AddWithValue("@ver", 4);
+            recordMig4.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToString("O"));
+            recordMig4.Parameters.AddWithValue("@desc", "Add security_update_runs persistence table and indexes");
+            recordMig4.ExecuteNonQuery();
+
+            tx.Commit();
+            currentVersion = 4;
         }
 
         lock (_statusSync)
@@ -1245,6 +1297,135 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         }
     }
 
+    public void RecordSecurityUpdateResult(SecurityOperationResult result)
+    {
+        if (result is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        _writeChannel.Writer.TryWrite(() =>
+        {
+            WriteSecurityUpdateResultSync(result);
+            return Task.CompletedTask;
+        });
+    }
+
+    private void WriteSecurityUpdateResultSync(SecurityOperationResult result)
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO security_update_runs (
+                    operation_kind, target_id, display_name, status,
+                    started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
+                    used_elevation, exit_code, installed_version_before, target_version,
+                    installed_version_after, restart_required, data_source, summary,
+                    details_json, raw_output_excerpt)
+                VALUES (
+                    @kind, @targetId, @name, @status,
+                    @startedUtc, @completedUtc, @completedMs, @durationMs,
+                    @usedElev, @exitCode, @verBefore, @verTarget,
+                    @verAfter, @restart, @source, @summary,
+                    @detailsJson, @rawOut);
+                """;
+            cmd.Parameters.AddWithValue("@kind", result.OperationKind.ToString());
+            cmd.Parameters.AddWithValue("@targetId", result.TargetId);
+            cmd.Parameters.AddWithValue("@name", result.DisplayName);
+            cmd.Parameters.AddWithValue("@status", result.Status.ToString());
+            cmd.Parameters.AddWithValue("@startedUtc", result.StartedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@completedUtc", result.CompletedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@completedMs", result.CompletedAtUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
+            cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
+            cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@verBefore", (object?)result.InstalledVersionBefore ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@verTarget", (object?)result.TargetVersion ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@verAfter", (object?)result.InstalledVersionAfter ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@restart", result.RestartRequired ? 1 : 0);
+            cmd.Parameters.AddWithValue("@source", result.DataSource);
+            cmd.Parameters.AddWithValue("@summary", result.Summary);
+            cmd.Parameters.AddWithValue("@detailsJson", JsonSerializer.Serialize(result.Details));
+            cmd.Parameters.AddWithValue("@rawOut", (object?)result.RawOutputExcerpt ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+
+            tx.Commit();
+            MarkHealthy();
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Security/update result write failed", ex, attemptEventLog: true);
+        }
+    }
+
+    public IReadOnlyList<SecurityOperationResult> QueryRecentSecurityUpdateResults(int maxRows = 50)
+    {
+        int capped = Math.Clamp(maxRows, 1, 500);
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            var list = new List<SecurityOperationResult>(capped);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT id, operation_kind, target_id, display_name, status,
+                       started_at_utc, completed_at_utc, duration_ms, used_elevation,
+                       exit_code, installed_version_before, target_version, installed_version_after,
+                       restart_required, data_source, summary, details_json, raw_output_excerpt
+                FROM security_update_runs
+                ORDER BY completed_at_ms DESC, id DESC
+                LIMIT @limit;
+                """;
+            cmd.Parameters.AddWithValue("@limit", capped);
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                long id = reader.GetInt64(0);
+                SecurityOperationKind kind = Enum.TryParse<SecurityOperationKind>(reader.GetString(1), true, out var k) ? k : SecurityOperationKind.WinGetPackageUpdate;
+                string targetId = reader.GetString(2);
+                string name = reader.GetString(3);
+                SecurityOperationStatus status = Enum.TryParse<SecurityOperationStatus>(reader.GetString(4), true, out var st) ? st : SecurityOperationStatus.Inconclusive;
+                DateTimeOffset started = DateTimeOffset.TryParse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var sDt) ? sDt : DateTimeOffset.UtcNow;
+                DateTimeOffset completed = DateTimeOffset.TryParse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var cDt) ? cDt : DateTimeOffset.UtcNow;
+                long durationMs = reader.GetInt64(7);
+                bool usedElev = reader.GetInt64(8) != 0;
+                int? exitCode = reader.IsDBNull(9) ? null : reader.GetInt32(9);
+                string? verBefore = reader.IsDBNull(10) ? null : reader.GetString(10);
+                string? verTarget = reader.IsDBNull(11) ? null : reader.GetString(11);
+                string? verAfter = reader.IsDBNull(12) ? null : reader.GetString(12);
+                bool restart = reader.GetInt64(13) != 0;
+                string source = reader.GetString(14);
+                string summary = reader.GetString(15);
+                string detailsJson = reader.GetString(16);
+                string? rawOut = reader.IsDBNull(17) ? null : reader.GetString(17);
+
+                IReadOnlyList<string> details;
+                try
+                {
+                    details = JsonSerializer.Deserialize<List<string>>(detailsJson) ?? [];
+                }
+                catch
+                {
+                    details = [];
+                }
+
+                list.Add(new SecurityOperationResult(
+                    id, kind, targetId, name, status, started, completed, durationMs, usedElev, exitCode,
+                    verBefore, verTarget, verAfter, restart, source, summary, details, rawOut));
+            }
+            return list;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Security/update results query failed", ex, attemptEventLog: false);
+            return Array.Empty<SecurityOperationResult>();
+        }
+    }
+
     public StorageStatistics GetStorageStatistics()
     {
         long fileSize = ComputeTotalDatabaseBytes(_databasePath);
@@ -1443,6 +1624,14 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             delMaint.CommandText = "DELETE FROM maintenance_runs WHERE completed_at_ms < @cutoff;";
             delMaint.Parameters.AddWithValue("@cutoff", activityCutoffMs);
             removed += delMaint.ExecuteNonQuery();
+        }
+
+        using (var delSec = conn.CreateCommand())
+        {
+            delSec.Transaction = tx;
+            delSec.CommandText = "DELETE FROM security_update_runs WHERE completed_at_ms < @cutoff;";
+            delSec.Parameters.AddWithValue("@cutoff", activityCutoffMs);
+            removed += delSec.ExecuteNonQuery();
         }
 
         tx.Commit();

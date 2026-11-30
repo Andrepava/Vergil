@@ -111,7 +111,9 @@ internal sealed class PrivilegedRequestDispatcher
                 or PrivilegedOperations.DiagQueryVolumeDirtyBit
                 or PrivilegedOperations.MaintDismStartComponentCleanup
                 or PrivilegedOperations.MaintDismRestoreHealth
-                or PrivilegedOperations.MaintSfcScanNow => Serialize(new PrivilegedResponse(
+                or PrivilegedOperations.MaintSfcScanNow
+                or PrivilegedOperations.SecDefenderUpdateSignatures
+                or PrivilegedOperations.SecDefenderQuickScan => Serialize(new PrivilegedResponse(
                     Operation: req.Operation,
                     Ok: true,
                     RequestId: req.RequestId,

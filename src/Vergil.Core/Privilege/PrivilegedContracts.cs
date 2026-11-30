@@ -66,6 +66,10 @@ public static class PrivilegedOperations
     public const string MaintDismRestoreHealth = "maintenance:dismRestoreHealth";
     public const string MaintSfcScanNow = "maintenance:sfcScanNow";
 
+    // Strictly allowlisted user-confirmed Microsoft Defender operations (fixed System32 commands only; never modifies AV settings).
+    public const string SecDefenderUpdateSignatures = "security:defenderUpdateSignatures";
+    public const string SecDefenderQuickScan = "security:defenderQuickScan";
+
     public static readonly IReadOnlySet<string> AllowedOperations = new HashSet<string>(StringComparer.Ordinal)
     {
         Ping,
@@ -83,7 +87,9 @@ public static class PrivilegedOperations
         DiagCancelJob,
         MaintDismStartComponentCleanup,
         MaintDismRestoreHealth,
-        MaintSfcScanNow
+        MaintSfcScanNow,
+        SecDefenderUpdateSignatures,
+        SecDefenderQuickScan
     };
 }
 

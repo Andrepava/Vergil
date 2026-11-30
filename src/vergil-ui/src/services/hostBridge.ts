@@ -20,9 +20,13 @@ import type {
   MonitoringMode,
   MonitoringModeStatus,
   ProcessTelemetry,
+  SecurityActionStartResponse,
+  SecurityAndUpdatesStateSnapshot,
   StorageStatistics,
   TelemetryHistoryResponse,
-  TelemetrySnapshotEnvelope
+  TelemetrySnapshotEnvelope,
+  WinGetDiscoveryResult,
+  WinGetSelectedPackageRequest
 } from '../types/telemetry';
 
 interface WebView2Bridge {
@@ -119,7 +123,7 @@ function ensureDispatcherAttached(): void {
 }
 
 function sendHostRequest<T>(
-  payload: Record<string, string | number | boolean | string[]>,
+  payload: Record<string, unknown>,
   timeoutMs = 2500
 ): Promise<HostBridgeResponse<T> | null> {
   const webview = window.chrome?.webview;
@@ -386,6 +390,64 @@ export async function executeMaintenanceOperation(
     started: false,
     operationId,
     message: resp?.error ?? 'Unable to start maintenance operation.'
+  };
+}
+
+export async function requestSecurityUpdatesState(): Promise<SecurityAndUpdatesStateSnapshot | null> {
+  const resp = await sendHostRequest<SecurityAndUpdatesStateSnapshot>({ action: 'security:getState' }, 4000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function startDefenderAction(
+  operationId: 'defender:updateSignatures' | 'defender:quickScan',
+  confirmed: boolean
+): Promise<SecurityActionStartResponse> {
+  const resp = await sendHostRequest<SecurityActionStartResponse>(
+    {
+      action: 'security:runDefenderAction',
+      operationId,
+      confirmed
+    },
+    10000
+  );
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    started: false,
+    message: resp?.error ?? 'Unable to start Microsoft Defender action.'
+  };
+}
+
+export async function discoverWinGetUpdates(): Promise<WinGetDiscoveryResult | null> {
+  const resp = await sendHostRequest<WinGetDiscoveryResult>({ action: 'updates:discover' }, 50000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function startWinGetUpdates(
+  packages: WinGetSelectedPackageRequest[],
+  confirmed: boolean
+): Promise<SecurityActionStartResponse> {
+  const resp = await sendHostRequest<SecurityActionStartResponse>(
+    {
+      action: 'updates:installSelected',
+      packages,
+      confirmed
+    },
+    10000
+  );
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    started: false,
+    message: resp?.error ?? 'Unable to start WinGet package updates.'
   };
 }
 

@@ -340,6 +340,10 @@ export function App() {
           defenderLoading={defenderLoading}
           hostAvailable={hostAvailable}
           onRefreshDefender={() => void refreshDefenderStatus()}
+          onOperationCompleted={() => {
+            void refreshDefenderStatus();
+            void refreshRecentEvents();
+          }}
         />
       )}
       {activeSection === 'activity' && <ActivityPage hostAvailable={hostAvailable} />}

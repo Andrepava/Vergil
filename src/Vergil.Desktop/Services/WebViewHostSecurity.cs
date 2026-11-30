@@ -46,6 +46,7 @@ public sealed class WebViewHostSecurity
     private readonly IPersistenceStore? _persistenceStore;
     private readonly IDiagnosticsService? _diagnosticsService;
     private readonly IMaintenanceService? _maintenanceService;
+    private readonly ISecurityUpdateService? _securityUpdateService;
     private readonly Func<string, string, string?>? _selectExportDestination;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _rateSync = new();
@@ -60,7 +61,8 @@ public sealed class WebViewHostSecurity
         IPersistenceStore? persistenceStore = null,
         Func<string, string, string?>? selectExportDestination = null,
         IDiagnosticsService? diagnosticsService = null,
-        IMaintenanceService? maintenanceService = null)
+        IMaintenanceService? maintenanceService = null,
+        ISecurityUpdateService? securityUpdateService = null)
     {
         _metadataProvider = metadataProvider;
         _monitoringService = monitoringService;
@@ -69,6 +71,7 @@ public sealed class WebViewHostSecurity
         _persistenceStore = persistenceStore;
         _diagnosticsService = diagnosticsService;
         _maintenanceService = maintenanceService;
+        _securityUpdateService = securityUpdateService;
         _selectExportDestination = selectExportDestination;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
@@ -195,6 +198,14 @@ public sealed class WebViewHostSecurity
             HostBridgeActions.PreviewMaintenanceOperation => HandlePreviewMaintenanceOperation(request.OperationId, requestId),
 
             HostBridgeActions.ExecuteMaintenanceOperation => HandleExecuteMaintenanceOperation(request.OperationId, request.Confirmed, request.PreviewId, requestId),
+
+            HostBridgeActions.GetSecurityUpdatesState => HandleGetSecurityUpdatesState(requestId),
+
+            HostBridgeActions.RunDefenderAction => HandleRunDefenderAction(request.OperationId, request.Confirmed, requestId),
+
+            HostBridgeActions.DiscoverWinGetUpdates => HandleDiscoverWinGetUpdates(requestId),
+
+            HostBridgeActions.ExecuteWinGetUpdates => HandleExecuteWinGetUpdates(request.Packages, request.Confirmed, requestId),
 
             _ => SerializeResponse(new HostBridgeResponse(
                 Action: request.Action,
@@ -351,7 +362,9 @@ public sealed class WebViewHostSecurity
                 RequestId: requestId));
         }
 
-        DefenderStatus status = _defenderProvider.GetDefenderStatus();
+        DefenderStatus status = _securityUpdateService is not null
+            ? _securityUpdateService.RefreshDefenderStatus()
+            : _defenderProvider.GetDefenderStatus();
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.GetDefenderStatus,
             Ok: true,
@@ -816,6 +829,136 @@ public sealed class WebViewHostSecurity
 
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.ExecuteMaintenanceOperation,
+            Ok: resp.Started,
+            Payload: resp,
+            Error: resp.Started ? null : resp.Message,
+            RequestId: requestId));
+    }
+
+    private string HandleGetSecurityUpdatesState(string? requestId)
+    {
+        if (_securityUpdateService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.GetSecurityUpdatesState,
+                Ok: false,
+                Error: "Security & Updates service is not initialized.",
+                RequestId: requestId));
+        }
+
+        SecurityAndUpdatesStateSnapshot state = _securityUpdateService.GetStateSnapshot();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.GetSecurityUpdatesState,
+            Ok: true,
+            Payload: state,
+            RequestId: requestId));
+    }
+
+    private string HandleRunDefenderAction(string? operationId, bool? confirmed, string? requestId)
+    {
+        if (_securityUpdateService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.RunDefenderAction,
+                Ok: false,
+                Error: "Security & Updates service is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (string.IsNullOrWhiteSpace(operationId) || !SecurityActionIds.AllDefenderActions.Contains(operationId))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.RunDefenderAction,
+                Ok: false,
+                Error: "Defender action rejected: operation is not in the VERGIL allowlist.",
+                RequestId: requestId));
+        }
+
+        if (confirmed != true)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.RunDefenderAction,
+                Ok: false,
+                Error: "Defender action rejected: explicit user confirmation is required.",
+                RequestId: requestId));
+        }
+
+        SecurityActionStartResponse resp = _securityUpdateService.StartDefenderAction(operationId, confirmed: true);
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.RunDefenderAction,
+            Ok: resp.Started,
+            Payload: resp,
+            Error: resp.Started ? null : resp.Message,
+            RequestId: requestId));
+    }
+
+    private string HandleDiscoverWinGetUpdates(string? requestId)
+    {
+        if (_securityUpdateService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.DiscoverWinGetUpdates,
+                Ok: false,
+                Error: "Security & Updates service is not initialized.",
+                RequestId: requestId));
+        }
+
+        WinGetDiscoveryResult result = _securityUpdateService.DiscoverWinGetUpdates();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.DiscoverWinGetUpdates,
+            Ok: true,
+            Payload: result,
+            RequestId: requestId));
+    }
+
+    private string HandleExecuteWinGetUpdates(
+        IReadOnlyList<WinGetSelectedPackageRequest>? packages,
+        bool? confirmed,
+        string? requestId)
+    {
+        if (_securityUpdateService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExecuteWinGetUpdates,
+                Ok: false,
+                Error: "Security & Updates service is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (confirmed != true)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExecuteWinGetUpdates,
+                Ok: false,
+                Error: "WinGet update rejected: explicit user confirmation is required.",
+                RequestId: requestId));
+        }
+
+        if (packages is null || packages.Count == 0 || packages.Count > SecurityUpdateValidator.MaxPackagesPerBatch)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExecuteWinGetUpdates,
+                Ok: false,
+                Error: $"WinGet update rejected: select between 1 and {SecurityUpdateValidator.MaxPackagesPerBatch} packages.",
+                RequestId: requestId));
+        }
+
+        foreach (WinGetSelectedPackageRequest pkg in packages)
+        {
+            string? err = SecurityUpdateValidator.ValidateSelectedPackage(pkg);
+            if (err is not null)
+            {
+                return SerializeResponse(new HostBridgeResponse(
+                    Action: HostBridgeActions.ExecuteWinGetUpdates,
+                    Ok: false,
+                    Error: $"WinGet update rejected: {err}",
+                    RequestId: requestId));
+            }
+        }
+
+        SecurityActionStartResponse resp = _securityUpdateService.StartWinGetUpdates(packages, confirmed: true);
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.ExecuteWinGetUpdates,
             Ok: resp.Started,
             Payload: resp,
             Error: resp.Started ? null : resp.Message,

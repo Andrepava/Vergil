@@ -27,6 +27,10 @@ public static class HostBridgeActions
     public const string GetMaintenanceState = "maintenance:getState";
     public const string PreviewMaintenanceOperation = "maintenance:preview";
     public const string ExecuteMaintenanceOperation = "maintenance:execute";
+    public const string GetSecurityUpdatesState = "security:getState";
+    public const string RunDefenderAction = "security:runDefenderAction";
+    public const string DiscoverWinGetUpdates = "updates:discover";
+    public const string ExecuteWinGetUpdates = "updates:installSelected";
 
     // Host-pushed event action (not accepted as an inbound client request)
     public const string TelemetrySnapshotEvent = "telemetry:snapshot";
@@ -51,7 +55,11 @@ public static class HostBridgeActions
         ExportBatteryReport,
         GetMaintenanceState,
         PreviewMaintenanceOperation,
-        ExecuteMaintenanceOperation
+        ExecuteMaintenanceOperation,
+        GetSecurityUpdatesState,
+        RunDefenderAction,
+        DiscoverWinGetUpdates,
+        ExecuteWinGetUpdates
     };
 
     public static readonly IReadOnlySet<string> AllowedExportFormats = new HashSet<string>(StringComparer.Ordinal)
@@ -142,6 +150,7 @@ public sealed record HostBridgeRequest(
     [property: JsonPropertyName("volumeLetter")] string? VolumeLetter = null,
     [property: JsonPropertyName("operationId")] string? OperationId = null,
     [property: JsonPropertyName("previewId")] string? PreviewId = null,
+    [property: JsonPropertyName("packages")] IReadOnlyList<Vergil.Core.Security.WinGetSelectedPackageRequest>? Packages = null,
     [property: JsonPropertyName("requestId")] string? RequestId = null);
 
 /// <summary>

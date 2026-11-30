@@ -132,6 +132,9 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
     void RecordMaintenanceResult(Vergil.Core.Maintenance.MaintenanceExecutionResult result);
     IReadOnlyList<Vergil.Core.Maintenance.MaintenanceExecutionResult> QueryRecentMaintenanceResults(int maxRows = 50);
 
+    void RecordSecurityUpdateResult(Vergil.Core.Security.SecurityOperationResult result);
+    IReadOnlyList<Vergil.Core.Security.SecurityOperationResult> QueryRecentSecurityUpdateResults(int maxRows = 50);
+
     StorageStatistics GetStorageStatistics();
     ClearDataResult ClearTelemetryHistory();
     ClearDataResult ClearActivityLog();

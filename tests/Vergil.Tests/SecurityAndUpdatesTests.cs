@@ -1,0 +1,642 @@
+using System.IO;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Vergil.Core.Contracts;
+using Vergil.Core.Privilege;
+using Vergil.Core.Security;
+using Vergil.Desktop.Services;
+using Vergil.Elevated;
+using Vergil.Infrastructure;
+using Vergil.Infrastructure.Persistence;
+using Vergil.Infrastructure.Security;
+using Xunit;
+
+namespace Vergil.Tests;
+
+public sealed class SecurityAndUpdatesTests
+{
+    private const string ValidToken = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210";
+    private const int ExpectedPid = 8181;
+
+    // -------------------------------------------------------------------------
+    // 1. Defender Availability, Third-Party AV Restrictions & Simulated Execution
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(DefenderProtectionState.Active, true)]
+    [InlineData(DefenderProtectionState.Passive, false)]
+    [InlineData(DefenderProtectionState.ReplacedByThirdParty, false)]
+    [InlineData(DefenderProtectionState.Disabled, false)]
+    [InlineData(DefenderProtectionState.Unavailable, false)]
+    public void DefenderAvailability_AllowsActionsOnlyWhenActive_AndExplainsRestrictions(
+        DefenderProtectionState state, bool expectedAllowed)
+    {
+        var status = MakeDefenderStatus(state);
+        DefenderActionAvailability avail = SecurityUpdateValidator.EvaluateDefenderAvailability(status);
+
+        Assert.Equal(expectedAllowed, avail.CanUpdateSignatures);
+        Assert.Equal(expectedAllowed, avail.CanRunQuickScan);
+        if (!expectedAllowed)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(avail.DisabledReason));
+        }
+    }
+
+    [Fact]
+    public void DefenderExecution_BlockedWhenReplacedByThirdPartyAv_BothInServiceAndElevatedRunner()
+    {
+        var thirdPartyDefender = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.ReplacedByThirdParty));
+        var fakeElevated = new FakeSecurityElevatedClient();
+        var fakeRunner = new FakeSecurityCommandRunner();
+
+        using var service = new SecurityUpdateService(thirdPartyDefender, fakeElevated, commandRunner: fakeRunner);
+
+        SecurityActionStartResponse sigResp = service.StartDefenderAction(SecurityActionIds.DefenderUpdateSignatures, confirmed: true);
+        Assert.False(sigResp.Started);
+        Assert.Contains("third-party", sigResp.Message, StringComparison.OrdinalIgnoreCase);
+
+        SecurityActionStartResponse scanResp = service.StartDefenderAction(SecurityActionIds.DefenderQuickScan, confirmed: true);
+        Assert.False(scanResp.Started);
+        Assert.Empty(fakeRunner.Invocations);
+        Assert.Equal(0, fakeElevated.StartCalls);
+
+        // Defense in depth: ElevatedDiagnosticRunner ALSO rejects when Defender is not Active
+        using var elevatedRunner = new ElevatedDiagnosticRunner(
+            servicingLogDirectory: Path.Combine(Path.GetTempPath(), $"vergil-def-test-{Guid.NewGuid():N}"),
+            defenderStatusCheck: () => MakeDefenderStatus(DefenderProtectionState.ReplacedByThirdParty));
+
+        Assert.Throws<InvalidOperationException>(() =>
+            elevatedRunner.StartJob(PrivilegedOperations.SecDefenderQuickScan, null));
+    }
+
+    [Fact]
+    public async Task DefenderExecution_RequiresConfirmation_FallsBackToElevatedOnlyOnAccessDenied_AndRefreshesStatus()
+    {
+        var defenderProvider = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active, sigVersion: "1.421.1.0"));
+        var fakeElevated = new FakeSecurityElevatedClient();
+        var fakeRunner = new FakeSecurityCommandRunner
+        {
+            // Simulate standard-user Access Denied (0x80041003) -> must fall back cleanly to Vergil.Elevated
+            NextPowerShellOutput = new CommandExecutionOutput(true, 1, string.Empty, "Access denied (0x80041003)")
+        };
+
+        using var service = new SecurityUpdateService(defenderProvider, fakeElevated, commandRunner: fakeRunner);
+
+        // Unconfirmed rejected
+        Assert.False(service.StartDefenderAction(SecurityActionIds.DefenderUpdateSignatures, confirmed: false).Started);
+
+        // Confirmed succeeds via elevated fallback and refreshes Defender status afterward
+        int callsBefore = defenderProvider.QueryCount;
+        SecurityActionStartResponse started = service.StartDefenderAction(SecurityActionIds.DefenderUpdateSignatures, confirmed: true);
+        Assert.True(started.Started);
+        await WaitForSecurityIdleAsync(service);
+
+        Assert.Equal(1, fakeElevated.StartCalls);
+        Assert.Equal(PrivilegedOperations.SecDefenderUpdateSignatures, fakeElevated.LastOperation);
+        Assert.True(defenderProvider.QueryCount >= callsBefore + 2); // Pre-check + post-completion refresh
+
+        var latest = Assert.Single(service.GetStateSnapshot().RecentResults);
+        Assert.Equal(SecurityOperationStatus.Completed, latest.Status);
+        Assert.True(latest.UsedElevation);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. WinGet Package & Argument Validation, Localized Parsing & Ambiguous Output
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("GitHub.GitHubDesktop", "winget", "3.7.1", true)]
+    [InlineData("9NBLGGH4NNS1", "msstore", "2026.1.0", true)]
+    [InlineData("--all", "winget", "1.0", false)]
+    [InlineData("Foo.Bar --silent", "winget", "1.0", false)]
+    [InlineData("Foo.Truncated\u2026", "winget", "1.0", false)]
+    [InlineData("Foo.Bar", "custom-untrusted", "1.0", false)]
+    [InlineData("Foo.Bar", "winget", "< 3.14.7", false)]
+    [InlineData("Foo.Bar", "winget", "Unknown", false)]
+    [InlineData("Foo.Bar", "winget", "1.0 --force", false)]
+    [InlineData("..\\Evil", "winget", "1.0", false)]
+    public void WinGetValidator_EnforcesExactPackageIdApprovedSourceAndVersion(
+        string id, string source, string version, bool expectedValid)
+    {
+        string? err = SecurityUpdateValidator.ValidateSelectedPackage(new WinGetSelectedPackageRequest(id, source, version));
+        Assert.Equal(expectedValid, err is null);
+    }
+
+    [Fact]
+    public void WinGetOutputParser_ParsesItalianAndEnglishTables_AndMarksTruncatedRowsAmbiguous()
+    {
+        string italianTable =
+            "   - \r   \\ \r" +
+            "Nome                                    Id                             Versione              Disponibile               Origine\r\n" +
+            "------------------------------------------------------------------------------------------------------------------------------\r\n" +
+            "GitHub Desktop                          GitHub.GitHubDesktop           3.6.11                3.7.1                     winget\r\n" +
+            "Python Launcher                         Python.Launcher                < 3.14.7              3.15.2                    winget\r\n" +
+            "Long Package                            Vendor.VeryLongPackageId\u2026      1.0.0                 2.0.0                     winget\r\n" +
+            "Custom App                              Vendor.CustomApp               1.0.0                 1.1.0                     thirdparty\r\n" +
+            "4 aggiornamenti disponibili.\r\n" +
+            "3 pacchetti contengono numeri di versione che non possono essere determinati.\r\n";
+
+        ParsedWinGetUpgradeTable parsed = WinGetOutputParser.ParseUpgradeList(italianTable);
+        Assert.True(parsed.HeaderRecognized);
+        Assert.Equal(4, parsed.Updates.Count);
+        Assert.Equal(3, parsed.UnknownVersionCount);
+
+        Assert.Equal("GitHub.GitHubDesktop", parsed.Updates[0].PackageId);
+        Assert.Equal("3.7.1", parsed.Updates[0].AvailableVersion);
+        Assert.False(parsed.Updates[0].IsAmbiguous);
+
+        Assert.Equal("< 3.14.7", parsed.Updates[1].InstalledVersion);
+        Assert.Equal("3.15.2", parsed.Updates[1].AvailableVersion);
+        Assert.False(parsed.Updates[1].IsAmbiguous);
+
+        // Truncated ID and unapproved source must be flagged ambiguous (unselectable)
+        Assert.True(parsed.Updates[2].IsAmbiguous);
+        Assert.True(parsed.Updates[3].IsAmbiguous);
+    }
+
+    [Fact]
+    public void WinGetClassifier_HandlesCompletedRestartRequiredPinnedFailedAndAmbiguous()
+    {
+        // Completed EN & IT
+        Assert.Equal(SecurityOperationStatus.Completed,
+            WinGetOutputParser.ClassifyWinGetUpgradeResult("GitHub.GitHubDesktop", "3.7.1", 0, "Successfully installed", null).Status);
+        Assert.Equal(SecurityOperationStatus.Completed,
+            WinGetOutputParser.ClassifyWinGetUpgradeResult("GitHub.GitHubDesktop", "3.7.1", 0, "Installazione riuscita", null).Status);
+
+        // Restart required (3010 & 0x8A15003A)
+        var r1 = WinGetOutputParser.ClassifyWinGetUpgradeResult("Microsoft.WSL", "3.0.5", WinGetOutputParser.ExitMsiRebootRequired, "", null);
+        Assert.Equal(SecurityOperationStatus.RestartRequired, r1.Status);
+        Assert.True(r1.RestartRequired);
+
+        var r2 = WinGetOutputParser.ClassifyWinGetUpgradeResult("Microsoft.WSL", "3.0.5", WinGetOutputParser.ExitRebootRequiredToFinish, "", null);
+        Assert.Equal(SecurityOperationStatus.RestartRequired, r2.Status);
+        Assert.True(r2.RestartRequired);
+
+        // Pinned & Not applicable -> Skipped
+        Assert.Equal(SecurityOperationStatus.Skipped,
+            WinGetOutputParser.ClassifyWinGetUpgradeResult("Foo.Pinned", "2.0", WinGetOutputParser.ExitPinnedByManifest, "", null).Status);
+        Assert.Equal(SecurityOperationStatus.Skipped,
+            WinGetOutputParser.ClassifyWinGetUpgradeResult("Foo.UpToDate", "2.0", WinGetOutputParser.ExitUpdateNotApplicable, "", null).Status);
+
+        // In use & non-zero -> Failed
+        Assert.Equal(SecurityOperationStatus.Failed,
+            WinGetOutputParser.ClassifyWinGetUpgradeResult("Foo.Busy", "2.0", WinGetOutputParser.ExitPackageInUse, "", null).Status);
+
+        // Exit code 0 with unrecognized localized output -> MUST be Inconclusive, never Completed!
+        Assert.Equal(SecurityOperationStatus.Inconclusive,
+            WinGetOutputParser.ClassifyWinGetUpgradeResult("Foo.UnknownLocale", "2.0", 0, "Unbekannte Ausgabe ohne Bestätigung", null).Status);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Simulated Sequential WinGet Updates, Exact Flags & No Elevation
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task WinGetUpdates_EnforcesConfirmationExactDiscoveryMatchForbiddenFlagsAbsent_AndNeverElevates()
+    {
+        var defender = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active));
+        var fakeElevated = new FakeSecurityElevatedClient();
+        var fakeRunner = new FakeSecurityCommandRunner
+        {
+            WinGetUpgradeListOutput =
+                "Name             Id                    Version  Available  Source\n" +
+                "-----------------------------------------------------------------\n" +
+                "GitHub Desktop   GitHub.GitHubDesktop  3.6.11   3.7.1      winget\n" +
+                "Obsidian         Obsidian.Obsidian     1.12.7   1.15.1     winget\n" +
+                "2 upgrades available.\n"
+        };
+
+        using var service = new SecurityUpdateService(defender, fakeElevated, commandRunner: fakeRunner);
+
+        // Must discover first before executing
+        Assert.False(service.StartWinGetUpdates(
+            [new WinGetSelectedPackageRequest("GitHub.GitHubDesktop", "winget", "3.7.1")], confirmed: true).Started);
+
+        WinGetDiscoveryResult disc = service.DiscoverWinGetUpdates();
+        Assert.True(disc.Succeeded);
+        Assert.Equal(2, disc.Updates.Count);
+
+        // Reject unconfirmed
+        Assert.False(service.StartWinGetUpdates(
+            [new WinGetSelectedPackageRequest("GitHub.GitHubDesktop", "winget", "3.7.1")], confirmed: false).Started);
+
+        // Reject unreviewed version mismatch
+        Assert.False(service.StartWinGetUpdates(
+            [new WinGetSelectedPackageRequest("GitHub.GitHubDesktop", "winget", "9.9.9")], confirmed: true).Started);
+
+        // Execute 2 packages sequentially: 1st succeeds, 2nd requires restart
+        fakeRunner.InstallResultsByPackageId["GitHub.GitHubDesktop"] = new CommandExecutionOutput(true, 0, "Successfully installed", string.Empty);
+        fakeRunner.InstallResultsByPackageId["Obsidian.Obsidian"] = new CommandExecutionOutput(true, WinGetOutputParser.ExitMsiRebootRequired, "Reboot required", string.Empty);
+
+        SecurityActionStartResponse start = service.StartWinGetUpdates(
+        [
+            new WinGetSelectedPackageRequest("GitHub.GitHubDesktop", "winget", "3.7.1"),
+            new WinGetSelectedPackageRequest("Obsidian.Obsidian", "winget", "1.15.1")
+        ], confirmed: true);
+        Assert.True(start.Started);
+
+        await WaitForSecurityIdleAsync(service);
+
+        // WinGet MUST NEVER execute through Vergil.Elevated!
+        Assert.Equal(0, fakeElevated.StartCalls);
+
+        // Verify exact WinGet CLI arguments (ZERO forbidden flags!)
+        var upgradeCalls = fakeRunner.Invocations.Where(c => c.Args.Contains("--id")).ToList();
+        Assert.Equal(2, upgradeCalls.Count);
+        Assert.Equal(["upgrade", "--id", "GitHub.GitHubDesktop", "--exact", "--source", "winget", "--version", "3.7.1"], upgradeCalls[0].Args);
+        Assert.Equal(["upgrade", "--id", "Obsidian.Obsidian", "--exact", "--source", "winget", "--version", "1.15.1"], upgradeCalls[1].Args);
+
+        foreach (var call in upgradeCalls)
+        {
+            Assert.DoesNotContain("--all", call.Args);
+            Assert.DoesNotContain("--force", call.Args);
+            Assert.DoesNotContain("--silent", call.Args);
+            Assert.DoesNotContain("-h", call.Args);
+            Assert.DoesNotContain("--ignore-security-hash", call.Args);
+            Assert.DoesNotContain("--accept-package-agreements", call.Args);
+            Assert.DoesNotContain("--accept-source-agreements", call.Args);
+        }
+
+        // Verify per-package results (newest first)
+        var results = service.GetStateSnapshot().RecentResults;
+        Assert.Equal(2, results.Count);
+        Assert.Equal(SecurityOperationStatus.RestartRequired, results[0].Status);
+        Assert.True(results[0].RestartRequired);
+        Assert.Equal(SecurityOperationStatus.Completed, results[1].Status);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Unauthorized IPC & HostBridge Rejection + SQLite v4 Persistence
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("security:disableDefender")]
+    [InlineData("security:addExclusion")]
+    [InlineData("security:enableDefender")]
+    [InlineData("updates:wingetElevated")]
+    public void PrivilegedValidator_RejectsUnauthorizedSecurityAndElevatedWinGetOps(string forbiddenOp)
+    {
+        string raw = JsonSerializer.Serialize(new PrivilegedRequest(forbiddenOp, "s1", ValidToken), PrivilegedJson.SerializerOptions);
+        Assert.False(PrivilegedRequestValidator.Validate(raw, ValidToken).IsValid);
+    }
+
+    [Fact]
+    public void PrivilegedDispatcher_RejectsWrongPidAndUnexpectedArgsOnDefenderOps()
+    {
+        var handlers = new RecordingDefenderHandlers();
+        var dispatcher = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, handlers);
+
+        string validQuickScan = JsonSerializer.Serialize(
+            new PrivilegedRequest(PrivilegedOperations.SecDefenderQuickScan, "s1", ValidToken),
+            PrivilegedJson.SerializerOptions);
+
+        using (var wrongPid = JsonDocument.Parse(dispatcher.HandleRawMessage(validQuickScan, actualCallerPid: 1111)))
+        {
+            Assert.False(wrongPid.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(0, handlers.StartCalls);
+        }
+
+        string withVolume = JsonSerializer.Serialize(
+            new PrivilegedRequest(PrivilegedOperations.SecDefenderQuickScan, "s2", ValidToken, VolumeLetter: "C:"),
+            PrivilegedJson.SerializerOptions);
+        using (var badArg = JsonDocument.Parse(dispatcher.HandleRawMessage(withVolume, ExpectedPid)))
+        {
+            Assert.False(badArg.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(0, handlers.StartCalls);
+        }
+
+        using (var authorized = JsonDocument.Parse(dispatcher.HandleRawMessage(validQuickScan, ExpectedPid)))
+        {
+            Assert.True(authorized.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(1, handlers.StartCalls);
+        }
+    }
+
+    [Fact]
+    public void WebViewHostSecurity_ValidatesSecurityAndWinGetBridgeRequests()
+    {
+        var defender = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active));
+        var fakeElevated = new FakeSecurityElevatedClient();
+        var fakeRunner = new FakeSecurityCommandRunner();
+        using var secService = new SecurityUpdateService(defender, fakeElevated, commandRunner: fakeRunner);
+
+        var security = new WebViewHostSecurity(
+            new FoundationMetadataProvider(),
+            defenderProvider: defender,
+            securityUpdateService: secService);
+
+        // Unconfirmed Defender action rejected
+        using (var unconf = JsonDocument.Parse(security.HandleWebMessage(
+            WebViewHostSecurity.EntryPointUrl,
+            "{\"action\":\"security:runDefenderAction\",\"operationId\":\"defender:quickScan\",\"confirmed\":false}")))
+        {
+            Assert.False(unconf.RootElement.GetProperty("ok").GetBoolean());
+        }
+
+        // Invalid package source rejected
+        using (var badSrc = JsonDocument.Parse(security.HandleWebMessage(
+            WebViewHostSecurity.EntryPointUrl,
+            "{\"action\":\"updates:installSelected\",\"confirmed\":true,\"packages\":[{\"packageId\":\"Foo.Bar\",\"source\":\"evil\",\"targetVersion\":\"1.0\"}]}")))
+        {
+            Assert.False(badSrc.RootElement.GetProperty("ok").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task SqlitePersistenceStore_MigratesToV4_AndPersistsSecurityUpdateResults()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"vergil-sec-db-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "vergil.db");
+
+        try
+        {
+            DateTimeOffset t0 = new(2026, 11, 30, 20, 0, 0, TimeSpan.Zero);
+            var sample = new SecurityOperationResult(
+                Id: 0,
+                OperationKind: SecurityOperationKind.WinGetPackageUpdate,
+                TargetId: "GitHub.GitHubDesktop",
+                DisplayName: "GitHub Desktop (GitHub.GitHubDesktop)",
+                Status: SecurityOperationStatus.RestartRequired,
+                StartedAtUtc: t0,
+                CompletedAtUtc: t0.AddSeconds(12),
+                DurationMs: 12_100,
+                UsedElevation: false,
+                ExitCode: WinGetOutputParser.ExitMsiRebootRequired,
+                InstalledVersionBefore: "3.6.11",
+                TargetVersion: "3.7.1",
+                InstalledVersionAfter: "3.7.1",
+                RestartRequired: true,
+                DataSource: "Windows Package Manager",
+                Summary: "GitHub.GitHubDesktop (3.7.1) installed; manual restart required.",
+                Details: ["Restart Windows manually when convenient."],
+                RawOutputExcerpt: "Successfully installed");
+
+            using (var store = new SqlitePersistenceStore(dbPath))
+            {
+                Assert.True(store.IsHealthy);
+                Assert.Equal(4, store.GetStorageStatistics().SchemaVersion);
+
+                store.RecordSecurityUpdateResult(sample);
+                await store.FlushAsync();
+            }
+
+            using (var reopened = new SqlitePersistenceStore(dbPath))
+            {
+                var rows = reopened.QueryRecentSecurityUpdateResults(10);
+                var loaded = Assert.Single(rows);
+                Assert.Equal(SecurityOperationKind.WinGetPackageUpdate, loaded.OperationKind);
+                Assert.Equal("GitHub.GitHubDesktop", loaded.TargetId);
+                Assert.Equal(SecurityOperationStatus.RestartRequired, loaded.Status);
+                Assert.True(loaded.RestartRequired);
+                Assert.Equal("3.6.11", loaded.InstalledVersionBefore);
+                Assert.Equal("3.7.1", loaded.TargetVersion);
+                Assert.Equal("3.7.1", loaded.InstalledVersionAfter);
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. WinGet AppExecLink Reparse-Point Binding & Provenance Tests
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WinGetAppExecLinkParser_ValidatesExactMicrosoftDesktopAppInstallerBinding_AndRejectsSpoofedReparseData()
+    {
+        const string pf = @"C:\Program Files";
+        const string validTarget = @"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.29.380.0_x64__8wekyb3d8bbwe\winget.exe";
+
+        byte[] validBuf = BuildReparseBuffer(
+            reparseTag: 0x8000001Bu,
+            version: 3u,
+            "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
+            "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget",
+            validTarget,
+            "0");
+
+        Assert.True(WindowsSecurityCommandRunner.TryParseAppExecLinkBuffer(validBuf, validBuf.Length, out var parsed));
+        Assert.NotNull(parsed);
+        Assert.True(WindowsSecurityCommandRunner.TryValidateAppExecLinkTarget(parsed!, pf, out string? canon, out string? ver));
+        Assert.Equal(validTarget, canon);
+        Assert.Equal("v1.29.380.0", ver);
+
+        // Reject symbolic link reparse tag (IO_REPARSE_TAG_SYMLINK = 0xA000000C)
+        byte[] symlinkBuf = BuildReparseBuffer(
+            reparseTag: 0xA000000Cu,
+            version: 3u,
+            "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
+            "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget",
+            validTarget);
+        Assert.False(WindowsSecurityCommandRunner.TryParseAppExecLinkBuffer(symlinkBuf, symlinkBuf.Length, out _));
+
+        // Reject spoofed package family or target outside Program Files\WindowsApps
+        var spoofedFamily = new WindowsSecurityCommandRunner.AppExecLinkInfo(
+            0x8000001Bu, 3u, "Attacker.FakePackage_1234", "Attacker.FakePackage_1234!winget", validTarget);
+        Assert.False(WindowsSecurityCommandRunner.TryValidateAppExecLinkTarget(spoofedFamily, pf, out _, out _));
+
+        var spoofedTarget = new WindowsSecurityCommandRunner.AppExecLinkInfo(
+            0x8000001Bu, 3u, "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
+            "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget", @"C:\Users\demo\AppData\Local\Temp\winget.exe");
+        Assert.False(WindowsSecurityCommandRunner.TryValidateAppExecLinkTarget(spoofedTarget, pf, out _, out _));
+
+        // Reject a dropped regular (non-reparse) file masquerading as winget.exe
+        string tempFile = Path.Combine(Path.GetTempPath(), $"vergil-fake-winget-{Guid.NewGuid():N}.exe");
+        try
+        {
+            File.WriteAllText(tempFile, string.Empty);
+            Assert.False(WindowsSecurityCommandRunner.TryVerifyWinGetAppExecLinkBinding(tempFile, out _, out _));
+
+            // RunProcess must fail closed on any unverified executable path
+            var realRunner = new WindowsSecurityCommandRunner();
+            CommandExecutionOutput blocked = realRunner.RunProcess(tempFile, ["--version"], TimeSpan.FromSeconds(5));
+            Assert.False(blocked.Started);
+            Assert.Contains("blocked", blocked.LaunchError ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { File.Delete(tempFile); } catch { }
+        }
+    }
+
+    [Fact]
+    public void WinGetAppExecLinkBinding_VerifiesLiveInstalledAppInstallerAlias_WhenPresent()
+    {
+        string alias = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Microsoft",
+            "WindowsApps",
+            "winget.exe");
+
+        if (!File.Exists(alias))
+        {
+            return; // Host does not have App Installer installed.
+        }
+
+        Assert.True(WindowsSecurityCommandRunner.TryVerifyWinGetAppExecLinkBinding(alias, out string? target, out string? version));
+        Assert.NotNull(target);
+        Assert.Contains(@"Program Files\WindowsApps\Microsoft.DesktopAppInstaller_", target!, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(@"\winget.exe", target!, StringComparison.OrdinalIgnoreCase);
+        Assert.StartsWith("v", version ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    private static byte[] BuildReparseBuffer(uint reparseTag, uint version, params string[] strings)
+    {
+        byte[] strBytes = System.Text.Encoding.Unicode.GetBytes(string.Join('\0', strings) + '\0');
+        ushort dataLen = checked((ushort)(4 + strBytes.Length));
+        byte[] buf = new byte[8 + dataLen];
+        BitConverter.TryWriteBytes(buf.AsSpan(0, 4), reparseTag);
+        BitConverter.TryWriteBytes(buf.AsSpan(4, 2), dataLen);
+        BitConverter.TryWriteBytes(buf.AsSpan(8, 4), version);
+        Buffer.BlockCopy(strBytes, 0, buf, 12, strBytes.Length);
+        return buf;
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers & Fakes
+    // -------------------------------------------------------------------------
+
+    private static DefenderStatus MakeDefenderStatus(DefenderProtectionState state, string sigVersion = "1.421.0.0") =>
+        new(
+            DateTimeOffset.UtcNow,
+            state,
+            $"Fixture state: {state}",
+            state == DefenderProtectionState.Active ? "Normal" : state.ToString(),
+            state == DefenderProtectionState.Active,
+            state == DefenderProtectionState.Active,
+            state == DefenderProtectionState.Active,
+            state == DefenderProtectionState.Active,
+            true,
+            sigVersion,
+            DateTimeOffset.UtcNow.AddHours(-2),
+            DateTimeOffset.UtcNow.AddDays(-1),
+            null,
+            state == DefenderProtectionState.ReplacedByThirdParty
+                ? [new RegisteredAntivirusProduct("ThirdParty AV", true, true, false)]
+                : [new RegisteredAntivirusProduct("Windows Defender", state == DefenderProtectionState.Active, true, true)],
+            "Fixture",
+            false);
+
+    private static async Task WaitForSecurityIdleAsync(ISecurityUpdateService service)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (!service.GetStateSnapshot().Progress.IsRunning) return;
+            await Task.Delay(50);
+        }
+        throw new TimeoutException("Timed out waiting for security/update operation.");
+    }
+
+    private sealed class StubDefenderProvider(DefenderStatus status) : IDefenderStatusProvider
+    {
+        public int QueryCount { get; private set; }
+        public DefenderStatus GetDefenderStatus()
+        {
+            QueryCount++;
+            return status;
+        }
+    }
+
+    private sealed class FakeSecurityElevatedClient : IElevatedDiagnosticsClient
+    {
+        public int StartCalls { get; private set; }
+        public string? LastOperation { get; private set; }
+        public bool IsElevatedHelperConnected => true;
+        public bool EnsureElevatedForDiagnostics(out string? failureReason) { failureReason = null; return true; }
+        public bool TryStartDiagnosticJob(string operation, string? volumeLetter, out ElevatedDiagnosticJobStartPayload? payload, out string? error)
+        {
+            StartCalls++;
+            LastOperation = operation;
+            error = null;
+            payload = new("aaaa1111bbbb2222cccc3333dddd4444", operation, false, DateTimeOffset.UtcNow);
+            return true;
+        }
+        public bool TryPollDiagnosticJob(string jobId, out ElevatedDiagnosticJobStatusPayload? payload, out string? error)
+        {
+            error = null;
+            payload = new(jobId, LastOperation ?? PrivilegedOperations.SecDefenderUpdateSignatures, true, false, false, 0, "", null, 80, null, 100);
+            return true;
+        }
+        public bool TryCancelDiagnosticJob(string jobId, out ElevatedDiagnosticCancelPayload? payload, out string? error)
+        {
+            error = null;
+            payload = new(jobId, false, false, "N/A");
+            return true;
+        }
+    }
+
+    private sealed class FakeSecurityCommandRunner : ISecurityCommandRunner
+    {
+        public List<(string Exe, string[] Args)> Invocations { get; } = new();
+        public string? WinGetPath { get; set; } = @"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\winget.exe";
+        public string WinGetUpgradeListOutput { get; set; } = "No applicable upgrade found.";
+        public CommandExecutionOutput NextPowerShellOutput { get; set; } = new(true, 0, string.Empty, string.Empty);
+        public Dictionary<string, CommandExecutionOutput> InstallResultsByPackageId { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public string? ResolveWinGetExecutable() => WinGetPath;
+
+        public CommandExecutionOutput RunProcess(string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout)
+        {
+            string[] arr = arguments.ToArray();
+            Invocations.Add((executablePath, arr));
+
+            if (executablePath.EndsWith("powershell.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return NextPowerShellOutput;
+            }
+
+            if (arr.Length == 1 && arr[0] == "--version")
+            {
+                return new CommandExecutionOutput(true, 0, "v1.29.380", string.Empty);
+            }
+
+            if (arr.Length >= 2 && arr[0] == "source" && arr[1] == "list")
+            {
+                return new CommandExecutionOutput(true, 0,
+                    "Name    Argument\n-----------------------\nwinget  https://cdn.winget.microsoft.com/cache\nmsstore https://storeedgefd.dsx.mp.microsoft.com/v9.0\n",
+                    string.Empty);
+            }
+
+            if (arr.Length >= 2 && arr[0] == "upgrade" && arr[1] == "--disable-interactivity")
+            {
+                return new CommandExecutionOutput(true, 0, WinGetUpgradeListOutput, string.Empty);
+            }
+
+            if (arr.Length >= 3 && arr[0] == "upgrade" && arr[1] == "--id")
+            {
+                string pkgId = arr[2];
+                if (InstallResultsByPackageId.TryGetValue(pkgId, out var res))
+                {
+                    return res;
+                }
+                return new CommandExecutionOutput(true, 0, "Successfully installed", string.Empty);
+            }
+
+            return new CommandExecutionOutput(true, 0, string.Empty, string.Empty);
+        }
+    }
+
+    private sealed class RecordingDefenderHandlers : IElevatedOperationHandlers
+    {
+        public int StartCalls { get; private set; }
+        public HelperCapabilitiesPayload GetCapabilities() => new(true, false, null, false, PrivilegedOperations.AllowedOperations.ToList());
+        public AdvancedSensorSnapshotPayload SampleAdvancedSensors(bool allowActiveGpuPolling, bool includeMotherboardFans) =>
+            new(DateTimeOffset.UtcNow, false, null, null, null, null, null, [], [], [], []);
+        public DefenderStatus GetDefenderStatus() => MakeDefenderStatus(DefenderProtectionState.Active);
+        public ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter)
+        {
+            StartCalls++;
+            return new("00112233445566778899aabbccddeeff", operation, false, DateTimeOffset.UtcNow);
+        }
+        public ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId) =>
+            new(jobId, PrivilegedOperations.SecDefenderQuickScan, true, false, false, 0, "", null, 50, null, 100);
+        public ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId) =>
+            new(jobId, false, false, "N/A");
+        public void RequestShutdown() { }
+    }
+}

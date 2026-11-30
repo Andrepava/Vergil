@@ -723,3 +723,106 @@ export interface MaintenanceExecuteResponse {
   operationId: string;
   message: string;
 }
+
+export type SecurityOperationKind =
+  | 'DefenderSignatureUpdate'
+  | 'DefenderQuickScan'
+  | 'WinGetPackageUpdate';
+
+export type SecurityOperationStatus =
+  | 'NotRun'
+  | 'Running'
+  | 'Completed'
+  | 'PartiallyCompleted'
+  | 'RestartRequired'
+  | 'Skipped'
+  | 'Failed'
+  | 'Unavailable'
+  | 'Inconclusive';
+
+export interface WinGetCapabilityInfo {
+  isAvailable: boolean;
+  version?: string | null;
+  executablePath?: string | null;
+  configuredSources: string[];
+  unavailableReason?: string | null;
+}
+
+export interface WinGetAvailableUpdate {
+  name: string;
+  packageId: string;
+  installedVersion: string;
+  availableVersion: string;
+  source: string;
+  isAmbiguous: boolean;
+  ambiguityReason?: string | null;
+}
+
+export interface WinGetDiscoveryResult {
+  discoveredAtUtc: string;
+  succeeded: boolean;
+  capability: WinGetCapabilityInfo;
+  updates: WinGetAvailableUpdate[];
+  unknownVersionCount: number;
+  pinnedOrFilteredCount: number;
+  summary: string;
+  errorMessage?: string | null;
+}
+
+export interface WinGetSelectedPackageRequest {
+  packageId: string;
+  source: string;
+  targetVersion: string;
+}
+
+export interface SecurityOperationProgress {
+  isRunning: boolean;
+  activeKind?: SecurityOperationKind | null;
+  activeLabel?: string | null;
+  completedCount: number;
+  totalCount: number;
+  progressPercent?: number | null;
+  statusMessage?: string | null;
+  startedAtUtc?: string | null;
+}
+
+export interface SecurityOperationResult {
+  id: number;
+  operationKind: SecurityOperationKind;
+  targetId: string;
+  displayName: string;
+  status: SecurityOperationStatus;
+  startedAtUtc: string;
+  completedAtUtc: string;
+  durationMs: number;
+  usedElevation: boolean;
+  exitCode?: number | null;
+  installedVersionBefore?: string | null;
+  targetVersion?: string | null;
+  installedVersionAfter?: string | null;
+  restartRequired: boolean;
+  dataSource: string;
+  summary: string;
+  details: string[];
+  rawOutputExcerpt?: string | null;
+}
+
+export interface DefenderActionAvailability {
+  canUpdateSignatures: boolean;
+  canRunQuickScan: boolean;
+  disabledReason?: string | null;
+}
+
+export interface SecurityAndUpdatesStateSnapshot {
+  defenderStatus?: DefenderStatus | null;
+  defenderAvailability: DefenderActionAvailability;
+  winGetCapability: WinGetCapabilityInfo;
+  latestWinGetDiscovery?: WinGetDiscoveryResult | null;
+  progress: SecurityOperationProgress;
+  recentResults: SecurityOperationResult[];
+}
+
+export interface SecurityActionStartResponse {
+  started: boolean;
+  message: string;
+}

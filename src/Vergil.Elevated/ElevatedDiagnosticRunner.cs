@@ -9,6 +9,7 @@ using System.Text;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
 using Vergil.Core.Privilege;
+using Vergil.Core.Security;
 
 namespace Vergil.Elevated;
 
@@ -53,12 +54,14 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
     private readonly ConcurrentDictionary<string, JobState> _jobs = new(StringComparer.Ordinal);
     private readonly string _servicingLogDirectory;
     private readonly Func<bool> _externalServicingActiveCheck;
+    private readonly Func<DefenderStatus> _defenderStatusCheck;
     private JobState? _activeJob;
     private bool _disposed;
 
     public ElevatedDiagnosticRunner(
         string? servicingLogDirectory = null,
-        Func<bool>? externalServicingActiveCheck = null)
+        Func<bool>? externalServicingActiveCheck = null,
+        Func<DefenderStatus>? defenderStatusCheck = null)
     {
         _servicingLogDirectory = string.IsNullOrWhiteSpace(servicingLogDirectory)
             ? Path.Combine(
@@ -67,11 +70,23 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 "servicing")
             : servicingLogDirectory;
         _externalServicingActiveCheck = externalServicingActiveCheck ?? IsExternalWindowsServicingRunning;
+        _defenderStatusCheck = defenderStatusCheck ?? ElevatedDefenderProvider.QueryReadOnly;
     }
 
     public ElevatedDiagnosticJobStartPayload StartJob(string operation, string? volumeLetter)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (operation is PrivilegedOperations.SecDefenderUpdateSignatures or PrivilegedOperations.SecDefenderQuickScan)
+        {
+            DefenderStatus defender = _defenderStatusCheck();
+            DefenderActionAvailability avail = SecurityUpdateValidator.EvaluateDefenderAvailability(defender);
+            if (!avail.CanUpdateSignatures || !avail.CanRunQuickScan)
+            {
+                throw new InvalidOperationException(
+                    avail.DisabledReason ?? "Microsoft Defender is not active; VERGIL will not invoke Defender actions.");
+            }
+        }
 
         (string exePath, string arguments, bool isServicing, bool isUtf16Output) = ResolveFixedCommand(operation, volumeLetter);
 
@@ -251,6 +266,21 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
 
             case PrivilegedOperations.MaintSfcScanNow:
                 return (Path.Combine(sys32, "sfc.exe"), "/scannow", true, true);
+
+            // Confirmed Microsoft Defender operations (fixed System32 PowerShell commands; never alters AV settings)
+            case PrivilegedOperations.SecDefenderUpdateSignatures:
+                return (
+                    Path.Combine(sys32, @"WindowsPowerShell\v1.0\powershell.exe"),
+                    "-NoProfile -NonInteractive -InputFormat None -Command \"Update-MpSignature\"",
+                    false,
+                    false);
+
+            case PrivilegedOperations.SecDefenderQuickScan:
+                return (
+                    Path.Combine(sys32, @"WindowsPowerShell\v1.0\powershell.exe"),
+                    "-NoProfile -NonInteractive -InputFormat None -Command \"Start-MpScan -ScanType QuickScan\"",
+                    false,
+                    false);
 
             default:
                 throw new InvalidOperationException($"Privileged operation '{operation}' is not allowlisted.");

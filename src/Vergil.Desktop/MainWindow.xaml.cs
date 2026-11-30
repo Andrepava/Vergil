@@ -8,6 +8,7 @@ using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
 using Vergil.Core.Persistence;
+using Vergil.Core.Security;
 using Vergil.Core.Services;
 using Vergil.Core.Telemetry;
 using Vergil.Desktop.Services;
@@ -31,6 +32,7 @@ public partial class MainWindow : Window
     private readonly IHardwareMonitoringService _monitoringService;
     private readonly IDiagnosticsService _diagnosticsService;
     private readonly IMaintenanceService _maintenanceService;
+    private readonly ISecurityUpdateService _securityUpdateService;
     private readonly WebViewHostSecurity _hostSecurity;
     private bool _isInitialized;
     private volatile bool _isWebViewReady;
@@ -72,6 +74,12 @@ public partial class MainWindow : Window
             _persistenceStore,
             _persistenceStore);
 
+        _securityUpdateService = new SecurityUpdateService(
+            _defenderProvider,
+            _modeController,
+            _persistenceStore,
+            _persistenceStore);
+
         _hostSecurity = new WebViewHostSecurity(
             new FoundationMetadataProvider(),
             _monitoringService,
@@ -80,7 +88,8 @@ public partial class MainWindow : Window
             persistenceStore: _persistenceStore,
             selectExportDestination: ShowExportSaveDialog,
             diagnosticsService: _diagnosticsService,
-            maintenanceService: _maintenanceService);
+            maintenanceService: _maintenanceService,
+            securityUpdateService: _securityUpdateService);
 
         _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
 
@@ -258,7 +267,26 @@ public partial class MainWindow : Window
             rawJson = e.WebMessageAsJson;
         }
 
-        string responseJson = _hostSecurity.HandleWebMessage(e.Source, rawJson);
+        string source = e.Source;
+
+        // Offload long-running WinGet discovery from the WPF UI thread so monitoring and UI stay responsive.
+        if (rawJson.Contains("\"updates:discover\"", StringComparison.Ordinal))
+        {
+            _ = Task.Run(() =>
+            {
+                string asyncResp = _hostSecurity.HandleWebMessage(source, rawJson);
+                _ = Dispatcher.InvokeAsync(() =>
+                {
+                    if (!_isClosing && _isWebViewReady)
+                    {
+                        try { AppWebView.CoreWebView2?.PostWebMessageAsString(asyncResp); } catch { }
+                    }
+                });
+            });
+            return;
+        }
+
+        string responseJson = _hostSecurity.HandleWebMessage(source, rawJson);
         AppWebView.CoreWebView2?.PostWebMessageAsString(responseJson);
     }
 
@@ -356,6 +384,7 @@ public partial class MainWindow : Window
             "VERGIL closed",
             "Application shut down cleanly and flushed local SQLite storage.",
             ActivityResult.Success));
+        _securityUpdateService.Dispose();
         _maintenanceService.Dispose();
         _diagnosticsService.Dispose();
         _monitoringService.Dispose();
