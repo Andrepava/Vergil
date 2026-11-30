@@ -38,7 +38,7 @@ public sealed class FoundationMetadataProvider : IApplicationMetadataProvider
         return new ApplicationMetadata(
             ProductName: "VERGIL",
             Description: "Hardware Monitoring & System Management",
-            MilestoneStage: "Security & Software Updates",
+            MilestoneStage: "Settings, Notifications & System Integration",
             HostRuntime: ".NET 10 / WPF / WebView2",
             IsMonitoringImplemented: true,
             IsDiagnosticsImplemented: true,

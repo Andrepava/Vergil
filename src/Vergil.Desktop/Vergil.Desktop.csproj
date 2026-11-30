@@ -5,6 +5,11 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <!-- app.manifest configures PerMonitorV2 DPI for the WPF host; WinForms is used only for NotifyIcon -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <Version>1.0.0</Version>
+    <InformationalVersion>1.0.0</InformationalVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>Vergil.Desktop</AssemblyName>
     <RootNamespace>Vergil.Desktop</RootNamespace>

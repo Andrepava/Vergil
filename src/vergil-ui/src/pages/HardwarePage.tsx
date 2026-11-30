@@ -17,6 +17,7 @@ import type {
 } from '../types/telemetry';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge } from '../components/StatusBadge';
+import { useI18n } from '../i18n/I18nContext';
 import { CpuHardwareView } from '../components/hardware/CpuHardwareView';
 import { GpuHardwareView } from '../components/hardware/GpuHardwareView';
 import { MemoryHardwareView, StorageHardwareView } from '../components/hardware/MemoryStorageViews';
@@ -76,18 +77,38 @@ export function HardwarePage({
   rangeStats,
   processes
 }: HardwarePageProps) {
+  const { t } = useI18n();
   const hasBattery = snapshot?.battery.hasBattery ?? false;
+  const localizedTabs = HARDWARE_TABS.map((tab) => ({
+    ...tab,
+    label:
+      tab.id === 'cpu'
+        ? t('hardware.tab.cpu')
+        : tab.id === 'gpu'
+          ? t('hardware.tab.gpu')
+          : tab.id === 'memory'
+            ? t('hardware.tab.memory')
+            : tab.id === 'storage'
+              ? t('hardware.tab.storage')
+              : tab.id === 'cooling'
+                ? t('hardware.tab.cooling')
+                : tab.id === 'power'
+                  ? t('hardware.tab.battery')
+                  : tab.id === 'network'
+                    ? t('hardware.tab.network')
+                    : t('hardware.tab.processes')
+  }));
   const visibleTabs = snapshot
-    ? HARDWARE_TABS.filter((tab) => tab.id !== 'power' || hasBattery || activeTab === 'power')
-    : HARDWARE_TABS;
+    ? localizedTabs.filter((tab) => tab.id !== 'power' || hasBattery || activeTab === 'power')
+    : localizedTabs;
 
   return (
     <>
       <PageHeader
-        title="Hardware"
+        title={t('hardware.title')}
         subtitle={
           snapshot
-            ? `Live read-only telemetry · Last sample ${formatTimestampTime(snapshot.capturedAtUtc)} (${snapshot.samplingDurationMs.toFixed(0)} ms)`
+            ? `${t('hardware.subtitle')} · ${formatTimestampTime(snapshot.capturedAtUtc)} (${snapshot.samplingDurationMs.toFixed(0)} ms)`
             : hostAvailable
               ? 'Initializing read-only hardware discovery...'
               : 'Desktop host unavailable — live hardware telemetry requires running inside VERGIL Desktop'

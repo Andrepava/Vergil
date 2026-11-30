@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
+import { useI18n } from '../i18n/I18nContext';
+import { formatTimestampDateTime } from '../utils/formatters';
 import type {
   DiagnosticCheckDefinition,
   DiagnosticCheckResult,
@@ -123,17 +125,7 @@ function formatDuration(ms: number): string {
 }
 
 function formatTimestamp(iso?: string | null): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit'
-  });
+  return formatTimestampDateTime(iso);
 }
 
 function computeDomainSummary(
@@ -168,6 +160,7 @@ function computeDomainSummary(
 }
 
 export function DiagnosticsPage({ snapshot, hostAvailable, onRunCompleted }: DiagnosticsPageProps) {
+  const { t } = useI18n();
   const [diagState, setDiagState] = useState<DiagnosticsStateSnapshot | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]); // Never preselect expensive checks or auto-run
   const [domainFilter, setDomainFilter] = useState<'All' | DiagnosticDomain>('All');
@@ -318,8 +311,8 @@ export function DiagnosticsPage({ snapshot, hostAvailable, onRunCompleted }: Dia
   return (
     <>
       <PageHeader
-        title="Diagnostics"
-        subtitle="Guided, strictly read-only Windows diagnostics — no automatic scans, repairs, or system modifications"
+        title={t('diagnostics.title')}
+        subtitle={t('diagnostics.subtitle')}
         rightSlot={
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <StatusBadge

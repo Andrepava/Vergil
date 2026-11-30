@@ -6,6 +6,7 @@ using System.Threading.Channels;
 using Microsoft.Data.Sqlite;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
+using Vergil.Core.Notifications;
 using Vergil.Core.Persistence;
 using Vergil.Core.Security;
 using Vergil.Core.Telemetry;
@@ -20,7 +21,7 @@ namespace Vergil.Infrastructure.Persistence;
 /// </summary>
 public sealed class SqlitePersistenceStore : IPersistenceStore
 {
-    public const int CurrentSchemaVersion = 4;
+    public const int CurrentSchemaVersion = 5;
     public const int DefaultTelemetryRetentionDays = 7;
     public const int DefaultActivityRetentionDays = 90;
 
@@ -381,6 +382,48 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
             tx.Commit();
             currentVersion = 4;
+        }
+
+        if (currentVersion < 5)
+        {
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using var mig5 = conn.CreateCommand();
+            mig5.Transaction = tx;
+            mig5.CommandText = """
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    notification_key TEXT NOT NULL,
+                    title_key TEXT NOT NULL,
+                    message_key TEXT NOT NULL,
+                    parameters_json TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    is_dismissed INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_notif_active_created
+                    ON notifications (is_dismissed, created_at_ms DESC);
+                """;
+            mig5.ExecuteNonQuery();
+
+            using var recordMig5 = conn.CreateCommand();
+            recordMig5.Transaction = tx;
+            recordMig5.CommandText = """
+                INSERT INTO schema_migrations (version, applied_at_utc, description)
+                VALUES (@ver, @ts, @desc);
+                """;
+            recordMig5.Parameters.AddWithValue("@ver", 5);
+            recordMig5.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToString("O"));
+            recordMig5.Parameters.AddWithValue("@desc", "Add local notifications persistence table and index");
+            recordMig5.ExecuteNonQuery();
+
+            tx.Commit();
+            currentVersion = 5;
         }
 
         lock (_statusSync)
@@ -1634,8 +1677,209 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             removed += delSec.ExecuteNonQuery();
         }
 
+        using (var delNotifs = conn.CreateCommand())
+        {
+            delNotifs.Transaction = tx;
+            delNotifs.CommandText = "DELETE FROM notifications WHERE created_at_ms < @cutoff;";
+            delNotifs.Parameters.AddWithValue("@cutoff", activityCutoffMs);
+            removed += delNotifs.ExecuteNonQuery();
+        }
+
         tx.Commit();
         return removed;
+    }
+
+    public long RecordNotification(AppNotification notification)
+    {
+        if (notification is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO notifications (
+                    notification_key, title_key, message_key, parameters_json,
+                    category, severity, title, message,
+                    created_at_utc, created_at_ms, is_read, is_dismissed
+                ) VALUES (
+                    @key, @tkey, @mkey, @params,
+                    @cat, @sev, @title, @msg,
+                    @ts, @ms, @read, @dismissed
+                );
+                SELECT last_insert_rowid();
+                """;
+            cmd.Parameters.AddWithValue("@key", notification.NotificationKey);
+            cmd.Parameters.AddWithValue("@tkey", notification.TitleKey);
+            cmd.Parameters.AddWithValue("@mkey", notification.MessageKey);
+            cmd.Parameters.AddWithValue("@params", JsonSerializer.Serialize(notification.Parameters));
+            cmd.Parameters.AddWithValue("@cat", notification.Category.ToString());
+            cmd.Parameters.AddWithValue("@sev", notification.Severity.ToString());
+            cmd.Parameters.AddWithValue("@title", notification.Title);
+            cmd.Parameters.AddWithValue("@msg", notification.Message);
+            cmd.Parameters.AddWithValue("@ts", notification.CreatedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@ms", notification.CreatedAtUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@read", notification.IsRead ? 1 : 0);
+            cmd.Parameters.AddWithValue("@dismissed", notification.IsDismissed ? 1 : 0);
+
+            long id = Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+            MarkHealthy();
+            return id;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Failed to persist notification", ex, attemptEventLog: false);
+            return 0;
+        }
+    }
+
+    public IReadOnlyList<AppNotification> QueryActiveNotifications(int maxRows = 100)
+    {
+        int clampedMax = Math.Clamp(maxRows, 1, 500);
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT id, notification_key, title_key, message_key, parameters_json,
+                       category, severity, title, message, created_at_utc, is_read, is_dismissed
+                FROM notifications
+                WHERE is_dismissed = 0
+                ORDER BY created_at_ms DESC, id DESC
+                LIMIT @limit;
+                """;
+            cmd.Parameters.AddWithValue("@limit", clampedMax);
+
+            var list = new List<AppNotification>();
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                long id = reader.GetInt64(0);
+                string key = reader.GetString(1);
+                string titleKey = reader.GetString(2);
+                string messageKey = reader.GetString(3);
+                string paramsJson = reader.GetString(4);
+                string catRaw = reader.GetString(5);
+                string sevRaw = reader.GetString(6);
+                string title = reader.GetString(7);
+                string message = reader.GetString(8);
+                string tsRaw = reader.GetString(9);
+                bool isRead = reader.GetInt64(10) != 0;
+                bool isDismissed = reader.GetInt64(11) != 0;
+
+                Dictionary<string, string> parameters;
+                try
+                {
+                    parameters = JsonSerializer.Deserialize<Dictionary<string, string>>(paramsJson)
+                        ?? new Dictionary<string, string>(StringComparer.Ordinal);
+                }
+                catch
+                {
+                    parameters = new Dictionary<string, string>(StringComparer.Ordinal);
+                }
+
+                _ = Enum.TryParse(catRaw, ignoreCase: true, out NotificationCategory category);
+                _ = Enum.TryParse(sevRaw, ignoreCase: true, out NotificationSeverity severity);
+                _ = DateTimeOffset.TryParse(tsRaw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset createdAt);
+
+                list.Add(new AppNotification(
+                    Id: id,
+                    NotificationKey: key,
+                    TitleKey: titleKey,
+                    MessageKey: messageKey,
+                    Parameters: parameters,
+                    Category: category,
+                    Severity: severity,
+                    Title: title,
+                    Message: message,
+                    CreatedAtUtc: createdAt,
+                    IsRead: isRead,
+                    IsDismissed: isDismissed));
+            }
+
+            MarkHealthy();
+            return list;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Failed to query notifications", ex, attemptEventLog: false);
+            return Array.Empty<AppNotification>();
+        }
+    }
+
+    public void MarkNotificationsRead(long? notificationId = null)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using var cmd = conn.CreateCommand();
+            if (notificationId.HasValue)
+            {
+                cmd.CommandText = "UPDATE notifications SET is_read = 1 WHERE id = @id;";
+                cmd.Parameters.AddWithValue("@id", notificationId.Value);
+            }
+            else
+            {
+                cmd.CommandText = "UPDATE notifications SET is_read = 1 WHERE is_dismissed = 0;";
+            }
+            cmd.ExecuteNonQuery();
+            MarkHealthy();
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Failed to mark notification read", ex, attemptEventLog: false);
+        }
+    }
+
+    public void DismissNotification(long notificationId)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE notifications SET is_dismissed = 1, is_read = 1 WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", notificationId);
+            cmd.ExecuteNonQuery();
+            MarkHealthy();
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Failed to dismiss notification", ex, attemptEventLog: false);
+        }
+    }
+
+    public void ClearNotifications()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE notifications SET is_dismissed = 1, is_read = 1 WHERE is_dismissed = 0;";
+            cmd.ExecuteNonQuery();
+            MarkHealthy();
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Failed to clear notifications", ex, attemptEventLog: false);
+        }
     }
 
     private static (string WhereClause, List<(string Name, object Value)> Parameters) BuildActivityWhereClause(ActivityLogQuery query)

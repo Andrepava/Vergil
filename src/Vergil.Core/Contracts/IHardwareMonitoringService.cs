@@ -28,6 +28,8 @@ public interface IHardwareMonitoringService : IAsyncDisposable, IDisposable
 
     int SamplingIntervalMs { get; }
 
+    bool SetSamplingIntervalSeconds(int intervalSeconds);
+
     Task StartAsync(CancellationToken cancellationToken = default);
 
     Task StopAsync();

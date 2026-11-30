@@ -1,24 +1,29 @@
+using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using Microsoft.Web.WebView2.Core;
-using Microsoft.Win32;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
+using Vergil.Core.Notifications;
 using Vergil.Core.Persistence;
+using Vergil.Core.Privilege;
 using Vergil.Core.Security;
 using Vergil.Core.Services;
+using Vergil.Core.Settings;
 using Vergil.Core.Telemetry;
 using Vergil.Desktop.Services;
 using Vergil.Infrastructure;
 using Vergil.Infrastructure.Diagnostics;
 using Vergil.Infrastructure.Hardware;
 using Vergil.Infrastructure.Maintenance;
+using Vergil.Infrastructure.Notifications;
 using Vergil.Infrastructure.Persistence;
 using Vergil.Infrastructure.Privilege;
 using Vergil.Infrastructure.Security;
+using Vergil.Infrastructure.Settings;
 
 namespace Vergil.Desktop;
 
@@ -27,6 +32,9 @@ public partial class MainWindow : Window
     private const int DwmwaUseImmersiveDarkMode = 20;
 
     private readonly IPersistenceStore _persistenceStore;
+    private readonly IAppSettingsStore _settingsStore;
+    private readonly IWindowsStartupRegistrar _startupRegistrar;
+    private readonly INotificationService _notificationService;
     private readonly ElevatedHelperClient _modeController;
     private readonly IDefenderStatusProvider _defenderProvider;
     private readonly IHardwareMonitoringService _monitoringService;
@@ -34,30 +42,47 @@ public partial class MainWindow : Window
     private readonly IMaintenanceService _maintenanceService;
     private readonly ISecurityUpdateService _securityUpdateService;
     private readonly WebViewHostSecurity _hostSecurity;
+    private readonly SystemTrayController _trayController;
+    private readonly bool _launchedMinimizedArg;
+
     private bool _isInitialized;
+    private bool _isMonitoringStarted;
     private volatile bool _isWebViewReady;
     private volatile bool _isClosing;
+    private volatile bool _explicitExitRequested;
+    private volatile bool _pendingOpenNotifications;
 
-    public MainWindow()
+    public MainWindow(bool launchedMinimizedArg = false)
     {
         InitializeComponent();
+        _launchedMinimizedArg = launchedMinimizedArg;
 
         _persistenceStore = new SqlitePersistenceStore();
+        _settingsStore = new JsonAppSettingsStore(activitySink: _persistenceStore);
+        AppSettings initialSettings = _settingsStore.GetCurrent();
+
         _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
             ActivityCategory.System,
             ActivitySeverity.Info,
             "app:startup",
             "VERGIL started",
-            $"Desktop host started as standard user (Standard Monitoring default). Local SQLite storage: {(_persistenceStore.IsHealthy ? "Healthy (WAL)" : "Degraded")}.",
+            $"Desktop host started as standard user (Standard Monitoring default, {initialSettings.MonitoringIntervalSeconds}s interval). Local SQLite storage: {(_persistenceStore.IsHealthy ? "Healthy (WAL)" : "Degraded")}.",
             _persistenceStore.IsHealthy ? ActivityResult.Success : ActivityResult.Warning,
             _persistenceStore.IsHealthy ? null : _persistenceStore.LastError));
 
+        _startupRegistrar = new WindowsStartupRegistrar(activitySink: _persistenceStore);
+        _notificationService = new NotificationService(
+            initialSettings: initialSettings.EffectiveNotifications,
+            persistenceStore: _persistenceStore,
+            activitySink: _persistenceStore);
+
+        // Always start in Standard Monitoring — Advanced Monitoring requires explicit user UAC consent.
         _modeController = new ElevatedHelperClient(activitySink: _persistenceStore);
         _defenderProvider = new WindowsDefenderMonitor(_modeController, _persistenceStore);
 
         _monitoringService = new HardwareMonitoringService(
             new WindowsHardwareTelemetryProvider(_modeController),
-            samplingIntervalMs: HardwareMonitoringService.DefaultSamplingIntervalMs,
+            samplingIntervalMs: initialSettings.MonitoringIntervalSeconds * 1000,
             maxHistorySamples: TelemetryHistoryTracker.DefaultMaxSamples,
             persistenceStore: _persistenceStore,
             persistenceInterval: HardwareMonitoringService.DefaultPersistenceInterval);
@@ -66,19 +91,29 @@ public partial class MainWindow : Window
             _monitoringService,
             _modeController,
             _persistenceStore,
-            _persistenceStore);
+            _persistenceStore,
+            notificationService: _notificationService);
 
         _maintenanceService = new MaintenanceService(
             _modeController,
             _diagnosticsService,
             _persistenceStore,
-            _persistenceStore);
+            _persistenceStore,
+            notificationService: _notificationService);
 
         _securityUpdateService = new SecurityUpdateService(
             _defenderProvider,
             _modeController,
             _persistenceStore,
-            _persistenceStore);
+            _persistenceStore,
+            notificationService: _notificationService);
+
+        _trayController = new SystemTrayController(initialSettings.Language);
+        _trayController.UpdateMonitoringMode(MonitoringMode.Standard);
+        _trayController.UpdateUnreadNotifications(_notificationService.GetSnapshot().UnreadCount);
+        _trayController.OpenRequested += (_, _) => Dispatcher.InvokeAsync(RestoreAndActivate);
+        _trayController.ShowNotificationsRequested += (_, _) => Dispatcher.InvokeAsync(RestoreAndOpenNotifications);
+        _trayController.ExitRequested += (_, _) => Dispatcher.InvokeAsync(RequestExplicitExit);
 
         _hostSecurity = new WebViewHostSecurity(
             new FoundationMetadataProvider(),
@@ -89,18 +124,114 @@ public partial class MainWindow : Window
             selectExportDestination: ShowExportSaveDialog,
             diagnosticsService: _diagnosticsService,
             maintenanceService: _maintenanceService,
-            securityUpdateService: _securityUpdateService);
+            securityUpdateService: _securityUpdateService,
+            settingsStore: _settingsStore,
+            startupRegistrar: _startupRegistrar,
+            notificationService: _notificationService,
+            onSettingsApplied: OnSettingsApplied,
+            onMonitoringModeChanged: OnMonitoringModeChanged);
 
         _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
+        _notificationService.NotificationsChanged += OnNotificationsChanged;
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
+        Closing += OnClosing;
         Closed += OnClosed;
+    }
+
+    public bool ShouldStartMinimizedToTray =>
+        _launchedMinimizedArg || _settingsStore.GetCurrent().StartMinimized;
+
+    public void StartMinimizedInBackground()
+    {
+        EnsureMonitoringStarted();
+        Hide();
+    }
+
+    public void RestoreAndActivate()
+    {
+        if (_isClosing)
+        {
+            return;
+        }
+
+        if (!IsVisible)
+        {
+            Show();
+        }
+
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+    }
+
+    public void RestoreAndOpenNotifications()
+    {
+        RestoreAndActivate();
+        if (_isWebViewReady)
+        {
+            PushOpenNotificationsToWebView();
+        }
+        else
+        {
+            _pendingOpenNotifications = true;
+        }
+    }
+
+    public void RequestExplicitExit()
+    {
+        if (_isClosing)
+        {
+            return;
+        }
+
+        _explicitExitRequested = true;
+        Close();
+    }
+
+    private void EnsureMonitoringStarted()
+    {
+        if (_isMonitoringStarted)
+        {
+            return;
+        }
+
+        _isMonitoringStarted = true;
+        _ = _monitoringService.StartAsync();
+    }
+
+    private void OnSettingsApplied(AppSettings updated)
+    {
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (!_isClosing)
+            {
+                _trayController.UpdateLanguage(updated.Language);
+            }
+        });
+    }
+
+    private void OnMonitoringModeChanged(MonitoringMode mode)
+    {
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (!_isClosing)
+            {
+                _trayController.UpdateMonitoringMode(mode);
+            }
+        });
     }
 
     private string? ShowExportSaveDialog(string format, string defaultFileName)
     {
-        var dialog = new SaveFileDialog
+        var dialog = new Microsoft.Win32.SaveFileDialog
         {
             Title = $"Export VERGIL Activity Log ({format.ToUpperInvariant()})",
             FileName = defaultFileName,
@@ -144,10 +275,7 @@ public partial class MainWindow : Window
         }
 
         _isInitialized = true;
-
-        // Start centralized background monitoring off the UI thread immediately.
-        _ = _monitoringService.StartAsync();
-
+        EnsureMonitoringStarted();
         await InitializeWebViewAsync();
     }
 
@@ -298,11 +426,18 @@ public partial class MainWindow : Window
             FallbackPanel.Visibility = Visibility.Collapsed;
             AppWebView.Visibility = Visibility.Visible;
 
-            // Immediately push latest snapshot if monitoring already completed its first cycle.
             TelemetrySnapshotEnvelope? existing = _monitoringService.GetLatestSnapshot();
             if (existing is not null)
             {
                 PushSnapshotToWebView(existing);
+            }
+
+            PushNotificationsToWebView(_notificationService.GetSnapshot());
+
+            if (_pendingOpenNotifications)
+            {
+                _pendingOpenNotifications = false;
+                PushOpenNotificationsToWebView();
             }
         }
         else
@@ -316,12 +451,46 @@ public partial class MainWindow : Window
 
     private void OnSnapshotUpdated(object? sender, TelemetrySnapshotEnvelope snapshot)
     {
-        if (_isClosing || !_isWebViewReady)
+        if (_isClosing)
         {
             return;
         }
 
-        PushSnapshotToWebView(snapshot);
+        // Always evaluate local notification thresholds even when minimized to tray.
+        try
+        {
+            _notificationService.EvaluateTelemetry(snapshot);
+        }
+        catch
+        {
+            // Isolate notification evaluation from live telemetry updates.
+        }
+
+        if (_isWebViewReady)
+        {
+            PushSnapshotToWebView(snapshot);
+        }
+    }
+
+    private void OnNotificationsChanged(object? sender, NotificationCenterSnapshot snapshot)
+    {
+        if (_isClosing)
+        {
+            return;
+        }
+
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            if (!_isClosing)
+            {
+                _trayController.UpdateUnreadNotifications(snapshot.UnreadCount);
+            }
+        });
+
+        if (_isWebViewReady)
+        {
+            PushNotificationsToWebView(snapshot);
+        }
     }
 
     private void PushSnapshotToWebView(TelemetrySnapshotEnvelope snapshot)
@@ -336,6 +505,38 @@ public partial class MainWindow : Window
             return;
         }
 
+        PostJsonToWebView(json);
+    }
+
+    private void PushNotificationsToWebView(NotificationCenterSnapshot snapshot)
+    {
+        string json;
+        try
+        {
+            json = _hostSecurity.SerializeNotificationsPushEvent(snapshot);
+        }
+        catch
+        {
+            return;
+        }
+
+        PostJsonToWebView(json);
+    }
+
+    private void PushOpenNotificationsToWebView()
+    {
+        try
+        {
+            PostJsonToWebView(_hostSecurity.SerializeOpenNotificationsEvent());
+        }
+        catch
+        {
+            // Ignore serialization race.
+        }
+    }
+
+    private void PostJsonToWebView(string json)
+    {
         _ = Dispatcher.InvokeAsync(() =>
         {
             if (_isClosing || !_isWebViewReady)
@@ -372,23 +573,39 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnClosing(object? sender, CancelEventArgs e)
+    {
+        if (!_explicitExitRequested && _settingsStore.GetCurrent().MinimizeToTrayOnClose)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+    }
+
     private void OnClosed(object? sender, EventArgs e)
     {
         _isClosing = true;
         _isWebViewReady = false;
         _monitoringService.SnapshotUpdated -= OnSnapshotUpdated;
+        _notificationService.NotificationsChanged -= OnNotificationsChanged;
+
+        _trayController.Dispose();
+
         _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
             ActivityCategory.System,
             ActivitySeverity.Info,
             "app:shutdown",
             "VERGIL closed",
-            "Application shut down cleanly and flushed local SQLite storage.",
+            "Application shut down cleanly, stopped elevated helper if active, and flushed local SQLite storage.",
             ActivityResult.Success));
+
         _securityUpdateService.Dispose();
         _maintenanceService.Dispose();
         _diagnosticsService.Dispose();
         _monitoringService.Dispose();
         _modeController.Dispose();
+
         try
         {
             _persistenceStore.FlushAsync().Wait(TimeSpan.FromSeconds(2));
@@ -399,6 +616,8 @@ public partial class MainWindow : Window
         }
         _persistenceStore.Dispose();
         AppWebView.Dispose();
+
+        System.Windows.Application.Current?.Shutdown(0);
     }
 
     [DllImport("dwmapi.dll", PreserveSig = true)]

@@ -7,6 +7,7 @@ import type {
   ActivityExportResult,
   ActivityLogPageResult,
   ActivityLogQuery,
+  AppSettingsUpdateRequest,
   BatteryReportExportResult,
   ClearDataResult,
   DefenderStatus,
@@ -19,9 +20,11 @@ import type {
   MaintenanceStateSnapshot,
   MonitoringMode,
   MonitoringModeStatus,
+  NotificationCenterSnapshot,
   ProcessTelemetry,
   SecurityActionStartResponse,
   SecurityAndUpdatesStateSnapshot,
+  SettingsStatePayload,
   StorageStatistics,
   TelemetryHistoryResponse,
   TelemetrySnapshotEnvelope,
@@ -71,6 +74,8 @@ const FALLBACK_METADATA: ApplicationMetadata = {
 };
 
 type SnapshotListener = (snapshot: TelemetrySnapshotEnvelope) => void;
+type NotificationListener = (snapshot: NotificationCenterSnapshot) => void;
+type OpenNotificationsListener = () => void;
 
 interface PendingRequest {
   resolve: (response: HostBridgeResponse) => void;
@@ -80,6 +85,8 @@ interface PendingRequest {
 let listenerAttached = false;
 let requestCounter = 0;
 const snapshotListeners = new Set<SnapshotListener>();
+const notificationListeners = new Set<NotificationListener>();
+const openNotificationsListeners = new Set<OpenNotificationsListener>();
 const pendingRequests = new Map<string, PendingRequest>();
 
 function ensureDispatcherAttached(): void {
@@ -106,6 +113,29 @@ function ensureDispatcherAttached(): void {
       snapshotListeners.forEach((cb) => {
         try {
           cb(snapshot);
+        } catch {
+          // Isolate UI subscriber exceptions.
+        }
+      });
+      return;
+    }
+
+    if (parsed.action === 'notifications:updated' && parsed.ok && parsed.payload) {
+      const notifSnapshot = parsed.payload as NotificationCenterSnapshot;
+      notificationListeners.forEach((cb) => {
+        try {
+          cb(notifSnapshot);
+        } catch {
+          // Isolate UI subscriber exceptions.
+        }
+      });
+      return;
+    }
+
+    if (parsed.action === 'ui:openNotifications' && parsed.ok) {
+      openNotificationsListeners.forEach((cb) => {
+        try {
+          cb();
         } catch {
           // Isolate UI subscriber exceptions.
         }
@@ -158,6 +188,22 @@ export function subscribeTelemetrySnapshots(listener: SnapshotListener): () => v
   snapshotListeners.add(listener);
   return () => {
     snapshotListeners.delete(listener);
+  };
+}
+
+export function subscribeNotifications(listener: NotificationListener): () => void {
+  ensureDispatcherAttached();
+  notificationListeners.add(listener);
+  return () => {
+    notificationListeners.delete(listener);
+  };
+}
+
+export function subscribeOpenNotificationsUi(listener: OpenNotificationsListener): () => void {
+  ensureDispatcherAttached();
+  openNotificationsListeners.add(listener);
+  return () => {
+    openNotificationsListeners.delete(listener);
   };
 }
 
@@ -449,6 +495,73 @@ export async function startWinGetUpdates(
     started: false,
     message: resp?.error ?? 'Unable to start WinGet package updates.'
   };
+}
+
+export async function requestSettings(): Promise<SettingsStatePayload | null> {
+  const resp = await sendHostRequest<SettingsStatePayload>({ action: 'settings:get' }, 3000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function updateSettings(
+  settings: AppSettingsUpdateRequest
+): Promise<{ ok: boolean; payload: SettingsStatePayload | null; error?: string | null }> {
+  const resp = await sendHostRequest<SettingsStatePayload>(
+    {
+      action: 'settings:update',
+      settings
+    },
+    4000
+  );
+  if (!resp) {
+    return { ok: false, payload: null, error: 'Host bridge unavailable.' };
+  }
+  return {
+    ok: resp.ok,
+    payload: resp.payload ?? null,
+    error: resp.error ?? null
+  };
+}
+
+export async function requestNotifications(): Promise<NotificationCenterSnapshot | null> {
+  const resp = await sendHostRequest<NotificationCenterSnapshot>({ action: 'notifications:get' }, 3000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function markNotificationsRead(notificationId?: number): Promise<NotificationCenterSnapshot | null> {
+  const payload: Record<string, unknown> = { action: 'notifications:markRead' };
+  if (typeof notificationId === 'number') {
+    payload.notificationId = notificationId;
+  }
+  const resp = await sendHostRequest<NotificationCenterSnapshot>(payload, 3000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function dismissNotification(notificationId: number): Promise<NotificationCenterSnapshot | null> {
+  const resp = await sendHostRequest<NotificationCenterSnapshot>(
+    { action: 'notifications:dismiss', notificationId },
+    3000
+  );
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function clearAllNotifications(): Promise<NotificationCenterSnapshot | null> {
+  const resp = await sendHostRequest<NotificationCenterSnapshot>({ action: 'notifications:clearAll' }, 3000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
 }
 
 export function notifyHostNavigation(section: NavigationSectionId): void {

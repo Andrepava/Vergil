@@ -3,6 +3,7 @@ using System.Globalization;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
+using Vergil.Core.Notifications;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
 
@@ -24,6 +25,7 @@ public sealed class MaintenanceService : IMaintenanceService
     private readonly IDiagnosticsService? _diagnosticsService;
     private readonly IPersistenceStore? _persistenceStore;
     private readonly IActivityEventSink? _activitySink;
+    private readonly INotificationService? _notificationService;
     private readonly SafeTempCleanupEngine _tempCleanupEngine;
     private readonly IRecycleBinProvider _recycleBinProvider;
 
@@ -44,12 +46,14 @@ public sealed class MaintenanceService : IMaintenanceService
         IPersistenceStore? persistenceStore = null,
         IActivityEventSink? activitySink = null,
         SafeTempCleanupEngine? tempCleanupEngine = null,
-        IRecycleBinProvider? recycleBinProvider = null)
+        IRecycleBinProvider? recycleBinProvider = null,
+        INotificationService? notificationService = null)
     {
         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
         _diagnosticsService = diagnosticsService;
         _persistenceStore = persistenceStore;
         _activitySink = activitySink;
+        _notificationService = notificationService;
         _tempCleanupEngine = tempCleanupEngine ?? new SafeTempCleanupEngine();
         _recycleBinProvider = recycleBinProvider ?? new WindowsRecycleBinProvider();
 
@@ -615,6 +619,26 @@ public sealed class MaintenanceService : IMaintenanceService
         {
             // Persistence failure must never interrupt maintenance reporting.
         }
+
+        NotificationSeverity notifSeverity = result.Status switch
+        {
+            MaintenanceOperationStatus.Failed => NotificationSeverity.Critical,
+            MaintenanceOperationStatus.PartiallyCompleted or MaintenanceOperationStatus.Inconclusive => NotificationSeverity.Warning,
+            _ => NotificationSeverity.Info
+        };
+        _notificationService?.NotifyOperationCompleted(
+            notificationKey: $"maintenance:{result.OperationId}",
+            titleKey: "notif.op.maintenance.title",
+            messageKey: "notif.op.maintenance.completed",
+            parameters: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["operation"] = result.DisplayName,
+                ["status"] = result.Status.ToString()
+            },
+            fallbackTitle: $"Maintenance finished: {result.DisplayName}",
+            fallbackMessage: result.Summary,
+            severity: notifSeverity,
+            recordActivity: false);
 
         ActivitySeverity severity = result.Status switch
         {

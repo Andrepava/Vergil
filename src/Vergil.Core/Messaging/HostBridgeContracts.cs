@@ -31,9 +31,17 @@ public static class HostBridgeActions
     public const string RunDefenderAction = "security:runDefenderAction";
     public const string DiscoverWinGetUpdates = "updates:discover";
     public const string ExecuteWinGetUpdates = "updates:installSelected";
+    public const string GetSettings = "settings:get";
+    public const string UpdateSettings = "settings:update";
+    public const string GetNotifications = "notifications:get";
+    public const string MarkNotificationsRead = "notifications:markRead";
+    public const string DismissNotification = "notifications:dismiss";
+    public const string ClearNotifications = "notifications:clearAll";
 
-    // Host-pushed event action (not accepted as an inbound client request)
+    // Host-pushed event actions (not accepted as inbound client requests)
     public const string TelemetrySnapshotEvent = "telemetry:snapshot";
+    public const string NotificationsUpdatedEvent = "notifications:updated";
+    public const string OpenNotificationsUiEvent = "ui:openNotifications";
 
     public static readonly IReadOnlySet<string> AllowedRequests = new HashSet<string>(StringComparer.Ordinal)
     {
@@ -59,7 +67,13 @@ public static class HostBridgeActions
         GetSecurityUpdatesState,
         RunDefenderAction,
         DiscoverWinGetUpdates,
-        ExecuteWinGetUpdates
+        ExecuteWinGetUpdates,
+        GetSettings,
+        UpdateSettings,
+        GetNotifications,
+        MarkNotificationsRead,
+        DismissNotification,
+        ClearNotifications
     };
 
     public static readonly IReadOnlySet<string> AllowedExportFormats = new HashSet<string>(StringComparer.Ordinal)
@@ -151,6 +165,8 @@ public sealed record HostBridgeRequest(
     [property: JsonPropertyName("operationId")] string? OperationId = null,
     [property: JsonPropertyName("previewId")] string? PreviewId = null,
     [property: JsonPropertyName("packages")] IReadOnlyList<Vergil.Core.Security.WinGetSelectedPackageRequest>? Packages = null,
+    [property: JsonPropertyName("settings")] Vergil.Core.Settings.AppSettingsUpdateRequest? Settings = null,
+    [property: JsonPropertyName("notificationId")] long? NotificationId = null,
     [property: JsonPropertyName("requestId")] string? RequestId = null);
 
 /// <summary>

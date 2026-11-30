@@ -135,6 +135,12 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
     void RecordSecurityUpdateResult(Vergil.Core.Security.SecurityOperationResult result);
     IReadOnlyList<Vergil.Core.Security.SecurityOperationResult> QueryRecentSecurityUpdateResults(int maxRows = 50);
 
+    long RecordNotification(Vergil.Core.Notifications.AppNotification notification);
+    IReadOnlyList<Vergil.Core.Notifications.AppNotification> QueryActiveNotifications(int maxRows = 100);
+    void MarkNotificationsRead(long? notificationId = null);
+    void DismissNotification(long notificationId);
+    void ClearNotifications();
+
     StorageStatistics GetStorageStatistics();
     ClearDataResult ClearTelemetryHistory();
     ClearDataResult ClearActivityLog();

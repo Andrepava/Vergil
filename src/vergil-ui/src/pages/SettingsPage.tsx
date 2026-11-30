@@ -1,47 +1,86 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bell, Database, Globe, Info, Monitor, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  Database,
+  Info,
+  RefreshCw,
+  Shield,
+  SlidersHorizontal,
+  Trash2
+} from 'lucide-react';
 import type { ApplicationMetadata } from '../types/vergil';
-import type { MonitoringMode, MonitoringModeStatus, StorageStatistics } from '../types/telemetry';
+import type {
+  AppLanguage,
+  AppSettingsUpdateRequest,
+  ClearDataResult,
+  MonitoringIntervalSeconds,
+  MonitoringMode,
+  MonitoringModeStatus,
+  NotificationSettings,
+  SettingsStatePayload,
+  StorageStatistics,
+  UnitSystem
+} from '../types/telemetry';
 import { clearStorageData, requestStorageStatistics } from '../services/hostBridge';
-import { PageHeader } from '../components/PageHeader';
+import { useI18n } from '../i18n/I18nContext';
 import { StatusBadge } from '../components/StatusBadge';
-import { formatBytesCompact, formatTimestampDateTime } from '../utils/formatters';
 
-type SettingsTabId = 'general' | 'monitoring' | 'notifications' | 'storage' | 'about';
+type SettingsTab = 'general' | 'monitoring' | 'notifications' | 'storage' | 'about';
 
 interface SettingsPageProps {
   metadata: ApplicationMetadata;
   modeStatus: MonitoringModeStatus | null;
   modeBusy: boolean;
   hostAvailable: boolean;
-  onChangeMonitoringMode: (mode: MonitoringMode, allowActiveGpuPolling: boolean) => Promise<void>;
+  settingsState: SettingsStatePayload;
+  settingsBusy: boolean;
+  settingsError: string | null;
+  onUpdateSettings: (patch: AppSettingsUpdateRequest) => Promise<boolean>;
+  onChangeMonitoringMode: (mode: MonitoringMode, allowActiveGpuPolling: boolean) => void;
   onStorageCleared?: () => void;
 }
-
-const SETTINGS_TABS: { id: SettingsTabId; label: string; icon: typeof Globe }[] = [
-  { id: 'monitoring', label: 'Monitoring', icon: Monitor },
-  { id: 'general', label: 'General', icon: Globe },
-  { id: 'notifications', label: 'Notifications', icon: Bell },
-  { id: 'storage', label: 'Data & Storage', icon: Database },
-  { id: 'about', label: 'About', icon: Info }
-];
 
 export function SettingsPage({
   metadata,
   modeStatus,
   modeBusy,
   hostAvailable,
+  settingsState,
+  settingsBusy,
+  settingsError,
+  onUpdateSettings,
   onChangeMonitoringMode,
   onStorageCleared
 }: SettingsPageProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('monitoring');
-  const [language, setLanguage] = useState<'en' | 'it'>('en');
-  const [gpuOptIn, setGpuOptIn] = useState<boolean>(modeStatus?.activeGpuPollingOptIn ?? false);
+  const { t, formatBytesCompact, formatNumber } = useI18n();
+  const [activeTab, setActiveTab] = useState<SettingsTab>('general');
+  const [allowGpuPolling, setAllowGpuPolling] = useState<boolean>(
+    modeStatus?.activeGpuPollingOptIn ?? false
+  );
+  const [showAdvancedConfirm, setShowAdvancedConfirm] = useState(false);
+
+  // Notification draft form
+  const [notifDraft, setNotifDraft] = useState<NotificationSettings>(settingsState.settings.notifications);
+  const [notifSavedBanner, setNotifSavedBanner] = useState(false);
+
+  // Data & Storage state
   const [storageStats, setStorageStats] = useState<StorageStatistics | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
   const [pendingClearTarget, setPendingClearTarget] = useState<'telemetry' | 'activity' | null>(null);
   const [clearBusy, setClearBusy] = useState(false);
-  const [storageNotice, setStorageNotice] = useState<string | null>(null);
+  const [clearFeedback, setClearFeedback] = useState<ClearDataResult | null>(null);
+
+  useEffect(() => {
+    setNotifDraft(settingsState.settings.notifications);
+  }, [settingsState.settings.notifications]);
+
+  useEffect(() => {
+    if (modeStatus) {
+      setAllowGpuPolling(modeStatus.activeGpuPollingOptIn);
+    }
+  }, [modeStatus]);
 
   const loadStorageStats = useCallback(async () => {
     if (!hostAvailable) return;
@@ -62,479 +101,929 @@ export function SettingsPage({
     }
   }, [activeTab, hostAvailable, loadStorageStats]);
 
-  const confirmClearTarget = async (target: 'telemetry' | 'activity') => {
+  const handleConfirmClear = async () => {
+    if (!pendingClearTarget || !hostAvailable) return;
     setClearBusy(true);
-    setStorageNotice(null);
+    setClearFeedback(null);
     try {
-      const res = await clearStorageData(target, true);
-      if (res?.cleared) {
-        setStorageNotice(res.message);
-        setPendingClearTarget(null);
-        await loadStorageStats();
-        onStorageCleared?.();
-      } else {
-        setStorageNotice(res?.message ?? 'Failed to clear selected local data.');
+      const res = await clearStorageData(pendingClearTarget, true);
+      if (res) {
+        setClearFeedback(res);
       }
+      await loadStorageStats();
+      onStorageCleared?.();
     } finally {
       setClearBusy(false);
+      setPendingClearTarget(null);
     }
   };
 
-  useEffect(() => {
-    if (modeStatus) {
-      setGpuOptIn(modeStatus.activeGpuPollingOptIn);
+  const handleSaveNotifications = async () => {
+    setNotifSavedBanner(false);
+    const ok = await onUpdateSettings({ notifications: notifDraft });
+    if (ok) {
+      setNotifSavedBanner(true);
+      window.setTimeout(() => setNotifSavedBanner(false), 2500);
     }
-  }, [modeStatus]);
+  };
 
-  const activeMode = modeStatus?.activeMode ?? 'Standard';
+  const { settings, startupStatus } = settingsState;
+  const isAdvanced = modeStatus?.activeMode === 'Advanced';
+  const filteredPrereqs = (modeStatus?.missingPrerequisites ?? []).filter(
+    (msg) => !msg.toLowerCase().includes('pawnio')
+  );
+
+  const tabs: { id: SettingsTab; label: string }[] = [
+    { id: 'general', label: t('settings.tab.general') },
+    { id: 'monitoring', label: t('settings.tab.monitoring') },
+    { id: 'notifications', label: t('settings.tab.notifications') },
+    { id: 'storage', label: t('settings.tab.storage') },
+    { id: 'about', label: t('settings.tab.about') }
+  ];
 
   return (
-    <>
-      <PageHeader
-        title="Settings"
-        subtitle="Configure monitoring privilege mode, local preferences, and runtime information"
-        rightSlot={
-          <StatusBadge
-            label={`Monitoring: ${activeMode}`}
-            tone={activeMode === 'Advanced' ? 'normal' : 'accent'}
-          />
-        }
-      />
-
-      <div>
-        <div className="vergil-tabs" role="tablist" aria-label="Settings sections">
-          {SETTINGS_TABS.map((tab) => {
-            const Icon = tab.icon;
-            const isActive = tab.id === activeTab;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                className={`vergil-tab ${isActive ? 'active' : ''}`}
-                onClick={() => setActiveTab(tab.id)}
-              >
-                <Icon size={14} aria-hidden="true" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
+    <div className="vergil-page">
+      <div className="vergil-page-header">
+        <div>
+          <h1 className="vergil-page-title">{t('settings.title')}</h1>
+          <p className="vergil-page-subtitle">{t('settings.subtitle')}</p>
         </div>
+        {settingsBusy && <StatusBadge label={t('settings.saving')} tone="accent" />}
       </div>
 
-      {activeTab === 'monitoring' && (
-        <>
-          <section className="vergil-panel">
-            <div className="vergil-panel-header" style={{ flexWrap: 'wrap' }}>
-              <div>
-                <h2 className="vergil-panel-title">Monitoring Mode &amp; Controlled Elevation</h2>
-                <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  WPF and WebView2 always run as standard user. Advanced Monitoring elevates exclusively through native Vergil.Launcher.
-                </p>
-              </div>
-              <StatusBadge
-                label={activeMode === 'Advanced' ? 'Advanced Active' : 'Standard (Default)'}
-                tone={activeMode === 'Advanced' ? 'normal' : 'accent'}
-              />
-            </div>
-
-            <div className="vergil-row-item">
-              <div style={{ maxWidth: '640px' }}>
-                <div className="vergil-row-title">Standard Monitoring (Default)</div>
-                <div className="vergil-row-desc">
-                  Strictly standard-user Windows APIs (CPU utilization/frequency, memory, passive DXGI/PDH GPU, storage I/O &amp; OS health, battery, network, read-only processes). No UAC prompt and no low-level drivers.
-                </div>
-              </div>
-              <button
-                type="button"
-                className={`vergil-btn ${activeMode === 'Standard' ? 'vergil-btn-primary' : 'vergil-btn-secondary'}`}
-                disabled={!hostAvailable || modeBusy || activeMode === 'Standard'}
-                onClick={() => void onChangeMonitoringMode('Standard', false)}
-              >
-                {activeMode === 'Standard' ? 'Active' : 'Switch to Standard'}
-              </button>
-            </div>
-
-            <div className="vergil-row-item">
-              <div style={{ maxWidth: '640px' }}>
-                <div className="vergil-row-title">Advanced Monitoring (UAC Elevated Helper)</div>
-                <div className="vergil-row-desc">
-                  Elevates via native Vergil.Launcher to start isolated Vergil.Elevated with a clean allowlisted environment over authenticated local IPC for SSD SMART/temperature (Windows Storage WMI + NVMe IOCTL), Defender status, and opt-in official GPU vendor telemetry (NVIDIA NVML / AMD ADL2).
-                </div>
-              </div>
-              <button
-                type="button"
-                className={`vergil-btn ${activeMode === 'Advanced' ? 'vergil-btn-primary' : 'vergil-btn-secondary'}`}
-                disabled={!hostAvailable || modeBusy}
-                onClick={() => void onChangeMonitoringMode('Advanced', gpuOptIn)}
-              >
-                {modeBusy
-                  ? 'Updating...'
-                  : activeMode === 'Advanced'
-                    ? 'Apply Options'
-                    : 'Enable Advanced (UAC)'}
-              </button>
-            </div>
-
-            <div className="vergil-row-item">
-              <div style={{ maxWidth: '640px' }}>
-                <div className="vergil-row-title">Opt-in: Allow Active GPU Vendor Polling (Advanced Mode)</div>
-                <div className="vergil-row-desc">
-                  Enables vendor GPU telemetry (temperature, clocks, power, fan) inside Vergil.Elevated. Disclosure: on hybrid multi-GPU laptops, active GPU queries may wake an inactive dedicated GPU even with D3 power-state checks.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={gpuOptIn}
-                disabled={!hostAvailable || modeBusy}
-                onChange={(e) => setGpuOptIn(e.target.checked)}
-                aria-label="Allow active GPU vendor polling in Advanced Mode"
-              />
-            </div>
-
-            {modeStatus && (
-              <div
-                className={`vergil-notice ${
-                  modeStatus.elevationState === 'DeniedByUser' ||
-                  modeStatus.elevationState === 'BlockedUntrustedLocation' ||
-                  modeStatus.elevationState === 'Error'
-                    ? 'warning'
-                    : ''
-                }`}
-                style={{ marginTop: '12px', flexDirection: 'column', alignItems: 'flex-start', gap: '8px' }}
-                role="status"
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <ShieldAlert size={15} color="#D29922" />
-                  <strong style={{ fontSize: '12.5px' }}>{modeStatus.statusMessage}</strong>
-                </div>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <StatusBadge
-                    label={`Trusted path: ${modeStatus.isTrustedDeploymentLocation ? 'Verified' : 'Not deployed'}`}
-                    tone={modeStatus.isTrustedDeploymentLocation ? 'normal' : 'warning'}
-                  />
-                  <StatusBadge
-                    label={
-                      modeStatus.isPawnIoInstalled
-                        ? `PawnIO: ${modeStatus.pawnIoVersion ?? 'Installed'}`
-                        : 'PawnIO: Not installed'
-                    }
-                    tone={modeStatus.isPawnIoInstalled ? 'normal' : 'neutral'}
-                  />
-                  <StatusBadge
-                    label={`Elevation: ${modeStatus.elevationState}`}
-                    tone={modeStatus.elevationState === 'Connected' ? 'normal' : 'neutral'}
-                  />
-                </div>
-                {modeStatus.missingPrerequisites.length > 0 && (
-                  <ul style={{ margin: '2px 0 0', paddingLeft: '18px', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                    {modeStatus.missingPrerequisites.map((item, idx) => (
-                      <li key={idx}>{item}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-          </section>
-
-          <section className="vergil-panel">
-            <div className="vergil-panel-header">
-              <h2 className="vergil-panel-title">Sampling intervals</h2>
-              <StatusBadge label="Active" tone="normal" />
-            </div>
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Live telemetry sampling interval</div>
-                <div className="vergil-row-desc">Centralized non-overlapping sampling cadence for Dashboard and Hardware views.</div>
-              </div>
-              <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>2s</span>
-            </div>
-          </section>
-        </>
+      {settingsState.recoveredFromCorruption && settingsState.warningMessage && (
+        <div
+          className="vergil-panel"
+          style={{
+            borderColor: 'rgba(210, 153, 34, 0.45)',
+            background: 'rgba(210, 153, 34, 0.08)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            fontSize: '12.5px'
+          }}
+        >
+          <AlertTriangle size={16} color="#D29922" />
+          <span>{t('settings.recoveredBanner', { warning: settingsState.warningMessage })}</span>
+        </div>
       )}
 
+      {settingsError && (
+        <div
+          className="vergil-panel"
+          style={{
+            borderColor: 'rgba(248, 81, 73, 0.45)',
+            background: 'rgba(248, 81, 73, 0.08)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            fontSize: '12.5px'
+          }}
+        >
+          <AlertTriangle size={16} color="#F85149" />
+          <span>{settingsError}</span>
+        </div>
+      )}
+
+      <div className="vergil-tabs" role="tablist" aria-label={t('settings.title')}>
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            className={`vergil-tab ${activeTab === tab.id ? 'active' : ''}`}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {/* GENERAL TAB */}
       {activeTab === 'general' && (
-        <>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
           <section className="vergil-panel">
             <div className="vergil-panel-header">
-              <div>
-                <h2 className="vergil-panel-title">Appearance &amp; language</h2>
-                <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  Interface localization and theme configuration
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <SlidersHorizontal size={15} color="#58A6FF" />
+                <span className="vergil-panel-title">{t('settings.general.localizationTitle')}</span>
+              </div>
+              <StatusBadge label={settings.language.toUpperCase()} tone="accent" />
+            </div>
+            <p style={{ margin: '0 0 14px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {t('settings.general.localizationDesc')}
+            </p>
+
+            <div className="vergil-grid-2" style={{ gap: '14px' }}>
+              <div className="vergil-subpanel">
+                <label
+                  htmlFor="vergil-language-select"
+                  style={{ display: 'block', fontSize: '12.5px', fontWeight: 600, marginBottom: '6px' }}
+                >
+                  {t('settings.general.language')}
+                </label>
+                <select
+                  id="vergil-language-select"
+                  className="vergil-input"
+                  style={{ width: '100%' }}
+                  value={settings.language}
+                  disabled={settingsBusy}
+                  onChange={(e) => void onUpdateSettings({ language: e.target.value as AppLanguage })}
+                >
+                  <option value="en">English (Default)</option>
+                  <option value="it">Italiano</option>
+                </select>
+                <p style={{ margin: '8px 0 0', fontSize: '11.5px', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                  {t('settings.general.languageHint')}
                 </p>
               </div>
-              <StatusBadge label="Preview only" tone="neutral" />
-            </div>
 
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Application language</div>
-                <div className="vergil-row-desc">
-                  English is the default and fallback language; Italian translation is planned.
-                </div>
+              <div className="vergil-subpanel">
+                <label
+                  htmlFor="vergil-units-select"
+                  style={{ display: 'block', fontSize: '12.5px', fontWeight: 600, marginBottom: '6px' }}
+                >
+                  {t('settings.general.units')}
+                </label>
+                <select
+                  id="vergil-units-select"
+                  className="vergil-input"
+                  style={{ width: '100%' }}
+                  value={settings.unitSystem}
+                  disabled={settingsBusy}
+                  onChange={(e) => void onUpdateSettings({ unitSystem: e.target.value as UnitSystem })}
+                >
+                  <option value="binary">{t('settings.general.unitsBinary')}</option>
+                  <option value="decimal">{t('settings.general.unitsDecimal')}</option>
+                </select>
+                <p style={{ margin: '8px 0 0', fontSize: '11.5px', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                  {t('settings.general.unitsHint')}
+                </p>
               </div>
-              <select
-                className="vergil-select"
-                aria-label="Application language"
-                value={language}
-                onChange={(e) => setLanguage(e.target.value as 'en' | 'it')}
+            </div>
+          </section>
+
+          <section className="vergil-panel">
+            <div className="vergil-panel-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Shield size={15} color="#58A6FF" />
+                <span className="vergil-panel-title">{t('settings.general.desktopTitle')}</span>
+              </div>
+              <StatusBadge label={t('common.standardUser')} tone="normal" />
+            </div>
+            <p style={{ margin: '0 0 14px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {t('settings.general.desktopDesc')}
+            </p>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <label
+                className="vergil-subpanel"
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  cursor: startupStatus.isCurrentPathEligible || settings.startWithWindows ? 'pointer' : 'not-allowed',
+                  opacity: startupStatus.isCurrentPathEligible || settings.startWithWindows ? 1 : 0.72
+                }}
               >
-                <option value="en">English (Default)</option>
-                <option value="it">Italiano (Planned)</option>
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 600 }}>{t('settings.general.startWithWindows')}</div>
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', marginTop: '3px', lineHeight: 1.45 }}>
+                    {t('settings.general.startWithWindowsHint')}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.startWithWindows}
+                  disabled={settingsBusy || (!startupStatus.isCurrentPathEligible && !settings.startWithWindows)}
+                  onChange={(e) => void onUpdateSettings({ startWithWindows: e.target.checked })}
+                  style={{ marginTop: '3px', width: '16px', height: '16px' }}
+                />
+              </label>
+
+              {hostAvailable && (
+                <div
+                  style={{
+                    fontSize: '11.5px',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    background: startupStatus.isCurrentPathEligible
+                      ? 'rgba(63, 185, 80, 0.08)'
+                      : 'rgba(210, 153, 34, 0.08)',
+                    border: `1px solid ${
+                      startupStatus.isCurrentPathEligible
+                        ? 'rgba(63, 185, 80, 0.3)'
+                        : 'rgba(210, 153, 34, 0.35)'
+                    }`,
+                    color: 'var(--text-secondary)',
+                    lineHeight: 1.45
+                  }}
+                >
+                  {startupStatus.isCurrentPathEligible
+                    ? t('settings.general.startupEligible', { path: startupStatus.currentExecutablePath })
+                    : t('settings.general.startupIneligible', {
+                        reason: startupStatus.ineligibleReason ?? startupStatus.currentExecutablePath
+                      })}
+                </div>
+              )}
+
+              <label
+                className="vergil-subpanel"
+                style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}
+              >
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 600 }}>{t('settings.general.startMinimized')}</div>
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', marginTop: '3px', lineHeight: 1.45 }}>
+                    {t('settings.general.startMinimizedHint')}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.startMinimized}
+                  disabled={settingsBusy}
+                  onChange={(e) => void onUpdateSettings({ startMinimized: e.target.checked })}
+                  style={{ marginTop: '3px', width: '16px', height: '16px' }}
+                />
+              </label>
+
+              <label
+                className="vergil-subpanel"
+                style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}
+              >
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 600 }}>{t('settings.general.minimizeToTray')}</div>
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', marginTop: '3px', lineHeight: 1.45 }}>
+                    {t('settings.general.minimizeToTrayHint')}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.minimizeToTrayOnClose}
+                  disabled={settingsBusy}
+                  onChange={(e) => void onUpdateSettings({ minimizeToTrayOnClose: e.target.checked })}
+                  style={{ marginTop: '3px', width: '16px', height: '16px' }}
+                />
+              </label>
+
+              <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <Info size={13} color="#58A6FF" />
+                <span>{t('settings.general.startupNeverElevates')}</span>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* MONITORING TAB */}
+      {activeTab === 'monitoring' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <section className="vergil-panel">
+            <div className="vergil-panel-header">
+              <span className="vergil-panel-title">{t('settings.monitoring.intervalTitle')}</span>
+              <StatusBadge label={`${settings.monitoringIntervalSeconds}s`} tone="accent" />
+            </div>
+            <p style={{ margin: '0 0 12px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {t('settings.monitoring.intervalDesc')}
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <label htmlFor="vergil-interval-select" style={{ fontSize: '12.5px', fontWeight: 600 }}>
+                {t('settings.monitoring.intervalLabel')}:
+              </label>
+              <select
+                id="vergil-interval-select"
+                className="vergil-input"
+                value={settings.monitoringIntervalSeconds}
+                disabled={settingsBusy}
+                onChange={(e) =>
+                  void onUpdateSettings({
+                    monitoringIntervalSeconds: Number(e.target.value) as MonitoringIntervalSeconds
+                  })
+                }
+              >
+                <option value={2}>{t('settings.monitoring.interval2s')}</option>
+                <option value={5}>{t('settings.monitoring.interval5s')}</option>
+                <option value={10}>{t('settings.monitoring.interval10s')}</option>
               </select>
             </div>
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Theme</div>
-                <div className="vergil-row-desc">Dark graphite interface is active by default.</div>
-              </div>
-              <StatusBadge label="Dark" tone="accent" />
-            </div>
           </section>
 
           <section className="vergil-panel">
             <div className="vergil-panel-header">
-              <div>
-                <h2 className="vergil-panel-title">Startup &amp; background behavior</h2>
-                <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  Windows startup and system tray options (disabled until implemented)
-                </p>
-              </div>
-              <StatusBadge label="Not implemented" tone="neutral" />
-            </div>
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Start with Windows</div>
-                <div className="vergil-row-desc">Optional Windows startup registration.</div>
-              </div>
-              <input type="checkbox" disabled aria-label="Start with Windows" />
-            </div>
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Minimize to system tray when closing the window</div>
-                <div className="vergil-row-desc">Planned background monitoring behavior with an explicit tray exit action.</div>
-              </div>
-              <input type="checkbox" disabled aria-label="Minimize to system tray when closing the window" />
-            </div>
-          </section>
-        </>
-      )}
-
-      {activeTab === 'notifications' && (
-        <section className="vergil-panel">
-          <div className="vergil-panel-header">
-            <h2 className="vergil-panel-title">Thermal &amp; system alerts</h2>
-            <StatusBadge label="Not implemented" tone="neutral" />
-          </div>
-          <div className="vergil-empty-state">
-            Hardware-specific thermal alerting and notification history will be configured here after sensor persistence is implemented.
-          </div>
-        </section>
-      )}
-
-      {activeTab === 'storage' && (
-        <>
-          <section className="vergil-panel">
-            <div className="vergil-panel-header" style={{ flexWrap: 'wrap' }}>
-              <div>
-                <h2 className="vergil-panel-title">Local SQLite Storage &amp; Retention</h2>
-                <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  Standard-user local persistence under LocalApplicationData (zero cloud sync or external telemetry)
-                </p>
-              </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <StatusBadge
-                  label={!hostAvailable ? 'Host unavailable' : storageStats?.isHealthy ? `Healthy (${storageStats.journalMode})` : 'Degraded'}
-                  tone={storageStats?.isHealthy ? 'normal' : 'warning'}
-                />
+                <Shield size={15} color="#58A6FF" />
+                <span className="vergil-panel-title">{t('settings.monitoring.modeTitle')}</span>
+              </div>
+              <StatusBadge
+                label={isAdvanced ? t('common.advancedMode') : t('common.standardMode')}
+                tone={isAdvanced ? 'accent' : 'normal'}
+              />
+            </div>
+
+            <p style={{ margin: '0 0 14px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {t('settings.monitoring.modeDesc')}
+            </p>
+
+            <div className="vergil-grid-2" style={{ gap: '12px', marginBottom: '14px' }}>
+              <div
+                className="vergil-subpanel"
+                style={{ borderColor: !isAdvanced ? 'rgba(88, 166, 255, 0.45)' : undefined }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <span style={{ fontWeight: 600, fontSize: '13px' }}>{t('settings.monitoring.standardTitle')}</span>
+                  {!isAdvanced && <StatusBadge label={t('common.enabled')} tone="normal" />}
+                </div>
+                <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                  {t('settings.monitoring.standardDesc')}
+                </p>
+              </div>
+
+              <div
+                className="vergil-subpanel"
+                style={{ borderColor: isAdvanced ? 'rgba(88, 166, 255, 0.45)' : undefined }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                  <span style={{ fontWeight: 600, fontSize: '13px' }}>{t('settings.monitoring.advancedTitle')}</span>
+                  {isAdvanced && <StatusBadge label={t('common.elevated')} tone="accent" />}
+                </div>
+                <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                  {t('settings.monitoring.advancedDesc')}
+                </p>
+              </div>
+            </div>
+
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '10px',
+                marginBottom: '14px',
+                fontSize: '12px',
+                color: 'var(--text-secondary)',
+                cursor: 'pointer'
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={allowGpuPolling}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setAllowGpuPolling(next);
+                  if (isAdvanced) {
+                    onChangeMonitoringMode('Advanced', next);
+                  }
+                }}
+                style={{ marginTop: '2px' }}
+              />
+              <div>
+                <div style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
+                  {t('settings.monitoring.activeGpuPolling')}
+                </div>
+                <div style={{ marginTop: '2px' }}>{t('settings.monitoring.activeGpuPollingHint')}</div>
+              </div>
+            </label>
+
+            {modeStatus?.statusMessage && (
+              <div
+                style={{
+                  fontSize: '12px',
+                  color: 'var(--text-secondary)',
+                  padding: '8px 10px',
+                  borderRadius: '6px',
+                  background: 'rgba(139, 148, 158, 0.08)',
+                  marginBottom: '12px'
+                }}
+              >
+                {modeStatus.statusMessage}
+              </div>
+            )}
+
+            {filteredPrereqs.length > 0 && (
+              <div
+                style={{
+                  fontSize: '12px',
+                  padding: '10px',
+                  borderRadius: '6px',
+                  background: 'rgba(210, 153, 34, 0.08)',
+                  border: '1px solid rgba(210, 153, 34, 0.35)',
+                  marginBottom: '12px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '4px'
+                }}
+              >
+                {filteredPrereqs.map((item, idx) => (
+                  <div key={idx} style={{ color: 'var(--text-secondary)' }}>
+                    • {item}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              {isAdvanced ? (
                 <button
                   type="button"
-                  className="vergil-btn vergil-btn-secondary"
-                  style={{ height: '28px', fontSize: '12px' }}
-                  disabled={!hostAvailable || storageLoading}
-                  onClick={() => void loadStorageStats()}
+                  className="vergil-btn"
+                  disabled={!hostAvailable || modeBusy}
+                  onClick={() => onChangeMonitoringMode('Standard', false)}
                 >
-                  <RefreshCw size={12} />
-                  <span>Refresh</span>
+                  {modeBusy ? t('settings.monitoring.switching') : t('settings.monitoring.switchStandard')}
                 </button>
-              </div>
-            </div>
-
-            {storageNotice && (
-              <div className="vergil-notice" style={{ marginBottom: '12px' }} role="status">
-                <span>{storageNotice}</span>
-              </div>
-            )}
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Database location</div>
-                <div className="vergil-row-desc font-mono" style={{ wordBreak: 'break-all' }}>
-                  {storageStats?.databasePath ?? 'Unavailable outside VERGIL Desktop'}
-                </div>
-              </div>
-              <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>
-                v{storageStats?.schemaVersion ?? '--'}
-              </span>
-            </div>
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Database size on disk</div>
-                <div className="vergil-row-desc">Includes main SQLite database plus WAL and SHM journal files.</div>
-              </div>
-              <span className="font-mono tabular-nums" style={{ color: 'var(--text-primary)' }}>
-                {formatBytesCompact(storageStats?.databaseSizeBytes)}
-              </span>
-            </div>
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Persisted hardware telemetry</div>
-                <div className="vergil-row-desc">
-                  30-second sampling cadence · Retention: {storageStats?.telemetryRetentionDays ?? 7} days
-                  {storageStats?.oldestTelemetryUtc
-                    ? ` · Range: ${formatTimestampDateTime(storageStats.oldestTelemetryUtc)} to ${formatTimestampDateTime(storageStats.newestTelemetryUtc)}`
-                    : ''}
-                </div>
-              </div>
-              <span className="font-mono tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                {storageStats ? `${storageStats.telemetrySampleCount.toLocaleString()} samples (${storageStats.telemetryTickCount.toLocaleString()} ticks)` : '--'}
-              </span>
-            </div>
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Persisted Activity Log events</div>
-                <div className="vergil-row-desc">
-                  Application lifecycle, mode changes, elevation, Defender, and persistence audit log · Retention: {storageStats?.activityRetentionDays ?? 90} days
-                </div>
-              </div>
-              <span className="font-mono tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-                {storageStats ? `${storageStats.activityEventCount.toLocaleString()} events` : '--'}
-              </span>
+              ) : (
+                <button
+                  type="button"
+                  className="vergil-btn vergil-btn-primary"
+                  disabled={!hostAvailable || modeBusy}
+                  onClick={() => setShowAdvancedConfirm(true)}
+                >
+                  {modeBusy ? t('settings.monitoring.switching') : t('settings.monitoring.enableAdvanced')}
+                </button>
+              )}
             </div>
           </section>
 
           <section className="vergil-panel">
             <div className="vergil-panel-header">
-              <div>
-                <h2 className="vergil-panel-title">Manual VERGIL Data Cleanup</h2>
-                <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  Affects only VERGIL-owned SQLite records and requires explicit confirmation.
-                </p>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Info size={15} color="#58A6FF" />
+                <span className="vergil-panel-title">{t('settings.monitoring.sensorNoteTitle')}</span>
               </div>
             </div>
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Clear hardware telemetry history</div>
-                <div className="vergil-row-desc">Deletes persisted 30-second hardware samples and resets session charts.</div>
-              </div>
-              <button
-                type="button"
-                className="vergil-btn vergil-btn-secondary"
-                disabled={!hostAvailable || clearBusy}
-                onClick={() => setPendingClearTarget('telemetry')}
-              >
-                <Trash2 size={13} />
-                <span>Clear hardware history</span>
-              </button>
-            </div>
-
-            <div className="vergil-row-item">
-              <div>
-                <div className="vergil-row-title">Clear Activity Log</div>
-                <div className="vergil-row-desc">Deletes existing persisted activity records and logs a fresh clearance audit event.</div>
-              </div>
-              <button
-                type="button"
-                className="vergil-btn vergil-btn-secondary"
-                disabled={!hostAvailable || clearBusy}
-                onClick={() => setPendingClearTarget('activity')}
-              >
-                <Trash2 size={13} />
-                <span>Clear Activity Log</span>
-              </button>
-            </div>
-
-            {pendingClearTarget && (
-              <div className="vergil-notice warning" style={{ marginTop: '12px', justifyContent: 'space-between', flexWrap: 'wrap' }} role="alert">
-                <span>
-                  Confirm permanent deletion of all VERGIL-owned{' '}
-                  <strong>{pendingClearTarget === 'telemetry' ? 'hardware telemetry history' : 'Activity Log events'}</strong>?
-                </span>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <button
-                    type="button"
-                    className="vergil-btn vergil-btn-secondary"
-                    disabled={clearBusy}
-                    onClick={() => setPendingClearTarget(null)}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="vergil-btn vergil-btn-primary"
-                    disabled={clearBusy}
-                    onClick={() => void confirmClearTarget(pendingClearTarget)}
-                  >
-                    {clearBusy ? 'Clearing...' : 'Confirm delete'}
-                  </button>
-                </div>
-              </div>
-            )}
+            <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+              {t('settings.monitoring.sensorNoteBody')}
+            </p>
           </section>
-        </>
+        </div>
       )}
 
-      {activeTab === 'about' && (
-        <section className="vergil-panel">
+      {/* NOTIFICATIONS TAB */}
+      {activeTab === 'notifications' && (
+        <section className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
           <div className="vergil-panel-header">
-            <div>
-              <h2 className="vergil-panel-title">{metadata.productName}</h2>
-              <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                {metadata.description}
-              </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Bell size={15} color="#58A6FF" />
+              <span className="vergil-panel-title">{t('settings.notifications.masterTitle')}</span>
             </div>
-            <StatusBadge label={metadata.milestoneStage} tone="accent" />
+            <StatusBadge
+              label={notifDraft.enabled ? t('common.enabled') : t('common.disabled')}
+              tone={notifDraft.enabled ? 'normal' : 'neutral'}
+            />
           </div>
 
-          <div className="vergil-row-item">
-            <span className="vergil-row-title">Host Runtime</span>
-            <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>{metadata.hostRuntime}</span>
+          <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+            {t('settings.notifications.masterDesc')}
+          </p>
+
+          <div
+            style={{
+              fontSize: '12px',
+              padding: '10px 12px',
+              borderRadius: '8px',
+              background: 'rgba(88, 166, 255, 0.08)',
+              border: '1px solid rgba(88, 166, 255, 0.28)',
+              color: 'var(--text-secondary)',
+              lineHeight: 1.5
+            }}
+          >
+            {t('settings.notifications.disclaimer')}
           </div>
 
-          <div style={{ marginTop: '12px' }}>
-            <div className="vergil-metric-label" style={{ marginBottom: '8px' }}>Subsystem Status</div>
-            {metadata.subsystems.length === 0 ? (
-              <div className="vergil-empty-state">Running outside the WPF WebView2 host; subsystem metadata unavailable.</div>
-            ) : (
-              metadata.subsystems.map((sub) => (
-                <div key={sub.subsystemKey} className="vergil-row-item">
-                  <div>
-                    <div className="vergil-row-title">{sub.displayName}</div>
-                    <div className="vergil-row-desc">{sub.summary}</div>
-                  </div>
-                  <StatusBadge label={sub.state} tone={sub.state === 'Available' ? 'normal' : 'neutral'} />
-                </div>
-              ))
+          <label
+            className="vergil-subpanel"
+            style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer' }}
+          >
+            <span style={{ fontSize: '13px', fontWeight: 600 }}>{t('settings.notifications.enableAll')}</span>
+            <input
+              type="checkbox"
+              checked={notifDraft.enabled}
+              onChange={(e) => setNotifDraft({ ...notifDraft, enabled: e.target.checked })}
+              style={{ width: '16px', height: '16px' }}
+            />
+          </label>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+              gap: '12px',
+              opacity: notifDraft.enabled ? 1 : 0.55
+            }}
+          >
+            <div className="vergil-subpanel" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12.5px', fontWeight: 500 }}>
+                <span>{t('settings.notifications.cpuTemp')}</span>
+                <input
+                  type="checkbox"
+                  disabled={!notifDraft.enabled}
+                  checked={notifDraft.cpuTempEnabled}
+                  onChange={(e) => setNotifDraft({ ...notifDraft, cpuTempEnabled: e.target.checked })}
+                />
+              </label>
+              <input
+                type="number"
+                className="vergil-input"
+                min={55}
+                max={105}
+                disabled={!notifDraft.enabled || !notifDraft.cpuTempEnabled}
+                value={notifDraft.cpuTempThresholdC}
+                onChange={(e) =>
+                  setNotifDraft({ ...notifDraft, cpuTempThresholdC: Number(e.target.value) || 85 })
+                }
+              />
+            </div>
+
+            <div className="vergil-subpanel" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12.5px', fontWeight: 500 }}>
+                <span>{t('settings.notifications.gpuTemp')}</span>
+                <input
+                  type="checkbox"
+                  disabled={!notifDraft.enabled}
+                  checked={notifDraft.gpuTempEnabled}
+                  onChange={(e) => setNotifDraft({ ...notifDraft, gpuTempEnabled: e.target.checked })}
+                />
+              </label>
+              <input
+                type="number"
+                className="vergil-input"
+                min={55}
+                max={105}
+                disabled={!notifDraft.enabled || !notifDraft.gpuTempEnabled}
+                value={notifDraft.gpuTempThresholdC}
+                onChange={(e) =>
+                  setNotifDraft({ ...notifDraft, gpuTempThresholdC: Number(e.target.value) || 85 })
+                }
+              />
+            </div>
+
+            <div className="vergil-subpanel" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12.5px', fontWeight: 500 }}>
+                <span>{t('settings.notifications.ssdTemp')}</span>
+                <input
+                  type="checkbox"
+                  disabled={!notifDraft.enabled}
+                  checked={notifDraft.ssdTempEnabled}
+                  onChange={(e) => setNotifDraft({ ...notifDraft, ssdTempEnabled: e.target.checked })}
+                />
+              </label>
+              <input
+                type="number"
+                className="vergil-input"
+                min={45}
+                max={85}
+                disabled={!notifDraft.enabled || !notifDraft.ssdTempEnabled}
+                value={notifDraft.ssdTempThresholdC}
+                onChange={(e) =>
+                  setNotifDraft({ ...notifDraft, ssdTempThresholdC: Number(e.target.value) || 60 })
+                }
+              />
+            </div>
+
+            <div className="vergil-subpanel" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12.5px', fontWeight: 500 }}>
+                <span>{t('settings.notifications.lowDisk')}</span>
+                <input
+                  type="checkbox"
+                  disabled={!notifDraft.enabled}
+                  checked={notifDraft.lowDiskSpaceEnabled}
+                  onChange={(e) => setNotifDraft({ ...notifDraft, lowDiskSpaceEnabled: e.target.checked })}
+                />
+              </label>
+              <input
+                type="number"
+                className="vergil-input"
+                min={3}
+                max={40}
+                disabled={!notifDraft.enabled || !notifDraft.lowDiskSpaceEnabled}
+                value={notifDraft.lowDiskSpaceThresholdPercent}
+                onChange={(e) =>
+                  setNotifDraft({ ...notifDraft, lowDiskSpaceThresholdPercent: Number(e.target.value) || 10 })
+                }
+              />
+            </div>
+
+            <div className="vergil-subpanel" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12.5px', fontWeight: 500 }}>
+                <span>{t('settings.notifications.lowBattery')}</span>
+                <input
+                  type="checkbox"
+                  disabled={!notifDraft.enabled}
+                  checked={notifDraft.lowBatteryEnabled}
+                  onChange={(e) => setNotifDraft({ ...notifDraft, lowBatteryEnabled: e.target.checked })}
+                />
+              </label>
+              <input
+                type="number"
+                className="vergil-input"
+                min={5}
+                max={50}
+                disabled={!notifDraft.enabled || !notifDraft.lowBatteryEnabled}
+                value={notifDraft.lowBatteryThresholdPercent}
+                onChange={(e) =>
+                  setNotifDraft({ ...notifDraft, lowBatteryThresholdPercent: Number(e.target.value) || 20 })
+                }
+              />
+              <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                {t('settings.notifications.lowBatteryHint')}
+              </span>
+            </div>
+
+            <div className="vergil-subpanel" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <label htmlFor="vergil-cooldown-input" style={{ fontSize: '12.5px', fontWeight: 500 }}>
+                {t('settings.notifications.cooldown')} (s)
+              </label>
+              <input
+                id="vergil-cooldown-input"
+                type="number"
+                className="vergil-input"
+                min={60}
+                max={3600}
+                step={30}
+                disabled={!notifDraft.enabled}
+                value={notifDraft.cooldownSeconds}
+                onChange={(e) =>
+                  setNotifDraft({ ...notifDraft, cooldownSeconds: Number(e.target.value) || 300 })
+                }
+              />
+              <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                {t('settings.notifications.cooldownHint')}
+              </span>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', opacity: notifDraft.enabled ? 1 : 0.55 }}>
+            <label className="vergil-subpanel" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer' }}>
+              <span style={{ fontSize: '12.5px' }}>{t('settings.notifications.smartWarnings')}</span>
+              <input
+                type="checkbox"
+                disabled={!notifDraft.enabled}
+                checked={notifDraft.smartWarningsEnabled}
+                onChange={(e) => setNotifDraft({ ...notifDraft, smartWarningsEnabled: e.target.checked })}
+              />
+            </label>
+            <label className="vergil-subpanel" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer' }}>
+              <span style={{ fontSize: '12.5px' }}>{t('settings.notifications.monitoringErrors')}</span>
+              <input
+                type="checkbox"
+                disabled={!notifDraft.enabled}
+                checked={notifDraft.monitoringErrorsEnabled}
+                onChange={(e) => setNotifDraft({ ...notifDraft, monitoringErrorsEnabled: e.target.checked })}
+              />
+            </label>
+            <label className="vergil-subpanel" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer' }}>
+              <span style={{ fontSize: '12.5px' }}>{t('settings.notifications.operations')}</span>
+              <input
+                type="checkbox"
+                disabled={!notifDraft.enabled}
+                checked={notifDraft.operationCompletionsEnabled}
+                onChange={(e) => setNotifDraft({ ...notifDraft, operationCompletionsEnabled: e.target.checked })}
+              />
+            </label>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <button
+              type="button"
+              className="vergil-btn vergil-btn-primary"
+              disabled={settingsBusy}
+              onClick={() => void handleSaveNotifications()}
+            >
+              {settingsBusy ? t('settings.saving') : t('settings.notifications.saveButton')}
+            </button>
+            {notifSavedBanner && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '12px', color: '#3FB950' }}>
+                <CheckCircle2 size={14} />
+                {t('common.saved')}
+              </span>
             )}
           </div>
         </section>
       )}
 
-      <div
-        className="vergil-panel"
-        style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '12px 14px', fontSize: '12.5px' }}
-      >
-        <ShieldCheck size={16} color="#3FB950" />
-        <span>Local-first architecture: zero external telemetry, standard-user UI host, and opt-in controlled elevation only.</span>
-      </div>
-    </>
+      {/* DATA & STORAGE TAB */}
+      {activeTab === 'storage' && (
+        <section className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div className="vergil-panel-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Database size={15} color="#58A6FF" />
+              <span className="vergil-panel-title">{t('settings.storage.title')}</span>
+            </div>
+            <button
+              type="button"
+              className="vergil-btn"
+              disabled={!hostAvailable || storageLoading}
+              onClick={() => void loadStorageStats()}
+            >
+              <RefreshCw size={13} />
+              <span>{t('common.refresh')}</span>
+            </button>
+          </div>
+
+          <p style={{ margin: 0, fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+            {t('settings.storage.desc')}
+          </p>
+
+          {!hostAvailable ? (
+            <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>{t('common.desktopHostRequired')}</div>
+          ) : storageStats ? (
+            <>
+              <div className="vergil-grid-2" style={{ gap: '10px' }}>
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.dbPath')}</div>
+                  <div style={{ fontSize: '12px', fontFamily: 'monospace', wordBreak: 'break-all', marginTop: '4px' }}>
+                    {storageStats.databasePath}
+                  </div>
+                </div>
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.dbSize')}</div>
+                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }}>
+                    {formatBytesCompact(storageStats.databaseSizeBytes)}
+                  </div>
+                </div>
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.telemetrySamples')}</div>
+                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }}>
+                    {formatNumber(storageStats.telemetrySampleCount, 0)}
+                  </div>
+                </div>
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.activityEvents')}</div>
+                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }}>
+                    {formatNumber(storageStats.activityEventCount, 0)}
+                  </div>
+                </div>
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.schema')}</div>
+                  <div style={{ fontSize: '13px', fontWeight: 600, marginTop: '4px' }}>
+                    v{storageStats.schemaVersion} · {storageStats.journalMode}
+                  </div>
+                </div>
+              </div>
+
+              {clearFeedback && (
+                <div
+                  style={{
+                    fontSize: '12px',
+                    padding: '8px 10px',
+                    borderRadius: '6px',
+                    background: clearFeedback.cleared ? 'rgba(63, 185, 80, 0.08)' : 'rgba(248, 81, 73, 0.08)',
+                    border: `1px solid ${clearFeedback.cleared ? 'rgba(63, 185, 80, 0.35)' : 'rgba(248, 81, 73, 0.35)'}`
+                  }}
+                >
+                  {clearFeedback.message}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="vergil-btn"
+                  disabled={clearBusy}
+                  onClick={() => setPendingClearTarget('telemetry')}
+                >
+                  <Trash2 size={13} />
+                  <span>{t('settings.storage.clearTelemetry')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="vergil-btn"
+                  disabled={clearBusy}
+                  onClick={() => setPendingClearTarget('activity')}
+                >
+                  <Trash2 size={13} />
+                  <span>{t('settings.storage.clearActivity')}</span>
+                </button>
+              </div>
+            </>
+          ) : (
+            <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>{t('common.loading')}</div>
+          )}
+        </section>
+      )}
+
+      {/* ABOUT TAB */}
+      {activeTab === 'about' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <section className="vergil-panel">
+            <div className="vergil-panel-header">
+              <span className="vergil-panel-title">{t('settings.about.title')}</span>
+              <StatusBadge label="v1.0.0" tone="accent" />
+            </div>
+
+            <div className="vergil-grid-2" style={{ gap: '10px', marginBottom: '14px' }}>
+              <div className="vergil-subpanel">
+                <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.about.version')}</div>
+                <div style={{ fontSize: '14px', fontWeight: 600, marginTop: '3px' }}>1.0.0</div>
+              </div>
+              <div className="vergil-subpanel">
+                <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.about.runtime')}</div>
+                <div style={{ fontSize: '14px', fontWeight: 600, marginTop: '3px' }}>{metadata.hostRuntime}</div>
+              </div>
+              <div className="vergil-subpanel" style={{ gridColumn: '1 / -1' }}>
+                <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.about.stage')}</div>
+                <div style={{ fontSize: '13.5px', fontWeight: 600, marginTop: '3px' }}>{metadata.milestoneStage}</div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div className="vergil-subpanel">
+                <div style={{ fontSize: '12.5px', fontWeight: 600, marginBottom: '4px' }}>
+                  {t('settings.about.architectureTitle')}
+                </div>
+                <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                  {t('settings.about.architectureBody')}
+                </p>
+              </div>
+
+              <div className="vergil-subpanel">
+                <div style={{ fontSize: '12.5px', fontWeight: 600, marginBottom: '4px' }}>
+                  {t('settings.about.stackTitle')}
+                </div>
+                <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                  {t('settings.about.stackBody')}
+                </p>
+              </div>
+
+              <div className="vergil-subpanel">
+                <div style={{ fontSize: '12.5px', fontWeight: 600, marginBottom: '4px' }}>
+                  {t('settings.about.vibeTitle')}
+                </div>
+                <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                  {t('settings.about.vibeBody')}
+                </p>
+              </div>
+
+              <div className="vergil-subpanel">
+                <div style={{ fontSize: '12.5px', fontWeight: 600, marginBottom: '4px' }}>
+                  {t('settings.about.noticesTitle')}
+                </div>
+                <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                  {t('settings.about.noticesBody')}
+                </p>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Confirmation Modal: Enable Advanced Monitoring */}
+      {showAdvancedConfirm && (
+        <div className="vergil-modal-backdrop" role="dialog" aria-modal="true">
+          <div className="vergil-modal" style={{ padding: '18px', maxWidth: '460px' }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: '15px' }}>{t('settings.monitoring.confirmAdvancedTitle')}</h3>
+            <p style={{ margin: '0 0 16px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {t('settings.monitoring.confirmAdvancedBody')}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+              <button type="button" className="vergil-btn" onClick={() => setShowAdvancedConfirm(false)}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="vergil-btn vergil-btn-primary"
+                onClick={() => {
+                  setShowAdvancedConfirm(false);
+                  onChangeMonitoringMode('Advanced', allowGpuPolling);
+                }}
+              >
+                {t('common.confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal: Clear SQLite Data */}
+      {pendingClearTarget && (
+        <div className="vergil-modal-backdrop" role="dialog" aria-modal="true">
+          <div className="vergil-modal" style={{ padding: '18px', maxWidth: '440px' }}>
+            <h3 style={{ margin: '0 0 8px', fontSize: '15px' }}>
+              {pendingClearTarget === 'telemetry'
+                ? t('settings.storage.clearTelemetry')
+                : t('settings.storage.clearActivity')}
+            </h3>
+            <p style={{ margin: '0 0 16px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {pendingClearTarget === 'telemetry'
+                ? t('settings.storage.confirmClearTelemetry')
+                : t('settings.storage.confirmClearActivity')}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+              <button type="button" className="vergil-btn" onClick={() => setPendingClearTarget(null)}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                className="vergil-btn vergil-btn-primary"
+                disabled={clearBusy}
+                onClick={() => void handleConfirmClear()}
+              >
+                {t('common.confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

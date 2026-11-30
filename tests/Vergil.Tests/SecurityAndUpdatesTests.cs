@@ -375,7 +375,7 @@ public sealed class SecurityAndUpdatesTests
             using (var store = new SqlitePersistenceStore(dbPath))
             {
                 Assert.True(store.IsHealthy);
-                Assert.Equal(4, store.GetStorageStatistics().SchemaVersion);
+                Assert.Equal(SqlitePersistenceStore.CurrentSchemaVersion, store.GetStorageStatistics().SchemaVersion);
 
                 store.RecordSecurityUpdateResult(sample);
                 await store.FlushAsync();

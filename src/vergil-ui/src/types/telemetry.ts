@@ -826,3 +826,87 @@ export interface SecurityActionStartResponse {
   started: boolean;
   message: string;
 }
+
+// -----------------------------------------------------------------------------
+// Task 009: Persistent Settings & Local Notifications
+// -----------------------------------------------------------------------------
+
+export type AppLanguage = 'en' | 'it';
+export type UnitSystem = 'binary' | 'decimal';
+export type MonitoringIntervalSeconds = 2 | 5 | 10;
+
+export interface NotificationSettings {
+  enabled: boolean;
+  cpuTempEnabled: boolean;
+  cpuTempThresholdC: number;
+  gpuTempEnabled: boolean;
+  gpuTempThresholdC: number;
+  ssdTempEnabled: boolean;
+  ssdTempThresholdC: number;
+  smartWarningsEnabled: boolean;
+  lowDiskSpaceEnabled: boolean;
+  lowDiskSpaceThresholdPercent: number;
+  lowBatteryEnabled: boolean;
+  lowBatteryThresholdPercent: number;
+  monitoringErrorsEnabled: boolean;
+  operationCompletionsEnabled: boolean;
+  cooldownSeconds: number;
+}
+
+export interface AppSettings {
+  schemaVersion: number;
+  language: AppLanguage;
+  unitSystem: UnitSystem;
+  monitoringIntervalSeconds: MonitoringIntervalSeconds;
+  startWithWindows: boolean;
+  startMinimized: boolean;
+  minimizeToTrayOnClose: boolean;
+  notifications: NotificationSettings;
+}
+
+export interface AppSettingsUpdateRequest {
+  language?: AppLanguage;
+  unitSystem?: UnitSystem;
+  monitoringIntervalSeconds?: MonitoringIntervalSeconds;
+  startWithWindows?: boolean;
+  startMinimized?: boolean;
+  minimizeToTrayOnClose?: boolean;
+  notifications?: NotificationSettings;
+}
+
+export interface StartupRegistrationStatus {
+  isRegistered: boolean;
+  isCurrentPathEligible: boolean;
+  currentExecutablePath: string;
+  ineligibleReason?: string | null;
+}
+
+export interface SettingsStatePayload {
+  settings: AppSettings;
+  startupStatus: StartupRegistrationStatus;
+  recoveredFromCorruption: boolean;
+  warningMessage?: string | null;
+}
+
+export type NotificationCategory = 'Thermal' | 'Storage' | 'Battery' | 'Monitoring' | 'Operation';
+export type NotificationSeverity = 'Info' | 'Warning' | 'Critical';
+
+export interface AppNotification {
+  id: number;
+  notificationKey: string;
+  titleKey: string;
+  messageKey: string;
+  parameters: Record<string, string>;
+  category: NotificationCategory;
+  severity: NotificationSeverity;
+  title: string;
+  message: string;
+  createdAtUtc: string;
+  isRead: boolean;
+  isDismissed: boolean;
+}
+
+export interface NotificationCenterSnapshot {
+  unreadCount: number;
+  items: AppNotification[];
+}

@@ -556,6 +556,7 @@ public sealed class DiagnosticsTests
         public event EventHandler<TelemetrySnapshotEnvelope>? SnapshotUpdated { add { } remove { } }
         public MonitoringServiceState State => MonitoringServiceState.Running;
         public int SamplingIntervalMs => 2000;
+        public bool SetSamplingIntervalSeconds(int intervalSeconds) => intervalSeconds is 2 or 5 or 10;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StopAsync() => Task.CompletedTask;
         public ProcessTelemetry? GetLatestProcesses() => null;

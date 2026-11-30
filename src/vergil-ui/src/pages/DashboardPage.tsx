@@ -20,6 +20,7 @@ import { PageHeader } from '../components/PageHeader';
 import { TelemetryMetricCard } from '../components/TelemetryMetricCard';
 import { TemperatureHistoryChart } from '../components/TemperatureHistoryChart';
 import { StatusBadge } from '../components/StatusBadge';
+import { useI18n } from '../i18n/I18nContext';
 import {
   formatDurationSeconds,
   formatFrequency,
@@ -58,6 +59,7 @@ export function DashboardPage({
   historyDedicatedGpuName,
   recentEvents
 }: DashboardPageProps) {
+  const { t } = useI18n();
   const integratedGpu = snapshot?.gpus.find((g) => g.adapterKind === 'Integrated') ?? null;
   const dedicatedGpu = snapshot?.gpus.find((g) => g.adapterKind === 'Dedicated') ?? null;
   // Always display the exact GPU whose live temperature/utilization metric is shown on the card (never mislabel NVIDIA as AMD).
@@ -167,17 +169,17 @@ export function DashboardPage({
   return (
     <>
       <PageHeader
-        title="Dashboard"
+        title={t('dashboard.title')}
         subtitle={
           snapshot
             ? `${snapshot.inventory.os.osName} · ${snapshot.inventory.cpu.name}`
-            : 'Real-time local system overview'
+            : t('dashboard.subtitle')
         }
         rightSlot={
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             {monitoringBadge}
             <StatusBadge
-              label={`Uptime: ${formatDurationSeconds(snapshot?.systemUptimeSeconds)}`}
+              label={`${t('dashboard.uptime')}: ${formatDurationSeconds(snapshot?.systemUptimeSeconds)}`}
               tone={snapshot?.systemUptimeSeconds ? 'neutral' : 'neutral'}
             />
             <StatusBadge

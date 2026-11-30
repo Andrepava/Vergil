@@ -20,7 +20,8 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
     private readonly TelemetryHistoryTracker _historyTracker;
     private readonly IPersistenceStore? _persistenceStore;
     private readonly TimeSpan _persistenceInterval;
-    private readonly int _samplingIntervalMs;
+    private int _samplingIntervalMs;
+    private PeriodicTimer? _activeTimer;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _sampleGate = new(1, 1);
     private readonly object _stateSync = new();
@@ -62,7 +63,39 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
 
     public event EventHandler<TelemetrySnapshotEnvelope>? SnapshotUpdated;
 
-    public int SamplingIntervalMs => _samplingIntervalMs;
+    public int SamplingIntervalMs => Volatile.Read(ref _samplingIntervalMs);
+
+    public bool SetSamplingIntervalSeconds(int intervalSeconds)
+    {
+        if (intervalSeconds is not (2 or 5 or 10))
+        {
+            return false;
+        }
+
+        int newMs = intervalSeconds * 1000;
+        int previousMs = Interlocked.Exchange(ref _samplingIntervalMs, newMs);
+        if (previousMs == newMs)
+        {
+            return true;
+        }
+
+        lock (_stateSync)
+        {
+            try
+            {
+                if (_activeTimer is not null)
+                {
+                    _activeTimer.Period = TimeSpan.FromMilliseconds(newMs);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // Timer was disposed during shutdown.
+            }
+        }
+
+        return true;
+    }
 
     public MonitoringServiceState State
     {
@@ -230,7 +263,7 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
             FullMonitoringCycleResult result = _provider.CollectSample(
                 _inventory,
                 seq,
-                _samplingIntervalMs,
+                Volatile.Read(ref _samplingIntervalMs),
                 _historyTracker,
                 cancellationToken);
             sw.Stop();
@@ -387,10 +420,27 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
             // Immediate initial sample so the UI receives real data without waiting 2 seconds.
             await ExecuteSingleCycleAsync(cancellationToken).ConfigureAwait(false);
 
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(_samplingIntervalMs));
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(Volatile.Read(ref _samplingIntervalMs)));
+            lock (_stateSync)
             {
-                await ExecuteSingleCycleAsync(cancellationToken).ConfigureAwait(false);
+                _activeTimer = timer;
+            }
+            try
+            {
+                while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    await ExecuteSingleCycleAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                lock (_stateSync)
+                {
+                    if (ReferenceEquals(_activeTimer, timer))
+                    {
+                        _activeTimer = null;
+                    }
+                }
             }
         }
         catch (OperationCanceledException)

@@ -594,10 +594,6 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         {
             missing.Add(env.Reason);
         }
-        if (!pawnInstalled)
-        {
-            missing.Add("PawnIO signed driver not installed: required for CPU package temperature/power and motherboard fan RPM (official release: github.com/namazso/PawnIO.Setup/releases — never auto-installed).");
-        }
 
         return new MonitoringModeStatus(
             ActiveMode: _activeMode,

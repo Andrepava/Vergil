@@ -2,28 +2,41 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ApplicationMetadata, NavigationSectionId } from './types/vergil';
 import type {
   ActivityEventRecord,
+  AppSettings,
+  AppSettingsUpdateRequest,
   DefenderStatus,
   HistoryRange,
   HistorySamplePoint,
   MetricSessionStats,
   MonitoringMode,
   MonitoringModeStatus,
+  NotificationCenterSnapshot,
   ProcessTelemetry,
+  SettingsStatePayload,
   TelemetrySnapshotEnvelope
 } from './types/telemetry';
 import {
+  clearAllNotifications,
+  dismissNotification,
   isWebViewHostAvailable,
+  markNotificationsRead,
   notifyHostNavigation,
   requestActivityEvents,
   requestDefenderStatus,
   requestHostMetadata,
   requestMonitoringModeStatus,
+  requestNotifications,
   requestProcessSnapshot,
+  requestSettings,
   requestTelemetryHistory,
   requestTelemetrySnapshot,
   setMonitoringMode,
-  subscribeTelemetrySnapshots
+  subscribeNotifications,
+  subscribeOpenNotificationsUi,
+  subscribeTelemetrySnapshots,
+  updateSettings
 } from './services/hostBridge';
+import { I18nProvider } from './i18n/I18nContext';
 import { AppShell } from './components/AppShell';
 import { DashboardPage } from './pages/DashboardPage';
 import { HardwarePage, type HardwareTabId } from './pages/HardwarePage';
@@ -36,14 +49,58 @@ import { SettingsPage } from './pages/SettingsPage';
 const INITIAL_METADATA: ApplicationMetadata = {
   productName: 'VERGIL',
   description: 'Hardware Monitoring & System Management',
-  milestoneStage: 'Hardware Engine & Live Monitoring',
+  milestoneStage: 'Settings, Notifications & System Integration',
   hostRuntime: 'Initializing...',
   isMonitoringImplemented: true,
-  isDiagnosticsImplemented: false,
-  isMaintenanceImplemented: false,
-  isSecurityUpdatesImplemented: false,
+  isDiagnosticsImplemented: true,
+  isMaintenanceImplemented: true,
+  isSecurityUpdatesImplemented: true,
   sections: [],
   subsystems: []
+};
+
+const DEFAULT_SETTINGS: AppSettings = {
+  schemaVersion: 1,
+  language: 'en',
+  unitSystem: 'binary',
+  monitoringIntervalSeconds: 2,
+  startWithWindows: false,
+  startMinimized: false,
+  minimizeToTrayOnClose: false,
+  notifications: {
+    enabled: true,
+    cpuTempEnabled: true,
+    cpuTempThresholdC: 85,
+    gpuTempEnabled: true,
+    gpuTempThresholdC: 85,
+    ssdTempEnabled: true,
+    ssdTempThresholdC: 60,
+    smartWarningsEnabled: true,
+    lowDiskSpaceEnabled: true,
+    lowDiskSpaceThresholdPercent: 10,
+    lowBatteryEnabled: true,
+    lowBatteryThresholdPercent: 20,
+    monitoringErrorsEnabled: true,
+    operationCompletionsEnabled: true,
+    cooldownSeconds: 300
+  }
+};
+
+const DEFAULT_SETTINGS_STATE: SettingsStatePayload = {
+  settings: DEFAULT_SETTINGS,
+  startupStatus: {
+    isRegistered: false,
+    isCurrentPathEligible: false,
+    currentExecutablePath: '',
+    ineligibleReason: null
+  },
+  recoveredFromCorruption: false,
+  warningMessage: null
+};
+
+const EMPTY_NOTIFICATIONS: NotificationCenterSnapshot = {
+  unreadCount: 0,
+  items: []
 };
 
 const RANGE_WINDOW_MS: Record<string, number> = {
@@ -108,6 +165,13 @@ export function App() {
   const [hardwareTab, setHardwareTab] = useState<HardwareTabId>('cpu');
   const [metadata, setMetadata] = useState<ApplicationMetadata>(INITIAL_METADATA);
 
+  // Persistent settings & local notifications state
+  const [settingsState, setSettingsState] = useState<SettingsStatePayload>(DEFAULT_SETTINGS_STATE);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<NotificationCenterSnapshot>(EMPTY_NOTIFICATIONS);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+
   // Single shared telemetry state across all views (zero duplicate polling)
   const [snapshot, setSnapshot] = useState<TelemetrySnapshotEnvelope | null>(null);
   const [selectedRange, setSelectedRange] = useState<HistoryRange>('15m');
@@ -151,13 +215,25 @@ export function App() {
     setHistoryDedicatedGpuName(resp.dedicatedGpuName ?? null);
   }, []);
 
-  // Single mount-time subscription for metadata, initial snapshot, and pushed 2-second snapshots
+  // Single mount-time subscription for metadata, settings, notifications, and live snapshots
   useEffect(() => {
     void requestHostMetadata().then(setMetadata);
 
     if (!hostAvailable) {
       return;
     }
+
+    void requestSettings().then((loaded) => {
+      if (loaded) {
+        setSettingsState(loaded);
+      }
+    });
+
+    void requestNotifications().then((loaded) => {
+      if (loaded) {
+        setNotifications(loaded);
+      }
+    });
 
     void requestTelemetrySnapshot().then((initial) => {
       if (initial) {
@@ -174,7 +250,7 @@ export function App() {
     void loadHistoryRange(selectedRangeRef.current);
     void refreshRecentEvents();
 
-    const unsubscribe = subscribeTelemetrySnapshots((incoming) => {
+    const unsubTelemetry = subscribeTelemetrySnapshots((incoming) => {
       setSnapshot(incoming);
 
       const range = selectedRangeRef.current;
@@ -190,17 +266,115 @@ export function App() {
         }
         const cutoffMs = new Date(point.timestamp).getTime() - windowMs;
         const next = [...prev, point].filter((p) => new Date(p.timestamp).getTime() >= cutoffMs);
-        // Hard client-side cap matching backend 1-hour buffer (1800 samples)
         const bounded = next.length > 1800 ? next.slice(next.length - 1800) : next;
         setRangeStats(computeWindowStats(bounded));
         return bounded;
       });
     });
 
+    const unsubNotifications = subscribeNotifications((incoming) => {
+      setNotifications(incoming);
+    });
+
+    const unsubOpenNotifications = subscribeOpenNotificationsUi(() => {
+      setNotificationsOpen(true);
+    });
+
     return () => {
-      unsubscribe();
+      unsubTelemetry();
+      unsubNotifications();
+      unsubOpenNotifications();
     };
   }, [hostAvailable, loadHistoryRange, refreshRecentEvents]);
+
+  const handleUpdateSettings = useCallback(
+    async (patch: AppSettingsUpdateRequest) => {
+      setSettingsError(null);
+      if (!hostAvailable) {
+        setSettingsState((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            ...patch,
+            notifications: patch.notifications ?? prev.settings.notifications
+          }
+        }));
+        return true;
+      }
+
+      setSettingsBusy(true);
+      try {
+        const res = await updateSettings(patch);
+        if (res.payload) {
+          setSettingsState(res.payload);
+        }
+        if (!res.ok) {
+          setSettingsError(res.error ?? 'Failed to update settings.');
+          return false;
+        }
+        return true;
+      } finally {
+        setSettingsBusy(false);
+      }
+    },
+    [hostAvailable]
+  );
+
+  const handleMarkNotificationRead = useCallback(
+    async (notificationId?: number) => {
+      if (!hostAvailable) {
+        setNotifications((prev) => {
+          const items = prev.items.map((n) =>
+            notificationId === undefined || n.id === notificationId ? { ...n, isRead: true } : n
+          );
+          return {
+            unreadCount: items.filter((n) => !n.isRead && !n.isDismissed).length,
+            items
+          };
+        });
+        return;
+      }
+
+      const updated = await markNotificationsRead(notificationId);
+      if (updated) {
+        setNotifications(updated);
+      }
+    },
+    [hostAvailable]
+  );
+
+  const handleDismissNotification = useCallback(
+    async (notificationId: number) => {
+      if (!hostAvailable) {
+        setNotifications((prev) => {
+          const items = prev.items.filter((n) => n.id !== notificationId);
+          return {
+            unreadCount: items.filter((n) => !n.isRead && !n.isDismissed).length,
+            items
+          };
+        });
+        return;
+      }
+
+      const updated = await dismissNotification(notificationId);
+      if (updated) {
+        setNotifications(updated);
+      }
+    },
+    [hostAvailable]
+  );
+
+  const handleClearNotifications = useCallback(async () => {
+    if (!hostAvailable) {
+      setNotifications(EMPTY_NOTIFICATIONS);
+      return;
+    }
+
+    const updated = await clearAllNotifications();
+    if (updated) {
+      setNotifications(updated);
+    }
+  }, [hostAvailable]);
 
   const handleSelectRange = useCallback(
     (range: HistoryRange) => {
@@ -215,7 +389,6 @@ export function App() {
     [hostAvailable, loadHistoryRange]
   );
 
-  // Fetch cached read-only process snapshot from the single monitoring service only when Processes tab is visible
   const sampleSequence = snapshot?.sampleSequence ?? 0;
   useEffect(() => {
     if (!hostAvailable || activeSection !== 'hardware' || hardwareTab !== 'processes') {
@@ -282,85 +455,100 @@ export function App() {
   };
 
   return (
-    <AppShell
-      activeSection={activeSection}
-      onSelectSection={(section) => handleSelectSection(section)}
-      metadata={metadata}
-      monitoringState={snapshot?.serviceState ?? null}
-      samplingIntervalMs={snapshot?.samplingIntervalMs}
-      hostAvailable={hostAvailable}
+    <I18nProvider
+      language={settingsState.settings.language}
+      unitSystem={settingsState.settings.unitSystem}
     >
-      {activeSection === 'dashboard' && (
-        <DashboardPage
-          onNavigate={handleSelectSection}
-          snapshot={snapshot}
-          hostAvailable={hostAvailable}
-          selectedRange={selectedRange}
-          onSelectRange={handleSelectRange}
-          historyPoints={historyPoints}
-          isRangeAvailable={isRangeAvailable}
-          rangeUnavailableReason={rangeUnavailableReason}
-          rangeStats={rangeStats}
-          historyIntegratedGpuName={historyIntegratedGpuName}
-          historyDedicatedGpuName={historyDedicatedGpuName}
-          recentEvents={recentEvents}
-        />
-      )}
-      {activeSection === 'hardware' && (
-        <HardwarePage
-          activeTab={hardwareTab}
-          onChangeTab={setHardwareTab}
-          snapshot={snapshot}
-          hostAvailable={hostAvailable}
-          selectedRange={selectedRange}
-          onSelectRange={handleSelectRange}
-          historyPoints={historyPoints}
-          isRangeAvailable={isRangeAvailable}
-          rangeUnavailableReason={rangeUnavailableReason}
-          rangeStats={rangeStats}
-          processes={processes}
-        />
-      )}
-      {activeSection === 'diagnostics' && (
-        <DiagnosticsPage
-          snapshot={snapshot}
-          hostAvailable={hostAvailable}
-          onRunCompleted={() => void refreshRecentEvents()}
-        />
-      )}
-      {activeSection === 'maintenance' && (
-        <MaintenancePage
-          hostAvailable={hostAvailable}
-          onOperationCompleted={() => void refreshRecentEvents()}
-        />
-      )}
-      {activeSection === 'security' && (
-        <SecurityPage
-          defenderStatus={defenderStatus}
-          defenderLoading={defenderLoading}
-          hostAvailable={hostAvailable}
-          onRefreshDefender={() => void refreshDefenderStatus()}
-          onOperationCompleted={() => {
-            void refreshDefenderStatus();
-            void refreshRecentEvents();
-          }}
-        />
-      )}
-      {activeSection === 'activity' && <ActivityPage hostAvailable={hostAvailable} />}
-      {activeSection === 'settings' && (
-        <SettingsPage
-          metadata={metadata}
-          modeStatus={modeStatus}
-          modeBusy={modeBusy}
-          hostAvailable={hostAvailable}
-          onChangeMonitoringMode={handleChangeMonitoringMode}
-          onStorageCleared={() => {
-            void loadHistoryRange(selectedRangeRef.current);
-            void refreshRecentEvents();
-          }}
-        />
-      )}
-    </AppShell>
+      <AppShell
+        activeSection={activeSection}
+        onSelectSection={(section) => handleSelectSection(section)}
+        metadata={metadata}
+        monitoringState={snapshot?.serviceState ?? null}
+        samplingIntervalMs={snapshot?.samplingIntervalMs ?? settingsState.settings.monitoringIntervalSeconds * 1000}
+        hostAvailable={hostAvailable}
+        notifications={notifications}
+        notificationsOpen={notificationsOpen}
+        onSetNotificationsOpen={setNotificationsOpen}
+        onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
+        onDismissNotification={(id) => void handleDismissNotification(id)}
+        onClearAllNotifications={() => void handleClearNotifications()}
+      >
+        {activeSection === 'dashboard' && (
+          <DashboardPage
+            onNavigate={handleSelectSection}
+            snapshot={snapshot}
+            hostAvailable={hostAvailable}
+            selectedRange={selectedRange}
+            onSelectRange={handleSelectRange}
+            historyPoints={historyPoints}
+            isRangeAvailable={isRangeAvailable}
+            rangeUnavailableReason={rangeUnavailableReason}
+            rangeStats={rangeStats}
+            historyIntegratedGpuName={historyIntegratedGpuName}
+            historyDedicatedGpuName={historyDedicatedGpuName}
+            recentEvents={recentEvents}
+          />
+        )}
+        {activeSection === 'hardware' && (
+          <HardwarePage
+            activeTab={hardwareTab}
+            onChangeTab={setHardwareTab}
+            snapshot={snapshot}
+            hostAvailable={hostAvailable}
+            selectedRange={selectedRange}
+            onSelectRange={handleSelectRange}
+            historyPoints={historyPoints}
+            isRangeAvailable={isRangeAvailable}
+            rangeUnavailableReason={rangeUnavailableReason}
+            rangeStats={rangeStats}
+            processes={processes}
+          />
+        )}
+        {activeSection === 'diagnostics' && (
+          <DiagnosticsPage
+            snapshot={snapshot}
+            hostAvailable={hostAvailable}
+            onRunCompleted={() => void refreshRecentEvents()}
+          />
+        )}
+        {activeSection === 'maintenance' && (
+          <MaintenancePage
+            hostAvailable={hostAvailable}
+            onOperationCompleted={() => void refreshRecentEvents()}
+          />
+        )}
+        {activeSection === 'security' && (
+          <SecurityPage
+            defenderStatus={defenderStatus}
+            defenderLoading={defenderLoading}
+            hostAvailable={hostAvailable}
+            onRefreshDefender={() => void refreshDefenderStatus()}
+            onOperationCompleted={() => {
+              void refreshDefenderStatus();
+              void refreshRecentEvents();
+            }}
+          />
+        )}
+        {activeSection === 'activity' && <ActivityPage hostAvailable={hostAvailable} />}
+        {activeSection === 'settings' && (
+          <SettingsPage
+            metadata={metadata}
+            modeStatus={modeStatus}
+            modeBusy={modeBusy}
+            hostAvailable={hostAvailable}
+            settingsState={settingsState}
+            settingsBusy={settingsBusy}
+            settingsError={settingsError}
+            onUpdateSettings={handleUpdateSettings}
+            onChangeMonitoringMode={handleChangeMonitoringMode}
+            onStorageCleared={() => {
+              void loadHistoryRange(selectedRangeRef.current);
+              void refreshRecentEvents();
+            }}
+          />
+        )}
+      </AppShell>
+    </I18nProvider>
   );
 }
 

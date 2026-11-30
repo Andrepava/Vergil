@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import type { NavigationSectionId } from '../types/vergil';
+import { useI18n } from '../i18n/I18nContext';
 
 export interface NavItemDefinition {
   id: NavigationSectionId;
@@ -16,6 +17,7 @@ interface QuickJumpModalProps {
 }
 
 export function QuickJumpModal({ isOpen, items, onClose, onSelect }: QuickJumpModalProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState('');
 
   useEffect(() => {
@@ -55,7 +57,7 @@ export function QuickJumpModal({ isOpen, items, onClose, onSelect }: QuickJumpMo
       className="vergil-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Jump to application section"
+      aria-label={t('shell.quickJump')}
       onClick={onClose}
     >
       <div className="vergil-modal" onClick={(e) => e.stopPropagation()}>
@@ -74,14 +76,14 @@ export function QuickJumpModal({ isOpen, items, onClose, onSelect }: QuickJumpMo
             type="text"
             className="vergil-input"
             style={{ border: 'none', flex: 1, background: 'transparent', padding: 0 }}
-            placeholder="Jump to section..."
+            placeholder={t('shell.quickJumpPlaceholder')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
           <button
             type="button"
             className="vergil-icon-btn"
-            aria-label="Close quick jump"
+            aria-label={t('shell.close')}
             onClick={onClose}
           >
             <X size={14} />
@@ -91,7 +93,7 @@ export function QuickJumpModal({ isOpen, items, onClose, onSelect }: QuickJumpMo
         <div style={{ padding: '8px', maxHeight: '300px', overflowY: 'auto' }}>
           {filtered.length === 0 ? (
             <div style={{ padding: '16px', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '12px' }}>
-              No matching sections.
+              {t('shell.quickJumpEmpty')}
             </div>
           ) : (
             filtered.map((item) => (

@@ -4,6 +4,7 @@ import type { ActivityEventRecord, ActivityLogPageResult } from '../types/teleme
 import { exportActivityEvents, requestActivityEvents } from '../services/hostBridge';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
+import { useI18n } from '../i18n/I18nContext';
 import { formatTimestampDateTime } from '../utils/formatters';
 
 interface ActivityPageProps {
@@ -24,6 +25,7 @@ function resultTone(res: ActivityEventRecord['result']): BadgeTone {
 }
 
 export function ActivityPage({ hostAvailable }: ActivityPageProps) {
+  const { t } = useI18n();
   const [keyword, setKeyword] = useState('');
   const [category, setCategory] = useState('all');
   const [severity, setSeverity] = useState('all');
@@ -101,8 +103,8 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
   return (
     <>
       <PageHeader
-        title="Activity Log"
-        subtitle="Persisted chronological record of application lifecycle, monitoring modes, elevation, Defender, and persistence events"
+        title={t('activity.title')}
+        subtitle={t('activity.subtitle')}
         rightSlot={
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
             <button
@@ -110,10 +112,10 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
               className="vergil-btn vergil-btn-secondary"
               disabled={!hostAvailable || loading}
               onClick={() => void loadEvents()}
-              title="Refresh activity events"
+              title={t('common.refresh')}
             >
               <RefreshCw size={13} />
-              <span>Refresh</span>
+              <span>{t('common.refresh')}</span>
             </button>
             <button
               type="button"

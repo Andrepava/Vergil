@@ -7,6 +7,7 @@ using System.Text;
 using Microsoft.Win32;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
+using Vergil.Core.Notifications;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
 using Vergil.Core.Security;
@@ -521,6 +522,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
     private readonly IElevatedDiagnosticsClient _elevatedClient;
     private readonly IPersistenceStore? _persistenceStore;
     private readonly IActivityEventSink? _activitySink;
+    private readonly INotificationService? _notificationService;
     private readonly ISecurityCommandRunner _runner;
 
     private readonly object _stateLock = new();
@@ -537,12 +539,14 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         IElevatedDiagnosticsClient elevatedClient,
         IPersistenceStore? persistenceStore = null,
         IActivityEventSink? activitySink = null,
-        ISecurityCommandRunner? commandRunner = null)
+        ISecurityCommandRunner? commandRunner = null,
+        INotificationService? notificationService = null)
     {
         _defenderProvider = defenderProvider ?? throw new ArgumentNullException(nameof(defenderProvider));
         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
         _persistenceStore = persistenceStore;
         _activitySink = activitySink;
+        _notificationService = notificationService;
         _runner = commandRunner ?? new WindowsSecurityCommandRunner();
 
         HydrateFromPersistence();
@@ -1142,6 +1146,26 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             _persistenceStore?.RecordSecurityUpdateResult(result);
         }
         catch { }
+
+        NotificationSeverity notifSeverity = result.Status switch
+        {
+            SecurityOperationStatus.Failed => NotificationSeverity.Critical,
+            SecurityOperationStatus.RestartRequired or SecurityOperationStatus.Inconclusive or SecurityOperationStatus.PartiallyCompleted => NotificationSeverity.Warning,
+            _ => NotificationSeverity.Info
+        };
+        _notificationService?.NotifyOperationCompleted(
+            notificationKey: $"security:{result.OperationKind}:{result.TargetId}",
+            titleKey: "notif.op.security.title",
+            messageKey: "notif.op.security.completed",
+            parameters: new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["operation"] = result.DisplayName,
+                ["status"] = result.Status.ToString()
+            },
+            fallbackTitle: $"Security & Updates: {result.DisplayName}",
+            fallbackMessage: result.Summary,
+            severity: notifSeverity,
+            recordActivity: false);
 
         ActivitySeverity severity = result.Status switch
         {

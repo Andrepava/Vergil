@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
+import { useI18n } from '../i18n/I18nContext';
+import { formatBytesCompact, formatTimestampDateTime } from '../utils/formatters';
 import type {
   MaintenanceCategory,
   MaintenanceOperationDefinition,
@@ -33,13 +35,7 @@ interface MaintenancePageProps {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  return `${(mb / 1024).toFixed(2)} GB`;
+  return formatBytesCompact(bytes);
 }
 
 function formatDuration(ms: number): string {
@@ -52,17 +48,7 @@ function formatDuration(ms: number): string {
 }
 
 function formatTimestamp(iso?: string | null): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit'
-  });
+  return formatTimestampDateTime(iso);
 }
 
 function statusLabel(status: MaintenanceOperationStatus): string {
@@ -119,6 +105,7 @@ const CATEGORY_SECTIONS: Array<{
 ];
 
 export function MaintenancePage({ hostAvailable, onOperationCompleted }: MaintenancePageProps) {
+  const { t } = useI18n();
   const [state, setState] = useState<MaintenanceStateSnapshot | null>(null);
   const [selectedOpId, setSelectedOpId] = useState<string | null>(null); // Never preselect any destructive action
   const [confirmed, setConfirmed] = useState(false);
@@ -243,8 +230,8 @@ export function MaintenancePage({ hostAvailable, onOperationCompleted }: Mainten
   return (
     <>
       <PageHeader
-        title="Maintenance"
-        subtitle="Controlled, individually reviewed Windows cleanup and servicing operations with explicit manual confirmation"
+        title={t('maintenance.title')}
+        subtitle={t('maintenance.subtitle')}
         rightSlot={
           <StatusBadge
             label={isRunning ? 'Operation in progress' : 'Manual confirmation enforced'}

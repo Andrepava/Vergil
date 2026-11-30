@@ -19,6 +19,8 @@ import type {
 } from '../types/telemetry';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
+import { useI18n } from '../i18n/I18nContext';
+import { formatTimestampDateTime } from '../utils/formatters';
 import {
   discoverWinGetUpdates,
   requestSecurityUpdatesState,
@@ -95,16 +97,8 @@ function opStatusTone(status: SecurityOperationStatus): BadgeTone {
 }
 
 function formatDateTime(iso: string | null | undefined): string {
-  if (!iso) return 'Unavailable';
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return 'Unavailable';
-  return dt.toLocaleString([], {
-    year: 'numeric',
-    month: 'short',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  });
+  if (!iso) return '--';
+  return formatTimestampDateTime(iso);
 }
 
 function formatDuration(ms: number): string {
@@ -123,6 +117,7 @@ export function SecurityPage({
   onRefreshDefender,
   onOperationCompleted
 }: SecurityPageProps) {
+  const { t } = useI18n();
   const [secState, setSecState] = useState<SecurityAndUpdatesStateSnapshot | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
@@ -289,8 +284,8 @@ export function SecurityPage({
   return (
     <>
       <PageHeader
-        title="Security & Updates"
-        subtitle="Controlled Microsoft Defender operations and standard-user WinGet software updates with explicit manual confirmation"
+        title={t('security.title')}
+        subtitle={t('security.subtitle')}
         rightSlot={
           <StatusBadge
             label={isRunning ? 'Operation in progress' : 'Manual actions only'}

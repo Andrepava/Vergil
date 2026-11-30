@@ -1,7 +1,7 @@
 # Architecture
 
-- **Baseline Date**: November 29, 2026
-- **Current Stage**: Security & Software Updates (Task 008) — Standard Monitoring (`asInvoker`) remains default; opt-in Advanced Monitoring, administrative diagnostics, confirmed Windows servicing, and fallback Defender actions elevate exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated`; local SQLite (WAL, schema v4) persists 30-second hardware history (`24h`/`7d`), Activity Log (CSV/TXT/HTML export), diagnostic runs, maintenance runs, and security/update runs; guided Diagnostics, previewed Maintenance, controlled Microsoft Defender (`Update-MpSignature`, `Start-MpScan -ScanType QuickScan`), and standard-user WinGet software update management are active.
+- **Baseline Date**: November 30, 2026
+- **Current Stage**: Settings, Notifications & System Integration (Task 009) — Standard Monitoring (`asInvoker`) remains default and is never bypassed on startup; opt-in Advanced Monitoring, administrative diagnostics, confirmed Windows servicing, and fallback Defender actions elevate exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated`; local SQLite (WAL, schema v5) persists 30-second hardware history (`24h`/`7d`), Activity Log (CSV/TXT/HTML export), diagnostic runs, maintenance runs, security/update runs, and local notifications; persistent validated settings (`%LOCALAPPDATA%\VERGIL\settings.json`), EN/IT localization, mathematical decimal/binary display units, configurable 2s/5s/10s monitoring intervals, single-instance guard, optional installed-path-only HKCU startup registration, and native Windows system tray integration are active.
 
 ---
 
@@ -110,9 +110,16 @@ VERGIL/
 - **Hardened IPC Allowlist (`WebViewHostSecurity`)**:
   - Verifies origin prefix (`https://app.vergil.local/`).
   - Enforces maximum inbound message size (`4,096` bytes) and sliding-window rate limiting (`40` requests per `10` seconds).
-  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, `security:getDefenderStatus`, `activity:query`, `activity:export`, `storage:getStats`, `storage:clearData`, `diagnostics:getState`, `diagnostics:startRun`, `diagnostics:cancelRun`, `diagnostics:exportBatteryReport`, `maintenance:getState`, `maintenance:preview`, `maintenance:execute`, `security:getState`, `security:runDefenderAction`, `updates:discover`, and `updates:installSelected`.
-  - Validates section, history-range, monitoring-mode, diagnostic check ID, local volume letter, maintenance operation ID, explicit confirmation flag, preview ID, and WinGet exact package ID / approved source / target version parameters against explicit allowlists; rejects malformed or unauthorized requests.
-  - Delivers live updates via structured JSON host-pushed `telemetry:snapshot` events without exposing native host objects or command execution.
+  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, `security:getDefenderStatus`, `activity:query`, `activity:export`, `storage:getStats`, `storage:clearData`, `diagnostics:getState`, `diagnostics:startRun`, `diagnostics:cancelRun`, `diagnostics:exportBatteryReport`, `maintenance:getState`, `maintenance:preview`, `maintenance:execute`, `security:getState`, `security:runDefenderAction`, `updates:discover`, `updates:installSelected`, `settings:get`, `settings:update`, `notifications:get`, `notifications:markRead`, `notifications:dismiss`, and `notifications:clearAll`.
+  - Validates section, history-range, monitoring-mode, diagnostic check ID, local volume letter, maintenance operation ID, explicit confirmation flag, preview ID, WinGet exact package ID / approved source / target version, language (`en`/`it`), unit system (`binary`/`decimal`), monitoring interval (`2`/`5`/`10` s), and startup path eligibility parameters against explicit allowlists; rejects malformed or unauthorized requests.
+  - Delivers live updates via structured JSON host-pushed `telemetry:snapshot`, `notifications:updated`, and `ui:openNotifications` events without exposing native host objects or command execution.
+
+### Settings, Localization, Notifications & Desktop Integration (`Task 009`)
+
+- **Persistent Settings (`JsonAppSettingsStore`)**: Stored at `%LOCALAPPDATA%\VERGIL\settings.json` using atomic write-and-replace, schema versioning (`v1`), safe defaults, threshold clamping, and corruption recovery (backs up corrupt files to `settings.corrupt-*.json` and resets cleanly). Advanced Monitoring is never persisted for auto-start.
+- **Localization & Mathematical Unit Conversion**: Centralized EN/IT catalog (`src/vergil-ui/src/i18n/translations.ts`) with full key parity and locale-aware date/time/number formatting (`en-US`/`it-IT`). Canonical telemetry remains unchanged in SQLite; binary (`KiB`/`MiB`/`GiB`/`TiB`) vs. decimal (`KB`/`MB`/`GB`/`TB`) display applies exact `1024`/`1000` math.
+- **Local Notifications (`NotificationService` + SQLite v5)**: Evaluates strictly `Available` and physically valid sensors for configurable CPU/GPU/SSD thermal thresholds, supported SMART warnings, low disk space, AC-disconnected low battery, monitoring state transitions, and operation completions with hysteresis (`5 °C` thermal, `3%` disk, `5%` battery) and cooldowns. Notifications are strictly informational and never auto-trigger repairs, scans, updates, or shutdown.
+- **Single Instance, Startup & System Tray (`SingleInstanceGuard`, `WindowsStartupRegistrar`, `SystemTrayController`)**: Per-user named `Mutex` + activation event prevents duplicate instances and focuses the existing window; optional HKCU Run registration rejects development/build/temp/reparse-point paths and allows only verified installation directories; native tray icon provides Open, read-only monitoring mode status, Show notifications, and graceful Exit (disposing monitoring, shutting down `Vergil.Elevated` while preserving detached servicing, flushing SQLite, and removing the tray icon).
 
 ### Isolated Elevated Boundary (`Vergil.Launcher` -> `Vergil.Elevated`)
 
@@ -139,5 +146,5 @@ Verified on Windows 11 (x64) under standard user privileges (`Elevated: False`) 
 
 ## 6. Remaining Implementation Tasks
 
-- Hardware-specific thermal alerting criteria, Italian localization, and optional system tray mode.
 - Cross-hardware validation on Intel/AMD/NVIDIA desktop and non-hybrid laptop configurations.
+- Optional signed release packaging / installer pipeline for `C:\Program Files\VERGIL`.

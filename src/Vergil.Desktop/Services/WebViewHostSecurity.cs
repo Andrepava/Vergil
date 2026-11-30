@@ -6,9 +6,11 @@ using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
 using Vergil.Core.Messaging;
+using Vergil.Core.Notifications;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
 using Vergil.Core.Security;
+using Vergil.Core.Settings;
 using Vergil.Core.Telemetry;
 
 namespace Vergil.Desktop.Services;
@@ -47,6 +49,11 @@ public sealed class WebViewHostSecurity
     private readonly IDiagnosticsService? _diagnosticsService;
     private readonly IMaintenanceService? _maintenanceService;
     private readonly ISecurityUpdateService? _securityUpdateService;
+    private readonly IAppSettingsStore? _settingsStore;
+    private readonly IWindowsStartupRegistrar? _startupRegistrar;
+    private readonly INotificationService? _notificationService;
+    private readonly Action<AppSettings>? _onSettingsApplied;
+    private readonly Action<MonitoringMode>? _onMonitoringModeChanged;
     private readonly Func<string, string, string?>? _selectExportDestination;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _rateSync = new();
@@ -62,7 +69,12 @@ public sealed class WebViewHostSecurity
         Func<string, string, string?>? selectExportDestination = null,
         IDiagnosticsService? diagnosticsService = null,
         IMaintenanceService? maintenanceService = null,
-        ISecurityUpdateService? securityUpdateService = null)
+        ISecurityUpdateService? securityUpdateService = null,
+        IAppSettingsStore? settingsStore = null,
+        IWindowsStartupRegistrar? startupRegistrar = null,
+        INotificationService? notificationService = null,
+        Action<AppSettings>? onSettingsApplied = null,
+        Action<MonitoringMode>? onMonitoringModeChanged = null)
     {
         _metadataProvider = metadataProvider;
         _monitoringService = monitoringService;
@@ -72,6 +84,11 @@ public sealed class WebViewHostSecurity
         _diagnosticsService = diagnosticsService;
         _maintenanceService = maintenanceService;
         _securityUpdateService = securityUpdateService;
+        _settingsStore = settingsStore;
+        _startupRegistrar = startupRegistrar;
+        _notificationService = notificationService;
+        _onSettingsApplied = onSettingsApplied;
+        _onMonitoringModeChanged = onMonitoringModeChanged;
         _selectExportDestination = selectExportDestination;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
@@ -102,6 +119,18 @@ public sealed class WebViewHostSecurity
             Action: HostBridgeActions.TelemetrySnapshotEvent,
             Ok: true,
             Payload: snapshot));
+
+    public string SerializeNotificationsPushEvent(NotificationCenterSnapshot snapshot) =>
+        SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.NotificationsUpdatedEvent,
+            Ok: true,
+            Payload: snapshot));
+
+    public string SerializeOpenNotificationsEvent() =>
+        SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.OpenNotificationsUiEvent,
+            Ok: true,
+            Payload: new { open = true }));
 
     public string HandleWebMessage(string? sourceUri, string rawJson)
     {
@@ -206,6 +235,18 @@ public sealed class WebViewHostSecurity
             HostBridgeActions.DiscoverWinGetUpdates => HandleDiscoverWinGetUpdates(requestId),
 
             HostBridgeActions.ExecuteWinGetUpdates => HandleExecuteWinGetUpdates(request.Packages, request.Confirmed, requestId),
+
+            HostBridgeActions.GetSettings => HandleGetSettings(requestId),
+
+            HostBridgeActions.UpdateSettings => HandleUpdateSettings(request.Settings, requestId),
+
+            HostBridgeActions.GetNotifications => HandleGetNotifications(requestId),
+
+            HostBridgeActions.MarkNotificationsRead => HandleMarkNotificationsRead(request.NotificationId, requestId),
+
+            HostBridgeActions.DismissNotification => HandleDismissNotification(request.NotificationId, requestId),
+
+            HostBridgeActions.ClearNotifications => HandleClearNotifications(requestId),
 
             _ => SerializeResponse(new HostBridgeResponse(
                 Action: request.Action,
@@ -343,6 +384,8 @@ public sealed class WebViewHostSecurity
 
         MonitoringModeStatus updated = _modeController.SetMode(
             new MonitoringModeChangeRequest(mode, allowActiveGpuPolling ?? false));
+
+        try { _onMonitoringModeChanged?.Invoke(updated.ActiveMode); } catch { }
 
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.SetMonitoringMode,
@@ -962,6 +1005,234 @@ public sealed class WebViewHostSecurity
             Ok: resp.Started,
             Payload: resp,
             Error: resp.Started ? null : resp.Message,
+            RequestId: requestId));
+    }
+
+    private string HandleGetSettings(string? requestId)
+    {
+        if (_settingsStore is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.GetSettings,
+                Ok: false,
+                Error: "Local settings store is not initialized.",
+                RequestId: requestId));
+        }
+
+        AppSettings current = _settingsStore.GetCurrent();
+        StartupRegistrationStatus startupStatus = _startupRegistrar?.GetStatus()
+            ?? new StartupRegistrationStatus(false, false, string.Empty, "Startup registrar is not available.");
+
+        // Ensure UI reflects actual HKCU registration if it was cleared externally.
+        if (current.StartWithWindows && !startupStatus.IsRegistered && !startupStatus.IsCurrentPathEligible)
+        {
+            current = _settingsStore.Save(current with { StartWithWindows = false });
+        }
+
+        var payload = new SettingsStatePayload(
+            Settings: current,
+            StartupStatus: startupStatus,
+            RecoveredFromCorruption: _settingsStore.RecoveredFromCorruption,
+            WarningMessage: _settingsStore.RecoveryWarning);
+
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.GetSettings,
+            Ok: true,
+            Payload: payload,
+            RequestId: requestId));
+    }
+
+    private string HandleUpdateSettings(AppSettingsUpdateRequest? update, string? requestId)
+    {
+        if (_settingsStore is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.UpdateSettings,
+                Ok: false,
+                Error: "Local settings store is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (update is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.UpdateSettings,
+                Ok: false,
+                Error: "Settings update rejected: settings payload is required.",
+                RequestId: requestId));
+        }
+
+        if (update.Language is not null && !SupportedLanguages.All.Contains(update.Language.Trim()))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.UpdateSettings,
+                Ok: false,
+                Error: "Settings update rejected: supported languages are 'en' and 'it'.",
+                RequestId: requestId));
+        }
+
+        if (update.UnitSystem is not null
+            && !string.Equals(update.UnitSystem.Trim(), SupportedUnitSystems.Binary, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(update.UnitSystem.Trim(), SupportedUnitSystems.Decimal, StringComparison.OrdinalIgnoreCase))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.UpdateSettings,
+                Ok: false,
+                Error: "Settings update rejected: supported unit systems are 'binary' and 'decimal'.",
+                RequestId: requestId));
+        }
+
+        if (update.MonitoringIntervalSeconds.HasValue
+            && !AppSettingsValidator.IsAllowedMonitoringInterval(update.MonitoringIntervalSeconds.Value))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.UpdateSettings,
+                Ok: false,
+                Error: "Settings update rejected: monitoring interval must be 2, 5, or 10 seconds.",
+                RequestId: requestId));
+        }
+
+        AppSettings previous = _settingsStore.GetCurrent();
+        AppSettings merged = AppSettingsValidator.Merge(previous, update);
+        string? startupError = null;
+        StartupRegistrationStatus startupStatus = _startupRegistrar?.GetStatus()
+            ?? new StartupRegistrationStatus(false, false, string.Empty, "Startup registrar is not available.");
+
+        bool startupToggled = merged.StartWithWindows != previous.StartWithWindows
+            || (merged.StartWithWindows && merged.StartMinimized != previous.StartMinimized);
+
+        if (startupToggled)
+        {
+            if (_startupRegistrar is null)
+            {
+                merged = merged with { StartWithWindows = false };
+                startupError = "Windows startup registration is unavailable in this host.";
+            }
+            else
+            {
+                StartupRegistrationUpdateResult regResult = _startupRegistrar.Apply(merged.StartWithWindows, merged.StartMinimized);
+                startupStatus = regResult.Status;
+                if (!regResult.Succeeded)
+                {
+                    merged = merged with { StartWithWindows = startupStatus.IsRegistered };
+                    startupError = regResult.ErrorMessage ?? "Windows startup registration could not be updated.";
+                }
+            }
+        }
+
+        AppSettings saved;
+        try
+        {
+            saved = _settingsStore.Save(merged);
+        }
+        catch (Exception ex)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.UpdateSettings,
+                Ok: false,
+                Error: $"Failed to save local settings: {ex.Message}",
+                RequestId: requestId));
+        }
+
+        _ = _monitoringService?.SetSamplingIntervalSeconds(saved.MonitoringIntervalSeconds);
+        _notificationService?.ApplySettings(saved.EffectiveNotifications);
+        try { _onSettingsApplied?.Invoke(saved); } catch { }
+
+        var payload = new SettingsStatePayload(
+            Settings: saved,
+            StartupStatus: startupStatus,
+            RecoveredFromCorruption: false,
+            WarningMessage: startupError);
+
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.UpdateSettings,
+            Ok: startupError is null,
+            Payload: payload,
+            Error: startupError,
+            RequestId: requestId));
+    }
+
+    private string HandleGetNotifications(string? requestId)
+    {
+        if (_notificationService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.GetNotifications,
+                Ok: false,
+                Error: "Notification service is not initialized.",
+                RequestId: requestId));
+        }
+
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.GetNotifications,
+            Ok: true,
+            Payload: _notificationService.GetSnapshot(),
+            RequestId: requestId));
+    }
+
+    private string HandleMarkNotificationsRead(long? notificationId, string? requestId)
+    {
+        if (_notificationService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.MarkNotificationsRead,
+                Ok: false,
+                Error: "Notification service is not initialized.",
+                RequestId: requestId));
+        }
+
+        NotificationCenterSnapshot snapshot = _notificationService.MarkRead(notificationId);
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.MarkNotificationsRead,
+            Ok: true,
+            Payload: snapshot,
+            RequestId: requestId));
+    }
+
+    private string HandleDismissNotification(long? notificationId, string? requestId)
+    {
+        if (_notificationService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.DismissNotification,
+                Ok: false,
+                Error: "Notification service is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (!notificationId.HasValue || notificationId.Value <= 0)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.DismissNotification,
+                Ok: false,
+                Error: "Dismiss rejected: valid notificationId is required.",
+                RequestId: requestId));
+        }
+
+        NotificationCenterSnapshot snapshot = _notificationService.Dismiss(notificationId.Value);
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.DismissNotification,
+            Ok: true,
+            Payload: snapshot,
+            RequestId: requestId));
+    }
+
+    private string HandleClearNotifications(string? requestId)
+    {
+        if (_notificationService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ClearNotifications,
+                Ok: false,
+                Error: "Notification service is not initialized.",
+                RequestId: requestId));
+        }
+
+        NotificationCenterSnapshot snapshot = _notificationService.ClearAll();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.ClearNotifications,
+            Ok: true,
+            Payload: snapshot,
             RequestId: requestId));
     }
 

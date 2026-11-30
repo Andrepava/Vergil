@@ -7,6 +7,7 @@ using System.Text;
 using Microsoft.Win32;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
+using Vergil.Core.Notifications;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
 using Vergil.Core.Telemetry;
@@ -29,6 +30,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
     private readonly IElevatedDiagnosticsClient _elevatedClient;
     private readonly IPersistenceStore? _persistenceStore;
     private readonly IActivityEventSink? _activitySink;
+    private readonly INotificationService? _notificationService;
     private readonly string _reportsDirectory;
 
     private readonly object _stateLock = new();
@@ -47,12 +49,14 @@ public sealed class DiagnosticsService : IDiagnosticsService
         IElevatedDiagnosticsClient elevatedClient,
         IPersistenceStore? persistenceStore = null,
         IActivityEventSink? activitySink = null,
-        string? reportsDirectory = null)
+        string? reportsDirectory = null,
+        INotificationService? notificationService = null)
     {
         _monitoringService = monitoringService ?? throw new ArgumentNullException(nameof(monitoringService));
         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
         _persistenceStore = persistenceStore;
         _activitySink = activitySink;
+        _notificationService = notificationService;
         _reportsDirectory = string.IsNullOrWhiteSpace(reportsDirectory)
             ? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -339,6 +343,25 @@ public sealed class DiagnosticsService : IDiagnosticsService
                         ? $"Diagnostic run cancelled after {completed}/{checks.Count} check(s)."
                         : $"Completed {completed}/{checks.Count} diagnostic check(s).",
                     StartedAtUtc: _progress.StartedAtUtc);
+            }
+
+            if (completed > 0)
+            {
+                _notificationService?.NotifyOperationCompleted(
+                    notificationKey: $"diagnostics:run:{runGroupId}",
+                    titleKey: "notif.op.diagnostics.title",
+                    messageKey: ct.IsCancellationRequested ? "notif.op.diagnostics.cancelled" : "notif.op.diagnostics.completed",
+                    parameters: new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["completed"] = completed.ToString(CultureInfo.InvariantCulture),
+                        ["total"] = checks.Count.ToString(CultureInfo.InvariantCulture)
+                    },
+                    fallbackTitle: "Windows Diagnostics completed",
+                    fallbackMessage: ct.IsCancellationRequested
+                        ? $"Diagnostic run cancelled after {completed}/{checks.Count} check(s)."
+                        : $"Completed {completed}/{checks.Count} diagnostic check(s).",
+                    severity: ct.IsCancellationRequested ? NotificationSeverity.Warning : NotificationSeverity.Info,
+                    recordActivity: false);
             }
         }
     }
