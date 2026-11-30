@@ -1,5 +1,6 @@
 using System.Management;
 using Vergil.Core.Contracts;
+using Vergil.Core.Persistence;
 using Vergil.Core.Security;
 
 namespace Vergil.Infrastructure.Security;
@@ -13,13 +14,74 @@ namespace Vergil.Infrastructure.Security;
 public sealed class WindowsDefenderMonitor : IDefenderStatusProvider
 {
     private readonly IMonitoringModeController? _modeController;
+    private readonly IActivityEventSink? _activitySink;
+    private readonly object _stateSync = new();
+    private (DefenderProtectionState State, bool? RealTimeEnabled, bool UsedElevated)? _lastLoggedState;
 
-    public WindowsDefenderMonitor(IMonitoringModeController? modeController = null)
+    public WindowsDefenderMonitor(
+        IMonitoringModeController? modeController = null,
+        IActivityEventSink? activitySink = null)
     {
         _modeController = modeController;
+        _activitySink = activitySink;
     }
 
     public DefenderStatus GetDefenderStatus()
+    {
+        DefenderStatus status = QueryStatusInternal();
+        RecordStatusChangeIfNeeded(status);
+        return status;
+    }
+
+    private void RecordStatusChangeIfNeeded(DefenderStatus status)
+    {
+        if (_activitySink is null)
+        {
+            return;
+        }
+
+        var key = (status.ProtectionState, status.RealTimeProtectionEnabled, status.UsedElevatedAccess);
+        lock (_stateSync)
+        {
+            if (_lastLoggedState.HasValue && _lastLoggedState.Value == key)
+            {
+                return;
+            }
+            _lastLoggedState = key;
+        }
+
+        ActivitySeverity severity = status.ProtectionState switch
+        {
+            DefenderProtectionState.Disabled => ActivitySeverity.Critical,
+            DefenderProtectionState.Unavailable => ActivitySeverity.Warning,
+            _ => ActivitySeverity.Info
+        };
+
+        ActivityResult result = status.ProtectionState switch
+        {
+            DefenderProtectionState.Active or DefenderProtectionState.Passive or DefenderProtectionState.ReplacedByThirdParty => ActivityResult.Success,
+            DefenderProtectionState.Unavailable => ActivityResult.Warning,
+            _ => ActivityResult.Warning
+        };
+
+        try
+        {
+            _activitySink.RecordEvent(new ActivityEventCreateRequest(
+                ActivityCategory.Security,
+                severity,
+                "defender:statusChanged",
+                $"Microsoft Defender status: {status.ProtectionState}",
+                status.Summary,
+                result,
+                $"Source: {status.DataSource}"));
+        }
+        catch
+        {
+            // Never allow activity logging errors to interrupt Defender queries.
+        }
+    }
+
+    private DefenderStatus QueryStatusInternal()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         IReadOnlyList<RegisteredAntivirusProduct> registered = QuerySecurityCenterProducts();

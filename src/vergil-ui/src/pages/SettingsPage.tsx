@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
-import { Bell, Database, Globe, Info, Monitor, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Bell, Database, Globe, Info, Monitor, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import type { ApplicationMetadata } from '../types/vergil';
-import type { MonitoringMode, MonitoringModeStatus } from '../types/telemetry';
+import type { MonitoringMode, MonitoringModeStatus, StorageStatistics } from '../types/telemetry';
+import { clearStorageData, requestStorageStatistics } from '../services/hostBridge';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge } from '../components/StatusBadge';
+import { formatBytesCompact, formatTimestampDateTime } from '../utils/formatters';
 
 type SettingsTabId = 'general' | 'monitoring' | 'notifications' | 'storage' | 'about';
 
@@ -13,6 +15,7 @@ interface SettingsPageProps {
   modeBusy: boolean;
   hostAvailable: boolean;
   onChangeMonitoringMode: (mode: MonitoringMode, allowActiveGpuPolling: boolean) => Promise<void>;
+  onStorageCleared?: () => void;
 }
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string; icon: typeof Globe }[] = [
@@ -28,11 +31,54 @@ export function SettingsPage({
   modeStatus,
   modeBusy,
   hostAvailable,
-  onChangeMonitoringMode
+  onChangeMonitoringMode,
+  onStorageCleared
 }: SettingsPageProps) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('monitoring');
   const [language, setLanguage] = useState<'en' | 'it'>('en');
   const [gpuOptIn, setGpuOptIn] = useState<boolean>(modeStatus?.activeGpuPollingOptIn ?? false);
+  const [storageStats, setStorageStats] = useState<StorageStatistics | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [pendingClearTarget, setPendingClearTarget] = useState<'telemetry' | 'activity' | null>(null);
+  const [clearBusy, setClearBusy] = useState(false);
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
+
+  const loadStorageStats = useCallback(async () => {
+    if (!hostAvailable) return;
+    setStorageLoading(true);
+    try {
+      const stats = await requestStorageStatistics();
+      if (stats) {
+        setStorageStats(stats);
+      }
+    } finally {
+      setStorageLoading(false);
+    }
+  }, [hostAvailable]);
+
+  useEffect(() => {
+    if (activeTab === 'storage' && hostAvailable) {
+      void loadStorageStats();
+    }
+  }, [activeTab, hostAvailable, loadStorageStats]);
+
+  const confirmClearTarget = async (target: 'telemetry' | 'activity') => {
+    setClearBusy(true);
+    setStorageNotice(null);
+    try {
+      const res = await clearStorageData(target, true);
+      if (res?.cleared) {
+        setStorageNotice(res.message);
+        setPendingClearTarget(null);
+        await loadStorageStats();
+        onStorageCleared?.();
+      } else {
+        setStorageNotice(res?.message ?? 'Failed to clear selected local data.');
+      }
+    } finally {
+      setClearBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (modeStatus) {
@@ -291,19 +337,159 @@ export function SettingsPage({
       )}
 
       {activeTab === 'storage' && (
-        <section className="vergil-panel">
-          <div className="vergil-panel-header">
-            <h2 className="vergil-panel-title">Local data &amp; retention</h2>
-            <StatusBadge label="Not implemented" tone="neutral" />
-          </div>
-          <div className="vergil-row-item">
-            <div>
-              <div className="vergil-row-title">Detailed retention (Planned)</div>
-              <div className="vergil-row-desc">7 days detailed samples / 90 days aggregated history stored locally in SQLite.</div>
+        <>
+          <section className="vergil-panel">
+            <div className="vergil-panel-header" style={{ flexWrap: 'wrap' }}>
+              <div>
+                <h2 className="vergil-panel-title">Local SQLite Storage &amp; Retention</h2>
+                <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                  Standard-user local persistence under LocalApplicationData (zero cloud sync or external telemetry)
+                </p>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <StatusBadge
+                  label={!hostAvailable ? 'Host unavailable' : storageStats?.isHealthy ? `Healthy (${storageStats.journalMode})` : 'Degraded'}
+                  tone={storageStats?.isHealthy ? 'normal' : 'warning'}
+                />
+                <button
+                  type="button"
+                  className="vergil-btn vergil-btn-secondary"
+                  style={{ height: '28px', fontSize: '12px' }}
+                  disabled={!hostAvailable || storageLoading}
+                  onClick={() => void loadStorageStats()}
+                >
+                  <RefreshCw size={12} />
+                  <span>Refresh</span>
+                </button>
+              </div>
             </div>
-            <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>7d / 90d</span>
-          </div>
-        </section>
+
+            {storageNotice && (
+              <div className="vergil-notice" style={{ marginBottom: '12px' }} role="status">
+                <span>{storageNotice}</span>
+              </div>
+            )}
+
+            <div className="vergil-row-item">
+              <div>
+                <div className="vergil-row-title">Database location</div>
+                <div className="vergil-row-desc font-mono" style={{ wordBreak: 'break-all' }}>
+                  {storageStats?.databasePath ?? 'Unavailable outside VERGIL Desktop'}
+                </div>
+              </div>
+              <span className="font-mono" style={{ color: 'var(--text-secondary)' }}>
+                v{storageStats?.schemaVersion ?? '--'}
+              </span>
+            </div>
+
+            <div className="vergil-row-item">
+              <div>
+                <div className="vergil-row-title">Database size on disk</div>
+                <div className="vergil-row-desc">Includes main SQLite database plus WAL and SHM journal files.</div>
+              </div>
+              <span className="font-mono tabular-nums" style={{ color: 'var(--text-primary)' }}>
+                {formatBytesCompact(storageStats?.databaseSizeBytes)}
+              </span>
+            </div>
+
+            <div className="vergil-row-item">
+              <div>
+                <div className="vergil-row-title">Persisted hardware telemetry</div>
+                <div className="vergil-row-desc">
+                  30-second sampling cadence · Retention: {storageStats?.telemetryRetentionDays ?? 7} days
+                  {storageStats?.oldestTelemetryUtc
+                    ? ` · Range: ${formatTimestampDateTime(storageStats.oldestTelemetryUtc)} to ${formatTimestampDateTime(storageStats.newestTelemetryUtc)}`
+                    : ''}
+                </div>
+              </div>
+              <span className="font-mono tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                {storageStats ? `${storageStats.telemetrySampleCount.toLocaleString()} samples (${storageStats.telemetryTickCount.toLocaleString()} ticks)` : '--'}
+              </span>
+            </div>
+
+            <div className="vergil-row-item">
+              <div>
+                <div className="vergil-row-title">Persisted Activity Log events</div>
+                <div className="vergil-row-desc">
+                  Application lifecycle, mode changes, elevation, Defender, and persistence audit log · Retention: {storageStats?.activityRetentionDays ?? 90} days
+                </div>
+              </div>
+              <span className="font-mono tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                {storageStats ? `${storageStats.activityEventCount.toLocaleString()} events` : '--'}
+              </span>
+            </div>
+          </section>
+
+          <section className="vergil-panel">
+            <div className="vergil-panel-header">
+              <div>
+                <h2 className="vergil-panel-title">Manual VERGIL Data Cleanup</h2>
+                <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                  Affects only VERGIL-owned SQLite records and requires explicit confirmation.
+                </p>
+              </div>
+            </div>
+
+            <div className="vergil-row-item">
+              <div>
+                <div className="vergil-row-title">Clear hardware telemetry history</div>
+                <div className="vergil-row-desc">Deletes persisted 30-second hardware samples and resets session charts.</div>
+              </div>
+              <button
+                type="button"
+                className="vergil-btn vergil-btn-secondary"
+                disabled={!hostAvailable || clearBusy}
+                onClick={() => setPendingClearTarget('telemetry')}
+              >
+                <Trash2 size={13} />
+                <span>Clear hardware history</span>
+              </button>
+            </div>
+
+            <div className="vergil-row-item">
+              <div>
+                <div className="vergil-row-title">Clear Activity Log</div>
+                <div className="vergil-row-desc">Deletes existing persisted activity records and logs a fresh clearance audit event.</div>
+              </div>
+              <button
+                type="button"
+                className="vergil-btn vergil-btn-secondary"
+                disabled={!hostAvailable || clearBusy}
+                onClick={() => setPendingClearTarget('activity')}
+              >
+                <Trash2 size={13} />
+                <span>Clear Activity Log</span>
+              </button>
+            </div>
+
+            {pendingClearTarget && (
+              <div className="vergil-notice warning" style={{ marginTop: '12px', justifyContent: 'space-between', flexWrap: 'wrap' }} role="alert">
+                <span>
+                  Confirm permanent deletion of all VERGIL-owned{' '}
+                  <strong>{pendingClearTarget === 'telemetry' ? 'hardware telemetry history' : 'Activity Log events'}</strong>?
+                </span>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    type="button"
+                    className="vergil-btn vergil-btn-secondary"
+                    disabled={clearBusy}
+                    onClick={() => setPendingClearTarget(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="vergil-btn vergil-btn-primary"
+                    disabled={clearBusy}
+                    onClick={() => void confirmClearTarget(pendingClearTarget)}
+                  >
+                    {clearBusy ? 'Clearing...' : 'Confirm delete'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        </>
       )}
 
       {activeTab === 'about' && (

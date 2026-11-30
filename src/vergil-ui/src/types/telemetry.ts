@@ -315,6 +315,7 @@ export interface MetricSessionStats {
   avg: number | null;
   max: number | null;
   validSampleCount: number;
+  hardwareName?: string | null;
 }
 
 export interface HistorySamplePoint {
@@ -324,6 +325,10 @@ export interface HistorySamplePoint {
   primaryGpuTemperature: number | null;
   primaryGpuUtilization: number | null;
   memoryUtilization: number | null;
+  integratedGpuTemperature?: number | null;
+  integratedGpuUtilization?: number | null;
+  dedicatedGpuTemperature?: number | null;
+  dedicatedGpuUtilization?: number | null;
 }
 
 export interface TelemetryHistoryResponse {
@@ -335,6 +340,10 @@ export interface TelemetryHistoryResponse {
   windowEndUtc: string | null;
   points: HistorySamplePoint[];
   stats: Record<string, MetricSessionStats>;
+  integratedGpuName?: string | null;
+  dedicatedGpuName?: string | null;
+  primaryGpuName?: string | null;
+  isPersisted?: boolean;
 }
 
 export interface TelemetrySnapshotEnvelope {
@@ -418,4 +427,81 @@ export interface DefenderStatus {
   dataSource: string;
   usedElevatedAccess: boolean;
   unavailableReason?: string | null;
+}
+
+export type ActivityCategory =
+  | 'System'
+  | 'Monitoring'
+  | 'Diagnostics'
+  | 'Maintenance'
+  | 'Security'
+  | 'Persistence';
+
+export type ActivitySeverity = 'Info' | 'Warning' | 'Critical';
+
+export type ActivityResult = 'Success' | 'Denied' | 'Failed' | 'Warning' | 'Info';
+
+export interface ActivityEventRecord {
+  id: number;
+  timestampUtc: string;
+  category: ActivityCategory;
+  severity: ActivitySeverity;
+  eventType: string;
+  title: string;
+  description: string;
+  result: ActivityResult;
+  details?: string | null;
+}
+
+export interface ActivityLogQuery {
+  keyword?: string;
+  category?: string;
+  severity?: string;
+  range?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface ActivityLogPageResult {
+  items: ActivityEventRecord[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  isStorageAvailable: boolean;
+  storageError?: string | null;
+}
+
+export interface ActivityExportResult {
+  exported: boolean;
+  canceled: boolean;
+  format: string;
+  filePath?: string | null;
+  exportedCount: number;
+  message: string;
+}
+
+export interface StorageStatistics {
+  databasePath: string;
+  databaseSizeBytes: number;
+  schemaVersion: number;
+  journalMode: string;
+  isHealthy: boolean;
+  lastError?: string | null;
+  telemetrySampleCount: number;
+  telemetryTickCount: number;
+  activityEventCount: number;
+  oldestTelemetryUtc?: string | null;
+  newestTelemetryUtc?: string | null;
+  oldestActivityUtc?: string | null;
+  newestActivityUtc?: string | null;
+  telemetryRetentionDays: number;
+  activityRetentionDays: number;
+}
+
+export interface ClearDataResult {
+  target: string;
+  cleared: boolean;
+  deletedRecords: number;
+  message: string;
 }

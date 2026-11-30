@@ -143,7 +143,11 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
             () => new ProcessTelemetry(now, 0, 0, Array.Empty<ProcessSample>()),
             ref sensorErrorCount);
 
+        GpuTelemetry? integratedGpu = gpus.FirstOrDefault(g => g.AdapterKind == GpuAdapterKind.Integrated);
+        GpuTelemetry? dedicatedGpu = gpus.FirstOrDefault(g => g.AdapterKind == GpuAdapterKind.Dedicated);
         GpuTelemetry? primaryGpu = gpus.FirstOrDefault(g => g.Temperature.Availability == MetricAvailabilityState.Available)
+            ?? dedicatedGpu
+            ?? integratedGpu
             ?? gpus.FirstOrDefault();
 
         HistorySamplePoint historyPoint = historyTracker.RecordSample(
@@ -152,7 +156,14 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
             cpuUtilization: cpu.OverallUtilization,
             primaryGpuTemperature: primaryGpu?.Temperature,
             primaryGpuUtilization: primaryGpu?.Utilization,
-            memoryUtilization: memory.Utilization);
+            memoryUtilization: memory.Utilization,
+            integratedGpuTemperature: integratedGpu?.Temperature,
+            integratedGpuUtilization: integratedGpu?.Utilization,
+            dedicatedGpuTemperature: dedicatedGpu?.Temperature,
+            dedicatedGpuUtilization: dedicatedGpu?.Utilization,
+            integratedGpuName: integratedGpu?.Name,
+            dedicatedGpuName: dedicatedGpu?.Name,
+            primaryGpuName: primaryGpu?.Name);
 
         double? uptimeSeconds = QuerySystemUptimeSeconds();
         sw.Stop();

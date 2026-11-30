@@ -16,6 +16,10 @@ public static class HostBridgeActions
     public const string GetMonitoringModeStatus = "monitoring:getModeStatus";
     public const string SetMonitoringMode = "monitoring:setMode";
     public const string GetDefenderStatus = "security:getDefenderStatus";
+    public const string QueryActivityEvents = "activity:query";
+    public const string ExportActivityEvents = "activity:export";
+    public const string GetStorageStatistics = "storage:getStats";
+    public const string ClearStorageData = "storage:clearData";
 
     // Host-pushed event action (not accepted as an inbound client request)
     public const string TelemetrySnapshotEvent = "telemetry:snapshot";
@@ -29,7 +33,51 @@ public static class HostBridgeActions
         GetProcesses,
         GetMonitoringModeStatus,
         SetMonitoringMode,
-        GetDefenderStatus
+        GetDefenderStatus,
+        QueryActivityEvents,
+        ExportActivityEvents,
+        GetStorageStatistics,
+        ClearStorageData
+    };
+
+    public static readonly IReadOnlySet<string> AllowedExportFormats = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "csv",
+        "txt",
+        "html"
+    };
+
+    public static readonly IReadOnlySet<string> AllowedClearTargets = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "telemetry",
+        "activity"
+    };
+
+    public static readonly IReadOnlySet<string> AllowedActivityRanges = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "24h",
+        "7d",
+        "90d",
+        "all"
+    };
+
+    public static readonly IReadOnlySet<string> AllowedActivityCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "all",
+        "system",
+        "monitoring",
+        "diagnostics",
+        "maintenance",
+        "security",
+        "persistence"
+    };
+
+    public static readonly IReadOnlySet<string> AllowedActivitySeverities = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "all",
+        "info",
+        "warning",
+        "critical"
     };
 
     public static readonly IReadOnlySet<string> AllowedMonitoringModes = new HashSet<string>(StringComparer.Ordinal)
@@ -68,6 +116,14 @@ public sealed record HostBridgeRequest(
     [property: JsonPropertyName("range")] string? Range = null,
     [property: JsonPropertyName("mode")] string? Mode = null,
     [property: JsonPropertyName("allowActiveGpuPolling")] bool? AllowActiveGpuPolling = null,
+    [property: JsonPropertyName("keyword")] string? Keyword = null,
+    [property: JsonPropertyName("category")] string? Category = null,
+    [property: JsonPropertyName("severity")] string? Severity = null,
+    [property: JsonPropertyName("page")] int? Page = null,
+    [property: JsonPropertyName("pageSize")] int? PageSize = null,
+    [property: JsonPropertyName("format")] string? Format = null,
+    [property: JsonPropertyName("target")] string? Target = null,
+    [property: JsonPropertyName("confirmed")] bool? Confirmed = null,
     [property: JsonPropertyName("requestId")] string? RequestId = null);
 
 /// <summary>

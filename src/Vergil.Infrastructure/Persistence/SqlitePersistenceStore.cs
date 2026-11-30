@@ -1,0 +1,1276 @@
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading.Channels;
+using Microsoft.Data.Sqlite;
+using Vergil.Core.Persistence;
+using Vergil.Core.Telemetry;
+
+namespace Vergil.Infrastructure.Persistence;
+
+/// <summary>
+/// Local SQLite persistence store under %LOCALAPPDATA%\VERGIL\vergil.db.
+/// Implements versioned migrations, WAL mode, parameterized queries, asynchronous serialized
+/// transactional writes, 7-day telemetry / 90-day activity retention, bounded downsampled
+/// history queries with missing-data gap preservation, and graceful fault isolation.
+/// </summary>
+public sealed class SqlitePersistenceStore : IPersistenceStore
+{
+    public const int CurrentSchemaVersion = 1;
+    public const int DefaultTelemetryRetentionDays = 7;
+    public const int DefaultActivityRetentionDays = 90;
+
+    private readonly string _databasePath;
+    private readonly string _connectionString;
+    private readonly int _telemetryRetentionDays;
+    private readonly int _activityRetentionDays;
+    private readonly Channel<Func<Task>> _writeChannel;
+    private readonly Task _writerLoopTask;
+    private readonly object _statusSync = new();
+
+    private bool _isHealthy;
+    private string? _lastError;
+    private string _journalMode = "unknown";
+    private int _schemaVersion;
+    private DateTimeOffset _lastPersistenceErrorEventUtc = DateTimeOffset.MinValue;
+    private int _disposed;
+
+    public SqlitePersistenceStore(
+        string? databasePath = null,
+        int telemetryRetentionDays = DefaultTelemetryRetentionDays,
+        int activityRetentionDays = DefaultActivityRetentionDays)
+    {
+        _databasePath = string.IsNullOrWhiteSpace(databasePath)
+            ? GetDefaultDatabasePath()
+            : Path.GetFullPath(databasePath);
+        _telemetryRetentionDays = Math.Max(1, telemetryRetentionDays);
+        _activityRetentionDays = Math.Max(1, activityRetentionDays);
+
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = _databasePath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Default,
+            Pooling = false
+        };
+        _connectionString = builder.ToString();
+
+        _writeChannel = Channel.CreateBounded<Func<Task>>(new BoundedChannelOptions(512)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
+
+        InitializeDatabase();
+        _writerLoopTask = Task.Run(RunWriterLoopAsync);
+    }
+
+    public static string GetDefaultDatabasePath() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "VERGIL",
+            "vergil.db");
+
+    public string DatabasePath => _databasePath;
+
+    public bool IsHealthy
+    {
+        get
+        {
+            lock (_statusSync) { return _isHealthy; }
+        }
+    }
+
+    public string? LastError
+    {
+        get
+        {
+            lock (_statusSync) { return _lastError; }
+        }
+    }
+
+    private void InitializeDatabase()
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(_databasePath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            using SqliteConnection conn = OpenConfiguredConnection();
+            ApplyMigrations(conn);
+
+            lock (_statusSync)
+            {
+                _isHealthy = true;
+                _lastError = null;
+            }
+
+            // Enforce retention cleanly on startup.
+            _ = EnforceRetentionInternal(conn, DateTimeOffset.UtcNow);
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("SQLite initialization failed", ex, attemptEventLog: false);
+        }
+    }
+
+    private SqliteConnection OpenConfiguredConnection()
+    {
+        var conn = new SqliteConnection(_connectionString);
+        conn.Open();
+
+        using var pragmaCmd = conn.CreateCommand();
+        pragmaCmd.CommandText = """
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            """;
+        object? mode = pragmaCmd.ExecuteScalar();
+        if (mode is string s && !string.IsNullOrWhiteSpace(s))
+        {
+            lock (_statusSync) { _journalMode = s.ToUpperInvariant(); }
+        }
+
+        return conn;
+    }
+
+    private void ApplyMigrations(SqliteConnection conn)
+    {
+        using (var createMeta = conn.CreateCommand())
+        {
+            createMeta.CommandText = """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at_utc TEXT NOT NULL,
+                    description TEXT NOT NULL
+                );
+                """;
+            createMeta.ExecuteNonQuery();
+        }
+
+        int currentVersion = 0;
+        using (var verCmd = conn.CreateCommand())
+        {
+            verCmd.CommandText = "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;";
+            currentVersion = Convert.ToInt32(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        }
+
+        if (currentVersion < 1)
+        {
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using var mig1 = conn.CreateCommand();
+            mig1.Transaction = tx;
+            mig1.CommandText = """
+                CREATE TABLE IF NOT EXISTS telemetry_sample_ticks (
+                    timestamp_ms INTEGER PRIMARY KEY,
+                    timestamp_utc TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS telemetry_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_utc TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    hardware_id TEXT NOT NULL,
+                    hardware_name TEXT NOT NULL,
+                    hardware_role TEXT NOT NULL,
+                    sensor_id TEXT NOT NULL,
+                    metric_type TEXT NOT NULL,
+                    value REAL NOT NULL,
+                    unit TEXT NOT NULL,
+                    data_source TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_telemetry_sensor_ts
+                    ON telemetry_samples (sensor_id, timestamp_ms);
+
+                CREATE INDEX IF NOT EXISTS idx_telemetry_ts
+                    ON telemetry_samples (timestamp_ms);
+
+                CREATE TABLE IF NOT EXISTS activity_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_utc TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    details TEXT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_activity_ts
+                    ON activity_events (timestamp_ms DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_activity_cat_sev_ts
+                    ON activity_events (category, severity, timestamp_ms DESC);
+                """;
+            mig1.ExecuteNonQuery();
+
+            using var recordMig = conn.CreateCommand();
+            recordMig.Transaction = tx;
+            recordMig.CommandText = """
+                INSERT INTO schema_migrations (version, applied_at_utc, description)
+                VALUES (@ver, @ts, @desc);
+                """;
+            recordMig.Parameters.AddWithValue("@ver", 1);
+            recordMig.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToString("O"));
+            recordMig.Parameters.AddWithValue("@desc", "Initial VERGIL telemetry history and activity log schema");
+            recordMig.ExecuteNonQuery();
+
+            tx.Commit();
+            currentVersion = 1;
+        }
+
+        lock (_statusSync)
+        {
+            _schemaVersion = currentVersion;
+        }
+    }
+
+    public void EnqueueTelemetryBatch(DateTimeOffset tickTimestampUtc, IReadOnlyList<PersistedTelemetrySample> samples)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var copy = samples.Count == 0 ? Array.Empty<PersistedTelemetrySample>() : samples.ToArray();
+        _writeChannel.Writer.TryWrite(() =>
+        {
+            WriteTelemetryBatchSync(tickTimestampUtc, copy);
+            return Task.CompletedTask;
+        });
+    }
+
+    public void RecordEvent(ActivityEventCreateRequest request)
+    {
+        if (request is null || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        _writeChannel.Writer.TryWrite(() =>
+        {
+            WriteActivityEventSync(request);
+            return Task.CompletedTask;
+        });
+    }
+
+    public async Task FlushAsync(CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool written = _writeChannel.Writer.TryWrite(() =>
+        {
+            tcs.TrySetResult();
+            return Task.CompletedTask;
+        });
+
+        if (!written)
+        {
+            return;
+        }
+
+        using var reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+        await tcs.Task.ConfigureAwait(false);
+    }
+
+    private async Task RunWriterLoopAsync()
+    {
+        try
+        {
+            await foreach (Func<Task> work in _writeChannel.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                try
+                {
+                    await work().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    RecordFailure("Background SQLite write failed", ex, attemptEventLog: false);
+                }
+            }
+        }
+        catch
+        {
+            // Writer loop terminated cleanly on disposal.
+        }
+    }
+
+    private void WriteTelemetryBatchSync(DateTimeOffset tickTimestampUtc, IReadOnlyList<PersistedTelemetrySample> samples)
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using SqliteTransaction tx = conn.BeginTransaction();
+
+            long tickMs = tickTimestampUtc.ToUnixTimeMilliseconds();
+            using (var tickCmd = conn.CreateCommand())
+            {
+                tickCmd.Transaction = tx;
+                tickCmd.CommandText = """
+                    INSERT OR IGNORE INTO telemetry_sample_ticks (timestamp_ms, timestamp_utc)
+                    VALUES (@tsMs, @tsUtc);
+                    """;
+                tickCmd.Parameters.AddWithValue("@tsMs", tickMs);
+                tickCmd.Parameters.AddWithValue("@tsUtc", tickTimestampUtc.ToString("O"));
+                tickCmd.ExecuteNonQuery();
+            }
+
+            if (samples.Count > 0)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO telemetry_samples (
+                        timestamp_utc, timestamp_ms, hardware_id, hardware_name, hardware_role,
+                        sensor_id, metric_type, value, unit, data_source)
+                    VALUES (
+                        @tsUtc, @tsMs, @hwId, @hwName, @hwRole,
+                        @sensorId, @metricType, @val, @unit, @src);
+                    """;
+
+                var pTsUtc = cmd.Parameters.Add("@tsUtc", SqliteType.Text);
+                var pTsMs = cmd.Parameters.Add("@tsMs", SqliteType.Integer);
+                var pHwId = cmd.Parameters.Add("@hwId", SqliteType.Text);
+                var pHwName = cmd.Parameters.Add("@hwName", SqliteType.Text);
+                var pHwRole = cmd.Parameters.Add("@hwRole", SqliteType.Text);
+                var pSensorId = cmd.Parameters.Add("@sensorId", SqliteType.Text);
+                var pMetricType = cmd.Parameters.Add("@metricType", SqliteType.Text);
+                var pVal = cmd.Parameters.Add("@val", SqliteType.Real);
+                var pUnit = cmd.Parameters.Add("@unit", SqliteType.Text);
+                var pSrc = cmd.Parameters.Add("@src", SqliteType.Text);
+                cmd.Prepare();
+
+                foreach (PersistedTelemetrySample s in samples)
+                {
+                    if (!double.IsFinite(s.Value)) continue;
+
+                    pTsUtc.Value = s.TimestampUtc.ToString("O");
+                    pTsMs.Value = s.TimestampUtc.ToUnixTimeMilliseconds();
+                    pHwId.Value = s.HardwareId;
+                    pHwName.Value = s.HardwareName;
+                    pHwRole.Value = s.HardwareRole;
+                    pSensorId.Value = s.SensorId;
+                    pMetricType.Value = s.MetricType;
+                    pVal.Value = s.Value;
+                    pUnit.Value = s.Unit;
+                    pSrc.Value = s.DataSource;
+                    cmd.ExecuteNonQuery();
+                }
+            }
+
+            tx.Commit();
+            MarkHealthy();
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Telemetry batch write failed", ex, attemptEventLog: true);
+        }
+    }
+
+    private void WriteActivityEventSync(ActivityEventCreateRequest req)
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using SqliteTransaction tx = conn.BeginTransaction();
+            InsertActivityRow(conn, tx, req);
+            tx.Commit();
+            MarkHealthy();
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Activity event write failed", ex, attemptEventLog: false);
+        }
+    }
+
+    private static void InsertActivityRow(SqliteConnection conn, SqliteTransaction? tx, ActivityEventCreateRequest req)
+    {
+        DateTimeOffset ts = req.TimestampUtc ?? DateTimeOffset.UtcNow;
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO activity_events (
+                timestamp_utc, timestamp_ms, category, severity, event_type,
+                title, description, result, details)
+            VALUES (
+                @tsUtc, @tsMs, @cat, @sev, @type,
+                @title, @desc, @res, @details);
+            """;
+        cmd.Parameters.AddWithValue("@tsUtc", ts.ToString("O"));
+        cmd.Parameters.AddWithValue("@tsMs", ts.ToUnixTimeMilliseconds());
+        cmd.Parameters.AddWithValue("@cat", req.Category.ToString());
+        cmd.Parameters.AddWithValue("@sev", req.Severity.ToString());
+        cmd.Parameters.AddWithValue("@type", req.EventType);
+        cmd.Parameters.AddWithValue("@title", req.Title);
+        cmd.Parameters.AddWithValue("@desc", req.Description);
+        cmd.Parameters.AddWithValue("@res", req.Result.ToString());
+        cmd.Parameters.AddWithValue("@details", (object?)req.Details ?? DBNull.Value);
+        cmd.ExecuteNonQuery();
+    }
+
+    public IReadOnlyList<HistorySamplePoint> LoadRecentHistoryPoints(TimeSpan window, DateTimeOffset? nowUtc = null)
+    {
+        try
+        {
+            DateTimeOffset end = nowUtc ?? DateTimeOffset.UtcNow;
+            long cutoffMs = (end - window).ToUnixTimeMilliseconds();
+            long endMs = end.ToUnixTimeMilliseconds();
+
+            using SqliteConnection conn = OpenConfiguredConnection();
+
+            // Load recent ticks so missing-data gaps are faithfully preserved across restarts.
+            var ticks = new List<long>();
+            using (var tickCmd = conn.CreateCommand())
+            {
+                tickCmd.CommandText = """
+                    SELECT timestamp_ms
+                    FROM telemetry_sample_ticks
+                    WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
+                    ORDER BY timestamp_ms ASC
+                    LIMIT 1800;
+                    """;
+                tickCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+                tickCmd.Parameters.AddWithValue("@end", endMs);
+                using var reader = tickCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    ticks.Add(reader.GetInt64(0));
+                }
+            }
+
+            if (ticks.Count == 0)
+            {
+                return Array.Empty<HistorySamplePoint>();
+            }
+
+            var valuesByTick = new Dictionary<long, Dictionary<string, double>>();
+            using (var valCmd = conn.CreateCommand())
+            {
+                valCmd.CommandText = """
+                    SELECT timestamp_ms, sensor_id, value
+                    FROM telemetry_samples
+                    WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
+                      AND sensor_id IN (
+                        'cpu:temperature:primary',
+                        'cpu:utilization:total',
+                        'gpu:integrated:temperature',
+                        'gpu:integrated:utilization',
+                        'gpu:dedicated:temperature',
+                        'gpu:dedicated:utilization',
+                        'memory:utilization'
+                      )
+                    ORDER BY timestamp_ms ASC;
+                    """;
+                valCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+                valCmd.Parameters.AddWithValue("@end", endMs);
+                using var reader = valCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    long tsMs = reader.GetInt64(0);
+                    string sid = reader.GetString(1);
+                    double val = reader.GetDouble(2);
+                    if (!valuesByTick.TryGetValue(tsMs, out var dict))
+                    {
+                        dict = new Dictionary<string, double>(StringComparer.Ordinal);
+                        valuesByTick[tsMs] = dict;
+                    }
+                    dict[sid] = val;
+                }
+            }
+
+            var result = new List<HistorySamplePoint>(ticks.Count + 8);
+            const long gapThresholdMs = 90_000; // > 90s between 30s ticks indicates downtime / restart gap
+
+            for (int i = 0; i < ticks.Count; i++)
+            {
+                long tsMs = ticks[i];
+                if (i > 0 && tsMs - ticks[i - 1] > gapThresholdMs)
+                {
+                    // Explicit null gap marker prevents SVG lines from bridging across restarts/outages.
+                    long gapMid = ticks[i - 1] + ((tsMs - ticks[i - 1]) / 2);
+                    result.Add(new HistorySamplePoint(DateTimeOffset.FromUnixTimeMilliseconds(gapMid), null, null, null, null, null));
+                }
+
+                valuesByTick.TryGetValue(tsMs, out var map);
+                double? cpuT = GetOpt(map, "cpu:temperature:primary");
+                double? cpuU = GetOpt(map, "cpu:utilization:total");
+                double? igpuT = GetOpt(map, "gpu:integrated:temperature");
+                double? igpuU = GetOpt(map, "gpu:integrated:utilization");
+                double? dgpuT = GetOpt(map, "gpu:dedicated:temperature");
+                double? dgpuU = GetOpt(map, "gpu:dedicated:utilization");
+                double? memU = GetOpt(map, "memory:utilization");
+
+                double? primaryGpuT = dgpuT ?? igpuT;
+                double? primaryGpuU = dgpuU ?? igpuU;
+
+                result.Add(new HistorySamplePoint(
+                    Timestamp: DateTimeOffset.FromUnixTimeMilliseconds(tsMs),
+                    CpuTemperature: cpuT,
+                    CpuUtilization: cpuU,
+                    PrimaryGpuTemperature: primaryGpuT,
+                    PrimaryGpuUtilization: primaryGpuU,
+                    MemoryUtilization: memU,
+                    IntegratedGpuTemperature: igpuT,
+                    IntegratedGpuUtilization: igpuU,
+                    DedicatedGpuTemperature: dgpuT,
+                    DedicatedGpuUtilization: dgpuU));
+            }
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Failed to hydrate recent history from SQLite", ex, attemptEventLog: false);
+            return Array.Empty<HistorySamplePoint>();
+        }
+    }
+
+    public TelemetryHistoryResponse QueryPersistedHistory(string range, DateTimeOffset? nowUtc = null)
+    {
+        string normalized = (range ?? string.Empty).Trim().ToLowerInvariant();
+        (TimeSpan duration, long bucketMs) = normalized switch
+        {
+            "5m" => (TimeSpan.FromMinutes(5), 30_000L),
+            "15m" => (TimeSpan.FromMinutes(15), 30_000L),
+            "1h" => (TimeSpan.FromHours(1), 60_000L),
+            "24h" => (TimeSpan.FromHours(24), 5 * 60_000L),   // max ~288 buckets
+            "7d" => (TimeSpan.FromDays(7), 30 * 60_000L),     // max ~336 buckets
+            _ => (TimeSpan.Zero, 0L)
+        };
+
+        DateTimeOffset end = nowUtc ?? DateTimeOffset.UtcNow;
+        if (duration <= TimeSpan.Zero)
+        {
+            return new TelemetryHistoryResponse(
+                normalized, false, $"Unsupported historical range '{range}'.",
+                end, null, null, Array.Empty<HistorySamplePoint>(),
+                new Dictionary<string, MetricSessionStats>(StringComparer.Ordinal),
+                IsPersisted: true);
+        }
+
+        try
+        {
+            long cutoffMs = (end - duration).ToUnixTimeMilliseconds();
+            long endMs = end.ToUnixTimeMilliseconds();
+
+            using SqliteConnection conn = OpenConfiguredConnection();
+
+            // 1. Discover latest hardware names per GPU role in this range so labels are always exact.
+            string? igpuName = QueryLatestHardwareName(conn, "IntegratedGpu", cutoffMs, endMs);
+            string? dgpuName = QueryLatestHardwareName(conn, "DedicatedGpu", cutoffMs, endMs);
+            string? primaryGpuName = dgpuName ?? igpuName;
+
+            // 2. Query bucketed tick timestamps (preserving gaps when ticks are missing).
+            var bucketList = new List<long>();
+            using (var tickCmd = conn.CreateCommand())
+            {
+                tickCmd.CommandText = """
+                    SELECT (timestamp_ms / @bucketMs) * @bucketMs AS b
+                    FROM telemetry_sample_ticks
+                    WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
+                    GROUP BY b
+                    ORDER BY b ASC
+                    LIMIT 500;
+                    """;
+                tickCmd.Parameters.AddWithValue("@bucketMs", bucketMs);
+                tickCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+                tickCmd.Parameters.AddWithValue("@end", endMs);
+                using var reader = tickCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    bucketList.Add(reader.GetInt64(0));
+                }
+            }
+
+            // 3. Query downsampled averages per bucket per sensor.
+            var byBucket = new Dictionary<long, Dictionary<string, double>>();
+            using (var aggCmd = conn.CreateCommand())
+            {
+                aggCmd.CommandText = """
+                    SELECT (timestamp_ms / @bucketMs) * @bucketMs AS b, sensor_id, AVG(value)
+                    FROM telemetry_samples
+                    WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
+                      AND sensor_id IN (
+                        'cpu:temperature:primary',
+                        'cpu:utilization:total',
+                        'gpu:integrated:temperature',
+                        'gpu:integrated:utilization',
+                        'gpu:dedicated:temperature',
+                        'gpu:dedicated:utilization',
+                        'memory:utilization'
+                      )
+                    GROUP BY b, sensor_id
+                    ORDER BY b ASC;
+                    """;
+                aggCmd.Parameters.AddWithValue("@bucketMs", bucketMs);
+                aggCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+                aggCmd.Parameters.AddWithValue("@end", endMs);
+                using var reader = aggCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    long b = reader.GetInt64(0);
+                    string sid = reader.GetString(1);
+                    double avgVal = Math.Round(reader.GetDouble(2), 2);
+                    if (!byBucket.TryGetValue(b, out var map))
+                    {
+                        map = new Dictionary<string, double>(StringComparer.Ordinal);
+                        byBucket[b] = map;
+                    }
+                    map[sid] = avgVal;
+                }
+            }
+
+            // 4. Build points preserving missing-data gaps whenever buckets jump by > 2 * bucketMs.
+            var points = new List<HistorySamplePoint>(bucketList.Count + 16);
+            long gapThreshold = Math.Max(bucketMs * 2, 90_000L);
+
+            for (int i = 0; i < bucketList.Count; i++)
+            {
+                long b = bucketList[i];
+                if (i > 0 && (b - bucketList[i - 1]) > gapThreshold)
+                {
+                    long gapTs = bucketList[i - 1] + ((b - bucketList[i - 1]) / 2);
+                    points.Add(new HistorySamplePoint(DateTimeOffset.FromUnixTimeMilliseconds(gapTs), null, null, null, null, null));
+                }
+
+                byBucket.TryGetValue(b, out var map);
+                double? cpuT = GetOpt(map, "cpu:temperature:primary");
+                double? cpuU = GetOpt(map, "cpu:utilization:total");
+                double? igpuT = GetOpt(map, "gpu:integrated:temperature");
+                double? igpuU = GetOpt(map, "gpu:integrated:utilization");
+                double? dgpuT = GetOpt(map, "gpu:dedicated:temperature");
+                double? dgpuU = GetOpt(map, "gpu:dedicated:utilization");
+                double? memU = GetOpt(map, "memory:utilization");
+
+                points.Add(new HistorySamplePoint(
+                    Timestamp: DateTimeOffset.FromUnixTimeMilliseconds(b),
+                    CpuTemperature: cpuT,
+                    CpuUtilization: cpuU,
+                    PrimaryGpuTemperature: dgpuT ?? igpuT,
+                    PrimaryGpuUtilization: dgpuU ?? igpuU,
+                    MemoryUtilization: memU,
+                    IntegratedGpuTemperature: igpuT,
+                    IntegratedGpuUtilization: igpuU,
+                    DedicatedGpuTemperature: dgpuT,
+                    DedicatedGpuUtilization: dgpuU));
+            }
+
+            // 5. Compute exact statistics directly over raw valid persisted samples (not distorted by downsampling).
+            var stats = new Dictionary<string, MetricSessionStats>(StringComparer.Ordinal)
+            {
+                ["cpu:temperature"] = QueryExactSensorStats(conn, "cpu:temperature:primary", "cpu:temperature", "°C", "CPU", cutoffMs, endMs),
+                ["cpu:utilization"] = QueryExactSensorStats(conn, "cpu:utilization:total", "cpu:utilization", "%", "CPU", cutoffMs, endMs),
+                ["gpu:integrated:temperature"] = QueryExactSensorStats(conn, "gpu:integrated:temperature", "gpu:integrated:temperature", "°C", igpuName, cutoffMs, endMs),
+                ["gpu:integrated:utilization"] = QueryExactSensorStats(conn, "gpu:integrated:utilization", "gpu:integrated:utilization", "%", igpuName, cutoffMs, endMs),
+                ["gpu:dedicated:temperature"] = QueryExactSensorStats(conn, "gpu:dedicated:temperature", "gpu:dedicated:temperature", "°C", dgpuName, cutoffMs, endMs),
+                ["gpu:dedicated:utilization"] = QueryExactSensorStats(conn, "gpu:dedicated:utilization", "gpu:dedicated:utilization", "%", dgpuName, cutoffMs, endMs),
+                ["memory:utilization"] = QueryExactSensorStats(conn, "memory:utilization", "memory:utilization", "%", "Memory", cutoffMs, endMs)
+            };
+
+            stats["gpu:primary:temperature"] = stats["gpu:dedicated:temperature"].ValidSampleCount > 0
+                ? stats["gpu:dedicated:temperature"] with { SensorKey = "gpu:primary:temperature" }
+                : stats["gpu:integrated:temperature"] with { SensorKey = "gpu:primary:temperature" };
+            stats["gpu:primary:utilization"] = stats["gpu:dedicated:utilization"].ValidSampleCount > 0
+                ? stats["gpu:dedicated:utilization"] with { SensorKey = "gpu:primary:utilization" }
+                : stats["gpu:integrated:utilization"] with { SensorKey = "gpu:primary:utilization" };
+
+            return new TelemetryHistoryResponse(
+                Range: normalized,
+                IsAvailable: true,
+                UnavailableReason: null,
+                SessionStartedUtc: points.Count > 0 ? points[0].Timestamp : end,
+                WindowStartUtc: points.Count > 0 ? points[0].Timestamp : null,
+                WindowEndUtc: points.Count > 0 ? points[^1].Timestamp : null,
+                Points: points,
+                Stats: stats,
+                IntegratedGpuName: igpuName,
+                DedicatedGpuName: dgpuName,
+                PrimaryGpuName: primaryGpuName,
+                IsPersisted: true);
+        }
+        catch (Exception ex)
+        {
+            RecordFailure($"Persisted history query failed for '{normalized}'", ex, attemptEventLog: false);
+            return new TelemetryHistoryResponse(
+                Range: normalized,
+                IsAvailable: false,
+                UnavailableReason: $"Local SQLite database could not be read: {ex.Message}",
+                SessionStartedUtc: end,
+                WindowStartUtc: null,
+                WindowEndUtc: null,
+                Points: Array.Empty<HistorySamplePoint>(),
+                Stats: new Dictionary<string, MetricSessionStats>(StringComparer.Ordinal),
+                IsPersisted: true);
+        }
+    }
+
+    private static string? QueryLatestHardwareName(SqliteConnection conn, string hardwareRole, long cutoffMs, long endMs)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT hardware_name
+            FROM telemetry_samples
+            WHERE hardware_role = @role AND timestamp_ms >= @cutoff AND timestamp_ms <= @end
+            ORDER BY timestamp_ms DESC
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@role", hardwareRole);
+        cmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+        cmd.Parameters.AddWithValue("@end", endMs);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    private static MetricSessionStats QueryExactSensorStats(
+        SqliteConnection conn,
+        string dbSensorId,
+        string statsKey,
+        string unit,
+        string? hardwareName,
+        long cutoffMs,
+        long endMs)
+    {
+        using var aggCmd = conn.CreateCommand();
+        aggCmd.CommandText = """
+            SELECT COUNT(*), MIN(value), AVG(value), MAX(value)
+            FROM telemetry_samples
+            WHERE sensor_id = @sid AND timestamp_ms >= @cutoff AND timestamp_ms <= @end;
+            """;
+        aggCmd.Parameters.AddWithValue("@sid", dbSensorId);
+        aggCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+        aggCmd.Parameters.AddWithValue("@end", endMs);
+
+        int count = 0;
+        double? min = null, avg = null, max = null;
+        using (var reader = aggCmd.ExecuteReader())
+        {
+            if (reader.Read())
+            {
+                count = reader.GetInt32(0);
+                if (count > 0)
+                {
+                    min = Math.Round(reader.GetDouble(1), 2);
+                    avg = Math.Round(reader.GetDouble(2), 2);
+                    max = Math.Round(reader.GetDouble(3), 2);
+                }
+            }
+        }
+
+        if (count == 0)
+        {
+            return new MetricSessionStats(statsKey, unit, null, null, null, null, 0, hardwareName);
+        }
+
+        double? current = null;
+        using (var lastCmd = conn.CreateCommand())
+        {
+            lastCmd.CommandText = """
+                SELECT value
+                FROM telemetry_samples
+                WHERE sensor_id = @sid AND timestamp_ms >= @cutoff AND timestamp_ms <= @end
+                ORDER BY timestamp_ms DESC
+                LIMIT 1;
+                """;
+            lastCmd.Parameters.AddWithValue("@sid", dbSensorId);
+            lastCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+            lastCmd.Parameters.AddWithValue("@end", endMs);
+            object? raw = lastCmd.ExecuteScalar();
+            if (raw is double d && double.IsFinite(d))
+            {
+                current = Math.Round(d, 2);
+            }
+        }
+
+        return new MetricSessionStats(statsKey, unit, current, min, avg, max, count, hardwareName);
+    }
+
+    public ActivityLogPageResult QueryActivityEvents(ActivityLogQuery query)
+    {
+        int page = Math.Max(1, query.Page);
+        int pageSize = Math.Clamp(query.PageSize, 1, 100);
+
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            var (whereClause, parameters) = BuildActivityWhereClause(query);
+
+            int totalCount;
+            using (var countCmd = conn.CreateCommand())
+            {
+                countCmd.CommandText = $"SELECT COUNT(*) FROM activity_events {whereClause};";
+                AddParameters(countCmd, parameters);
+                totalCount = Convert.ToInt32(countCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+            }
+
+            int totalPages = totalCount == 0 ? 1 : (int)Math.Ceiling(totalCount / (double)pageSize);
+            int safePage = Math.Min(page, totalPages);
+            int offset = (safePage - 1) * pageSize;
+
+            var items = new List<ActivityEventRecord>(pageSize);
+            using (var listCmd = conn.CreateCommand())
+            {
+                listCmd.CommandText = $"""
+                    SELECT id, timestamp_utc, category, severity, event_type, title, description, result, details
+                    FROM activity_events
+                    {whereClause}
+                    ORDER BY timestamp_ms DESC, id DESC
+                    LIMIT @limit OFFSET @offset;
+                    """;
+                AddParameters(listCmd, parameters);
+                listCmd.Parameters.AddWithValue("@limit", pageSize);
+                listCmd.Parameters.AddWithValue("@offset", offset);
+
+                using var reader = listCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    items.Add(ReadActivityRecord(reader));
+                }
+            }
+
+            return new ActivityLogPageResult(items, totalCount, safePage, pageSize, totalPages, IsStorageAvailable: true);
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Activity log query failed", ex, attemptEventLog: false);
+            return new ActivityLogPageResult(
+                Array.Empty<ActivityEventRecord>(),
+                0,
+                page,
+                pageSize,
+                1,
+                IsStorageAvailable: false,
+                StorageError: ex.Message);
+        }
+    }
+
+    public IReadOnlyList<ActivityEventRecord> QueryActivityEventsForExport(ActivityLogQuery query, int maxRows = 10000)
+    {
+        int capped = Math.Clamp(maxRows, 1, 50_000);
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            var (whereClause, parameters) = BuildActivityWhereClause(query);
+
+            var items = new List<ActivityEventRecord>();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT id, timestamp_utc, category, severity, event_type, title, description, result, details
+                FROM activity_events
+                {whereClause}
+                ORDER BY timestamp_ms DESC, id DESC
+                LIMIT @limit;
+                """;
+            AddParameters(cmd, parameters);
+            cmd.Parameters.AddWithValue("@limit", capped);
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                items.Add(ReadActivityRecord(reader));
+            }
+            return items;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Activity log export query failed", ex, attemptEventLog: false);
+            return Array.Empty<ActivityEventRecord>();
+        }
+    }
+
+    public StorageStatistics GetStorageStatistics()
+    {
+        long fileSize = ComputeTotalDatabaseBytes(_databasePath);
+        string journal;
+        int schemaVer;
+        bool healthy;
+        string? lastErr;
+        lock (_statusSync)
+        {
+            journal = _journalMode;
+            schemaVer = _schemaVersion;
+            healthy = _isHealthy;
+            lastErr = _lastError;
+        }
+
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            long sampleCount = ExecuteCount(conn, "SELECT COUNT(*) FROM telemetry_samples;");
+            long tickCount = ExecuteCount(conn, "SELECT COUNT(*) FROM telemetry_sample_ticks;");
+            long activityCount = ExecuteCount(conn, "SELECT COUNT(*) FROM activity_events;");
+            var (oldTel, newTel) = ExecuteTimeBounds(conn, "telemetry_samples");
+            var (oldAct, newAct) = ExecuteTimeBounds(conn, "activity_events");
+
+            return new StorageStatistics(
+                DatabasePath: _databasePath,
+                DatabaseSizeBytes: fileSize,
+                SchemaVersion: schemaVer,
+                JournalMode: journal,
+                IsHealthy: healthy,
+                LastError: lastErr,
+                TelemetrySampleCount: sampleCount,
+                TelemetryTickCount: tickCount,
+                ActivityEventCount: activityCount,
+                OldestTelemetryUtc: oldTel,
+                NewestTelemetryUtc: newTel,
+                OldestActivityUtc: oldAct,
+                NewestActivityUtc: newAct,
+                TelemetryRetentionDays: _telemetryRetentionDays,
+                ActivityRetentionDays: _activityRetentionDays);
+        }
+        catch (Exception ex)
+        {
+            return new StorageStatistics(
+                DatabasePath: _databasePath,
+                DatabaseSizeBytes: fileSize,
+                SchemaVersion: schemaVer,
+                JournalMode: journal,
+                IsHealthy: false,
+                LastError: ex.Message,
+                TelemetrySampleCount: 0,
+                TelemetryTickCount: 0,
+                ActivityEventCount: 0,
+                OldestTelemetryUtc: null,
+                NewestTelemetryUtc: null,
+                OldestActivityUtc: null,
+                NewestActivityUtc: null,
+                TelemetryRetentionDays: _telemetryRetentionDays,
+                ActivityRetentionDays: _activityRetentionDays);
+        }
+    }
+
+    public ClearDataResult ClearTelemetryHistory()
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using SqliteTransaction tx = conn.BeginTransaction();
+            long deleted = 0;
+
+            using (var cmd1 = conn.CreateCommand())
+            {
+                cmd1.Transaction = tx;
+                cmd1.CommandText = "DELETE FROM telemetry_samples;";
+                deleted += cmd1.ExecuteNonQuery();
+            }
+            using (var cmd2 = conn.CreateCommand())
+            {
+                cmd2.Transaction = tx;
+                cmd2.CommandText = "DELETE FROM telemetry_sample_ticks;";
+                cmd2.ExecuteNonQuery();
+            }
+
+            InsertActivityRow(conn, tx, new ActivityEventCreateRequest(
+                ActivityCategory.Persistence,
+                ActivitySeverity.Info,
+                "persistence:cleared",
+                "Hardware telemetry history cleared",
+                $"Manually cleared {deleted} persisted hardware telemetry records from local VERGIL storage.",
+                ActivityResult.Success));
+
+            tx.Commit();
+            MarkHealthy();
+            return new ClearDataResult("telemetry", true, deleted, $"Cleared {deleted} persisted hardware telemetry records.");
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Failed to clear telemetry history", ex, attemptEventLog: false);
+            return new ClearDataResult("telemetry", false, 0, $"Failed to clear telemetry history: {ex.Message}");
+        }
+    }
+
+    public ClearDataResult ClearActivityLog()
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            using SqliteTransaction tx = conn.BeginTransaction();
+            long deleted;
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM activity_events;";
+                deleted = cmd.ExecuteNonQuery();
+            }
+
+            InsertActivityRow(conn, tx, new ActivityEventCreateRequest(
+                ActivityCategory.Persistence,
+                ActivitySeverity.Info,
+                "persistence:cleared",
+                "Activity Log cleared",
+                $"Manually cleared {deleted} persisted activity events from local VERGIL storage.",
+                ActivityResult.Success));
+
+            tx.Commit();
+            MarkHealthy();
+            return new ClearDataResult("activity", true, deleted, $"Cleared {deleted} persisted activity log events.");
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Failed to clear activity log", ex, attemptEventLog: false);
+            return new ClearDataResult("activity", false, 0, $"Failed to clear activity log: {ex.Message}");
+        }
+    }
+
+    public int EnforceRetention(DateTimeOffset? nowUtc = null)
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            int removed = EnforceRetentionInternal(conn, nowUtc ?? DateTimeOffset.UtcNow);
+            MarkHealthy();
+            return removed;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Retention cleanup failed", ex, attemptEventLog: false);
+            return 0;
+        }
+    }
+
+    private int EnforceRetentionInternal(SqliteConnection conn, DateTimeOffset nowUtc)
+    {
+        long telemetryCutoffMs = nowUtc.AddDays(-_telemetryRetentionDays).ToUnixTimeMilliseconds();
+        long activityCutoffMs = nowUtc.AddDays(-_activityRetentionDays).ToUnixTimeMilliseconds();
+        int removed = 0;
+
+        using SqliteTransaction tx = conn.BeginTransaction();
+
+        using (var delSamples = conn.CreateCommand())
+        {
+            delSamples.Transaction = tx;
+            delSamples.CommandText = "DELETE FROM telemetry_samples WHERE timestamp_ms < @cutoff;";
+            delSamples.Parameters.AddWithValue("@cutoff", telemetryCutoffMs);
+            removed += delSamples.ExecuteNonQuery();
+        }
+
+        using (var delTicks = conn.CreateCommand())
+        {
+            delTicks.Transaction = tx;
+            delTicks.CommandText = "DELETE FROM telemetry_sample_ticks WHERE timestamp_ms < @cutoff;";
+            delTicks.Parameters.AddWithValue("@cutoff", telemetryCutoffMs);
+            delTicks.ExecuteNonQuery();
+        }
+
+        using (var delEvents = conn.CreateCommand())
+        {
+            delEvents.Transaction = tx;
+            delEvents.CommandText = "DELETE FROM activity_events WHERE timestamp_ms < @cutoff;";
+            delEvents.Parameters.AddWithValue("@cutoff", activityCutoffMs);
+            removed += delEvents.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+        return removed;
+    }
+
+    private static (string WhereClause, List<(string Name, object Value)> Parameters) BuildActivityWhereClause(ActivityLogQuery query)
+    {
+        var clauses = new List<string>();
+        var parameters = new List<(string, object)>();
+
+        string range = (query.Range ?? "24h").Trim().ToLowerInvariant();
+        TimeSpan? span = range switch
+        {
+            "24h" => TimeSpan.FromHours(24),
+            "7d" => TimeSpan.FromDays(7),
+            "90d" => TimeSpan.FromDays(90),
+            "all" => null,
+            _ => TimeSpan.FromHours(24)
+        };
+        if (span.HasValue)
+        {
+            clauses.Add("timestamp_ms >= @cutoffMs");
+            parameters.Add(("@cutoffMs", (DateTimeOffset.UtcNow - span.Value).ToUnixTimeMilliseconds()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.Category)
+            && !query.Category.Equals("all", StringComparison.OrdinalIgnoreCase))
+        {
+            clauses.Add("LOWER(category) = LOWER(@category)");
+            parameters.Add(("@category", query.Category.Trim()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.Severity)
+            && !query.Severity.Equals("all", StringComparison.OrdinalIgnoreCase))
+        {
+            clauses.Add("LOWER(severity) = LOWER(@severity)");
+            parameters.Add(("@severity", query.Severity.Trim()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.Keyword))
+        {
+            string escaped = query.Keyword.Trim()
+                .Replace(@"\", @"\\", StringComparison.Ordinal)
+                .Replace("%", @"\%", StringComparison.Ordinal)
+                .Replace("_", @"\_", StringComparison.Ordinal);
+            clauses.Add("(title LIKE @kw ESCAPE '\\' OR description LIKE @kw ESCAPE '\\' OR event_type LIKE @kw ESCAPE '\\' OR COALESCE(details, '') LIKE @kw ESCAPE '\\')");
+            parameters.Add(("@kw", $"%{escaped}%"));
+        }
+
+        string where = clauses.Count == 0 ? string.Empty : "WHERE " + string.Join(" AND ", clauses);
+        return (where, parameters);
+    }
+
+    private static void AddParameters(SqliteCommand cmd, List<(string Name, object Value)> parameters)
+    {
+        foreach (var (name, val) in parameters)
+        {
+            cmd.Parameters.AddWithValue(name, val);
+        }
+    }
+
+    private static ActivityEventRecord ReadActivityRecord(SqliteDataReader reader)
+    {
+        long id = reader.GetInt64(0);
+        DateTimeOffset ts = DateTimeOffset.TryParse(reader.GetString(1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed)
+            ? parsed
+            : DateTimeOffset.UtcNow;
+        ActivityCategory cat = Enum.TryParse<ActivityCategory>(reader.GetString(2), ignoreCase: true, out var c) ? c : ActivityCategory.System;
+        ActivitySeverity sev = Enum.TryParse<ActivitySeverity>(reader.GetString(3), ignoreCase: true, out var s) ? s : ActivitySeverity.Info;
+        string evType = reader.GetString(4);
+        string title = reader.GetString(5);
+        string desc = reader.GetString(6);
+        ActivityResult res = Enum.TryParse<ActivityResult>(reader.GetString(7), ignoreCase: true, out var r) ? r : ActivityResult.Info;
+        string? details = reader.IsDBNull(8) ? null : reader.GetString(8);
+
+        return new ActivityEventRecord(id, ts, cat, sev, evType, title, desc, res, details);
+    }
+
+    private static double? GetOpt(Dictionary<string, double>? map, string key) =>
+        map is not null && map.TryGetValue(key, out double v) ? v : null;
+
+    private static long ExecuteCount(SqliteConnection conn, string sql)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    private static (DateTimeOffset? Oldest, DateTimeOffset? Newest) ExecuteTimeBounds(SqliteConnection conn, string tableName)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT MIN(timestamp_ms), MAX(timestamp_ms) FROM {tableName};";
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read())
+        {
+            return (null, null);
+        }
+
+        DateTimeOffset? oldest = reader.IsDBNull(0) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(0));
+        DateTimeOffset? newest = reader.IsDBNull(1) ? null : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(1));
+        return (oldest, newest);
+    }
+
+    private static long ComputeTotalDatabaseBytes(string dbPath)
+    {
+        long total = 0;
+        foreach (string candidate in new[] { dbPath, dbPath + "-wal", dbPath + "-shm" })
+        {
+            try
+            {
+                if (File.Exists(candidate))
+                {
+                    total += new FileInfo(candidate).Length;
+                }
+            }
+            catch
+            {
+                // Ignore transient file access issues.
+            }
+        }
+        return total;
+    }
+
+    private void MarkHealthy()
+    {
+        lock (_statusSync)
+        {
+            _isHealthy = true;
+            _lastError = null;
+        }
+    }
+
+    private void RecordFailure(string context, Exception ex, bool attemptEventLog)
+    {
+        string msg = $"{context}: {ex.Message}";
+        bool shouldAttemptLog = false;
+        lock (_statusSync)
+        {
+            _isHealthy = false;
+            _lastError = msg;
+            if (attemptEventLog && DateTimeOffset.UtcNow - _lastPersistenceErrorEventUtc >= TimeSpan.FromMinutes(5))
+            {
+                _lastPersistenceErrorEventUtc = DateTimeOffset.UtcNow;
+                shouldAttemptLog = true;
+            }
+        }
+
+        if (shouldAttemptLog)
+        {
+            try
+            {
+                using SqliteConnection conn = OpenConfiguredConnection();
+                InsertActivityRow(conn, null, new ActivityEventCreateRequest(
+                    ActivityCategory.Persistence,
+                    ActivitySeverity.Warning,
+                    "persistence:error",
+                    "Local database write warning",
+                    msg,
+                    ActivityResult.Failed));
+            }
+            catch
+            {
+                // Recording unavailable; live monitoring remains uninterrupted.
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _writeChannel.Writer.TryComplete();
+        try
+        {
+            await _writerLoopTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ignore shutdown wait timeout.
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _writeChannel.Writer.TryComplete();
+        try
+        {
+            _writerLoopTask.Wait(TimeSpan.FromSeconds(3));
+        }
+        catch
+        {
+            // Ignore shutdown wait timeout.
+        }
+    }
+}

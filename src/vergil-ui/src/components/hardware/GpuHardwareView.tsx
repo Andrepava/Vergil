@@ -1,7 +1,13 @@
 import { useState } from 'react';
 import { Activity, ChevronDown, ChevronRight, Fan, Gauge, HardDrive, Thermometer, Zap } from 'lucide-react';
-import type { TelemetrySnapshotEnvelope } from '../../types/telemetry';
+import type {
+  HistoryRange,
+  HistorySamplePoint,
+  MetricSessionStats,
+  TelemetrySnapshotEnvelope
+} from '../../types/telemetry';
 import { TelemetryMetricCard } from '../TelemetryMetricCard';
+import { TemperatureHistoryChart } from '../TemperatureHistoryChart';
 import { StatusBadge } from '../StatusBadge';
 import {
   availabilityLabel,
@@ -13,9 +19,23 @@ import {
 
 interface GpuHardwareViewProps {
   snapshot: TelemetrySnapshotEnvelope;
+  selectedRange: HistoryRange;
+  onSelectRange: (range: HistoryRange) => void;
+  historyPoints: HistorySamplePoint[];
+  isRangeAvailable: boolean;
+  rangeUnavailableReason?: string | null;
+  rangeStats: Record<string, MetricSessionStats>;
 }
 
-export function GpuHardwareView({ snapshot }: GpuHardwareViewProps) {
+export function GpuHardwareView({
+  snapshot,
+  selectedRange,
+  onSelectRange,
+  historyPoints,
+  isRangeAvailable,
+  rangeUnavailableReason,
+  rangeStats
+}: GpuHardwareViewProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -82,7 +102,10 @@ export function GpuHardwareView({ snapshot }: GpuHardwareViewProps) {
               ))}
             </div>
           )}
-          <StatusBadge label="Passive DXGI/PDH" tone={isHybridDedicated ? 'warning' : 'neutral'} />
+          <StatusBadge
+            label={gpu.passiveMonitoringOnly ? 'Passive DXGI/PDH' : 'Active Vendor API'}
+            tone={gpu.passiveMonitoringOnly ? (isHybridDedicated ? 'warning' : 'neutral') : 'normal'}
+          />
         </div>
       </section>
 
@@ -147,6 +170,35 @@ export function GpuHardwareView({ snapshot }: GpuHardwareViewProps) {
           }
         />
       </section>
+
+      {/* Per-Adapter Temperature History (explicitly attributed to Integrated vs Dedicated GPU) */}
+      <TemperatureHistoryChart
+        title={`${inv.adapterKind} GPU Temperature History`}
+        selectedRange={selectedRange}
+        onSelectRange={onSelectRange}
+        points={historyPoints}
+        isRangeAvailable={isRangeAvailable}
+        unavailableReason={rangeUnavailableReason}
+        series={[
+          {
+            key: inv.adapterKind === 'Dedicated' ? 'dgpuTemp' : 'igpuTemp',
+            label: inv.name,
+            color: inv.adapterKind === 'Dedicated' ? '#D29922' : '#3FB950',
+            accessor: (p) =>
+              inv.adapterKind === 'Dedicated'
+                ? (p.dedicatedGpuTemperature ?? null)
+                : (p.integratedGpuTemperature ?? null)
+          }
+        ]}
+        primaryStats={
+          inv.adapterKind === 'Dedicated'
+            ? (rangeStats['gpu:dedicated:temperature'] ?? snapshot.sessionStats['gpu:dedicated:temperature'])
+            : (rangeStats['gpu:integrated:temperature'] ?? snapshot.sessionStats['gpu:integrated:temperature'])
+        }
+        primaryStatsLabel={inv.name}
+        unit="°C"
+        emptyDataMessage={`No temperature readings recorded for ${inv.name} in the ${selectedRange} window.`}
+      />
 
       {/* Secondary GPU Sensors Panel */}
       <section className="vergil-panel">

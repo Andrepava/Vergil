@@ -1,19 +1,25 @@
 using System.Diagnostics;
 using Vergil.Core.Contracts;
+using Vergil.Core.Persistence;
 using Vergil.Core.Telemetry;
 
 namespace Vergil.Core.Services;
 
 /// <summary>
 /// Centralized, single-instance hardware monitoring loop with non-overlapping 2-second sampling,
-/// one-time hardware inventory discovery, bounded in-memory history, and graceful cancellation.
+/// one-time hardware inventory discovery, bounded in-memory history, optional 30-second SQLite
+/// persistence with state-change event logging, and graceful cancellation.
 /// </summary>
 public sealed class HardwareMonitoringService : IHardwareMonitoringService
 {
     public const int DefaultSamplingIntervalMs = 2000;
+    public static readonly TimeSpan DefaultPersistenceInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan RetentionCheckInterval = TimeSpan.FromHours(1);
 
     private readonly IHardwareTelemetryProvider _provider;
     private readonly TelemetryHistoryTracker _historyTracker;
+    private readonly IPersistenceStore? _persistenceStore;
+    private readonly TimeSpan _persistenceInterval;
     private readonly int _samplingIntervalMs;
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly SemaphoreSlim _sampleGate = new(1, 1);
@@ -25,13 +31,19 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
     private TelemetrySnapshotEnvelope? _latestSnapshot;
     private ProcessTelemetry? _latestProcesses;
     private MonitoringServiceState _state = MonitoringServiceState.Stopped;
+    private MonitoringServiceState? _lastLoggedState;
+    private DateTimeOffset _lastPersistedUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastRetentionCheckUtc = DateTimeOffset.UtcNow;
+    private bool _hydratedFromStore;
     private long _sampleSequence;
     private int _disposed;
 
     public HardwareMonitoringService(
         IHardwareTelemetryProvider provider,
         int samplingIntervalMs = DefaultSamplingIntervalMs,
-        int maxHistorySamples = TelemetryHistoryTracker.DefaultMaxSamples)
+        int maxHistorySamples = TelemetryHistoryTracker.DefaultMaxSamples,
+        IPersistenceStore? persistenceStore = null,
+        TimeSpan? persistenceInterval = null)
     {
         ArgumentNullException.ThrowIfNull(provider);
         if (samplingIntervalMs < 250)
@@ -41,7 +53,11 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
 
         _provider = provider;
         _samplingIntervalMs = samplingIntervalMs;
+        _persistenceStore = persistenceStore;
+        _persistenceInterval = persistenceInterval ?? DefaultPersistenceInterval;
         _historyTracker = new TelemetryHistoryTracker(maxHistorySamples);
+
+        TryHydrateHistoryFromPersistence();
     }
 
     public event EventHandler<TelemetrySnapshotEnvelope>? SnapshotUpdated;
@@ -146,7 +162,48 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
         }
     }
 
-    public TelemetryHistoryResponse GetHistory(string range) => _historyTracker.QueryRange(range);
+    public TelemetryHistoryResponse GetHistory(string range)
+    {
+        string normalized = (range ?? string.Empty).Trim().ToLowerInvariant();
+        if (normalized is "24h" or "7d" && _persistenceStore is not null)
+        {
+            return _persistenceStore.QueryPersistedHistory(normalized);
+        }
+
+        return _historyTracker.QueryRange(normalized);
+    }
+
+    public void ClearSessionHistory()
+    {
+        _historyTracker.Clear();
+    }
+
+    private void TryHydrateHistoryFromPersistence()
+    {
+        if (_hydratedFromStore || _persistenceStore is null)
+        {
+            return;
+        }
+
+        _hydratedFromStore = true;
+        try
+        {
+            IReadOnlyList<HistorySamplePoint> recent = _persistenceStore.LoadRecentHistoryPoints(TimeSpan.FromHours(1));
+            if (recent.Count > 0)
+            {
+                TelemetryHistoryResponse persistedMeta = _persistenceStore.QueryPersistedHistory("1h");
+                _historyTracker.HydrateFromPersistedPoints(
+                    recent,
+                    integratedGpuName: persistedMeta.IntegratedGpuName,
+                    dedicatedGpuName: persistedMeta.DedicatedGpuName,
+                    primaryGpuName: persistedMeta.PrimaryGpuName);
+            }
+        }
+        catch
+        {
+            // Never allow SQLite read errors to block monitoring startup.
+        }
+    }
 
     /// <summary>
     /// Executes a single guarded sampling cycle without overlapping any in-flight cycle.
@@ -199,6 +256,12 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
                 _state = nextState;
             }
 
+            // Persist validated telemetry at 30-second intervals (and on first cycle) without ever blocking live monitoring.
+            TryPersistSnapshotIfDue(finalizedSnapshot);
+
+            // Log monitoring state transitions (Degraded / Error / Recovered) without spamming on unchanged ticks.
+            LogMonitoringStateTransitionIfChanged(nextState, finalizedSnapshot.SensorErrorCount);
+
             try
             {
                 SnapshotUpdated?.Invoke(this, finalizedSnapshot);
@@ -214,14 +277,103 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
             State = MonitoringServiceState.Error;
+            LogMonitoringStateTransitionIfChanged(MonitoringServiceState.Error, 1, ex.Message);
             return null;
         }
         finally
         {
             _sampleGate.Release();
+        }
+    }
+
+    private void TryPersistSnapshotIfDue(TelemetrySnapshotEnvelope snapshot)
+    {
+        if (_persistenceStore is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_lastPersistedUtc == DateTimeOffset.MinValue
+                || snapshot.CapturedAtUtc - _lastPersistedUtc >= _persistenceInterval)
+            {
+                _lastPersistedUtc = snapshot.CapturedAtUtc;
+                IReadOnlyList<PersistedTelemetrySample> validated = TelemetryPersistenceExtractor.ExtractValidatedSamples(snapshot);
+                _persistenceStore.EnqueueTelemetryBatch(snapshot.CapturedAtUtc, validated);
+            }
+
+            if (snapshot.CapturedAtUtc - _lastRetentionCheckUtc >= RetentionCheckInterval)
+            {
+                _lastRetentionCheckUtc = snapshot.CapturedAtUtc;
+                _ = Task.Run(() => _persistenceStore.EnforceRetention(snapshot.CapturedAtUtc));
+            }
+        }
+        catch
+        {
+            // Persistence faults must never interrupt live monitoring.
+        }
+    }
+
+    private void LogMonitoringStateTransitionIfChanged(MonitoringServiceState nextState, int sensorErrorCount, string? detail = null)
+    {
+        if (_persistenceStore is null)
+        {
+            return;
+        }
+
+        MonitoringServiceState? previous;
+        lock (_stateSync)
+        {
+            previous = _lastLoggedState;
+            if (previous == nextState)
+            {
+                return;
+            }
+            _lastLoggedState = nextState;
+        }
+
+        // Do not emit an event on the normal initial startup transition into Running;
+        // log degraded/error states and recoveries back to Running.
+        if (nextState == MonitoringServiceState.Running)
+        {
+            if (previous is MonitoringServiceState.Degraded or MonitoringServiceState.Error)
+            {
+                _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
+                    ActivityCategory.Monitoring,
+                    ActivitySeverity.Info,
+                    "monitoring:recovered",
+                    "Hardware monitoring recovered",
+                    "All active hardware sensor collectors returned to normal operation.",
+                    ActivityResult.Success));
+            }
+            return;
+        }
+
+        if (nextState == MonitoringServiceState.Degraded)
+        {
+            _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
+                ActivityCategory.Monitoring,
+                ActivitySeverity.Warning,
+                "monitoring:degraded",
+                "Hardware monitoring degraded",
+                $"One or more sensor collectors reported errors ({sensorErrorCount} sensor error{(sensorErrorCount == 1 ? string.Empty : "s")}). Available sensors continue updating.",
+                ActivityResult.Warning,
+                detail));
+        }
+        else if (nextState == MonitoringServiceState.Error)
+        {
+            _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
+                ActivityCategory.Monitoring,
+                ActivitySeverity.Critical,
+                "monitoring:error",
+                "Hardware monitoring cycle failed",
+                "A sampling cycle encountered an unexpected error. Monitoring will retry on the next tick.",
+                ActivityResult.Failed,
+                detail));
         }
     }
 

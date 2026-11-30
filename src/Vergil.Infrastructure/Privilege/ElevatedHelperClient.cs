@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Vergil.Core.Contracts;
+using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
 using Vergil.Core.Security;
 
@@ -89,6 +90,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
     private readonly ITrustedDeploymentPolicy _deploymentPolicy;
     private readonly ILaunchEnvironmentPolicy _environmentPolicy;
     private readonly IElevatedProcessLauncher _launcher;
+    private readonly IActivityEventSink? _activitySink;
 
     private MonitoringMode _activeMode = MonitoringMode.Standard;
     private MonitoringMode _requestedMode = MonitoringMode.Standard;
@@ -104,7 +106,8 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
         string? helperExecutablePath = null,
         ITrustedDeploymentPolicy? deploymentPolicy = null,
         IElevatedProcessLauncher? launcher = null,
-        ILaunchEnvironmentPolicy? environmentPolicy = null)
+        ILaunchEnvironmentPolicy? environmentPolicy = null,
+        IActivityEventSink? activitySink = null)
     {
         _helperExecutablePath = helperExecutablePath
             ?? TrustedDeploymentValidator.ResolveDefaultHelperPath();
@@ -112,6 +115,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
         _environmentPolicy = environmentPolicy
             ?? (_deploymentPolicy as ILaunchEnvironmentPolicy ?? new TrustedDeploymentValidator());
         _launcher = launcher ?? new WindowsUacProcessLauncher();
+        _activitySink = activitySink;
     }
 
     public MonitoringModeStatus GetStatus()
@@ -130,6 +134,8 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
 
+            bool wasAdvanced = _activeMode == MonitoringMode.Advanced;
+            bool previousGpuOptIn = _activeGpuPollingOptIn;
             _requestedMode = request.Mode;
             _activeGpuPollingOptIn = request.Mode == MonitoringMode.Advanced && request.AllowActiveGpuPolling;
 
@@ -139,6 +145,13 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 _activeMode = MonitoringMode.Standard;
                 _elevationState = ElevationState.Inactive;
                 _statusMessage = "Standard Monitoring active (read-only Windows user-mode APIs).";
+                if (wasAdvanced)
+                {
+                    RecordActivity(ActivityCategory.Monitoring, ActivitySeverity.Info, "monitoring:modeChanged",
+                        "Switched to Standard Monitoring",
+                        "Elevated helper shut down cleanly; standard-user Windows API monitoring is active.",
+                        ActivityResult.Success);
+                }
                 return BuildStatusLocked();
             }
 
@@ -151,6 +164,13 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 _statusMessage = _activeGpuPollingOptIn
                     ? "Advanced Monitoring active (elevated helper connected; opt-in active GPU polling enabled)."
                     : "Advanced Monitoring active (elevated helper connected; passive GPU mode preserved).";
+                if (previousGpuOptIn != _activeGpuPollingOptIn)
+                {
+                    RecordActivity(ActivityCategory.Monitoring, ActivitySeverity.Info, "monitoring:modeChanged",
+                        _activeGpuPollingOptIn ? "Enabled opt-in active GPU vendor polling" : "Disabled active GPU vendor polling",
+                        _statusMessage,
+                        ActivityResult.Success);
+                }
                 return BuildStatusLocked();
             }
 
@@ -162,6 +182,10 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 _activeMode = MonitoringMode.Standard;
                 _elevationState = ElevationState.BlockedUntrustedLocation;
                 _statusMessage = trustCheck.Reason;
+                RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:blocked",
+                    "Elevation blocked by trusted deployment policy",
+                    trustCheck.Reason,
+                    ActivityResult.Denied);
                 return BuildStatusLocked();
             }
 
@@ -173,6 +197,10 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 _activeMode = MonitoringMode.Standard;
                 _elevationState = ElevationState.Error;
                 _statusMessage = envCheck.Reason;
+                RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:blocked",
+                    "Elevation blocked by launch environment guard",
+                    envCheck.Reason,
+                    ActivityResult.Denied);
                 return BuildStatusLocked();
             }
 
@@ -192,10 +220,19 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 _activeMode = MonitoringMode.Standard;
                 _elevationState = ElevationState.Error;
                 _statusMessage = $"Unable to create protected IPC authentication token: {ex.Message}";
+                RecordActivity(ActivityCategory.Security, ActivitySeverity.Critical, "elevation:failed",
+                    "Elevated session setup failed",
+                    "Unable to create owner-only IPC authentication token file.",
+                    ActivityResult.Failed, ex.Message);
                 return BuildStatusLocked();
             }
 
             _elevationState = ElevationState.PendingUac;
+            RecordActivity(ActivityCategory.Security, ActivitySeverity.Info, "elevation:requested",
+                "Advanced Monitoring UAC elevation requested",
+                "Requesting controlled administrative elevation via Vergil.Launcher for Advanced Monitoring.",
+                ActivityResult.Info);
+
             string args = $"--pipe \"{pipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenFile}\"";
             ElevatedLaunchResult launch = _launcher.LaunchElevated(trustCheck.ResolvedExecutablePath, args);
 
@@ -205,6 +242,10 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 _activeMode = MonitoringMode.Standard;
                 _elevationState = ElevationState.DeniedByUser;
                 _statusMessage = "Elevation was declined in UAC. Standard Monitoring remains active.";
+                RecordActivity(ActivityCategory.Security, ActivitySeverity.Info, "elevation:denied",
+                    "UAC elevation declined by user",
+                    "User declined the UAC prompt. VERGIL remained in Standard Monitoring.",
+                    ActivityResult.Denied);
                 return BuildStatusLocked();
             }
 
@@ -214,6 +255,10 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 _activeMode = MonitoringMode.Standard;
                 _elevationState = ElevationState.Unavailable;
                 _statusMessage = $"Unable to launch Vergil.Launcher ({launch.ErrorMessage ?? "unknown error"}). Standard Monitoring remains active.";
+                RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:failed",
+                    "Failed to start Vergil.Launcher",
+                    _statusMessage,
+                    ActivityResult.Failed);
                 return BuildStatusLocked();
             }
 
@@ -229,6 +274,10 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                 _activeMode = MonitoringMode.Standard;
                 _elevationState = ElevationState.Error;
                 _statusMessage = $"Authenticated IPC handshake failed ({handshakeDiagnostic}). Reverted to Standard Monitoring.";
+                RecordActivity(ActivityCategory.Security, ActivitySeverity.Critical, "elevation:failed",
+                    "Elevated IPC handshake failed",
+                    _statusMessage,
+                    ActivityResult.Failed);
                 return BuildStatusLocked();
             }
 
@@ -237,6 +286,11 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
             _statusMessage = _activeGpuPollingOptIn
                 ? "Advanced Monitoring active (elevated helper connected; opt-in active GPU polling enabled)."
                 : "Advanced Monitoring active (elevated helper connected; passive GPU mode preserved).";
+
+            RecordActivity(ActivityCategory.Monitoring, ActivitySeverity.Info, "elevation:connected",
+                "Advanced Monitoring connected",
+                _statusMessage,
+                ActivityResult.Success);
 
             return BuildStatusLocked();
         }
@@ -263,6 +317,10 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
                     _activeMode = MonitoringMode.Standard;
                     _elevationState = ElevationState.Unavailable;
                     _statusMessage = "Vergil.Elevated disconnected. Reverted to Standard Monitoring.";
+                    RecordActivity(ActivityCategory.Monitoring, ActivitySeverity.Warning, "elevation:disconnected",
+                        "Elevated helper disconnected",
+                        _statusMessage,
+                        ActivityResult.Warning);
                 }
                 return null;
             }
@@ -564,6 +622,26 @@ public sealed class ElevatedHelperClient : IMonitoringModeController
         fileInfo.SetAccessControl(fs);
 
         return path;
+    }
+
+    private void RecordActivity(
+        ActivityCategory category,
+        ActivitySeverity severity,
+        string eventType,
+        string title,
+        string description,
+        ActivityResult result,
+        string? details = null)
+    {
+        try
+        {
+            _activitySink?.RecordEvent(new ActivityEventCreateRequest(
+                category, severity, eventType, title, description, result, details));
+        }
+        catch
+        {
+            // Never let activity logging impact elevation control flow.
+        }
     }
 
     private static void TryDeleteFile(string? path)

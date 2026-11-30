@@ -143,7 +143,17 @@ export function HardwarePage({
               rangeStats={rangeStats}
             />
           )}
-          {activeTab === 'gpu' && <GpuHardwareView snapshot={snapshot} />}
+          {activeTab === 'gpu' && (
+            <GpuHardwareView
+              snapshot={snapshot}
+              selectedRange={selectedRange}
+              onSelectRange={onSelectRange}
+              historyPoints={historyPoints}
+              isRangeAvailable={isRangeAvailable}
+              rangeUnavailableReason={rangeUnavailableReason}
+              rangeStats={rangeStats}
+            />
+          )}
           {activeTab === 'memory' && <MemoryHardwareView snapshot={snapshot} />}
           {activeTab === 'storage' && <StorageHardwareView snapshot={snapshot} />}
           {activeTab === 'cooling' && <CoolingHardwareView snapshot={snapshot} />}

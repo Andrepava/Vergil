@@ -16,11 +16,10 @@ VERGIL incorporates the following third-party libraries and assets. All copyrigh
 - **Project**: https://github.com/dotnet/runtime
 - **License**: MIT License
 
-### LibreHardwareMonitorLib (`0.9.6`) — Isolated in `Vergil.Elevated` Only
-- **Project**: https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
-- **License**: Mozilla Public License 2.0 (MPL-2.0) — https://www.mozilla.org/en-US/MPL/2.0/
-- **Usage in VERGIL**: Referenced exclusively by the isolated `Vergil.Elevated` helper executable (never loaded by the standard-user `Vergil.Desktop` / WebView2 host) for explicitly authorized read-only Advanced Monitoring when prerequisites are satisfied. Requires user-installed official signed `PawnIO` for CPU MSR/SMU and motherboard Super I/O sensors; never bundles or installs kernel drivers.
-- **Transitive dependencies (isolated to `Vergil.Elevated` output only)**: `DiskInfoToolkit` (`1.1.2`), `HidSharp` (`2.6.4`, Apache-2.0), `RAMSPDToolkit-NDD` (`1.4.2`, MPL-2.0), `System.IO.Ports` (`10.0.3`, MIT), `Mono.Posix.NETStandard` (`1.0.0`, MIT).
+### Microsoft.Data.Sqlite (`10.0.0`) & SQLitePCLRaw.lib.e_sqlite3 (`2.1.14`)
+- **Project**: https://github.com/dotnet/efcore & https://github.com/ericsink/SQLitePCL.raw
+- **License**: MIT License / Apache-2.0 / Public Domain (SQLite)
+- **Usage in VERGIL**: Standard-user local SQLite persistence (`%LOCALAPPDATA%\VERGIL\vergil.db`, WAL mode) for 30-second hardware telemetry history and Activity Log storage.
 
 ## Frontend Dependencies (`src/vergil-ui`)
 

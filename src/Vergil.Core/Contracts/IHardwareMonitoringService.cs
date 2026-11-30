@@ -37,4 +37,6 @@ public interface IHardwareMonitoringService : IAsyncDisposable, IDisposable
     ProcessTelemetry? GetLatestProcesses();
 
     TelemetryHistoryResponse GetHistory(string range);
+
+    void ClearSessionHistory();
 }

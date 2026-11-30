@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { NavigationSectionId } from '../types/vergil';
 import type {
+  ActivityEventRecord,
   HistoryRange,
   HistorySamplePoint,
   MetricSessionStats,
@@ -24,6 +25,7 @@ import {
   formatFrequency,
   formatMetricNumber,
   formatMetricWithUnit,
+  formatTimestampDateTime,
   formatTimestampTime
 } from '../utils/formatters';
 
@@ -37,6 +39,9 @@ interface DashboardPageProps {
   isRangeAvailable: boolean;
   rangeUnavailableReason?: string | null;
   rangeStats: Record<string, MetricSessionStats>;
+  historyIntegratedGpuName?: string | null;
+  historyDedicatedGpuName?: string | null;
+  recentEvents: ActivityEventRecord[];
 }
 
 export function DashboardPage({
@@ -48,19 +53,81 @@ export function DashboardPage({
   historyPoints,
   isRangeAvailable,
   rangeUnavailableReason,
-  rangeStats
+  rangeStats,
+  historyIntegratedGpuName,
+  historyDedicatedGpuName,
+  recentEvents
 }: DashboardPageProps) {
-  const primaryGpu = snapshot?.gpus[0] ?? null;
+  const integratedGpu = snapshot?.gpus.find((g) => g.adapterKind === 'Integrated') ?? null;
+  const dedicatedGpu = snapshot?.gpus.find((g) => g.adapterKind === 'Dedicated') ?? null;
+  // Always display the exact GPU whose live temperature/utilization metric is shown on the card (never mislabel NVIDIA as AMD).
+  const featuredGpu =
+    snapshot?.gpus.find((g) => g.temperature.availability === 'Available') ??
+    dedicatedGpu ??
+    integratedGpu ??
+    snapshot?.gpus[0] ??
+    null;
+
   const primaryVolume = snapshot?.storage.logicalVolumes[0] ?? null;
   const battery = snapshot?.battery ?? null;
 
   const cpuTempStats = rangeStats['cpu:temperature'] ?? snapshot?.sessionStats['cpu:temperature'];
-  const gpuTempStats = rangeStats['gpu:primary:temperature'] ?? snapshot?.sessionStats['gpu:primary:temperature'];
+  const igpuTempStats = rangeStats['gpu:integrated:temperature'] ?? snapshot?.sessionStats['gpu:integrated:temperature'];
+  const dgpuTempStats = rangeStats['gpu:dedicated:temperature'] ?? snapshot?.sessionStats['gpu:dedicated:temperature'];
 
   const hasCpuTemp = historyPoints.some((p) => p.cpuTemperature !== null);
-  const hasGpuTemp = historyPoints.some((p) => p.primaryGpuTemperature !== null);
+  const hasDgpuTemp = historyPoints.some((p) => (p.dedicatedGpuTemperature ?? null) !== null);
+  const hasIgpuTemp = historyPoints.some((p) => (p.integratedGpuTemperature ?? null) !== null);
 
-  const primaryTempStats = hasCpuTemp ? cpuTempStats : hasGpuTemp ? gpuTempStats : cpuTempStats;
+  const igpuName = integratedGpu?.name ?? historyIntegratedGpuName ?? igpuTempStats?.hardwareName ?? 'Integrated GPU';
+  const dgpuName = dedicatedGpu?.name ?? historyDedicatedGpuName ?? dgpuTempStats?.hardwareName ?? 'Dedicated GPU';
+
+  const primaryTempStats = hasCpuTemp
+    ? cpuTempStats
+    : hasDgpuTemp
+      ? dgpuTempStats
+      : hasIgpuTemp
+        ? igpuTempStats
+        : cpuTempStats;
+
+  const primaryTempStatsLabel = hasCpuTemp
+    ? 'CPU Package'
+    : hasDgpuTemp
+      ? `Dedicated GPU (${dgpuName})`
+      : hasIgpuTemp
+        ? `Integrated GPU (${igpuName})`
+        : null;
+
+  const chartSeries = [
+    {
+      key: 'cpuTemp',
+      label: snapshot?.cpu.primaryTemperatureSource
+        ? `CPU (${snapshot.cpu.primaryTemperatureSource})`
+        : 'CPU Temperature',
+      color: '#58A6FF',
+      accessor: (p: HistorySamplePoint) => p.cpuTemperature
+    },
+    ...(integratedGpu || hasIgpuTemp
+      ? [
+          {
+            key: 'igpuTemp',
+            label: `iGPU (${igpuName})`,
+            color: '#3FB950',
+            accessor: (p: HistorySamplePoint) => p.integratedGpuTemperature ?? null
+          }
+        ]
+      : []),
+    ...(dedicatedGpu || hasDgpuTemp
+      ? [
+          {
+            key: 'dgpuTemp',
+            label: `dGPU (${dgpuName})`,
+            color: '#D29922',
+            accessor: (p: HistorySamplePoint) => p.dedicatedGpuTemperature ?? null
+          }
+        ]
+      : [])
+  ];
 
   const tempEmptyReason = (() => {
     if (!snapshot) {
@@ -68,7 +135,7 @@ export function DashboardPage({
         ? 'Waiting for first hardware monitoring sample...'
         : 'Temperature history requires running inside VERGIL Desktop.';
     }
-    return 'No valid CPU or GPU temperature readings are available under standard-user read-only constraints.';
+    return 'No valid CPU or GPU temperature readings recorded in this range. Enable Advanced Monitoring with active GPU polling for vendor GPU temperatures.';
   })();
 
   const powerBadgeLabel = (() => {
@@ -178,21 +245,25 @@ export function DashboardPage({
         />
 
         <TelemetryMetricCard
-          label={snapshot && snapshot.gpus.length > 1 ? `GPU (${snapshot.gpus.length})` : 'GPU'}
-          subtitle={primaryGpu ? primaryGpu.name : 'Discovering graphics...'}
+          label={
+            featuredGpu
+              ? `${featuredGpu.adapterKind === 'Dedicated' ? 'dGPU' : featuredGpu.adapterKind === 'Integrated' ? 'iGPU' : 'GPU'}${snapshot && snapshot.gpus.length > 1 ? ` (1/${snapshot.gpus.length})` : ''}`
+              : 'GPU'
+          }
+          subtitle={featuredGpu ? featuredGpu.name : 'Discovering graphics...'}
           icon={<Monitor size={15} />}
           metric={
-            primaryGpu?.temperature.availability === 'Available'
-              ? primaryGpu.temperature
-              : primaryGpu?.utilization
+            featuredGpu?.temperature.availability === 'Available'
+              ? featuredGpu.temperature
+              : featuredGpu?.utilization
           }
           decimals={1}
-          progressPercent={primaryGpu?.utilization.value}
+          progressPercent={featuredGpu?.utilization.value}
           footerText={
-            primaryGpu
-              ? primaryGpu.dedicatedVramTotal.availability === 'Available'
-                ? `VRAM: ${formatMetricNumber(primaryGpu.dedicatedVramUsed, 2)} / ${formatMetricNumber(primaryGpu.dedicatedVramTotal, 1)} GiB`
-                : `Load: ${formatMetricNumber(primaryGpu.utilization, 1)}%`
+            featuredGpu
+              ? featuredGpu.dedicatedVramTotal.availability === 'Available'
+                ? `VRAM: ${formatMetricNumber(featuredGpu.dedicatedVramUsed, 2)} / ${formatMetricNumber(featuredGpu.dedicatedVramTotal, 1)} GiB`
+                : `Load: ${formatMetricNumber(featuredGpu.utilization, 1)}%`
               : 'Awaiting sample'
           }
           onClick={() => onNavigate('hardware', 'gpu')}
@@ -269,7 +340,7 @@ export function DashboardPage({
         </section>
       )}
 
-      {/* Actual Temperature History Chart */}
+      {/* Actual Temperature History Chart (explicitly separated CPU, iGPU, and dGPU series) */}
       <TemperatureHistoryChart
         title="Temperature history"
         selectedRange={selectedRange}
@@ -277,23 +348,9 @@ export function DashboardPage({
         points={historyPoints}
         isRangeAvailable={isRangeAvailable}
         unavailableReason={rangeUnavailableReason}
-        series={[
-          {
-            key: 'cpuTemp',
-            label: snapshot?.cpu.primaryTemperatureSource
-              ? `CPU (${snapshot.cpu.primaryTemperatureSource})`
-              : 'CPU Temperature',
-            color: '#58A6FF',
-            accessor: (p) => p.cpuTemperature
-          },
-          {
-            key: 'gpuTemp',
-            label: primaryGpu ? `GPU (${primaryGpu.name})` : 'Primary GPU',
-            color: '#3FB950',
-            accessor: (p) => p.primaryGpuTemperature
-          }
-        ]}
+        series={chartSeries}
         primaryStats={primaryTempStats}
+        primaryStatsLabel={primaryTempStatsLabel}
         unit="°C"
         emptyDataMessage={tempEmptyReason}
       />
@@ -359,9 +416,35 @@ export function DashboardPage({
             </button>
           </div>
 
-          <div className="vergil-empty-state">
-            No persisted activity events yet. Local SQLite activity logging is scheduled for a later milestone.
-          </div>
+          {recentEvents.length === 0 ? (
+            <div className="vergil-empty-state">
+              {hostAvailable
+                ? 'No activity events recorded yet.'
+                : 'Local SQLite activity log requires running inside VERGIL Desktop.'}
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column' }}>
+              {recentEvents.slice(0, 5).map((ev) => (
+                <div key={ev.id} className="vergil-row-item" style={{ padding: '8px 0' }}>
+                  <div style={{ minWidth: 0, flex: 1, paddingRight: '10px' }}>
+                    <div className="vergil-row-title" style={{ fontSize: '12.5px' }}>{ev.title}</div>
+                    <div className="vergil-row-desc" style={{ fontSize: '11.5px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {ev.description}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                    <StatusBadge
+                      label={ev.result}
+                      tone={ev.severity === 'Critical' || ev.severity === 'Warning' || ev.result === 'Failed' || ev.result === 'Denied' ? 'warning' : ev.result === 'Success' ? 'normal' : 'neutral'}
+                    />
+                    <span className="font-mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                      {formatTimestampDateTime(ev.timestampUtc)}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </section>
     </>

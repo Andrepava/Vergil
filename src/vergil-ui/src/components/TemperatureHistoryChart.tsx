@@ -1,6 +1,6 @@
 import type { HistoryRange, HistorySamplePoint, MetricSessionStats } from '../types/telemetry';
 import { StatusBadge } from './StatusBadge';
-import { formatTimestampTime } from '../utils/formatters';
+import { formatTimestampDateTime, formatTimestampTime } from '../utils/formatters';
 
 interface ChartSeries {
   key: string;
@@ -18,6 +18,7 @@ interface TemperatureHistoryChartProps {
   unavailableReason?: string | null;
   series: ChartSeries[];
   primaryStats?: MetricSessionStats | null;
+  primaryStatsLabel?: string | null;
   unit?: string;
   emptyDataMessage?: string;
 }
@@ -38,6 +39,7 @@ export function TemperatureHistoryChart({
   unavailableReason,
   series,
   primaryStats,
+  primaryStatsLabel,
   unit = '°C',
   emptyDataMessage
 }: TemperatureHistoryChartProps) {
@@ -177,11 +179,10 @@ export function TemperatureHistoryChart({
                 className={`vergil-tab ${selectedRange === range ? 'active' : ''}`}
                 style={{
                   padding: '3px 9px',
-                  fontSize: '12px',
-                  opacity: isPersistentRange ? 0.65 : 1
+                  fontSize: '12px'
                 }}
                 onClick={() => onSelectRange(range)}
-                title={isPersistentRange ? 'Requires local SQLite persistence (not yet implemented)' : `Session history (${range})`}
+                title={isPersistentRange ? `Persisted SQLite history (${range})` : `Live session & restored history (${range})`}
               >
                 {range}
               </button>
@@ -190,9 +191,17 @@ export function TemperatureHistoryChart({
         </div>
       </div>
 
-      {/* Summary Stats Row — displayed only when valid samples exist */}
+      {/* Summary Stats Row — explicitly bound to its respective sensor series */}
       {isRangeAvailable && hasAnyValidPoints && primaryStats && (
         <div className="vergil-stats-strip">
+          {(primaryStatsLabel || primaryStats.hardwareName) && (
+            <div className="vergil-stat-item">
+              <span className="vergil-stat-label">Series</span>
+              <span className="vergil-stat-value" style={{ fontSize: '12px' }}>
+                {primaryStatsLabel ?? primaryStats.hardwareName}
+              </span>
+            </div>
+          )}
           <div className="vergil-stat-item">
             <span className="vergil-stat-label">Current</span>
             <span className="vergil-stat-value tabular-nums">{formatStat(primaryStats.current)}</span>
@@ -297,7 +306,9 @@ export function TemperatureHistoryChart({
                   fontSize="10.5"
                   fontFamily="var(--font-mono)"
                 >
-                  {formatTimestampTime(points[0].timestamp)}
+                  {selectedRange === '24h' || selectedRange === '7d'
+                    ? formatTimestampDateTime(points[0].timestamp)
+                    : formatTimestampTime(points[0].timestamp)}
                 </text>
                 {points.length > 1 && (
                   <text
@@ -308,7 +319,9 @@ export function TemperatureHistoryChart({
                     fontSize="10.5"
                     fontFamily="var(--font-mono)"
                   >
-                    {formatTimestampTime(points[points.length - 1].timestamp)}
+                    {selectedRange === '24h' || selectedRange === '7d'
+                      ? formatTimestampDateTime(points[points.length - 1].timestamp)
+                      : formatTimestampTime(points[points.length - 1].timestamp)}
                   </text>
                 )}
               </>

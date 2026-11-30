@@ -1,8 +1,10 @@
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Vergil.Core.Contracts;
 using Vergil.Core.Messaging;
+using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
 using Vergil.Core.Security;
 using Vergil.Core.Telemetry;
@@ -39,6 +41,8 @@ public sealed class WebViewHostSecurity
     private readonly IHardwareMonitoringService? _monitoringService;
     private readonly IMonitoringModeController? _modeController;
     private readonly IDefenderStatusProvider? _defenderProvider;
+    private readonly IPersistenceStore? _persistenceStore;
+    private readonly Func<string, string, string?>? _selectExportDestination;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _rateSync = new();
     private readonly Queue<DateTimeOffset> _requestTimestamps = new();
@@ -48,12 +52,16 @@ public sealed class WebViewHostSecurity
         IHardwareMonitoringService? monitoringService = null,
         IMonitoringModeController? modeController = null,
         IDefenderStatusProvider? defenderProvider = null,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        IPersistenceStore? persistenceStore = null,
+        Func<string, string, string?>? selectExportDestination = null)
     {
         _metadataProvider = metadataProvider;
         _monitoringService = monitoringService;
         _modeController = modeController;
         _defenderProvider = defenderProvider;
+        _persistenceStore = persistenceStore;
+        _selectExportDestination = selectExportDestination;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
@@ -157,6 +165,14 @@ public sealed class WebViewHostSecurity
             HostBridgeActions.SetMonitoringMode => HandleSetMonitoringMode(request.Mode, request.AllowActiveGpuPolling, requestId),
 
             HostBridgeActions.GetDefenderStatus => HandleGetDefenderStatus(requestId),
+
+            HostBridgeActions.QueryActivityEvents => HandleQueryActivityEvents(request, requestId),
+
+            HostBridgeActions.ExportActivityEvents => HandleExportActivityEvents(request, requestId),
+
+            HostBridgeActions.GetStorageStatistics => HandleGetStorageStatistics(requestId),
+
+            HostBridgeActions.ClearStorageData => HandleClearStorageData(request.Target, request.Confirmed, requestId),
 
             _ => SerializeResponse(new HostBridgeResponse(
                 Action: request.Action,
@@ -319,6 +335,246 @@ public sealed class WebViewHostSecurity
             Ok: true,
             Payload: status,
             RequestId: requestId));
+    }
+
+    private string HandleQueryActivityEvents(HostBridgeRequest request, string? requestId)
+    {
+        if (_persistenceStore is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.QueryActivityEvents,
+                Ok: false,
+                Error: "Local SQLite persistence is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (!TryBuildValidatedActivityQuery(request, out ActivityLogQuery? query, out string? error))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.QueryActivityEvents,
+                Ok: false,
+                Error: error,
+                RequestId: requestId));
+        }
+
+        ActivityLogPageResult page = _persistenceStore.QueryActivityEvents(query!);
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.QueryActivityEvents,
+            Ok: true,
+            Payload: page,
+            RequestId: requestId));
+    }
+
+    private string HandleExportActivityEvents(HostBridgeRequest request, string? requestId)
+    {
+        if (_persistenceStore is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: false,
+                Error: "Local SQLite persistence is not initialized.",
+                RequestId: requestId));
+        }
+
+        string format = (request.Format ?? string.Empty).Trim().ToLowerInvariant();
+        if (!HostBridgeActions.AllowedExportFormats.Contains(format))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: false,
+                Error: "Export rejected: supported formats are csv, txt, and html.",
+                RequestId: requestId));
+        }
+
+        if (!TryBuildValidatedActivityQuery(request, out ActivityLogQuery? query, out string? error))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: false,
+                Error: error,
+                RequestId: requestId));
+        }
+
+        if (_selectExportDestination is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: false,
+                Error: "Export destination dialog is unavailable in this host.",
+                RequestId: requestId));
+        }
+
+        DateTimeOffset now = _clock();
+        string defaultFileName = $"vergil-activity-log-{now:yyyyMMdd-HHmmss}.{format}";
+        string? destinationPath = _selectExportDestination(format, defaultFileName);
+
+        if (string.IsNullOrWhiteSpace(destinationPath))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: true,
+                Payload: new ActivityExportResult(false, true, format, null, 0, "Export canceled by user."),
+                RequestId: requestId));
+        }
+
+        try
+        {
+            IReadOnlyList<ActivityEventRecord> events = _persistenceStore.QueryActivityEventsForExport(query!);
+            string content = format switch
+            {
+                "csv" => ActivityLogExporter.FormatCsv(events),
+                "txt" => ActivityLogExporter.FormatTxt(events, now),
+                "html" => ActivityLogExporter.FormatHtml(events, now),
+                _ => throw new InvalidOperationException("Unsupported export format.")
+            };
+
+            File.WriteAllText(destinationPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
+                ActivityCategory.System,
+                ActivitySeverity.Info,
+                "activity:exported",
+                $"Activity Log exported ({format.ToUpperInvariant()})",
+                $"Exported {events.Count} activity event{(events.Count == 1 ? string.Empty : "s")} to user-selected {format.ToUpperInvariant()} file.",
+                ActivityResult.Success,
+                Path.GetFileName(destinationPath)));
+
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: true,
+                Payload: new ActivityExportResult(
+                    Exported: true,
+                    Canceled: false,
+                    Format: format,
+                    FilePath: destinationPath,
+                    ExportedCount: events.Count,
+                    Message: $"Exported {events.Count} event{(events.Count == 1 ? string.Empty : "s")} to {Path.GetFileName(destinationPath)}."),
+                RequestId: requestId));
+        }
+        catch (Exception ex)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: false,
+                Error: $"Failed to write export file: {ex.Message}",
+                RequestId: requestId));
+        }
+    }
+
+    private string HandleGetStorageStatistics(string? requestId)
+    {
+        if (_persistenceStore is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.GetStorageStatistics,
+                Ok: false,
+                Error: "Local SQLite persistence is not initialized.",
+                RequestId: requestId));
+        }
+
+        StorageStatistics stats = _persistenceStore.GetStorageStatistics();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.GetStorageStatistics,
+            Ok: true,
+            Payload: stats,
+            RequestId: requestId));
+    }
+
+    private string HandleClearStorageData(string? targetText, bool? confirmed, string? requestId)
+    {
+        if (_persistenceStore is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ClearStorageData,
+                Ok: false,
+                Error: "Local SQLite persistence is not initialized.",
+                RequestId: requestId));
+        }
+
+        string target = (targetText ?? string.Empty).Trim().ToLowerInvariant();
+        if (!HostBridgeActions.AllowedClearTargets.Contains(target))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ClearStorageData,
+                Ok: false,
+                Error: "Clear rejected: allowed targets are 'telemetry' or 'activity'.",
+                RequestId: requestId));
+        }
+
+        if (confirmed != true)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ClearStorageData,
+                Ok: false,
+                Error: "Clear rejected: explicit user confirmation is required.",
+                RequestId: requestId));
+        }
+
+        ClearDataResult result = target switch
+        {
+            "telemetry" => ClearTelemetryBoth(),
+            "activity" => _persistenceStore.ClearActivityLog(),
+            _ => new ClearDataResult(target, false, 0, "Unsupported target.")
+        };
+
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.ClearStorageData,
+            Ok: result.Cleared,
+            Payload: result,
+            Error: result.Cleared ? null : result.Message,
+            RequestId: requestId));
+    }
+
+    private ClearDataResult ClearTelemetryBoth()
+    {
+        ClearDataResult result = _persistenceStore!.ClearTelemetryHistory();
+        if (result.Cleared)
+        {
+            _monitoringService?.ClearSessionHistory();
+        }
+        return result;
+    }
+
+    private static bool TryBuildValidatedActivityQuery(
+        HostBridgeRequest request,
+        out ActivityLogQuery? query,
+        out string? error)
+    {
+        query = null;
+        error = null;
+
+        string category = string.IsNullOrWhiteSpace(request.Category) ? "all" : request.Category.Trim().ToLowerInvariant();
+        if (!HostBridgeActions.AllowedActivityCategories.Contains(category))
+        {
+            error = "Activity query rejected: invalid category filter.";
+            return false;
+        }
+
+        string severity = string.IsNullOrWhiteSpace(request.Severity) ? "all" : request.Severity.Trim().ToLowerInvariant();
+        if (!HostBridgeActions.AllowedActivitySeverities.Contains(severity))
+        {
+            error = "Activity query rejected: invalid severity filter.";
+            return false;
+        }
+
+        string range = string.IsNullOrWhiteSpace(request.Range) ? "24h" : request.Range.Trim().ToLowerInvariant();
+        if (!HostBridgeActions.AllowedActivityRanges.Contains(range))
+        {
+            error = "Activity query rejected: invalid time range.";
+            return false;
+        }
+
+        string? keyword = request.Keyword?.Trim();
+        if (keyword is not null && keyword.Length > 120)
+        {
+            error = "Activity query rejected: keyword exceeds maximum length (120 characters).";
+            return false;
+        }
+
+        int page = Math.Max(1, request.Page ?? 1);
+        int pageSize = Math.Clamp(request.PageSize ?? 25, 1, 100);
+
+        query = new ActivityLogQuery(keyword, category, severity, range, page, pageSize);
+        return true;
     }
 
     private bool TryConsumeRateLimitToken()

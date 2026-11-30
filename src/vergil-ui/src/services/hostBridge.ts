@@ -4,11 +4,16 @@ import type {
   NavigationSectionId
 } from '../types/vergil';
 import type {
+  ActivityExportResult,
+  ActivityLogPageResult,
+  ActivityLogQuery,
+  ClearDataResult,
   DefenderStatus,
   HistoryRange,
   MonitoringMode,
   MonitoringModeStatus,
   ProcessTelemetry,
+  StorageStatistics,
   TelemetryHistoryResponse,
   TelemetrySnapshotEnvelope
 } from '../types/telemetry';
@@ -107,7 +112,7 @@ function ensureDispatcherAttached(): void {
 }
 
 function sendHostRequest<T>(
-  payload: Record<string, string | boolean>,
+  payload: Record<string, string | number | boolean>,
   timeoutMs = 2500
 ): Promise<HostBridgeResponse<T> | null> {
   const webview = window.chrome?.webview;
@@ -209,6 +214,73 @@ export async function setMonitoringMode(
 export async function requestDefenderStatus(): Promise<DefenderStatus | null> {
   const resp = await sendHostRequest<DefenderStatus>({ action: 'security:getDefenderStatus' }, 5000);
   if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function requestActivityEvents(query: ActivityLogQuery): Promise<ActivityLogPageResult | null> {
+  const payload: Record<string, string | number | boolean> = {
+    action: 'activity:query',
+    category: query.category ?? 'all',
+    severity: query.severity ?? 'all',
+    range: query.range ?? '24h',
+    page: query.page ?? 1,
+    pageSize: query.pageSize ?? 25
+  };
+  if (query.keyword && query.keyword.trim().length > 0) {
+    payload.keyword = query.keyword.trim();
+  }
+  const resp = await sendHostRequest<ActivityLogPageResult>(payload, 4000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function exportActivityEvents(
+  format: 'csv' | 'txt' | 'html',
+  query: ActivityLogQuery
+): Promise<ActivityExportResult | null> {
+  const payload: Record<string, string | number | boolean> = {
+    action: 'activity:export',
+    format,
+    category: query.category ?? 'all',
+    severity: query.severity ?? 'all',
+    range: query.range ?? '24h'
+  };
+  if (query.keyword && query.keyword.trim().length > 0) {
+    payload.keyword = query.keyword.trim();
+  }
+  // Allow generous timeout while user interacts with native Windows SaveFileDialog.
+  const resp = await sendHostRequest<ActivityExportResult>(payload, 120000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function requestStorageStatistics(): Promise<StorageStatistics | null> {
+  const resp = await sendHostRequest<StorageStatistics>({ action: 'storage:getStats' }, 4000);
+  if (resp?.ok && resp.payload) {
+    return resp.payload;
+  }
+  return null;
+}
+
+export async function clearStorageData(
+  target: 'telemetry' | 'activity',
+  confirmed: boolean
+): Promise<ClearDataResult | null> {
+  const resp = await sendHostRequest<ClearDataResult>(
+    {
+      action: 'storage:clearData',
+      target,
+      confirmed
+    },
+    6000
+  );
+  if (resp?.payload) {
     return resp.payload;
   }
   return null;

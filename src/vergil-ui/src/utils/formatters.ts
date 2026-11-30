@@ -125,6 +125,27 @@ export function formatTimestampTime(iso: string | null | undefined): string {
   return date.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
+export function formatTimestampDateTime(iso: string | null | undefined): string {
+  if (!iso) return '--';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '--';
+  const datePart = date.toLocaleDateString([], { month: 'short', day: '2-digit' });
+  const timePart = date.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit' });
+  return `${datePart} ${timePart}`;
+}
+
+export function formatBytesCompact(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
+    return '--';
+  }
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kib = bytes / 1024;
+  if (kib < 1024) return `${kib.toFixed(1)} KiB`;
+  const mib = kib / 1024;
+  if (mib < 1024) return `${mib.toFixed(2)} MiB`;
+  return `${(mib / 1024).toFixed(2)} GiB`;
+}
+
 /**
  * Concise card-level provenance label that avoids horizontal clipping; full API provenance
  * remains accessible in tooltips and collapsible Advanced Details panels.

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ApplicationMetadata, NavigationSectionId } from './types/vergil';
 import type {
+  ActivityEventRecord,
   DefenderStatus,
   HistoryRange,
   HistorySamplePoint,
@@ -13,6 +14,7 @@ import type {
 import {
   isWebViewHostAvailable,
   notifyHostNavigation,
+  requestActivityEvents,
   requestDefenderStatus,
   requestHostMetadata,
   requestMonitoringModeStatus,
@@ -91,6 +93,10 @@ function computeWindowStats(points: HistorySamplePoint[]): Record<string, Metric
     'cpu:utilization': calc('cpu:utilization', '%', (p) => p.cpuUtilization),
     'gpu:primary:temperature': calc('gpu:primary:temperature', '°C', (p) => p.primaryGpuTemperature),
     'gpu:primary:utilization': calc('gpu:primary:utilization', '%', (p) => p.primaryGpuUtilization),
+    'gpu:integrated:temperature': calc('gpu:integrated:temperature', '°C', (p) => p.integratedGpuTemperature ?? null),
+    'gpu:integrated:utilization': calc('gpu:integrated:utilization', '%', (p) => p.integratedGpuUtilization ?? null),
+    'gpu:dedicated:temperature': calc('gpu:dedicated:temperature', '°C', (p) => p.dedicatedGpuTemperature ?? null),
+    'gpu:dedicated:utilization': calc('gpu:dedicated:utilization', '%', (p) => p.dedicatedGpuUtilization ?? null),
     'memory:utilization': calc('memory:utilization', '%', (p) => p.memoryUtilization)
   };
 }
@@ -109,6 +115,9 @@ export function App() {
   const [isRangeAvailable, setIsRangeAvailable] = useState<boolean>(true);
   const [rangeUnavailableReason, setRangeUnavailableReason] = useState<string | null>(null);
   const [rangeStats, setRangeStats] = useState<Record<string, MetricSessionStats>>({});
+  const [historyIntegratedGpuName, setHistoryIntegratedGpuName] = useState<string | null>(null);
+  const [historyDedicatedGpuName, setHistoryDedicatedGpuName] = useState<string | null>(null);
+  const [recentEvents, setRecentEvents] = useState<ActivityEventRecord[]>([]);
   const [processes, setProcesses] = useState<ProcessTelemetry | null>(null);
   const [modeStatus, setModeStatus] = useState<MonitoringModeStatus | null>(null);
   const [modeBusy, setModeBusy] = useState(false);
@@ -118,17 +127,15 @@ export function App() {
   const selectedRangeRef = useRef<HistoryRange>(selectedRange);
   selectedRangeRef.current = selectedRange;
 
-  const loadHistoryRange = useCallback(async (range: HistoryRange) => {
-    if (range === '24h' || range === '7d') {
-      setIsRangeAvailable(false);
-      setRangeUnavailableReason(
-        `Historical range '${range}' requires local SQLite persistence, which is not yet implemented.`
-      );
-      setHistoryPoints([]);
-      setRangeStats({});
-      return;
+  const refreshRecentEvents = useCallback(async () => {
+    if (!hostAvailable) return;
+    const res = await requestActivityEvents({ range: '90d', page: 1, pageSize: 5 });
+    if (res) {
+      setRecentEvents(res.items);
     }
+  }, [hostAvailable]);
 
+  const loadHistoryRange = useCallback(async (range: HistoryRange) => {
     const resp = await requestTelemetryHistory(range);
     if (!resp) {
       setIsRangeAvailable(true);
@@ -140,6 +147,8 @@ export function App() {
     setRangeUnavailableReason(resp.unavailableReason);
     setHistoryPoints(resp.points);
     setRangeStats(resp.stats);
+    setHistoryIntegratedGpuName(resp.integratedGpuName ?? null);
+    setHistoryDedicatedGpuName(resp.dedicatedGpuName ?? null);
   }, []);
 
   // Single mount-time subscription for metadata, initial snapshot, and pushed 2-second snapshots
@@ -163,6 +172,7 @@ export function App() {
     });
 
     void loadHistoryRange(selectedRangeRef.current);
+    void refreshRecentEvents();
 
     const unsubscribe = subscribeTelemetrySnapshots((incoming) => {
       setSnapshot(incoming);
@@ -190,18 +200,13 @@ export function App() {
     return () => {
       unsubscribe();
     };
-  }, [hostAvailable, loadHistoryRange]);
+  }, [hostAvailable, loadHistoryRange, refreshRecentEvents]);
 
   const handleSelectRange = useCallback(
     (range: HistoryRange) => {
       setSelectedRange(range);
       if (hostAvailable) {
         void loadHistoryRange(range);
-      } else if (range === '24h' || range === '7d') {
-        setIsRangeAvailable(false);
-        setRangeUnavailableReason(
-          `Historical range '${range}' requires local SQLite persistence, which is not yet implemented.`
-        );
       } else {
         setIsRangeAvailable(true);
         setRangeUnavailableReason(null);
@@ -256,18 +261,22 @@ export function App() {
         const updated = await setMonitoringMode(mode, allowActiveGpuPolling);
         if (updated) {
           setModeStatus(updated);
+          void refreshRecentEvents();
         }
       } finally {
         setModeBusy(false);
       }
     },
-    [hostAvailable]
+    [hostAvailable, refreshRecentEvents]
   );
 
   const handleSelectSection = (section: NavigationSectionId, targetHardwareTab?: string) => {
     setActiveSection(section);
     if (section === 'hardware' && targetHardwareTab) {
       setHardwareTab(targetHardwareTab as HardwareTabId);
+    }
+    if (section === 'dashboard') {
+      void refreshRecentEvents();
     }
     notifyHostNavigation(section);
   };
@@ -292,6 +301,9 @@ export function App() {
           isRangeAvailable={isRangeAvailable}
           rangeUnavailableReason={rangeUnavailableReason}
           rangeStats={rangeStats}
+          historyIntegratedGpuName={historyIntegratedGpuName}
+          historyDedicatedGpuName={historyDedicatedGpuName}
+          recentEvents={recentEvents}
         />
       )}
       {activeSection === 'hardware' && (
@@ -319,7 +331,7 @@ export function App() {
           onRefreshDefender={() => void refreshDefenderStatus()}
         />
       )}
-      {activeSection === 'activity' && <ActivityPage />}
+      {activeSection === 'activity' && <ActivityPage hostAvailable={hostAvailable} />}
       {activeSection === 'settings' && (
         <SettingsPage
           metadata={metadata}
@@ -327,6 +339,10 @@ export function App() {
           modeBusy={modeBusy}
           hostAvailable={hostAvailable}
           onChangeMonitoringMode={handleChangeMonitoringMode}
+          onStorageCleared={() => {
+            void loadHistoryRange(selectedRangeRef.current);
+            void refreshRecentEvents();
+          }}
         />
       )}
     </AppShell>

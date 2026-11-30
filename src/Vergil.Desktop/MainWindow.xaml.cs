@@ -3,12 +3,15 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Win32;
 using Vergil.Core.Contracts;
+using Vergil.Core.Persistence;
 using Vergil.Core.Services;
 using Vergil.Core.Telemetry;
 using Vergil.Desktop.Services;
 using Vergil.Infrastructure;
 using Vergil.Infrastructure.Hardware;
+using Vergil.Infrastructure.Persistence;
 using Vergil.Infrastructure.Privilege;
 using Vergil.Infrastructure.Security;
 
@@ -18,6 +21,7 @@ public partial class MainWindow : Window
 {
     private const int DwmwaUseImmersiveDarkMode = 20;
 
+    private readonly IPersistenceStore _persistenceStore;
     private readonly IMonitoringModeController _modeController;
     private readonly IDefenderStatusProvider _defenderProvider;
     private readonly IHardwareMonitoringService _monitoringService;
@@ -30,25 +34,60 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
-        _modeController = new ElevatedHelperClient();
-        _defenderProvider = new WindowsDefenderMonitor(_modeController);
+        _persistenceStore = new SqlitePersistenceStore();
+        _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
+            ActivityCategory.System,
+            ActivitySeverity.Info,
+            "app:startup",
+            "VERGIL started",
+            $"Desktop host started as standard user (Standard Monitoring default). Local SQLite storage: {(_persistenceStore.IsHealthy ? "Healthy (WAL)" : "Degraded")}.",
+            _persistenceStore.IsHealthy ? ActivityResult.Success : ActivityResult.Warning,
+            _persistenceStore.IsHealthy ? null : _persistenceStore.LastError));
+
+        _modeController = new ElevatedHelperClient(activitySink: _persistenceStore);
+        _defenderProvider = new WindowsDefenderMonitor(_modeController, _persistenceStore);
 
         _monitoringService = new HardwareMonitoringService(
             new WindowsHardwareTelemetryProvider(_modeController),
             samplingIntervalMs: HardwareMonitoringService.DefaultSamplingIntervalMs,
-            maxHistorySamples: TelemetryHistoryTracker.DefaultMaxSamples);
+            maxHistorySamples: TelemetryHistoryTracker.DefaultMaxSamples,
+            persistenceStore: _persistenceStore,
+            persistenceInterval: HardwareMonitoringService.DefaultPersistenceInterval);
 
         _hostSecurity = new WebViewHostSecurity(
             new FoundationMetadataProvider(),
             _monitoringService,
             _modeController,
-            _defenderProvider);
+            _defenderProvider,
+            persistenceStore: _persistenceStore,
+            selectExportDestination: ShowExportSaveDialog);
 
         _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
         Closed += OnClosed;
+    }
+
+    private string? ShowExportSaveDialog(string format, string defaultFileName)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = $"Export VERGIL Activity Log ({format.ToUpperInvariant()})",
+            FileName = defaultFileName,
+            AddExtension = true,
+            OverwritePrompt = true,
+            Filter = format switch
+            {
+                "csv" => "CSV files (*.csv)|*.csv",
+                "txt" => "Text files (*.txt)|*.txt",
+                "html" => "HTML files (*.html)|*.html",
+                _ => "All files (*.*)|*.*"
+            }
+        };
+
+        bool? result = dialog.ShowDialog(this);
+        return result == true ? dialog.FileName : null;
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -290,8 +329,24 @@ public partial class MainWindow : Window
         _isClosing = true;
         _isWebViewReady = false;
         _monitoringService.SnapshotUpdated -= OnSnapshotUpdated;
+        _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
+            ActivityCategory.System,
+            ActivitySeverity.Info,
+            "app:shutdown",
+            "VERGIL closed",
+            "Application shut down cleanly and flushed local SQLite storage.",
+            ActivityResult.Success));
         _monitoringService.Dispose();
         _modeController.Dispose();
+        try
+        {
+            _persistenceStore.FlushAsync().Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // Ignore shutdown flush race.
+        }
+        _persistenceStore.Dispose();
         AppWebView.Dispose();
     }
 

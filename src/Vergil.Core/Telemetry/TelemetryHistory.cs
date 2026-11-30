@@ -7,7 +7,8 @@ public sealed record MetricSessionStats(
     double? Min,
     double? Avg,
     double? Max,
-    int ValidSampleCount);
+    int ValidSampleCount,
+    string? HardwareName = null);
 
 public sealed record HistorySamplePoint(
     DateTimeOffset Timestamp,
@@ -15,7 +16,11 @@ public sealed record HistorySamplePoint(
     double? CpuUtilization,
     double? PrimaryGpuTemperature,
     double? PrimaryGpuUtilization,
-    double? MemoryUtilization);
+    double? MemoryUtilization,
+    double? IntegratedGpuTemperature = null,
+    double? IntegratedGpuUtilization = null,
+    double? DedicatedGpuTemperature = null,
+    double? DedicatedGpuUtilization = null);
 
 public sealed record TelemetryHistoryResponse(
     string Range,
@@ -25,7 +30,11 @@ public sealed record TelemetryHistoryResponse(
     DateTimeOffset? WindowStartUtc,
     DateTimeOffset? WindowEndUtc,
     IReadOnlyList<HistorySamplePoint> Points,
-    IReadOnlyDictionary<string, MetricSessionStats> Stats);
+    IReadOnlyDictionary<string, MetricSessionStats> Stats,
+    string? IntegratedGpuName = null,
+    string? DedicatedGpuName = null,
+    string? PrimaryGpuName = null,
+    bool IsPersisted = false);
 
 /// <summary>
 /// Thread-safe, bounded in-memory session history and statistics tracker.
@@ -44,6 +53,9 @@ public sealed class TelemetryHistoryTracker
     private readonly LinkedList<HistorySamplePoint> _points = new();
     private DateTimeOffset _sessionStartedUtc;
     private DateTimeOffset? _lastRecordedTimestamp;
+    private string? _integratedGpuName;
+    private string? _dedicatedGpuName;
+    private string? _primaryGpuName;
 
     public TelemetryHistoryTracker(
         int maxSamples = DefaultMaxSamples,
@@ -84,22 +96,91 @@ public sealed class TelemetryHistoryTracker
         }
     }
 
+    /// <summary>
+    /// Seeds the bounded in-memory timeline on startup with recently persisted samples
+    /// so session views (5m, 15m, 1h) seamlessly preserve pre-restart history and gap markers.
+    /// </summary>
+    public void HydrateFromPersistedPoints(
+        IEnumerable<HistorySamplePoint> persistedPoints,
+        string? integratedGpuName = null,
+        string? dedicatedGpuName = null,
+        string? primaryGpuName = null)
+    {
+        lock (_sync)
+        {
+            if (_points.Count > 0)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(integratedGpuName)) _integratedGpuName = integratedGpuName;
+            if (!string.IsNullOrWhiteSpace(dedicatedGpuName)) _dedicatedGpuName = dedicatedGpuName;
+            if (!string.IsNullOrWhiteSpace(primaryGpuName)) _primaryGpuName = primaryGpuName;
+
+            foreach (var p in persistedPoints.OrderBy(x => x.Timestamp))
+            {
+                if (_lastRecordedTimestamp.HasValue && p.Timestamp <= _lastRecordedTimestamp.Value)
+                {
+                    continue;
+                }
+
+                if (_points.Count == 0)
+                {
+                    _sessionStartedUtc = p.Timestamp;
+                }
+
+                _points.AddLast(p);
+                _lastRecordedTimestamp = p.Timestamp;
+
+                while (_points.Count > _maxSamples)
+                {
+                    _points.RemoveFirst();
+                }
+            }
+        }
+    }
+
+    public void Clear()
+    {
+        lock (_sync)
+        {
+            _points.Clear();
+            _lastRecordedTimestamp = null;
+            _sessionStartedUtc = DateTimeOffset.UtcNow;
+        }
+    }
+
     public HistorySamplePoint RecordSample(
         DateTimeOffset timestamp,
         TelemetryMetric? cpuTemperature,
         TelemetryMetric? cpuUtilization,
         TelemetryMetric? primaryGpuTemperature,
         TelemetryMetric? primaryGpuUtilization,
-        TelemetryMetric? memoryUtilization)
+        TelemetryMetric? memoryUtilization,
+        TelemetryMetric? integratedGpuTemperature = null,
+        TelemetryMetric? integratedGpuUtilization = null,
+        TelemetryMetric? dedicatedGpuTemperature = null,
+        TelemetryMetric? dedicatedGpuUtilization = null,
+        string? integratedGpuName = null,
+        string? dedicatedGpuName = null,
+        string? primaryGpuName = null)
     {
         double? cpuTempVal = ExtractValidTemperature(cpuTemperature, timestamp, rejectThermalZones: true);
         double? cpuUtilVal = ExtractValidPercent(cpuUtilization, timestamp);
         double? gpuTempVal = ExtractValidTemperature(primaryGpuTemperature, timestamp, rejectThermalZones: false);
         double? gpuUtilVal = ExtractValidPercent(primaryGpuUtilization, timestamp);
         double? memUtilVal = ExtractValidPercent(memoryUtilization, timestamp);
+        double? igpuTempVal = ExtractValidTemperature(integratedGpuTemperature, timestamp, rejectThermalZones: false);
+        double? igpuUtilVal = ExtractValidPercent(integratedGpuUtilization, timestamp);
+        double? dgpuTempVal = ExtractValidTemperature(dedicatedGpuTemperature, timestamp, rejectThermalZones: false);
+        double? dgpuUtilVal = ExtractValidPercent(dedicatedGpuUtilization, timestamp);
 
         lock (_sync)
         {
+            if (!string.IsNullOrWhiteSpace(integratedGpuName)) _integratedGpuName = integratedGpuName;
+            if (!string.IsNullOrWhiteSpace(dedicatedGpuName)) _dedicatedGpuName = dedicatedGpuName;
+            if (!string.IsNullOrWhiteSpace(primaryGpuName)) _primaryGpuName = primaryGpuName;
+
             // Protect history timeline against backwards/duplicate timestamps (e.g., NTP adjustment or stale replay).
             DateTimeOffset effectiveTimestamp = timestamp;
             if (_lastRecordedTimestamp.HasValue && timestamp <= _lastRecordedTimestamp.Value)
@@ -119,7 +200,11 @@ public sealed class TelemetryHistoryTracker
                 cpuUtilVal,
                 gpuTempVal,
                 gpuUtilVal,
-                memUtilVal);
+                memUtilVal,
+                igpuTempVal,
+                igpuUtilVal,
+                dgpuTempVal,
+                dgpuUtilVal);
 
             _points.AddLast(point);
             _lastRecordedTimestamp = effectiveTimestamp;
@@ -137,7 +222,7 @@ public sealed class TelemetryHistoryTracker
     {
         lock (_sync)
         {
-            return BuildStatsDictionary(_points);
+            return BuildStatsDictionary(_points, _integratedGpuName, _dedicatedGpuName, _primaryGpuName);
         }
     }
 
@@ -149,12 +234,16 @@ public sealed class TelemetryHistoryTracker
             return new TelemetryHistoryResponse(
                 Range: normalized,
                 IsAvailable: false,
-                UnavailableReason: $"Historical range '{normalized}' requires local SQLite persistence, which is not yet implemented.",
+                UnavailableReason: $"Historical range '{normalized}' requires local SQLite persistence, which is unavailable in this configuration.",
                 SessionStartedUtc: SessionStartedUtc,
                 WindowStartUtc: null,
                 WindowEndUtc: null,
                 Points: Array.Empty<HistorySamplePoint>(),
-                Stats: new Dictionary<string, MetricSessionStats>(StringComparer.Ordinal));
+                Stats: new Dictionary<string, MetricSessionStats>(StringComparer.Ordinal),
+                IntegratedGpuName: _integratedGpuName,
+                DedicatedGpuName: _dedicatedGpuName,
+                PrimaryGpuName: _primaryGpuName,
+                IsPersisted: false);
         }
 
         TimeSpan? duration = normalized switch
@@ -170,7 +259,7 @@ public sealed class TelemetryHistoryTracker
             return new TelemetryHistoryResponse(
                 Range: normalized,
                 IsAvailable: false,
-                UnavailableReason: $"Unsupported historical range '{range}'. Supported session ranges are 5m, 15m, and 1h.",
+                UnavailableReason: $"Unsupported historical range '{range}'. Supported ranges are 5m, 15m, 1h, 24h, and 7d.",
                 SessionStartedUtc: SessionStartedUtc,
                 WindowStartUtc: null,
                 WindowEndUtc: null,
@@ -182,10 +271,16 @@ public sealed class TelemetryHistoryTracker
         DateTimeOffset sessionStart;
         DateTimeOffset endTime;
         DateTimeOffset cutoff;
+        string? igpuName;
+        string? dgpuName;
+        string? primaryName;
 
         lock (_sync)
         {
             sessionStart = _sessionStartedUtc;
+            igpuName = _integratedGpuName;
+            dgpuName = _dedicatedGpuName;
+            primaryName = _primaryGpuName;
             endTime = nowUtc ?? (_points.Last?.Value.Timestamp ?? DateTimeOffset.UtcNow);
             cutoff = endTime - duration.Value;
             filtered = new List<HistorySamplePoint>(_points.Count);
@@ -198,7 +293,7 @@ public sealed class TelemetryHistoryTracker
             }
         }
 
-        var rangeStats = BuildStatsDictionary(filtered);
+        var rangeStats = BuildStatsDictionary(filtered, igpuName, dgpuName, primaryName);
 
         return new TelemetryHistoryResponse(
             Range: normalized,
@@ -208,7 +303,11 @@ public sealed class TelemetryHistoryTracker
             WindowStartUtc: filtered.Count > 0 ? filtered[0].Timestamp : null,
             WindowEndUtc: filtered.Count > 0 ? filtered[^1].Timestamp : null,
             Points: filtered,
-            Stats: rangeStats);
+            Stats: rangeStats,
+            IntegratedGpuName: igpuName,
+            DedicatedGpuName: dgpuName,
+            PrimaryGpuName: primaryName,
+            IsPersisted: false);
     }
 
     private double? ExtractFreshAvailableValue(TelemetryMetric? metric, DateTimeOffset sampleTimestamp)
@@ -262,20 +361,28 @@ public sealed class TelemetryHistoryTracker
         return val.Value >= 0.0 && val.Value <= 100.0 ? val.Value : null;
     }
 
-    private static Dictionary<string, MetricSessionStats> BuildStatsDictionary(IEnumerable<HistorySamplePoint> points)
+    public static Dictionary<string, MetricSessionStats> BuildStatsDictionary(
+        IEnumerable<HistorySamplePoint> points,
+        string? integratedGpuName = null,
+        string? dedicatedGpuName = null,
+        string? primaryGpuName = null)
     {
         var list = points as IReadOnlyList<HistorySamplePoint> ?? points.ToList();
         return new Dictionary<string, MetricSessionStats>(StringComparer.Ordinal)
         {
-            ["cpu:temperature"] = ComputeStats("cpu:temperature", "°C", list.Select(p => p.CpuTemperature)),
-            ["cpu:utilization"] = ComputeStats("cpu:utilization", "%", list.Select(p => p.CpuUtilization)),
-            ["gpu:primary:temperature"] = ComputeStats("gpu:primary:temperature", "°C", list.Select(p => p.PrimaryGpuTemperature)),
-            ["gpu:primary:utilization"] = ComputeStats("gpu:primary:utilization", "%", list.Select(p => p.PrimaryGpuUtilization)),
-            ["memory:utilization"] = ComputeStats("memory:utilization", "%", list.Select(p => p.MemoryUtilization))
+            ["cpu:temperature"] = ComputeStats("cpu:temperature", "°C", list.Select(p => p.CpuTemperature), "CPU"),
+            ["cpu:utilization"] = ComputeStats("cpu:utilization", "%", list.Select(p => p.CpuUtilization), "CPU"),
+            ["gpu:primary:temperature"] = ComputeStats("gpu:primary:temperature", "°C", list.Select(p => p.PrimaryGpuTemperature), primaryGpuName),
+            ["gpu:primary:utilization"] = ComputeStats("gpu:primary:utilization", "%", list.Select(p => p.PrimaryGpuUtilization), primaryGpuName),
+            ["gpu:integrated:temperature"] = ComputeStats("gpu:integrated:temperature", "°C", list.Select(p => p.IntegratedGpuTemperature), integratedGpuName),
+            ["gpu:integrated:utilization"] = ComputeStats("gpu:integrated:utilization", "%", list.Select(p => p.IntegratedGpuUtilization), integratedGpuName),
+            ["gpu:dedicated:temperature"] = ComputeStats("gpu:dedicated:temperature", "°C", list.Select(p => p.DedicatedGpuTemperature), dedicatedGpuName),
+            ["gpu:dedicated:utilization"] = ComputeStats("gpu:dedicated:utilization", "%", list.Select(p => p.DedicatedGpuUtilization), dedicatedGpuName),
+            ["memory:utilization"] = ComputeStats("memory:utilization", "%", list.Select(p => p.MemoryUtilization), "Memory")
         };
     }
 
-    private static MetricSessionStats ComputeStats(string key, string unit, IEnumerable<double?> values)
+    private static MetricSessionStats ComputeStats(string key, string unit, IEnumerable<double?> values, string? hardwareName = null)
     {
         double? current = null;
         double min = double.PositiveInfinity;
@@ -302,7 +409,7 @@ public sealed class TelemetryHistoryTracker
 
         if (count == 0)
         {
-            return new MetricSessionStats(key, unit, null, null, null, null, 0);
+            return new MetricSessionStats(key, unit, null, null, null, null, 0, hardwareName);
         }
 
         return new MetricSessionStats(
@@ -312,6 +419,7 @@ public sealed class TelemetryHistoryTracker
             Math.Round(min, 2),
             Math.Round(sum / count, 2),
             Math.Round(max, 2),
-            count);
+            count,
+            hardwareName);
     }
 }

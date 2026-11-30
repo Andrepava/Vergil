@@ -1,38 +1,156 @@
-import { useState } from 'react';
-import { Download, Search } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { ChevronDown, ChevronRight, Download, RefreshCw, Search } from 'lucide-react';
+import type { ActivityEventRecord, ActivityLogPageResult } from '../types/telemetry';
+import { exportActivityEvents, requestActivityEvents } from '../services/hostBridge';
 import { PageHeader } from '../components/PageHeader';
-import { StatusBadge } from '../components/StatusBadge';
+import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
+import { formatTimestampDateTime } from '../utils/formatters';
 
-export function ActivityPage() {
+interface ActivityPageProps {
+  hostAvailable: boolean;
+}
+
+const PAGE_SIZE = 25;
+
+function severityTone(sev: ActivityEventRecord['severity']): BadgeTone {
+  if (sev === 'Critical' || sev === 'Warning') return 'warning';
+  return 'accent';
+}
+
+function resultTone(res: ActivityEventRecord['result']): BadgeTone {
+  if (res === 'Success') return 'normal';
+  if (res === 'Failed' || res === 'Denied' || res === 'Warning') return 'warning';
+  return 'neutral';
+}
+
+export function ActivityPage({ hostAvailable }: ActivityPageProps) {
   const [keyword, setKeyword] = useState('');
   const [category, setCategory] = useState('all');
   const [severity, setSeverity] = useState('all');
-  const [range, setRange] = useState('24h');
+  const [range, setRange] = useState('7d');
+  const [page, setPage] = useState(1);
+
+  const [data, setData] = useState<ActivityLogPageResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  const loadEvents = useCallback(async () => {
+    if (!hostAvailable) return;
+    setLoading(true);
+    try {
+      const result = await requestActivityEvents({
+        keyword,
+        category,
+        severity,
+        range,
+        page,
+        pageSize: PAGE_SIZE
+      });
+      if (result) {
+        setData(result);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [hostAvailable, keyword, category, severity, range, page]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadEvents();
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [loadEvents]);
 
   const resetFilters = () => {
     setKeyword('');
     setCategory('all');
     setSeverity('all');
-    setRange('24h');
+    setRange('7d');
+    setPage(1);
+    setExportNotice(null);
   };
+
+  const handleExport = async (format: 'csv' | 'txt' | 'html') => {
+    if (!hostAvailable || exportBusy) return;
+    setExportBusy(true);
+    setExportNotice(null);
+    try {
+      const res = await exportActivityEvents(format, { keyword, category, severity, range });
+      if (!res) {
+        setExportNotice({ text: `Export (${format.toUpperCase()}) failed to reach host.`, isError: true });
+      } else if (res.canceled) {
+        setExportNotice({ text: 'Export canceled.' });
+      } else if (res.exported) {
+        setExportNotice({ text: res.message });
+        void loadEvents();
+      } else {
+        setExportNotice({ text: res.message, isError: true });
+      }
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const items = data?.items ?? [];
+  const totalCount = data?.totalCount ?? 0;
+  const currentPage = data?.page ?? page;
+  const totalPages = data?.totalPages ?? 1;
 
   return (
     <>
       <PageHeader
         title="Activity Log"
-        subtitle="Centralized chronological history of monitoring events, diagnostics, maintenance, security actions, and updates"
+        subtitle="Persisted chronological record of application lifecycle, monitoring modes, elevation, Defender, and persistence events"
         rightSlot={
-          <button
-            type="button"
-            className="vergil-btn vergil-btn-secondary"
-            disabled
-            title="CSV, TXT, and HTML export are not implemented in this foundation release"
-          >
-            <Download size={14} />
-            <span>Export log</span>
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="vergil-btn vergil-btn-secondary"
+              disabled={!hostAvailable || loading}
+              onClick={() => void loadEvents()}
+              title="Refresh activity events"
+            >
+              <RefreshCw size={13} />
+              <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              className="vergil-btn vergil-btn-secondary"
+              disabled={!hostAvailable || exportBusy}
+              onClick={() => void handleExport('csv')}
+            >
+              <Download size={13} />
+              <span>CSV</span>
+            </button>
+            <button
+              type="button"
+              className="vergil-btn vergil-btn-secondary"
+              disabled={!hostAvailable || exportBusy}
+              onClick={() => void handleExport('txt')}
+            >
+              <Download size={13} />
+              <span>TXT</span>
+            </button>
+            <button
+              type="button"
+              className="vergil-btn vergil-btn-secondary"
+              disabled={!hostAvailable || exportBusy}
+              onClick={() => void handleExport('html')}
+            >
+              <Download size={13} />
+              <span>HTML</span>
+            </button>
+          </div>
         }
       />
+
+      {exportNotice && (
+        <div className={`vergil-notice ${exportNotice.isError ? 'warning' : ''}`} role="status">
+          <span>{exportNotice.text}</span>
+        </div>
+      )}
 
       {/* Filter Bar */}
       <section
@@ -40,7 +158,7 @@ export function ActivityPage() {
         style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '10px', padding: '12px 14px' }}
       >
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', flex: 1 }}>
-          <div style={{ position: 'relative', minWidth: '240px', flex: 1 }}>
+          <div style={{ position: 'relative', minWidth: '220px', flex: 1 }}>
             <Search
               size={14}
               color="#8B949E"
@@ -53,7 +171,10 @@ export function ActivityPage() {
               style={{ width: '100%', paddingLeft: '30px' }}
               placeholder="Filter events by keyword..."
               value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
+              onChange={(e) => {
+                setKeyword(e.target.value);
+                setPage(1);
+              }}
             />
           </div>
 
@@ -61,20 +182,28 @@ export function ActivityPage() {
             className="vergil-select"
             aria-label="Filter by category"
             value={category}
-            onChange={(e) => setCategory(e.target.value)}
+            onChange={(e) => {
+              setCategory(e.target.value);
+              setPage(1);
+            }}
           >
             <option value="all">Category: All</option>
+            <option value="system">System</option>
             <option value="monitoring">Monitoring</option>
+            <option value="security">Security</option>
             <option value="diagnostics">Diagnostics</option>
             <option value="maintenance">Maintenance</option>
-            <option value="security">Security &amp; Updates</option>
+            <option value="persistence">Persistence</option>
           </select>
 
           <select
             className="vergil-select"
             aria-label="Filter by severity"
             value={severity}
-            onChange={(e) => setSeverity(e.target.value)}
+            onChange={(e) => {
+              setSeverity(e.target.value);
+              setPage(1);
+            }}
           >
             <option value="all">Severity: All</option>
             <option value="info">Information</option>
@@ -86,23 +215,29 @@ export function ActivityPage() {
             className="vergil-select"
             aria-label="Filter by time range"
             value={range}
-            onChange={(e) => setRange(e.target.value)}
+            onChange={(e) => {
+              setRange(e.target.value);
+              setPage(1);
+            }}
           >
             <option value="24h">Last 24 hours</option>
             <option value="7d">Last 7 days</option>
             <option value="90d">Last 90 days</option>
+            <option value="all">All retained</option>
           </select>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-          <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>0 events</span>
+          <span className="tabular-nums" style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+            {totalCount} event{totalCount === 1 ? '' : 's'}
+          </span>
           <button type="button" className="vergil-btn vergil-btn-secondary" style={{ height: '28px', fontSize: '12px' }} onClick={resetFilters}>
             Reset filters
           </button>
         </div>
       </section>
 
-      {/* Chronological Activity Table with separate Severity & Result columns */}
+      {/* Chronological Activity Table */}
       <section className="vergil-table-wrap">
         <table className="vergil-table">
           <thead>
@@ -112,15 +247,64 @@ export function ActivityPage() {
               <th>Event</th>
               <th>Severity</th>
               <th>Result</th>
-              <th>Action</th>
+              <th>Details</th>
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '32px 14px' }}>
-                No activity events recorded. Local SQLite persistence and report exports (CSV, TXT, HTML) are not implemented yet.
-              </td>
-            </tr>
+            {!hostAvailable ? (
+              <tr>
+                <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '32px 14px' }}>
+                  Activity Log requires running inside VERGIL Desktop with local SQLite persistence.
+                </td>
+              </tr>
+            ) : items.length === 0 ? (
+              <tr>
+                <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '32px 14px' }}>
+                  {loading ? 'Loading persisted activity events...' : 'No activity events match the active filters.'}
+                </td>
+              </tr>
+            ) : (
+              items.map((ev) => {
+                const isExpanded = expandedId === ev.id;
+                return (
+                  <tr key={ev.id}>
+                    <td className="font-mono tabular-nums" style={{ whiteSpace: 'nowrap', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                      {formatTimestampDateTime(ev.timestampUtc)}
+                    </td>
+                    <td>
+                      <StatusBadge label={ev.category} tone="neutral" />
+                    </td>
+                    <td>
+                      <div style={{ fontWeight: 600, fontSize: '12.5px', color: 'var(--text-primary)' }}>{ev.title}</div>
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>{ev.description}</div>
+                      {isExpanded && (
+                        <div className="font-mono" style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '6px' }}>
+                          Type: {ev.eventType}
+                          {ev.details ? ` · ${ev.details}` : ''}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <StatusBadge label={ev.severity} tone={severityTone(ev.severity)} />
+                    </td>
+                    <td>
+                      <StatusBadge label={ev.result} tone={resultTone(ev.result)} />
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className="vergil-btn vergil-btn-secondary"
+                        style={{ height: '24px', padding: '0 8px', fontSize: '11px' }}
+                        onClick={() => setExpandedId(isExpanded ? null : ev.id)}
+                      >
+                        {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        <span>{isExpanded ? 'Hide' : 'Inspect'}</span>
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
           </tbody>
         </table>
 
@@ -132,18 +316,39 @@ export function ActivityPage() {
             padding: '10px 14px',
             borderTop: '1px solid var(--border-subtle)',
             fontSize: '12px',
-            color: 'var(--text-secondary)'
+            color: 'var(--text-secondary)',
+            flexWrap: 'wrap',
+            gap: '8px'
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span>Local storage: Not initialized</span>
-            <StatusBadge label="Empty" tone="neutral" />
+            <span>Local SQLite storage:</span>
+            <StatusBadge
+              label={!hostAvailable ? 'Host unavailable' : data?.isStorageAvailable ? 'Active (WAL)' : 'Unavailable'}
+              tone={data?.isStorageAvailable ? 'normal' : 'neutral'}
+            />
+            {data?.storageError && <span style={{ color: '#D29922' }}>{data.storageError}</span>}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <button type="button" className="vergil-btn vergil-btn-secondary" style={{ height: '26px', fontSize: '11.5px' }} disabled>
+            <span className="tabular-nums">
+              Page {currentPage} of {totalPages}
+            </span>
+            <button
+              type="button"
+              className="vergil-btn vergil-btn-secondary"
+              style={{ height: '26px', fontSize: '11.5px' }}
+              disabled={currentPage <= 1 || loading}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
               Previous
             </button>
-            <button type="button" className="vergil-btn vergil-btn-secondary" style={{ height: '26px', fontSize: '11.5px' }} disabled>
+            <button
+              type="button"
+              className="vergil-btn vergil-btn-secondary"
+              style={{ height: '26px', fontSize: '11.5px' }}
+              disabled={currentPage >= totalPages || loading}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            >
               Next
             </button>
           </div>

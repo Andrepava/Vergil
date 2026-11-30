@@ -1,7 +1,7 @@
 # Architecture
 
 - **Baseline Date**: November 29, 2026
-- **Current Stage**: Secure Native Launcher & Advanced Monitoring Completion (Task 004D) — Standard Monitoring (`asInvoker`) remains default; opt-in Advanced Monitoring elevates exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated` using official vendor/Windows APIs (NVIDIA NVML, AMD ADL2, Windows Storage WMI + NVMe SMART IOCTL, and read-only Defender status) with zero PawnIO or third-party hardware drivers. Diagnostics, Maintenance, WinGet updates, and SQLite persistence remain unimplemented.
+- **Current Stage**: Local Persistence & Activity Log (Task 005) — Standard Monitoring (`asInvoker`) remains default; opt-in Advanced Monitoring elevates exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated` using official vendor/Windows APIs; local SQLite (WAL) persistence active under `%LOCALAPPDATA%\VERGIL\vergil.db` for 30-second hardware history (`24h`/`7d` ranges + restart hydration), persisted Activity Log with CSV/TXT/HTML export, and Settings Data & Storage management. Diagnostics, Maintenance, and WinGet updates remain unimplemented.
 
 ---
 
@@ -18,7 +18,8 @@
 | **Isolated Elevated Worker** | **`Vergil.Elevated` (self-contained `net10.0-windows` `win-x64`, `asInvoker`, `StartupHookSupport=false`)** | Launched exclusively by `Vergil.Launcher.exe` (enforces parent process identity, sanitized environment, `SetDefaultDllDirectories(APP_DIR \| SYSTEM32)`, and `[DefaultDllImportSearchPaths(System32)]`). Queries official System32 GPU vendor APIs (`nvml.dll`, `atiadlxx.dll`), documented Windows Storage WMI + NVMe SMART IOCTL, and read-only Defender WMI over authenticated Named Pipe IPC. Never loaded into WPF/WebView2. |
 | **Frontend UI** | **React 19 + TypeScript (`strict`)** | Componentized interface architecture matching the seven approved UI/UX designs with compile-time type safety. |
 | **Frontend Build & Assets** | **Vite 6 + CSS Design Tokens (`@fontsource`, `lucide-react`)** | Reproducible local production bundles (`wwwroot/`) with locally bundled `Inter` and `JetBrains Mono` fonts and inline SVG graphics—no runtime CDN dependencies. |
-| **Automated Tests** | **xUnit (`2.9.3`) / `Microsoft.NET.Test.Sdk` (`17.13.0`)** | Isolated unit and regression tests using synthetic fixtures for privileged allowlists, IPC auth, elevation fallback, metric-specific validation, Defender state classification, and WebView2 IPC security. |
+| **Local Persistence** | **`Microsoft.Data.Sqlite` (`10.0.0`) + `SQLitePCLRaw.lib.e_sqlite3` (`2.1.14`)** | Standard-user WAL-mode SQLite database at `%LOCALAPPDATA%\VERGIL\vergil.db` with versioned `schema_migrations`, async serialized transactional writes, 7-day telemetry / 90-day activity retention, bounded downsampled `24h`/`7d` history, and safe CSV/TXT/HTML Activity Log exports. |
+| **Automated Tests** | **xUnit (`2.9.3`) / `Microsoft.NET.Test.Sdk` (`17.13.0`)** | Isolated unit and regression tests using synthetic fixtures for SQLite persistence, retention, GPU attribution, safe exports, privileged allowlists, IPC auth, elevation fallback, metric-specific validation, Defender state classification, and WebView2 IPC security. |
 
 ### Controlled Elevation & Official Vendor API Note (Task 004D)
 
@@ -26,10 +27,8 @@ Following project owner approval (November 29, 2026), controlled administrative 
 
 ### Planned Future Integrations (Not Yet Implemented)
 
-- **SQLite**: Local-first persistent storage for `24h`/`7d` historical charts, hardware warning history, and Activity Log.
 - **System Diagnostics**: Read-only system reports, pending restart checks, battery reports, and validated storage/Windows integrity checks.
-- **Controlled Maintenance & Security Workflows**: Strictly allowlisted, previewed, user-confirmed cleanup, `DISM`/`SFC`, Microsoft Defender, and WinGet workflows.
-- **Separate Privilege Elevation Mechanism**: Isolated on-demand elevation for operations requiring administrator rights, keeping the desktop UI unprivileged.
+- **Controlled Maintenance & Security Workflows**: Strictly allowlisted, previewed, user-confirmed cleanup, `DISM`/`SFC`, Microsoft Defender scans/updates, and WinGet workflows.
 
 ---
 
@@ -89,14 +88,13 @@ VERGIL/
 | **Network** | `System.Net.NetworkInformation.NetworkInterface` (`OperationalStatus`, link speed, `GetIPStatistics()` in `KiB/s` and `MiB`), `MSFT_NetAdapter` (`root\StandardCimv2` for language-independent physical vs. virtual classification), and `iphlpapi.dll` `GetIpForwardTable` (local IPv4 default-route primary interface selection). | Counter-only monitoring with manual interface selection; no packet inspection and zero external telemetry transmission. Physical and virtual adapters (e.g., Hyper-V/WSL) are clearly distinguished and never summed together to avoid double-counting. |
 | **Processes** | `System.Diagnostics.Process.GetProcesses()` + `ProcessCpuCalculator` (CPU % from `TotalProcessorTime` deltas, PID reuse detection via `StartTime`, `WorkingSet64` in `MiB`/`GiB`). | Strictly read-only: no termination, suspension, command-line collection, or environment-variable collection. Processes whose CPU counters cannot be read report `AccessDenied` using neutral wording without assuming elevated/protected status. |
 
-### Bounded Session History & Statistics
+### Bounded Session History, Local SQLite Persistence & Statistics
 
-- `TelemetryHistoryTracker` maintains a bounded in-memory circular buffer capped at `1,800` samples (1 hour at 2-second sampling).
-- Supported session ranges: **`5m`**, **`15m`**, and **`1h`**.
+- `TelemetryHistoryTracker` maintains a bounded in-memory circular buffer capped at `1,800` samples (1 hour at 2-second sampling) and hydrates pre-restart samples from SQLite on startup.
+- `SqlitePersistenceStore` (`%LOCALAPPDATA%\VERGIL\vergil.db`, WAL mode, versioned `schema_migrations`) persists strictly validated CPU, Integrated GPU, Dedicated GPU, Memory, Storage, Network, and Battery metrics at 30-second intervals (7-day retention) and structured Activity Log events (90-day retention) via asynchronous serialized transactions.
+- Supported historical ranges: **`5m`**, **`15m`**, **`1h`** (2-second session + hydrated persistence) and **`24h`**, **`7d`** (downsampled SQLite buckets with exact raw-sample `Current`/`Min`/`Avg`/`Max` stats and preserved missing-data gaps).
+- Integrated and dedicated GPU series are tracked and attributed separately (`gpu:integrated:*` vs. `gpu:dedicated:*`) so multi-GPU readings and statistics are always bound to their exact hardware adapter.
 - Rejects unavailable, non-finite, stale (`Availability == Stale` or age > 15s), non-monotonic/duplicate, and implausible temperature readings (`<= 1.0 °C` or ACPI thermal zone sources).
-- Displays only genuinely collected samples (short sessions are never extrapolated; missing readings produce visible chart gaps; isolated single valid samples render as point markers).
-- `Current`, `Min`, `Avg`, and `Max` statistics are computed exclusively from valid retained samples inside the bounded buffer.
-- **`24h`** and **`7d`** ranges remain explicitly unavailable until local SQLite persistence is implemented.
 
 ---
 
