@@ -971,103 +971,120 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         int total = batch.Count;
         int completed = 0;
         var batchResults = new List<SecurityOperationResult>(total);
+        string finalSummary = string.Empty;
 
-        for (int i = 0; i < total; i++)
+        try
         {
-            WinGetAvailableUpdate pkg = batch[i];
-            int pct = (int)Math.Round((i * 100.0) / total);
-            UpdateProgress(
-                i,
-                total,
-                pct,
-                $"Updating {pkg.Name} ({pkg.PackageId} -> {pkg.AvailableVersion}) [{i + 1}/{total}]...");
+            for (int i = 0; i < total; i++)
+            {
+                WinGetAvailableUpdate pkg = batch[i];
+                int pct = (int)Math.Round((i * 100.0) / total);
+                UpdateProgress(
+                    i,
+                    total,
+                    pct,
+                    $"Updating {pkg.Name} ({pkg.PackageId} -> {pkg.AvailableVersion}) [{i + 1}/{total}]...");
 
-            DateTimeOffset started = DateTimeOffset.UtcNow;
-            var sw = Stopwatch.StartNew();
+                DateTimeOffset started = DateTimeOffset.UtcNow;
+                var sw = Stopwatch.StartNew();
 
-            // Strictly allowlisted exact-target WinGet arguments under standard user identity.
-            // ZERO --all, --force, --silent, -h, --ignore-security-hash, --accept-*-agreements, --manifest, --uninstall-previous, or reboot flags!
-            string[] args =
-            [
-                "upgrade",
-                "--id", pkg.PackageId,
-                "--exact",
-                "--source", pkg.Source,
-                "--version", pkg.AvailableVersion
-            ];
+                // Strictly allowlisted exact-target WinGet arguments under standard user identity.
+                // ZERO --all, --force, --silent, -h, --ignore-security-hash, --accept-*-agreements, --manifest, --uninstall-previous, or reboot flags!
+                string[] args =
+                [
+                    "upgrade",
+                    "--id", pkg.PackageId,
+                    "--exact",
+                    "--source", pkg.Source,
+                    "--version", pkg.AvailableVersion
+                ];
 
-            CommandExecutionOutput output = _runner.RunProcess(winGetExe, args, TimeSpan.FromMinutes(15));
-            sw.Stop();
-            DateTimeOffset finished = DateTimeOffset.UtcNow;
+                CommandExecutionOutput output = _runner.RunProcess(winGetExe, args, TimeSpan.FromMinutes(15));
+                sw.Stop();
+                DateTimeOffset finished = DateTimeOffset.UtcNow;
 
-            ClassifiedWinGetInstallOutcome classified = !output.Started || !string.IsNullOrWhiteSpace(output.LaunchError)
-                ? new ClassifiedWinGetInstallOutcome(
-                    SecurityOperationStatus.Failed,
-                    false,
-                    $"Failed to run WinGet for {pkg.PackageId}: {output.LaunchError ?? "unable to launch winget.exe"}.",
-                    [output.LaunchError ?? "Unable to launch winget.exe."])
-                : WinGetOutputParser.ClassifyWinGetUpgradeResult(
-                    pkg.PackageId,
-                    pkg.AvailableVersion,
-                    output.ExitCode,
-                    output.StdOut,
-                    output.StdErr);
+                ClassifiedWinGetInstallOutcome classified = !output.Started || !string.IsNullOrWhiteSpace(output.LaunchError)
+                    ? new ClassifiedWinGetInstallOutcome(
+                        SecurityOperationStatus.Failed,
+                        false,
+                        $"Failed to run WinGet for {pkg.PackageId}: {output.LaunchError ?? "unable to launch winget.exe"}.",
+                        [output.LaunchError ?? "Unable to launch winget.exe."])
+                    : WinGetOutputParser.ClassifyWinGetUpgradeResult(
+                        pkg.PackageId,
+                        pkg.AvailableVersion,
+                        output.ExitCode,
+                        output.StdOut,
+                        output.StdErr);
 
-            var res = CreateResult(
-                kind: SecurityOperationKind.WinGetPackageUpdate,
-                targetId: pkg.PackageId,
-                displayName: $"{pkg.Name} ({pkg.PackageId})",
-                status: classified.Status,
-                started: started,
-                completed: finished,
-                durationMs: sw.ElapsedMilliseconds,
-                usedElevation: false, // WinGet ALWAYS runs under standard user; trusted installers request UAC themselves.
-                exitCode: output.Started ? output.ExitCode : null,
-                verBefore: pkg.InstalledVersion,
-                verTarget: pkg.AvailableVersion,
-                verAfter: classified.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired
-                    ? pkg.AvailableVersion
-                    : pkg.InstalledVersion,
-                restartRequired: classified.RestartRequired,
-                dataSource: $"Windows Package Manager (winget upgrade --id {pkg.PackageId} --exact --source {pkg.Source} --version {pkg.AvailableVersion})",
-                summary: classified.Summary,
-                details: classified.Details,
-                rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)));
+                var res = CreateResult(
+                    kind: SecurityOperationKind.WinGetPackageUpdate,
+                    targetId: pkg.PackageId,
+                    displayName: $"{pkg.Name} ({pkg.PackageId})",
+                    status: classified.Status,
+                    started: started,
+                    completed: finished,
+                    durationMs: sw.ElapsedMilliseconds,
+                    usedElevation: false, // WinGet ALWAYS runs under standard user; trusted installers request UAC themselves.
+                    exitCode: output.Started ? output.ExitCode : null,
+                    verBefore: pkg.InstalledVersion,
+                    verTarget: pkg.AvailableVersion,
+                    verAfter: classified.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired
+                        ? pkg.AvailableVersion
+                        : pkg.InstalledVersion,
+                    restartRequired: classified.RestartRequired,
+                    dataSource: $"Windows Package Manager (winget upgrade --id {pkg.PackageId} --exact --source {pkg.Source} --version {pkg.AvailableVersion})",
+                    summary: classified.Summary,
+                    details: classified.Details,
+                    rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)));
 
-            RecordResult(res);
-            batchResults.Add(res);
-            completed++;
+                RecordResult(res);
+                batchResults.Add(res);
+                completed++;
+            }
+
+            // Refresh installed/available versions via WinGet discovery after sequential completion.
+            UpdateProgress(completed, total, 95, "Refreshing available WinGet updates after installation...");
+            try
+            {
+                _ = DiscoverWinGetUpdates();
+            }
+            catch
+            {
+                // Preserve completed batch results even if post-update refresh fails transiently.
+            }
+
+            int okCount = batchResults.Count(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired);
+            int restartCount = batchResults.Count(r => r.RestartRequired);
+            int failCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Failed);
+            int skipCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Skipped);
+            int inconclusiveCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Inconclusive);
+
+            finalSummary =
+                $"Finished {total} package update(s): {okCount} succeeded"
+                + (restartCount > 0 ? $" ({restartCount} require manual restart)" : string.Empty)
+                + (skipCount > 0 ? $", {skipCount} skipped" : string.Empty)
+                + (inconclusiveCount > 0 ? $", {inconclusiveCount} inconclusive" : string.Empty)
+                + (failCount > 0 ? $", {failCount} failed" : string.Empty)
+                + ".";
         }
-
-        // Refresh installed/available versions via WinGet discovery after sequential completion.
-        UpdateProgress(completed, total, 95, "Refreshing available WinGet updates after installation...");
-        _ = DiscoverWinGetUpdates();
-
-        int okCount = batchResults.Count(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired);
-        int restartCount = batchResults.Count(r => r.RestartRequired);
-        int failCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Failed);
-        int skipCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Skipped);
-        int inconclusiveCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Inconclusive);
-
-        string batchSummary =
-            $"Finished {total} package update(s): {okCount} succeeded"
-            + (restartCount > 0 ? $" ({restartCount} require manual restart)" : string.Empty)
-            + (skipCount > 0 ? $", {skipCount} skipped" : string.Empty)
-            + (inconclusiveCount > 0 ? $", {inconclusiveCount} inconclusive" : string.Empty)
-            + (failCount > 0 ? $", {failCount} failed" : string.Empty)
-            + ".";
-
-        lock (_stateLock)
+        catch (Exception ex)
         {
-            _progress = new SecurityOperationProgress(
-                IsRunning: false,
-                ActiveKind: null,
-                ActiveLabel: null,
-                CompletedCount: completed,
-                TotalCount: total,
-                ProgressPercent: 100,
-                StatusMessage: batchSummary,
-                StartedAtUtc: _progress.StartedAtUtc);
+            finalSummary = $"WinGet update batch stopped unexpectedly: {ex.Message}";
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                _progress = new SecurityOperationProgress(
+                    IsRunning: false,
+                    ActiveKind: null,
+                    ActiveLabel: null,
+                    CompletedCount: completed,
+                    TotalCount: total,
+                    ProgressPercent: batchResults.Count > 0 && batchResults.All(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired) ? 100 : null,
+                    StatusMessage: string.IsNullOrWhiteSpace(finalSummary) ? "WinGet update batch finished." : finalSummary,
+                    StartedAtUtc: _progress.StartedAtUtc);
+            }
         }
     }
 

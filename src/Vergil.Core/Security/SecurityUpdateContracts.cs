@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace Vergil.Core.Security;
@@ -67,9 +68,9 @@ public sealed record WinGetDiscoveryResult(
     string? ErrorMessage = null);
 
 public sealed record WinGetSelectedPackageRequest(
-    string PackageId,
-    string Source,
-    string TargetVersion);
+    [property: JsonPropertyName("packageId")] string PackageId,
+    [property: JsonPropertyName("source")] string Source,
+    [property: JsonPropertyName("targetVersion")] string TargetVersion);
 
 public sealed record SecurityOperationProgress(
     bool IsRunning,

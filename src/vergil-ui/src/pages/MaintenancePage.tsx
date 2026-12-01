@@ -1,7 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Lock,
@@ -9,14 +8,19 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
-  SlidersHorizontal,
   Trash2,
   Wrench
 } from 'lucide-react';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
-import { formatBytesCompact, formatTimestampDateTime } from '../utils/formatters';
+import {
+  localizeMaintenanceOpDef,
+  localizeMaintenanceOpName,
+  localizeMaintenanceRecommendation,
+  localizeRuntimeText
+} from '../i18n/domainLocalizer';
+import { formatBytesCompact, formatNumberLocale, formatTimestampDateTime } from '../utils/formatters';
 import type {
   MaintenanceCategory,
   MaintenanceOperationDefinition,
@@ -29,50 +33,20 @@ import {
   requestMaintenanceState
 } from '../services/hostBridge';
 
+type MaintenanceViewTab = 'operations' | 'history';
+
 interface MaintenancePageProps {
   hostAvailable: boolean;
+  initialFocusOperationId?: string | null;
+  onConsumeFocusOperation?: () => void;
   onOperationCompleted?: () => void;
 }
 
-function formatBytes(bytes: number): string {
-  return formatBytesCompact(bytes);
-}
-
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms} ms`;
-  const sec = ms / 1000;
-  if (sec < 60) return `${sec.toFixed(1)} s`;
-  const m = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return `${m}m ${rem}s`;
-}
-
-function formatTimestamp(iso?: string | null): string {
-  return formatTimestampDateTime(iso);
-}
-
-function statusLabel(status: MaintenanceOperationStatus): string {
-  switch (status) {
-    case 'NotRun':
-      return 'Not run';
-    case 'PreviewReady':
-      return 'Preview ready';
-    case 'Running':
-      return 'Running';
-    case 'Completed':
-      return 'Completed';
-    case 'PartiallyCompleted':
-      return 'Partially completed';
-    case 'Failed':
-      return 'Failed';
-    case 'Skipped':
-      return 'Skipped';
-    case 'Unavailable':
-      return 'Unavailable';
-    case 'Inconclusive':
-      return 'Inconclusive';
-  }
-}
+const CATEGORY_ORDER: Array<{ id: MaintenanceCategory; icon: typeof Trash2 }> = [
+  { id: 'Cleanup', icon: Trash2 },
+  { id: 'WindowsMaintenance', icon: Wrench },
+  { id: 'SystemRepair', icon: ShieldAlert }
+];
 
 function statusTone(status: MaintenanceOperationStatus): BadgeTone {
   switch (status) {
@@ -93,37 +67,51 @@ function statusTone(status: MaintenanceOperationStatus): BadgeTone {
   }
 }
 
-const CATEGORY_SECTIONS: Array<{
-  id: MaintenanceCategory;
-  title: string;
-  badge: string;
-  icon: typeof Trash2;
-}> = [
-  { id: 'Cleanup', title: 'System Cleanup', badge: 'Standard User · Preview Required', icon: Trash2 },
-  { id: 'WindowsMaintenance', title: 'Windows Maintenance', badge: 'Elevated Servicing', icon: Wrench },
-  { id: 'SystemRepair', title: 'System Repair', badge: 'Elevated Servicing · Confirmation Required', icon: ShieldAlert }
-];
+function formatDuration(ms: number, locale: string): string {
+  if (ms < 1000) return `${formatNumberLocale(ms, 0, locale)} ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${formatNumberLocale(sec, 1, locale)} s`;
+  const m = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${m}m ${rem}s`;
+}
 
-export function MaintenancePage({ hostAvailable, onOperationCompleted }: MaintenancePageProps) {
-  const { t } = useI18n();
+export function MaintenancePage({
+  hostAvailable,
+  initialFocusOperationId,
+  onConsumeFocusOperation,
+  onOperationCompleted
+}: MaintenancePageProps) {
+  const { t, language, locale, unitSystem } = useI18n();
+  const [viewTab, setViewTab] = useState<MaintenanceViewTab>('operations');
   const [state, setState] = useState<MaintenanceStateSnapshot | null>(null);
-  const [selectedOpId, setSelectedOpId] = useState<string | null>(null); // Never preselect any destructive action
+  const [selectedOpId, setSelectedOpId] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [banner, setBanner] = useState<{ text: string; tone: BadgeTone } | null>(null);
-  const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
+  const reviewPanelRef = useRef<HTMLDivElement | null>(null);
   const wasRunningRef = useRef(false);
+
+  const localizeStatus = (status: MaintenanceOperationStatus): string =>
+    t(`maintenance.status.${status}` as Parameters<typeof t>[0]);
+
+  const localizeCatTitle = (cat: MaintenanceCategory): string =>
+    t(`maintenance.cat.${cat}` as Parameters<typeof t>[0]);
+
+  const localizeCatBadge = (cat: MaintenanceCategory): string =>
+    t(`maintenance.cat.${cat}.badge` as Parameters<typeof t>[0]);
 
   const refreshState = useCallback(async () => {
     if (!hostAvailable) return;
-    const snap = await requestMaintenanceState();
-    if (snap) {
-      setState(snap);
-      if (wasRunningRef.current && !snap.progress.isRunning) {
+    const next = await requestMaintenanceState();
+    if (next) {
+      setState(next);
+      if (wasRunningRef.current && !next.progress.isRunning) {
         onOperationCompleted?.();
       }
-      wasRunningRef.current = snap.progress.isRunning;
+      wasRunningRef.current = next.progress.isRunning;
     }
   }, [hostAvailable, onOperationCompleted]);
 
@@ -132,46 +120,83 @@ export function MaintenancePage({ hostAvailable, onOperationCompleted }: Mainten
   }, [refreshState]);
 
   const isRunning = state?.progress.isRunning ?? false;
-
-  // Poll every 1s only while an operation is actively executing.
   useEffect(() => {
     if (!hostAvailable || !isRunning) return;
-    const timer = window.setInterval(() => {
+    const id = window.setInterval(() => {
       void refreshState();
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => window.clearInterval(id);
   }, [hostAvailable, isRunning, refreshState]);
 
-  const catalog = state?.catalog ?? [];
-  const progress = state?.progress;
-  const recommendations = state?.recommendations ?? [];
-  const recentResults = state?.recentResults ?? [];
+  const catalog = useMemo(
+    () => (state?.catalog ?? []).map((op) => localizeMaintenanceOpDef(language, op)),
+    [state?.catalog, language]
+  );
   const latestByOp = state?.latestByOperationId ?? {};
+  const recentResults = state?.recentResults ?? [];
+  const recommendations = useMemo(
+    () => (state?.recommendations ?? []).map((rec) => localizeMaintenanceRecommendation(language, rec)),
+    [state?.recommendations, language]
+  );
+  const progress = state?.progress;
   const tempPreview = state?.latestTempPreview ?? null;
-  const rbPreview = state?.latestRecycleBinPreview ?? null;
+  const recyclePreview = state?.latestRecycleBinPreview ?? null;
 
-  const selectedDef: MaintenanceOperationDefinition | null = useMemo(
-    () => catalog.find((d) => d.operationId === selectedOpId) ?? null,
+  const selectedOp: MaintenanceOperationDefinition | null = useMemo(
+    () => catalog.find((c) => c.operationId === selectedOpId) ?? null,
     [catalog, selectedOpId]
   );
 
-  // Reset confirmation whenever user changes selected operation.
-  const handleSelectOperation = (operationId: string) => {
-    if (isRunning) return;
-    setSelectedOpId(operationId);
+  const scrollToReview = useCallback(() => {
+    window.setTimeout(() => {
+      reviewPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }, []);
+
+  // When navigated from a Diagnostics finding, focus the relevant review panel WITHOUT auto-executing.
+  useEffect(() => {
+    if (!initialFocusOperationId || catalog.length === 0) return;
+    const match = catalog.find((c) => c.operationId === initialFocusOperationId);
+    if (match) {
+      setViewTab('operations');
+      setSelectedOpId(match.operationId);
+      setConfirmed(false);
+      scrollToReview();
+    }
+    onConsumeFocusOperation?.();
+  }, [initialFocusOperationId, catalog, onConsumeFocusOperation, scrollToReview]);
+
+  // Single clear entry action per operation: previews automatically when required and brings user to review panel.
+  const handleOpenReview = async (op: MaintenanceOperationDefinition) => {
+    setSelectedOpId(op.operationId);
     setConfirmed(false);
     setBanner(null);
+
+    if (op.supportsPreview && hostAvailable && !isRunning) {
+      setBusyAction(true);
+      try {
+        const resp = await previewMaintenanceOperation(op.operationId);
+        if (resp) {
+          setBanner({ text: localizeRuntimeText(language, resp.message), tone: resp.ok ? 'accent' : 'warning' });
+        }
+        await refreshState();
+      } finally {
+        setBusyAction(false);
+      }
+    }
+
+    scrollToReview();
   };
 
-  const handleGeneratePreview = async (operationId: string) => {
-    if (!hostAvailable || isRunning) return;
-    setSelectedOpId(operationId);
-    setConfirmed(false);
+  const handleRefreshPreview = async () => {
+    if (!selectedOp || !selectedOp.supportsPreview || !hostAvailable || isRunning) return;
     setBusyAction(true);
-    setBanner(null);
+    setConfirmed(false);
     try {
-      const resp = await previewMaintenanceOperation(operationId);
-      setBanner({ text: resp.message, tone: resp.ok ? 'accent' : 'warning' });
+      const resp = await previewMaintenanceOperation(selectedOp.operationId);
+      if (resp) {
+        setBanner({ text: localizeRuntimeText(language, resp.message), tone: resp.ok ? 'accent' : 'warning' });
+      }
       await refreshState();
     } finally {
       setBusyAction(false);
@@ -179,686 +204,482 @@ export function MaintenancePage({ hostAvailable, onOperationCompleted }: Mainten
   };
 
   const activePreviewId = useMemo(() => {
-    if (!selectedDef) return undefined;
-    if (selectedDef.operationId === 'cleanup:tempFiles') return tempPreview?.previewId;
-    if (selectedDef.operationId === 'cleanup:recycleBin') return rbPreview?.isAvailable ? rbPreview.previewId : undefined;
+    if (!selectedOp) return undefined;
+    if (selectedOp.operationId === 'cleanup:tempFiles') return tempPreview?.previewId;
+    if (selectedOp.operationId === 'cleanup:recycleBin') return recyclePreview?.previewId;
     return undefined;
-  }, [selectedDef, tempPreview, rbPreview]);
+  }, [selectedOp, tempPreview, recyclePreview]);
 
-  const canExecuteSelected = useMemo(() => {
-    if (!hostAvailable || !selectedDef || isRunning || busyAction || !confirmed) {
-      return false;
-    }
-    if (selectedDef.supportsPreview) {
-      return Boolean(activePreviewId);
-    }
-    return true;
-  }, [hostAvailable, selectedDef, isRunning, busyAction, confirmed, activePreviewId]);
+  const canExecuteSelected = Boolean(
+    selectedOp &&
+      hostAvailable &&
+      !isRunning &&
+      !busyAction &&
+      confirmed &&
+      (!selectedOp.supportsPreview || Boolean(activePreviewId))
+  );
 
-  const handleExecuteSelected = async () => {
-    if (!selectedDef || !canExecuteSelected) return;
+  const handleExecute = async () => {
+    if (!selectedOp || !canExecuteSelected) return;
     setBusyAction(true);
     setBanner(null);
     try {
-      const resp = await executeMaintenanceOperation(
-        selectedDef.operationId,
-        true,
-        activePreviewId
-      );
+      const resp = await executeMaintenanceOperation(selectedOp.operationId, true, activePreviewId);
       if (resp.started) {
         wasRunningRef.current = true;
         setConfirmed(false);
-        setBanner({ text: resp.message, tone: 'accent' });
+        setBanner({ text: localizeRuntimeText(language, resp.message), tone: 'accent' });
         await refreshState();
       } else {
-        setBanner({ text: resp.message, tone: 'warning' });
+        setBanner({ text: localizeRuntimeText(language, resp.message), tone: 'warning' });
       }
     } finally {
       setBusyAction(false);
     }
   };
 
-  // Current step indicator for the 5-step guided flow
-  const currentStep = useMemo(() => {
-    if (isRunning) return 4;
-    if (!selectedDef) return 1;
-    if (selectedDef.supportsPreview && !activePreviewId) return 2;
-    if (!confirmed) return 3;
-    return 3;
-  }, [isRunning, selectedDef, activePreviewId, confirmed]);
-
   return (
-    <>
+    <div className="vergil-page">
       <PageHeader
         title={t('maintenance.title')}
         subtitle={t('maintenance.subtitle')}
         rightSlot={
-          <StatusBadge
-            label={isRunning ? 'Operation in progress' : 'Manual confirmation enforced'}
-            tone={isRunning ? 'accent' : 'normal'}
-          />
-        }
-      />
-
-      {/* 5-Step Workflow Status Header */}
-      <section className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px', flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-            <div
-              style={{
-                width: '40px',
-                height: '40px',
-                borderRadius: 'var(--radius-md)',
-                backgroundColor: 'var(--bg-canvas)',
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: 'var(--accent-primary)',
-                flexShrink: 0
-              }}
-            >
-              <SlidersHorizontal size={18} />
-            </div>
-            <div>
-              <h2 className="vergil-panel-title">Guided maintenance workflow</h2>
-              <p style={{ margin: '2px 0 0', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                1. Select operation · 2. Preview / review scope · 3. Confirm explicitly · 4. Execute · 5. Inspect persisted result
-              </p>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-            {[
-              { n: 1, label: '1. Select' },
-              { n: 2, label: '2. Preview / Review' },
-              { n: 3, label: '3. Confirm' },
-              { n: 4, label: '4. Execute' },
-              { n: 5, label: '5. Result' }
-            ].map((s) => (
-              <StatusBadge
-                key={s.n}
-                label={s.label}
-                tone={currentStep === s.n ? 'accent' : recentResults.length > 0 && s.n === 5 && !isRunning ? 'normal' : 'neutral'}
-              />
-            ))}
-          </div>
-        </div>
-
-        {/* Distinct Active Execution & Progress Banner */}
-        {isRunning && progress && (
-          <div
-            style={{
-              padding: '12px 14px',
-              borderRadius: 'var(--radius-sm)',
-              backgroundColor: 'rgba(88, 166, 255, 0.08)',
-              border: '1px solid var(--accent-primary)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '8px'
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
-                <RefreshCw size={15} color="#58A6FF" />
-                <span>Executing: {progress.activeOperationName}</span>
-              </div>
-              <span className="vergil-mono" style={{ fontSize: '12px', color: 'var(--accent-primary)' }}>
-                {progress.progressPercent !== null && progress.progressPercent !== undefined
-                  ? `${progress.progressPercent}%`
-                  : 'In progress...'}
-              </span>
-            </div>
-
-            <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-              {progress.statusMessage}
-            </div>
-
-            {/* Real determinate bar when percent is reported, indeterminate visual bar otherwise */}
-            <div
-              style={{
-                width: '100%',
-                height: '6px',
-                borderRadius: '3px',
-                backgroundColor: 'var(--bg-canvas)',
-                overflow: 'hidden',
-                border: '1px solid var(--border-subtle)'
-              }}
-            >
-              {progress.progressPercent !== null && progress.progressPercent !== undefined ? (
-                <div
-                  style={{
-                    width: `${Math.max(2, Math.min(100, progress.progressPercent))}%`,
-                    height: '100%',
-                    backgroundColor: 'var(--accent-primary)',
-                    transition: 'width 0.3s ease'
-                  }}
-                />
-              ) : (
-                <div
-                  style={{
-                    width: '35%',
-                    height: '100%',
-                    backgroundColor: 'var(--accent-primary)',
-                    opacity: 0.75
-                  }}
-                />
-              )}
-            </div>
-
-            {progress.isServicingOperation && (
-              <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                Servicing safety active: Windows servicing cannot be force-cancelled once started and runs detached so closing VERGIL will never interrupt or corrupt Windows servicing.
-              </div>
-            )}
-          </div>
-        )}
-
-        {banner && (
-          <div
-            style={{
-              padding: '8px 12px',
-              borderRadius: 'var(--radius-sm)',
-              backgroundColor: 'var(--bg-canvas)',
-              border: '1px solid var(--border-muted)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              fontSize: '12.5px'
-            }}
-          >
-            <span>{banner.text}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <StatusBadge
-              label={banner.tone === 'warning' ? 'Notice' : banner.tone === 'normal' ? 'Done' : 'Status'}
-              tone={banner.tone}
+              label={isRunning ? t('maintenance.badge.running') : t('maintenance.badge.manual')}
+              tone={isRunning ? 'accent' : 'normal'}
             />
-          </div>
-        )}
-      </section>
-
-      {/* Diagnostic-Driven Recommendations (Advisory Only — Never Auto-Executed) */}
-      {recommendations.length > 0 && (
-        <section className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '10px', borderColor: 'rgba(210, 153, 34, 0.45)' }}>
-          <div className="vergil-panel-header" style={{ marginBottom: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <AlertTriangle size={15} color="#D29922" />
-              <h3 className="vergil-panel-title">Recommendations from Diagnostics</h3>
-            </div>
-            <StatusBadge label="Advisory only · Manual review required" tone="warning" />
-          </div>
-
-          {recommendations.map((rec) => (
-            <div
-              key={`${rec.operationId}-${rec.sourceDiagnosticCheckId}`}
-              className="vergil-row-item"
-              style={{ alignItems: 'center', gap: '12px' }}
-            >
-              <div>
-                <div className="vergil-row-title">{rec.title}</div>
-                <div className="vergil-row-desc">
-                  {rec.reason} (Source: {rec.sourceDiagnosticCheckId} · {formatTimestamp(rec.sourceCompletedAtUtc)})
-                </div>
-              </div>
-              <button
-                type="button"
-                className="vergil-btn vergil-btn-secondary"
-                disabled={isRunning || !hostAvailable}
-                onClick={() => handleSelectOperation(rec.operationId)}
-              >
-                Review
-              </button>
-            </div>
-          ))}
-        </section>
-      )}
-
-      {/* Operation Selection Categories */}
-      {CATEGORY_SECTIONS.map((section) => {
-        const Icon = section.icon;
-        const ops = catalog.filter((c) => c.category === section.id);
-        return (
-          <section key={section.id} className="vergil-panel">
-            <div className="vergil-panel-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Icon size={15} color="#58A6FF" />
-                <h3 className="vergil-panel-title">{section.title}</h3>
-              </div>
-              <StatusBadge label={section.badge} tone="neutral" />
-            </div>
-
-            {ops.map((op) => {
-              const isSelected = selectedOpId === op.operationId;
-              const isThisRunning = isRunning && progress?.activeOperationId === op.operationId;
-              const latest = latestByOp[op.operationId];
-              const effectiveStatus: MaintenanceOperationStatus = isThisRunning
-                ? 'Running'
-                : op.operationId === 'cleanup:tempFiles' && tempPreview
-                  ? 'PreviewReady'
-                  : op.operationId === 'cleanup:recycleBin' && rbPreview?.isAvailable
-                    ? 'PreviewReady'
-                    : latest?.status ?? 'NotRun';
-
-              return (
-                <div
-                  key={op.operationId}
-                  className="vergil-row-item"
-                  style={{
-                    padding: '10px 12px',
-                    marginBottom: '6px',
-                    borderRadius: 'var(--radius-sm)',
-                    border: `1px solid ${isThisRunning ? 'var(--accent-primary)' : isSelected ? 'var(--accent-primary)' : 'var(--border-muted)'}`,
-                    backgroundColor: isSelected ? 'rgba(88, 166, 255, 0.06)' : 'var(--bg-canvas)',
-                    alignItems: 'center',
-                    gap: '12px'
-                  }}
-                >
-                  <div style={{ flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <span className="vergil-row-title">{op.displayName}</span>
-                      <StatusBadge label={statusLabel(effectiveStatus)} tone={statusTone(effectiveStatus)} />
-                      {op.requiresElevation && <StatusBadge label="Admin (UAC)" tone="accent" />}
-                      {op.usesWindowsUpdate && <StatusBadge label="May use Windows Update" tone="warning" />}
-                    </div>
-                    <div className="vergil-row-desc" style={{ marginTop: '3px' }}>
-                      {op.purpose}
-                    </div>
-                    <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', marginTop: '3px' }}>
-                      Expected duration: {op.expectedDuration}
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
-                    {op.supportsPreview && (
-                      <button
-                        type="button"
-                        className="vergil-btn vergil-btn-secondary"
-                        disabled={!hostAvailable || isRunning || busyAction}
-                        onClick={() => void handleGeneratePreview(op.operationId)}
-                      >
-                        <Search size={13} />
-                        <span>Preview</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`vergil-btn ${isSelected ? 'vergil-btn-primary' : 'vergil-btn-secondary'}`}
-                      disabled={!hostAvailable || isRunning}
-                      onClick={() => handleSelectOperation(op.operationId)}
-                    >
-                      <span>{isSelected ? 'Reviewing' : 'Review'}</span>
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </section>
-        );
-      })}
-
-      {/* Step 2 & 3: Selected Operation Review, Preview Details & Explicit Confirmation */}
-      {selectedDef && !isRunning && (
-        <section
-          className="vergil-panel"
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '14px',
-            borderColor: 'var(--accent-primary)'
-          }}
-        >
-          <div className="vergil-panel-header" style={{ marginBottom: 0 }}>
-            <div>
-              <h3 className="vergil-panel-title">Review & confirm: {selectedDef.displayName}</h3>
-              <div className="vergil-mono" style={{ fontSize: '11.5px', color: 'var(--text-muted)', marginTop: '3px' }}>
-                Scope: {selectedDef.exactCommandOrScope}
-              </div>
-            </div>
             <button
               type="button"
               className="vergil-btn vergil-btn-secondary"
-              style={{ height: '28px', fontSize: '12px' }}
-              onClick={() => {
-                setSelectedOpId(null);
-                setConfirmed(false);
-              }}
+              disabled={!hostAvailable || busyAction}
+              onClick={() => void refreshState()}
             >
-              Close review
+              <RefreshCw size={13} />
+              <span>{t('common.refresh')}</span>
             </button>
           </div>
+        }
+      />
 
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-              gap: '10px',
-              padding: '10px 12px',
-              borderRadius: 'var(--radius-sm)',
-              backgroundColor: 'var(--bg-canvas)',
-              border: '1px solid var(--border-muted)',
-              fontSize: '12.5px'
-            }}
-          >
-            <div>
-              <div style={{ fontWeight: 600, marginBottom: '3px' }}>Purpose</div>
-              <div style={{ color: 'var(--text-secondary)', lineHeight: 1.45 }}>{selectedDef.purpose}</div>
-            </div>
-            <div>
-              <div style={{ fontWeight: 600, marginBottom: '3px' }}>Consequences & Guardrails</div>
-              <div style={{ color: 'var(--text-secondary)', lineHeight: 1.45 }}>{selectedDef.consequences}</div>
-            </div>
-            <div>
-              <div style={{ fontWeight: 600, marginBottom: '3px' }}>Execution Profile</div>
-              <div style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                <div>Duration: {selectedDef.expectedDuration}</div>
-                <div>Privilege: {selectedDef.requiresElevation ? 'Elevated via Vergil.Launcher (UAC)' : 'Standard User'}</div>
-                <div>Restart: {selectedDef.mayRequireRestart ? 'Manual restart may be recommended afterward (never automatic)' : 'Not typically required'}</div>
-                {selectedDef.usesWindowsUpdate && (
-                  <div style={{ color: '#D29922', marginTop: '3px' }}>
-                    Network disclosure: DISM /RestoreHealth may contact Windows Update to download healthy source files.
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Preview Panel for Temporary Files */}
-          {selectedDef.operationId === 'cleanup:tempFiles' && (
+      {/* Active Progress & Status Banner */}
+      {(isRunning || banner) && (
+        <section className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          {isRunning && progress && (
             <div
-              style={{
-                padding: '12px',
-                borderRadius: 'var(--radius-sm)',
-                backgroundColor: 'var(--bg-canvas)',
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '10px'
-              }}
+              className="vergil-subpanel"
+              style={{ borderColor: 'var(--accent-primary)', backgroundColor: 'rgba(88, 166, 255, 0.08)', display: 'flex', flexDirection: 'column', gap: '6px' }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                <strong style={{ fontSize: '13px' }}>Temporary Files Preview</strong>
-                <button
-                  type="button"
-                  className="vergil-btn vergil-btn-secondary"
-                  style={{ height: '28px', fontSize: '12px' }}
-                  disabled={busyAction}
-                  onClick={() => void handleGeneratePreview('cleanup:tempFiles')}
-                >
-                  <Search size={13} />
-                  <span>{tempPreview ? 'Refresh Preview' : 'Generate Preview'}</span>
-                </button>
+                <span style={{ fontWeight: 600, fontSize: '13px' }}>
+                  {progress.activeOperationName
+                    ? localizeMaintenanceOpName(language, progress.activeOperationId, progress.activeOperationName)
+                    : t('maintenance.badge.running')}
+                </span>
+                <span className="font-mono" style={{ fontSize: '12px', color: 'var(--accent-primary)' }}>
+                  {progress.progressPercent !== null && progress.progressPercent !== undefined
+                    ? `${progress.progressPercent}%`
+                    : t('common.loading')}
+                </span>
               </div>
-
-              {!tempPreview ? (
-                <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                  Generate a live preview first to inspect allowlisted current-user temporary directories, eligible file count, and estimated recoverable space before confirmation is enabled.
+              {progress.statusMessage && (
+                <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                  {localizeRuntimeText(language, progress.statusMessage)}
                 </div>
-              ) : (
-                <>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', fontSize: '12.5px' }}>
-                    <span>
-                      <strong>Eligible files:</strong> <span className="vergil-mono">{tempPreview.eligibleFileCount.toLocaleString()}</span>
-                    </span>
-                    <span>
-                      <strong>Estimated recoverable:</strong> <span className="vergil-mono">{formatBytes(tempPreview.estimatedRecoverableBytes)}</span>
-                    </span>
-                    <span style={{ color: 'var(--text-secondary)' }}>
-                      Excluded: {tempPreview.excludedActiveOrRecentCount} recent · {tempPreview.excludedLockedCount} locked · {tempPreview.excludedReparseOrHardLinkCount} reparse/hard-link · {tempPreview.excludedProtectedCount} protected
-                    </span>
-                  </div>
-
-                  <div className="vergil-mono" style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                    Allowlisted roots: {tempPreview.scannedRoots.join(' | ') || 'None'}
-                  </div>
-
-                  {tempPreview.sampleCandidates.length > 0 && (
-                    <div style={{ maxHeight: '180px', overflow: 'auto', border: '1px solid var(--border-muted)', borderRadius: 'var(--radius-sm)' }}>
-                      <table className="vergil-table">
-                        <thead>
-                          <tr>
-                            <th>Relative Path (Largest Candidates)</th>
-                            <th>Size</th>
-                            <th>Last Modified</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {tempPreview.sampleCandidates.slice(0, 20).map((c) => (
-                            <tr key={c.candidateId}>
-                              <td className="vergil-mono" style={{ fontSize: '11.5px' }}>
-                                {c.directoryLabel}\{c.relativeName}
-                              </td>
-                              <td className="vergil-mono" style={{ fontSize: '11.5px', whiteSpace: 'nowrap' }}>
-                                {formatBytes(c.sizeBytes)}
-                              </td>
-                              <td style={{ fontSize: '11.5px', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                                {formatTimestamp(c.lastWriteUtc)}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </>
               )}
-            </div>
-          )}
-
-          {/* Preview Panel for Recycle Bin */}
-          {selectedDef.operationId === 'cleanup:recycleBin' && (
-            <div
-              style={{
-                padding: '12px',
-                borderRadius: 'var(--radius-sm)',
-                backgroundColor: 'var(--bg-canvas)',
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-                <strong style={{ fontSize: '13px' }}>Recycle Bin Preview (Current User)</strong>
-                <button
-                  type="button"
-                  className="vergil-btn vergil-btn-secondary"
-                  style={{ height: '28px', fontSize: '12px' }}
-                  disabled={busyAction}
-                  onClick={() => void handleGeneratePreview('cleanup:recycleBin')}
-                >
-                  <Search size={13} />
-                  <span>{rbPreview ? 'Refresh Preview' : 'Inspect Recycle Bin'}</span>
-                </button>
-              </div>
-
-              {!rbPreview ? (
-                <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                  Click Inspect Recycle Bin to check item count and recoverable space before confirmation is enabled.
-                </div>
-              ) : !rbPreview.isAvailable ? (
-                <div style={{ fontSize: '12.5px', color: '#D29922' }}>
-                  {rbPreview.unavailableReason ?? 'Unable to inspect Recycle Bin.'}
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '18px', fontSize: '12.5px' }}>
-                  <span>
-                    <strong>Items:</strong> <span className="vergil-mono">{rbPreview.itemCount.toLocaleString()}</span>
-                  </span>
-                  <span>
-                    <strong>Estimated recoverable:</strong> <span className="vergil-mono">{formatBytes(rbPreview.estimatedRecoverableBytes)}</span>
-                  </span>
-                  <span style={{ color: '#D29922' }}>
-                    Warning: Emptying the Recycle Bin permanently deletes these items and cannot be undone.
-                  </span>
+              {progress.isServicingOperation && (
+                <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
+                  {t('diagnostics.servicingCancelNote')}
                 </div>
               )}
             </div>
           )}
 
-          {/* Explicit Confirmation Checkbox & Execute Button */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '14px',
-              flexWrap: 'wrap',
-              paddingTop: '10px',
-              borderTop: '1px solid var(--border-muted)'
-            }}
-          >
-            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={confirmed}
-                disabled={selectedDef.supportsPreview && !activePreviewId}
-                onChange={(e) => setConfirmed(e.target.checked)}
-              />
-              <span>
-                {selectedDef.isIrreversible
-                  ? `I have reviewed the preview and confirm permanent execution of ${selectedDef.displayName}.`
-                  : `I have reviewed the command, consequences, and disclosures and confirm running ${selectedDef.displayName}.`}
-              </span>
-            </label>
-
-            <button
-              type="button"
-              className="vergil-btn vergil-btn-primary"
-              disabled={!canExecuteSelected}
-              onClick={() => void handleExecuteSelected()}
-            >
-              {selectedDef.requiresElevation ? <Lock size={14} /> : <Play size={14} />}
-              <span>Confirm & Execute</span>
-            </button>
-          </div>
+          {banner && (
+            <div className={`vergil-notice ${banner.tone === 'warning' ? 'warning' : ''}`} role="status">
+              <span>{banner.text}</span>
+              <StatusBadge label={t('common.status')} tone={banner.tone} />
+            </div>
+          )}
         </section>
       )}
 
-      {/* Step 5: Persisted Recent Maintenance Results */}
-      <section className="vergil-table-wrap">
-        <div
-          style={{
-            padding: '12px 14px',
-            borderBottom: '1px solid var(--border-subtle)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between'
-          }}
+      {/* Separate Available Operations from Maintenance History */}
+      <div className="vergil-tabs" role="tablist" aria-label={t('maintenance.title')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewTab === 'operations'}
+          className={`vergil-tab ${viewTab === 'operations' ? 'active' : ''}`}
+          onClick={() => setViewTab('operations')}
         >
-          <h3 className="vergil-panel-title">Recent maintenance results</h3>
-          <StatusBadge
-            label={recentResults.length > 0 ? `${recentResults.length} recorded` : 'No maintenance runs yet'}
-            tone={recentResults.length > 0 ? 'accent' : 'neutral'}
-          />
-        </div>
-        <table className="vergil-table">
-          <thead>
-            <tr>
-              <th>Operation</th>
-              <th>Status</th>
-              <th>Summary</th>
-              <th>Executed</th>
-              <th>Duration</th>
-              <th>Details</th>
-            </tr>
-          </thead>
-          <tbody>
-            {recentResults.length === 0 ? (
-              <tr>
-                <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 14px' }}>
-                  No maintenance or repair operations have been executed yet. Select an operation above to preview or review.
-                </td>
-              </tr>
-            ) : (
-              recentResults.map((res, idx) => {
-                const rowKey = `${res.operationId}-${res.completedAtUtc}-${idx}`;
-                const expanded = expandedRowKey === rowKey;
+          {t('maintenance.tab.operations')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewTab === 'history'}
+          className={`vergil-tab ${viewTab === 'history' ? 'active' : ''}`}
+          onClick={() => setViewTab('history')}
+        >
+          {t('maintenance.tab.history')} ({recentResults.length})
+        </button>
+      </div>
 
-                return (
-                  <Fragment key={rowKey}>
-                    <tr onClick={() => setExpandedRowKey(expanded ? null : rowKey)} style={{ cursor: 'pointer' }}>
-                      <td>
-                        <div style={{ fontWeight: 500 }}>{res.displayName}</div>
-                        <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                          {res.usedElevation ? 'Elevated Servicing' : 'Standard User'}
-                          {res.restartRecommended ? ' · Manual restart recommended' : ''}
-                        </div>
-                      </td>
-                      <td>
-                        <StatusBadge label={statusLabel(res.status)} tone={statusTone(res.status)} />
-                      </td>
-                      <td style={{ maxWidth: '380px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                        {res.summary}
-                      </td>
-                      <td style={{ fontSize: '12px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
-                        {formatTimestamp(res.completedAtUtc)}
-                      </td>
-                      <td className="vergil-mono" style={{ fontSize: '12px', whiteSpace: 'nowrap' }}>
-                        {formatDuration(res.durationMs)}
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="vergil-btn vergil-btn-secondary"
-                          style={{ height: '26px', fontSize: '11.5px', padding: '0 8px' }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setExpandedRowKey(expanded ? null : rowKey);
-                          }}
-                        >
-                          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          <span>{expanded ? 'Hide' : 'Inspect'}</span>
-                        </button>
-                      </td>
-                    </tr>
-                    {expanded && (
-                      <tr>
-                        <td colSpan={6} style={{ backgroundColor: 'var(--bg-canvas)', padding: '14px 16px' }}>
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                            <div
-                              style={{
-                                display: 'flex',
-                                flexWrap: 'wrap',
-                                gap: '16px',
-                                fontSize: '12px',
-                                color: 'var(--text-secondary)',
-                                borderBottom: '1px solid var(--border-muted)',
-                                paddingBottom: '8px'
-                              }}
-                            >
-                              <span>
-                                <strong>Source:</strong> {res.dataSource}
-                              </span>
-                              <span>
-                                <strong>Exit Code:</strong> <span className="vergil-mono">{res.exitCode ?? 'n/a'}</span>
-                              </span>
-                              {(res.deletedFileCount > 0 || res.deletedBytes > 0 || res.skippedCount > 0 || res.failedCount > 0) && (
-                                <span>
-                                  <strong>Cleanup:</strong> {res.deletedFileCount} deleted ({formatBytes(res.deletedBytes)}), {res.skippedCount} skipped, {res.failedCount} failed
-                                </span>
+      {viewTab === 'operations' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          {recommendations.length > 0 && (
+            <section className="vergil-panel" style={{ borderLeft: '3px solid var(--accent-primary)' }}>
+              <div className="vergil-panel-header" style={{ marginBottom: '8px' }}>
+                <h3 className="vergil-panel-title">{t('maintenance.recommendationsTitle')}</h3>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {recommendations.map((rec, idx) => (
+                  <div key={idx} className="vergil-subpanel" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: '12.5px' }}>{rec.title}</div>
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>{rec.reason}</div>
+                    </div>
+                    <StatusBadge label={t('nav.diagnostics')} tone="accent" />
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Category Groups: System Cleanup, Windows Maintenance, System Repair */}
+          {CATEGORY_ORDER.map(({ id: cat, icon: CatIcon }) => {
+            const ops = catalog.filter((c) => c.category === cat);
+            if (ops.length === 0) return null;
+
+            return (
+              <section key={cat} className="vergil-panel">
+                <div className="vergil-panel-header" style={{ flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <CatIcon size={16} color="#58A6FF" />
+                    <h2 className="vergil-panel-title">{localizeCatTitle(cat)}</h2>
+                  </div>
+                  <StatusBadge label={localizeCatBadge(cat)} tone={cat === 'Cleanup' ? 'normal' : 'warning'} />
+                </div>
+
+                <div className="vergil-grid-2" style={{ gap: '12px' }}>
+                  {ops.map((op) => {
+                    const latest = latestByOp[op.operationId];
+                    const isSelected = selectedOpId === op.operationId;
+                    return (
+                      <div
+                        key={op.operationId}
+                        className="vergil-subpanel"
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          gap: '10px',
+                          borderColor: isSelected ? 'var(--accent-primary)' : undefined
+                        }}
+                      >
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 600, fontSize: '13.5px' }}>{op.displayName}</span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                              {op.requiresElevation ? (
+                                <StatusBadge label={t('common.adminRequired')} tone="warning" />
+                              ) : (
+                                <StatusBadge label={t('common.standardUser')} tone="normal" />
                               )}
-                              {res.restartRecommended && (
-                                <span style={{ color: '#D29922', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                                  <CheckCircle2 size={13} /> Manual restart recommended (never automatic)
-                                </span>
+                              {latest && (
+                                <StatusBadge label={localizeStatus(latest.status)} tone={statusTone(latest.status)} />
                               )}
                             </div>
+                          </div>
+                          <p style={{ margin: '6px 0 0', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                            {op.purpose}
+                          </p>
+                          {latest && (
+                            <div style={{ marginTop: '8px', fontSize: '11.5px', color: 'var(--text-muted)' }}>
+                              {t('diagnostics.latestSummary')}: {localizeRuntimeText(language, latest.summary)}
+                            </div>
+                          )}
+                        </div>
 
-                            {res.details.length > 0 && (
-                              <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
-                                {res.details.map((line, dIdx) => (
-                                  <li key={dIdx}>{line}</li>
-                                ))}
-                              </ul>
-                            )}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            className={`vergil-btn ${isSelected ? 'vergil-btn-primary' : 'vergil-btn-secondary'}`}
+                            disabled={!hostAvailable || isRunning || busyAction}
+                            onClick={() => void handleOpenReview(op)}
+                          >
+                            {op.supportsPreview ? <Search size={13} /> : <Wrench size={13} />}
+                            <span>
+                              {op.supportsPreview ? t('maintenance.action.preview') : t('maintenance.action.review')}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
 
-                            {res.rawOutputExcerpt && (
-                              <div>
-                                <div style={{ fontSize: '12px', fontWeight: 600, marginBottom: '6px' }}>
-                                  Bounded Tool Output Excerpt
-                                </div>
+          {/* Dedicated Preview & Explicit Confirmation Panel */}
+          {selectedOp && (
+            <section
+              ref={reviewPanelRef}
+              className="vergil-panel"
+              style={{ borderColor: 'var(--accent-primary)', display: 'flex', flexDirection: 'column', gap: '14px' }}
+            >
+              <div className="vergil-panel-header" style={{ marginBottom: 0, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <AlertTriangle size={16} color="#D29922" />
+                  <h2 className="vergil-panel-title">
+                    {t('maintenance.reviewPanelTitle')}: {selectedOp.displayName}
+                  </h2>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  {selectedOp.supportsPreview && (
+                    <button
+                      type="button"
+                      className="vergil-btn vergil-btn-secondary"
+                      disabled={isRunning || busyAction}
+                      onClick={() => void handleRefreshPreview()}
+                    >
+                      <RefreshCw size={12} />
+                      <span>{t('maintenance.action.refreshPreview')}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="vergil-btn vergil-btn-secondary"
+                    onClick={() => {
+                      setSelectedOpId(null);
+                      setConfirmed(false);
+                    }}
+                  >
+                    {t('common.cancel')}
+                  </button>
+                </div>
+              </div>
+
+              <div className="vergil-notice warning">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <AlertTriangle size={15} color="#D29922" />
+                  <span>{t('maintenance.destructiveNotice')}</span>
+                </div>
+              </div>
+
+              {/* Cleanup Preview Metrics */}
+              {selectedOp.operationId === 'cleanup:tempFiles' && tempPreview && (
+                <div className="vergil-grid-4">
+                  <div className="vergil-subpanel">
+                    <div className="vergil-metric-label">{t('maintenance.reviewEstimatedSpace')}</div>
+                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                      {formatBytesCompact(tempPreview.estimatedRecoverableBytes, unitSystem, locale)}
+                    </div>
+                  </div>
+                  <div className="vergil-subpanel">
+                    <div className="vergil-metric-label">{t('maintenance.reviewEligibleFiles')}</div>
+                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                      {formatNumberLocale(tempPreview.eligibleFileCount, 0, locale)}
+                    </div>
+                  </div>
+                  <div className="vergil-subpanel">
+                    <div className="vergil-metric-label">{t('maintenance.reviewSkippedFiles')}</div>
+                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                      {formatNumberLocale(
+                        tempPreview.excludedActiveOrRecentCount +
+                          tempPreview.excludedLockedCount +
+                          tempPreview.excludedReparseOrHardLinkCount +
+                          tempPreview.excludedProtectedCount,
+                        0,
+                        locale
+                      )}
+                    </div>
+                  </div>
+                  <div className="vergil-subpanel">
+                    <div className="vergil-metric-label">{t('activity.colTime')}</div>
+                    <div className="font-mono" style={{ fontSize: '12px', marginTop: '6px' }}>
+                      {formatTimestampDateTime(tempPreview.createdAtUtc, locale)}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {selectedOp.operationId === 'cleanup:recycleBin' && recyclePreview && (
+                <div className="vergil-grid-2">
+                  <div className="vergil-subpanel">
+                    <div className="vergil-metric-label">{t('maintenance.reviewEstimatedSpace')}</div>
+                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                      {formatBytesCompact(recyclePreview.estimatedRecoverableBytes, unitSystem, locale)}
+                    </div>
+                  </div>
+                  <div className="vergil-subpanel">
+                    <div className="vergil-metric-label">{t('maintenance.reviewEligibleFiles')}</div>
+                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                      {formatNumberLocale(recyclePreview.itemCount, 0, locale)}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="vergil-grid-2">
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '12px', fontWeight: 600, marginBottom: '6px' }}>
+                    {t('maintenance.reviewScope')}
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                    {selectedOp.exactCommandOrScope}
+                  </div>
+                  {selectedOp.operationId === 'cleanup:tempFiles' && tempPreview && tempPreview.scannedRoots.length > 0 && (
+                    <div className="font-mono" style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '6px' }}>
+                      {tempPreview.scannedRoots.join(' · ')}
+                    </div>
+                  )}
+                </div>
+
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '12px', fontWeight: 600, marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    {selectedOp.requiresElevation && <Lock size={12} color="#D29922" />}
+                    <span>{t('maintenance.reviewConsequences')}</span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                    {selectedOp.consequences}
+                  </div>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                  flexWrap: 'wrap',
+                  paddingTop: '6px',
+                  borderTop: '1px solid var(--border-muted)'
+                }}
+              >
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={confirmed}
+                    disabled={isRunning || busyAction}
+                    onChange={(e) => setConfirmed(e.target.checked)}
+                  />
+                  <span>{t('maintenance.reviewConfirmCheckbox')}</span>
+                </label>
+
+                <button
+                  type="button"
+                  className={selectedOp.category === 'Cleanup' ? 'vergil-btn vergil-btn-danger' : 'vergil-btn vergil-btn-primary'}
+                  disabled={!canExecuteSelected}
+                  onClick={() => void handleExecute()}
+                >
+                  {selectedOp.category === 'Cleanup' ? <Trash2 size={13} /> : <Play size={13} />}
+                  <span>{t('maintenance.action.execute')}</span>
+                </button>
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {viewTab === 'history' && (
+        <section className="vergil-table-wrap">
+          <div
+            style={{
+              padding: '12px 14px',
+              borderBottom: '1px solid var(--border-subtle)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between'
+            }}
+          >
+            <h3 className="vergil-panel-title">{t('maintenance.recentHistory')}</h3>
+            <StatusBadge label={`${recentResults.length}`} tone={recentResults.length > 0 ? 'accent' : 'neutral'} />
+          </div>
+          <table className="vergil-table">
+            <thead>
+              <tr>
+                <th>{t('common.details')}</th>
+                <th>{t('common.status')}</th>
+                <th>{t('diagnostics.latestSummary')}</th>
+                <th>{t('activity.colTime')}</th>
+                <th>ms/s</th>
+                <th>{t('common.details')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {recentResults.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '24px 14px' }}>
+                    {t('maintenance.recentHistoryEmpty')}
+                  </td>
+                </tr>
+              ) : (
+                recentResults.map((res, idx) => {
+                  const rowKey = `${res.operationId}-${res.completedAtUtc}-${idx}`;
+                  const expanded = expandedKey === rowKey;
+                  return (
+                    <Fragment key={rowKey}>
+                      <tr style={{ cursor: 'pointer' }} onClick={() => setExpandedKey(expanded ? null : rowKey)}>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>
+                            {localizeMaintenanceOpName(language, res.operationId, res.displayName)}
+                          </div>
+                          <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                            {res.usedElevation ? t('common.elevated') : t('common.standardUser')}
+                            {res.deletedBytes > 0 ? ` · ${formatBytesCompact(res.deletedBytes, unitSystem, locale)}` : ''}
+                          </div>
+                        </td>
+                        <td>
+                          <StatusBadge label={localizeStatus(res.status)} tone={statusTone(res.status)} />
+                        </td>
+                        <td style={{ maxWidth: '400px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+                          {localizeRuntimeText(language, res.summary)}
+                        </td>
+                        <td className="font-mono tabular-nums" style={{ fontSize: '12px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                          {formatTimestampDateTime(res.completedAtUtc, locale)}
+                        </td>
+                        <td className="font-mono tabular-nums" style={{ fontSize: '12px', whiteSpace: 'nowrap' }}>
+                          {formatDuration(res.durationMs, locale)}
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="vergil-btn vergil-btn-secondary"
+                            style={{ minHeight: '26px', fontSize: '11.5px', padding: '0 8px' }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedKey(expanded ? null : rowKey);
+                            }}
+                          >
+                            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                            <span>{expanded ? t('common.collapse') : t('common.details')}</span>
+                          </button>
+                        </td>
+                      </tr>
+                      {expanded && (
+                        <tr>
+                          <td colSpan={6} style={{ backgroundColor: 'var(--bg-canvas)', padding: '14px 16px' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                              <div style={{ fontSize: '12px', color: 'var(--text-secondary)', display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
+                                <span><strong>{t('common.source')}:</strong> {res.dataSource}</span>
+                                {res.exitCode !== null && res.exitCode !== undefined && (
+                                  <span><strong>{t('common.exitCode')}:</strong> <code className="font-mono">{res.exitCode}</code></span>
+                                )}
+                              </div>
+                              {res.details.length > 0 && (
+                                <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                                  {res.details.map((d, dIdx) => (
+                                    <li key={dIdx}>{localizeRuntimeText(language, d)}</li>
+                                  ))}
+                                </ul>
+                              )}
+                              {res.rawOutputExcerpt && (
                                 <pre
-                                  className="vergil-mono"
+                                  className="font-mono"
                                   style={{
                                     margin: 0,
                                     padding: '10px 12px',
@@ -876,19 +697,19 @@ export function MaintenancePage({ hostAvailable, onOperationCompleted }: Mainten
                                 >
                                   {res.rawOutputExcerpt}
                                 </pre>
-                              </div>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </section>
-    </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </section>
+      )}
+    </div>
   );
 }

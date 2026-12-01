@@ -8,7 +8,7 @@ VERGIL incorporates the following third-party libraries and assets. All copyrigh
 - **Project**: https://learn.microsoft.com/en-us/microsoft-edge/webview2/
 - **License**: Microsoft WebView2 SDK License Terms
 
-### System.Diagnostics.PerformanceCounter (`10.0.15`)
+### .NET 10 Runtime & System.Diagnostics.EventLog (`10.0.15`) / PerformanceCounter (`10.0.15`)
 - **Project**: https://github.com/dotnet/runtime
 - **License**: MIT License
 
@@ -19,7 +19,7 @@ VERGIL incorporates the following third-party libraries and assets. All copyrigh
 ### Microsoft.Data.Sqlite (`10.0.0`) & SQLitePCLRaw.lib.e_sqlite3 (`2.1.14`)
 - **Project**: https://github.com/dotnet/efcore & https://github.com/ericsink/SQLitePCL.raw
 - **License**: MIT License / Apache-2.0 / Public Domain (SQLite)
-- **Usage in VERGIL**: Standard-user local SQLite persistence (`%LOCALAPPDATA%\VERGIL\vergil.db`, WAL mode) for 30-second hardware telemetry history and Activity Log storage.
+- **Usage in VERGIL**: Standard-user local SQLite persistence (`%LOCALAPPDATA%\VERGIL\vergil.db`, WAL mode, schema v5) for 30-second hardware telemetry history, diagnostics/maintenance/security results, local notifications, and Activity Log storage.
 
 ## Frontend Dependencies (`src/vergil-ui`)
 

@@ -1,7 +1,14 @@
 import type { ReactNode } from 'react';
 import type { TelemetryMetric } from '../types/telemetry';
 import { StatusBadge, type BadgeTone } from './StatusBadge';
-import { availabilityLabel, availabilityTone, formatMetricNumber, shortDataSource } from '../utils/formatters';
+import { useI18n } from '../i18n/I18nContext';
+import {
+  availabilityLabel,
+  availabilityTone,
+  convertMetricForDisplay,
+  formatNumberLocale,
+  shortDataSource
+} from '../utils/formatters';
 
 interface TelemetryMetricCardProps {
   label: string;
@@ -34,11 +41,19 @@ export function TelemetryMetricCard({
   progressPercent,
   onClick
 }: TelemetryMetricCardProps) {
-  const isAvailable = metric ? metric.availability === 'Available' && metric.value !== null : Boolean(customValue);
-  const displayValue = customValue ?? formatMetricNumber(metric, decimals);
-  const displayUnit = customUnit ?? (isAvailable ? metric?.unit : undefined);
+  const { t, language, unitSystem, locale } = useI18n();
+  const isMetricValid = Boolean(
+    metric && metric.availability === 'Available' && metric.value !== null && Number.isFinite(metric.value)
+  );
+  const converted =
+    isMetricValid && metric && metric.value !== null
+      ? convertMetricForDisplay(metric.value, metric.unit, unitSystem)
+      : null;
 
-  const badgeLabel = customBadgeLabel ?? (metric ? availabilityLabel(metric.availability) : 'Unavailable');
+  const displayValue = customValue ?? (converted ? formatNumberLocale(converted.value, decimals, locale) : '--');
+  const displayUnit = customUnit ?? (converted && converted.unit ? converted.unit : undefined);
+
+  const badgeLabel = customBadgeLabel ?? (metric ? availabilityLabel(metric.availability, language) : t('common.unavailable'));
   const badgeTone = customBadgeTone ?? (metric ? availabilityTone(metric.availability) : 'neutral');
   const showBadge = Boolean(customBadgeLabel) || (metric !== undefined && metric !== null && metric.availability !== 'Available');
 
@@ -47,7 +62,7 @@ export function TelemetryMetricCard({
     (metric
       ? metric.reason
         ? `${metric.dataSource} — ${metric.reason}`
-        : `Source: ${metric.dataSource}`
+        : `${t('common.source')}: ${metric.dataSource}`
       : undefined);
 
   const cardStyle = onClick ? { cursor: 'pointer' } : undefined;

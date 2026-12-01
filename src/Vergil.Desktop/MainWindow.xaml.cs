@@ -129,7 +129,8 @@ public partial class MainWindow : Window
             startupRegistrar: _startupRegistrar,
             notificationService: _notificationService,
             onSettingsApplied: OnSettingsApplied,
-            onMonitoringModeChanged: OnMonitoringModeChanged);
+            onMonitoringModeChanged: OnMonitoringModeChanged,
+            nativeToolLauncher: new WindowsNativeToolLauncher());
 
         _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
         _notificationService.NotificationsChanged += OnNotificationsChanged;

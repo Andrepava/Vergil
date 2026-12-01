@@ -327,7 +327,10 @@ export function AppShell({
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
-                            <StatusBadge label={item.severity} tone={severityTone(item.severity)} />
+                            <StatusBadge
+                              label={t(`sev.${item.severity}` as Parameters<typeof t>[0])}
+                              tone={severityTone(item.severity)}
+                            />
                             <span
                               style={{
                                 fontSize: '12px',

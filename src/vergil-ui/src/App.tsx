@@ -163,6 +163,7 @@ export function App() {
 
   const [activeSection, setActiveSection] = useState<NavigationSectionId>('dashboard');
   const [hardwareTab, setHardwareTab] = useState<HardwareTabId>('cpu');
+  const [focusedMaintenanceOpId, setFocusedMaintenanceOpId] = useState<string | null>(null);
   const [metadata, setMetadata] = useState<ApplicationMetadata>(INITIAL_METADATA);
 
   // Persistent settings & local notifications state
@@ -477,6 +478,7 @@ export function App() {
           <DashboardPage
             onNavigate={handleSelectSection}
             snapshot={snapshot}
+            modeStatus={modeStatus}
             hostAvailable={hostAvailable}
             selectedRange={selectedRange}
             onSelectRange={handleSelectRange}
@@ -494,6 +496,7 @@ export function App() {
             activeTab={hardwareTab}
             onChangeTab={setHardwareTab}
             snapshot={snapshot}
+            modeStatus={modeStatus}
             hostAvailable={hostAvailable}
             selectedRange={selectedRange}
             onSelectRange={handleSelectRange}
@@ -509,11 +512,17 @@ export function App() {
             snapshot={snapshot}
             hostAvailable={hostAvailable}
             onRunCompleted={() => void refreshRecentEvents()}
+            onOpenMaintenanceReview={(operationId) => {
+              setFocusedMaintenanceOpId(operationId);
+              handleSelectSection('maintenance');
+            }}
           />
         )}
         {activeSection === 'maintenance' && (
           <MaintenancePage
             hostAvailable={hostAvailable}
+            initialFocusOperationId={focusedMaintenanceOpId}
+            onConsumeFocusOperation={() => setFocusedMaintenanceOpId(null)}
             onOperationCompleted={() => void refreshRecentEvents()}
           />
         )}

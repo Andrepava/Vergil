@@ -60,8 +60,8 @@ internal sealed class CoolingMonitor
         string limitationNote = fans.Count > 0
             ? "Read-only fan RPM sensors reported via Advanced Monitoring. Fan control and curve tuning are permanently disabled."
             : (advanced is null
-                ? "Fan RPM sensors require Advanced Monitoring (elevated helper + signed PawnIO driver or opt-in active GPU polling)."
-                : "No fan RPM sensors were exposed by the current hardware or prerequisites.");
+                ? "Motherboard fan RPM sensors are not exposed by Windows user-mode APIs. Supported GPU fan RPM sensors require Advanced Monitoring with active GPU polling; motherboard Super I/O and Embedded Controller fans require kernel drivers that VERGIL does not install."
+                : "Advanced Monitoring is active, but no fan RPM sensors were exposed by supported vendor APIs (NVML/ADL2). Motherboard Super I/O and Embedded Controller fan sensors require kernel drivers that VERGIL intentionally does not install.");
 
         return new CoolingTelemetry(
             Fans: fans,

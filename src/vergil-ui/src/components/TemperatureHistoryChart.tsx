@@ -1,6 +1,7 @@
 import type { HistoryRange, HistorySamplePoint, MetricSessionStats } from '../types/telemetry';
 import { StatusBadge } from './StatusBadge';
-import { formatTimestampDateTime, formatTimestampTime } from '../utils/formatters';
+import { useI18n } from '../i18n/I18nContext';
+import { formatNumberLocale, formatTimestampDateTime, formatTimestampTime } from '../utils/formatters';
 
 interface ChartSeries {
   key: string;
@@ -26,12 +27,13 @@ interface TemperatureHistoryChartProps {
 interface SeriesGeometry {
   paths: string[];
   isolatedPoints: { x: number; y: number }[];
+  hasGaps: boolean;
 }
 
 const ALL_RANGES: HistoryRange[] = ['5m', '15m', '1h', '24h', '7d'];
 
 export function TemperatureHistoryChart({
-  title = 'Temperature history',
+  title,
   selectedRange,
   onSelectRange,
   points,
@@ -43,9 +45,12 @@ export function TemperatureHistoryChart({
   unit = '°C',
   emptyDataMessage
 }: TemperatureHistoryChartProps) {
+  const { t, locale } = useI18n();
+  const resolvedTitle = title ?? t('chart.titleDefault');
+
   const width = 880;
   const height = 142;
-  const padLeft = 44;
+  const padLeft = 48;
   const padRight = 14;
   const padTop = 12;
   const padBottom = 24;
@@ -105,11 +110,13 @@ export function TemperatureHistoryChart({
   };
 
   // Build segmented SVG paths preserving missing samples as visible gaps (never interpolating across nulls).
-  // Isolated single valid samples surrounded by gaps render as visible point markers.
   const buildGeometry = (accessor: (p: HistorySamplePoint) => number | null): SeriesGeometry => {
     const paths: string[] = [];
     const isolatedPoints: { x: number; y: number }[] = [];
     let currentCoords: { x: number; y: number }[] = [];
+    let sawValid = false;
+    let sawNullAfterValid = false;
+    let hasGaps = false;
 
     const flush = () => {
       if (currentCoords.length === 1) {
@@ -126,18 +133,33 @@ export function TemperatureHistoryChart({
     for (let i = 0; i < points.length; i++) {
       const val = accessor(points[i]);
       if (val !== null && Number.isFinite(val)) {
+        if (sawNullAfterValid) {
+          hasGaps = true;
+        }
+        sawValid = true;
         currentCoords.push({
           x: mapX(timestamps[i], i),
           y: mapY(val)
         });
-      } else if (currentCoords.length > 0) {
-        flush();
+      } else {
+        if (sawValid) {
+          sawNullAfterValid = true;
+        }
+        if (currentCoords.length > 0) {
+          flush();
+        }
       }
     }
 
     flush();
-    return { paths, isolatedPoints };
+    return { paths, isolatedPoints, hasGaps };
   };
+
+  const computedSeries = series.map((s) => ({
+    series: s,
+    geometry: buildGeometry(s.accessor)
+  }));
+  const anyGaps = computedSeries.some((cs) => cs.geometry.hasGaps);
 
   const yTicks = [minY, minY + (maxY - minY) / 2, maxY];
 
@@ -145,29 +167,29 @@ export function TemperatureHistoryChart({
     if (val === null || val === undefined || !Number.isFinite(val)) {
       return '--';
     }
-    return `${val.toFixed(1)}${unit}`;
+    return `${formatNumberLocale(val, 1, locale)}${unit}`;
   };
 
   return (
     <section className="vergil-panel">
       <div className="vergil-panel-header" style={{ flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-          <h2 className="vergil-panel-title">{title}</h2>
+          <h2 className="vergil-panel-title">{resolvedTitle}</h2>
           {isRangeAvailable ? (
             <StatusBadge
               label={
                 hasAnyValidPoints
-                  ? `${validSampleCount} sample${validSampleCount === 1 ? '' : 's'}`
-                  : 'Unavailable'
+                  ? t('common.samplesCount', { count: formatNumberLocale(validSampleCount, 0, locale) })
+                  : t('common.unavailable')
               }
               tone={hasAnyValidPoints ? 'normal' : 'neutral'}
             />
           ) : (
-            <StatusBadge label="Requires SQLite" tone="neutral" />
+            <StatusBadge label={t('common.requiresSqlite')} tone="neutral" />
           )}
         </div>
 
-        <div className="vergil-tabs" role="tablist" aria-label="History time range">
+        <div className="vergil-tabs" role="tablist" aria-label={resolvedTitle}>
           {ALL_RANGES.map((range) => {
             const isPersistentRange = range === '24h' || range === '7d';
             return (
@@ -182,7 +204,11 @@ export function TemperatureHistoryChart({
                   fontSize: '12px'
                 }}
                 onClick={() => onSelectRange(range)}
-                title={isPersistentRange ? `Persisted SQLite history (${range})` : `Live session & restored history (${range})`}
+                title={
+                  isPersistentRange
+                    ? t('chart.rangePersisted', { range })
+                    : t('chart.rangeSession', { range })
+                }
               >
                 {range}
               </button>
@@ -196,26 +222,26 @@ export function TemperatureHistoryChart({
         <div className="vergil-stats-strip">
           {(primaryStatsLabel || primaryStats.hardwareName) && (
             <div className="vergil-stat-item">
-              <span className="vergil-stat-label">Series</span>
+              <span className="vergil-stat-label">{t('common.series')}</span>
               <span className="vergil-stat-value" style={{ fontSize: '12px' }}>
                 {primaryStatsLabel ?? primaryStats.hardwareName}
               </span>
             </div>
           )}
           <div className="vergil-stat-item">
-            <span className="vergil-stat-label">Current</span>
+            <span className="vergil-stat-label">{t('common.current')}</span>
             <span className="vergil-stat-value tabular-nums">{formatStat(primaryStats.current)}</span>
           </div>
           <div className="vergil-stat-item">
-            <span className="vergil-stat-label">Min</span>
+            <span className="vergil-stat-label">{t('common.min')}</span>
             <span className="vergil-stat-value tabular-nums">{formatStat(primaryStats.min)}</span>
           </div>
           <div className="vergil-stat-item">
-            <span className="vergil-stat-label">Avg</span>
+            <span className="vergil-stat-label">{t('common.avg')}</span>
             <span className="vergil-stat-value tabular-nums">{formatStat(primaryStats.avg)}</span>
           </div>
           <div className="vergil-stat-item">
-            <span className="vergil-stat-label">Max</span>
+            <span className="vergil-stat-label">{t('common.max')}</span>
             <span className="vergil-stat-value tabular-nums">{formatStat(primaryStats.max)}</span>
           </div>
 
@@ -232,12 +258,11 @@ export function TemperatureHistoryChart({
 
       {!isRangeAvailable ? (
         <div className="vergil-empty-state" style={{ padding: '20px 16px' }}>
-          {unavailableReason ?? `The ${selectedRange} range requires local SQLite persistence, which is not yet implemented.`}
+          {unavailableReason ?? t('chart.unavailableRange', { range: selectedRange })}
         </div>
       ) : !hasAnyValidPoints ? (
         <div className="vergil-empty-state" style={{ padding: '20px 16px' }}>
-          {emptyDataMessage ??
-            'No valid temperature readings available in this session. Missing or restricted sensors are excluded from statistics.'}
+          {emptyDataMessage ?? t('chart.emptyDefault')}
         </div>
       ) : (
         <div style={{ width: '100%', overflowX: 'hidden' }}>
@@ -245,7 +270,7 @@ export function TemperatureHistoryChart({
             viewBox={`0 0 ${width} ${height}`}
             style={{ width: '100%', height: 'auto', maxHeight: '155px', display: 'block' }}
             role="img"
-            aria-label={`${title} (${selectedRange})`}
+            aria-label={`${resolvedTitle} (${selectedRange})`}
           >
             {yTicks.map((tick, idx) => {
               const y = mapY(tick);
@@ -267,34 +292,31 @@ export function TemperatureHistoryChart({
                     fontSize="10.5"
                     fontFamily="var(--font-mono)"
                   >
-                    {Math.round(tick)}
+                    {formatNumberLocale(Math.round(tick), 0, locale)}
                     {unit}
                   </text>
                 </g>
               );
             })}
 
-            {series.map((s) => {
-              const { paths, isolatedPoints } = buildGeometry(s.accessor);
-              return (
-                <g key={s.key}>
-                  {paths.map((d, segIdx) => (
-                    <path
-                      key={segIdx}
-                      d={d}
-                      fill="none"
-                      stroke={s.color}
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  ))}
-                  {isolatedPoints.map((pt, ptIdx) => (
-                    <circle key={ptIdx} cx={pt.x} cy={pt.y} r="3" fill={s.color} />
-                  ))}
-                </g>
-              );
-            })}
+            {computedSeries.map(({ series: s, geometry }) => (
+              <g key={s.key}>
+                {geometry.paths.map((d, segIdx) => (
+                  <path
+                    key={segIdx}
+                    d={d}
+                    fill="none"
+                    stroke={s.color}
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                ))}
+                {geometry.isolatedPoints.map((pt, ptIdx) => (
+                  <circle key={ptIdx} cx={pt.x} cy={pt.y} r="3" fill={s.color} />
+                ))}
+              </g>
+            ))}
 
             {points.length > 0 && (
               <>
@@ -307,8 +329,8 @@ export function TemperatureHistoryChart({
                   fontFamily="var(--font-mono)"
                 >
                   {selectedRange === '24h' || selectedRange === '7d'
-                    ? formatTimestampDateTime(points[0].timestamp)
-                    : formatTimestampTime(points[0].timestamp)}
+                    ? formatTimestampDateTime(points[0].timestamp, locale)
+                    : formatTimestampTime(points[0].timestamp, locale)}
                 </text>
                 {points.length > 1 && (
                   <text
@@ -320,13 +342,18 @@ export function TemperatureHistoryChart({
                     fontFamily="var(--font-mono)"
                   >
                     {selectedRange === '24h' || selectedRange === '7d'
-                      ? formatTimestampDateTime(points[points.length - 1].timestamp)
-                      : formatTimestampTime(points[points.length - 1].timestamp)}
+                      ? formatTimestampDateTime(points[points.length - 1].timestamp, locale)
+                      : formatTimestampTime(points[points.length - 1].timestamp, locale)}
                   </text>
                 )}
               </>
             )}
           </svg>
+          {anyGaps && (
+            <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
+              {t('chart.gapsNotice')}
+            </div>
+          )}
         </div>
       )}
     </section>

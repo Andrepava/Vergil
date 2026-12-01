@@ -5,7 +5,8 @@ import { exportActivityEvents, requestActivityEvents } from '../services/hostBri
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
-import { formatTimestampDateTime } from '../utils/formatters';
+import { localizeActivityCategory, localizeActivityEvent } from '../i18n/eventLocalizer';
+import { formatNumberLocale, formatTimestampDateTime } from '../utils/formatters';
 
 interface ActivityPageProps {
   hostAvailable: boolean;
@@ -25,7 +26,7 @@ function resultTone(res: ActivityEventRecord['result']): BadgeTone {
 }
 
 export function ActivityPage({ hostAvailable }: ActivityPageProps) {
-  const { t } = useI18n();
+  const { t, language, locale } = useI18n();
   const [keyword, setKeyword] = useState('');
   const [category, setCategory] = useState('all');
   const [severity, setSeverity] = useState('all');
@@ -81,9 +82,9 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
     try {
       const res = await exportActivityEvents(format, { keyword, category, severity, range });
       if (!res) {
-        setExportNotice({ text: `Export (${format.toUpperCase()}) failed to reach host.`, isError: true });
+        setExportNotice({ text: t('activity.exportHostError', { format: format.toUpperCase() }), isError: true });
       } else if (res.canceled) {
-        setExportNotice({ text: 'Export canceled.' });
+        setExportNotice({ text: t('activity.exportCanceled') });
       } else if (res.exported) {
         setExportNotice({ text: res.message });
         void loadEvents();
@@ -171,7 +172,7 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
               type="text"
               className="vergil-input"
               style={{ width: '100%', paddingLeft: '30px' }}
-              placeholder="Filter events by keyword..."
+              placeholder={t('activity.searchPlaceholder')}
               value={keyword}
               onChange={(e) => {
                 setKeyword(e.target.value);
@@ -182,59 +183,64 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
 
           <select
             className="vergil-select"
-            aria-label="Filter by category"
+            aria-label={t('activity.colCategory')}
             value={category}
             onChange={(e) => {
               setCategory(e.target.value);
               setPage(1);
             }}
           >
-            <option value="all">Category: All</option>
-            <option value="system">System</option>
-            <option value="monitoring">Monitoring</option>
-            <option value="security">Security</option>
-            <option value="diagnostics">Diagnostics</option>
-            <option value="maintenance">Maintenance</option>
-            <option value="persistence">Persistence</option>
+            <option value="all">{t('activity.categoryAll')}</option>
+            <option value="system">{t('activity.cat.system')}</option>
+            <option value="monitoring">{t('activity.cat.monitoring')}</option>
+            <option value="security">{t('activity.cat.security')}</option>
+            <option value="diagnostics">{t('activity.cat.diagnostics')}</option>
+            <option value="maintenance">{t('activity.cat.maintenance')}</option>
+            <option value="persistence">{t('activity.cat.persistence')}</option>
           </select>
 
           <select
             className="vergil-select"
-            aria-label="Filter by severity"
+            aria-label={t('activity.colSeverity')}
             value={severity}
             onChange={(e) => {
               setSeverity(e.target.value);
               setPage(1);
             }}
           >
-            <option value="all">Severity: All</option>
-            <option value="info">Information</option>
-            <option value="warning">Warning</option>
-            <option value="critical">Critical</option>
+            <option value="all">{t('activity.severityAll')}</option>
+            <option value="info">{t('sev.Info')}</option>
+            <option value="warning">{t('sev.Warning')}</option>
+            <option value="critical">{t('sev.Critical')}</option>
           </select>
 
           <select
             className="vergil-select"
-            aria-label="Filter by time range"
+            aria-label={t('activity.colTime')}
             value={range}
             onChange={(e) => {
               setRange(e.target.value);
               setPage(1);
             }}
           >
-            <option value="24h">Last 24 hours</option>
-            <option value="7d">Last 7 days</option>
-            <option value="90d">Last 90 days</option>
-            <option value="all">All retained</option>
+            <option value="24h">{t('activity.range.24h')}</option>
+            <option value="7d">{t('activity.range.7d')}</option>
+            <option value="90d">{t('activity.range.90d')}</option>
+            <option value="all">{t('activity.range.all')}</option>
           </select>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           <span className="tabular-nums" style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-            {totalCount} event{totalCount === 1 ? '' : 's'}
+            {t('activity.totalEvents', { count: formatNumberLocale(totalCount, 0, locale) })}
           </span>
-          <button type="button" className="vergil-btn vergil-btn-secondary" style={{ height: '28px', fontSize: '12px' }} onClick={resetFilters}>
-            Reset filters
+          <button
+            type="button"
+            className="vergil-btn vergil-btn-secondary"
+            style={{ height: '28px', fontSize: '12px' }}
+            onClick={resetFilters}
+          >
+            {t('activity.resetFilters')}
           </button>
         </div>
       </section>
@@ -244,53 +250,60 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
         <table className="vergil-table">
           <thead>
             <tr>
-              <th>Timestamp</th>
-              <th>Category</th>
-              <th>Event</th>
-              <th>Severity</th>
-              <th>Result</th>
-              <th>Details</th>
+              <th>{t('activity.colTime')}</th>
+              <th>{t('activity.colCategory')}</th>
+              <th>{t('activity.colEvent')}</th>
+              <th>{t('activity.colSeverity')}</th>
+              <th>{t('activity.colResult')}</th>
+              <th>{t('common.details')}</th>
             </tr>
           </thead>
           <tbody>
             {!hostAvailable ? (
               <tr>
                 <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '32px 14px' }}>
-                  Activity Log requires running inside VERGIL Desktop with local SQLite persistence.
+                  {t('dashboard.noHostActivity')}
                 </td>
               </tr>
             ) : items.length === 0 ? (
               <tr>
                 <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '32px 14px' }}>
-                  {loading ? 'Loading persisted activity events...' : 'No activity events match the active filters.'}
+                  {loading ? t('common.loading') : t('activity.noEvents')}
                 </td>
               </tr>
             ) : (
               items.map((ev) => {
                 const isExpanded = expandedId === ev.id;
+                const localized = localizeActivityEvent(language, ev);
+                const sevKey = `sev.${ev.severity}` as Parameters<typeof t>[0];
+                const resKey = `res.${ev.result}` as Parameters<typeof t>[0];
                 return (
                   <tr key={ev.id}>
                     <td className="font-mono tabular-nums" style={{ whiteSpace: 'nowrap', fontSize: '12px', color: 'var(--text-secondary)' }}>
-                      {formatTimestampDateTime(ev.timestampUtc)}
+                      {formatTimestampDateTime(ev.timestampUtc, locale)}
                     </td>
                     <td>
-                      <StatusBadge label={ev.category} tone="neutral" />
+                      <StatusBadge label={localizeActivityCategory(language, ev.category)} tone="neutral" />
                     </td>
                     <td>
-                      <div style={{ fontWeight: 600, fontSize: '12.5px', color: 'var(--text-primary)' }}>{ev.title}</div>
-                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>{ev.description}</div>
+                      <div style={{ fontWeight: 600, fontSize: '12.5px', color: 'var(--text-primary)' }}>
+                        {localized.title}
+                      </div>
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                        {localized.description}
+                      </div>
                       {isExpanded && (
                         <div className="font-mono" style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '6px' }}>
-                          Type: {ev.eventType}
+                          {t('activity.technicalDetails')}: {ev.eventType}
                           {ev.details ? ` · ${ev.details}` : ''}
                         </div>
                       )}
                     </td>
                     <td>
-                      <StatusBadge label={ev.severity} tone={severityTone(ev.severity)} />
+                      <StatusBadge label={t(sevKey)} tone={severityTone(ev.severity)} />
                     </td>
                     <td>
-                      <StatusBadge label={ev.result} tone={resultTone(ev.result)} />
+                      <StatusBadge label={t(resKey)} tone={resultTone(ev.result)} />
                     </td>
                     <td>
                       <button
@@ -300,7 +313,7 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
                         onClick={() => setExpandedId(isExpanded ? null : ev.id)}
                       >
                         {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                        <span>{isExpanded ? 'Hide' : 'Inspect'}</span>
+                        <span>{isExpanded ? t('common.collapse') : t('common.details')}</span>
                       </button>
                     </td>
                   </tr>
@@ -324,16 +337,22 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span>Local SQLite storage:</span>
+            <span>{t('settings.storage.title')}:</span>
             <StatusBadge
-              label={!hostAvailable ? 'Host unavailable' : data?.isStorageAvailable ? 'Active (WAL)' : 'Unavailable'}
+              label={
+                !hostAvailable
+                  ? t('shell.status.previewMode')
+                  : data?.isStorageAvailable
+                    ? t('settings.storage.healthy')
+                    : t('common.unavailable')
+              }
               tone={data?.isStorageAvailable ? 'normal' : 'neutral'}
             />
             {data?.storageError && <span style={{ color: '#D29922' }}>{data.storageError}</span>}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <span className="tabular-nums">
-              Page {currentPage} of {totalPages}
+              {t('activity.pageOf', { page: currentPage, totalPages })}
             </span>
             <button
               type="button"
@@ -342,7 +361,7 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
               disabled={currentPage <= 1 || loading}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
             >
-              Previous
+              {t('activity.prevPage')}
             </button>
             <button
               type="button"
@@ -351,7 +370,7 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
               disabled={currentPage >= totalPages || loading}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
             >
-              Next
+              {t('activity.nextPage')}
             </button>
           </div>
         </div>

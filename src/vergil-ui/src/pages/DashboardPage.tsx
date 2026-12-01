@@ -14,6 +14,7 @@ import type {
   HistoryRange,
   HistorySamplePoint,
   MetricSessionStats,
+  MonitoringModeStatus,
   TelemetrySnapshotEnvelope
 } from '../types/telemetry';
 import { PageHeader } from '../components/PageHeader';
@@ -21,11 +22,14 @@ import { TelemetryMetricCard } from '../components/TelemetryMetricCard';
 import { TemperatureHistoryChart } from '../components/TemperatureHistoryChart';
 import { StatusBadge } from '../components/StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
+import { localizeActivityEvent } from '../i18n/eventLocalizer';
+import { shouldShowTemperatureChart } from '../utils/sensorCapabilities';
 import {
   formatDurationSeconds,
   formatFrequency,
   formatMetricNumber,
   formatMetricWithUnit,
+  formatNumberLocale,
   formatTimestampDateTime,
   formatTimestampTime
 } from '../utils/formatters';
@@ -33,6 +37,7 @@ import {
 interface DashboardPageProps {
   onNavigate: (section: NavigationSectionId, hardwareTab?: string) => void;
   snapshot: TelemetrySnapshotEnvelope | null;
+  modeStatus: MonitoringModeStatus | null;
   hostAvailable: boolean;
   selectedRange: HistoryRange;
   onSelectRange: (range: HistoryRange) => void;
@@ -48,6 +53,7 @@ interface DashboardPageProps {
 export function DashboardPage({
   onNavigate,
   snapshot,
+  modeStatus,
   hostAvailable,
   selectedRange,
   onSelectRange,
@@ -59,10 +65,12 @@ export function DashboardPage({
   historyDedicatedGpuName,
   recentEvents
 }: DashboardPageProps) {
-  const { t } = useI18n();
+  const { t, language, locale, unitSystem } = useI18n();
+  const isAdvancedMode = modeStatus?.activeMode === 'Advanced';
+
   const integratedGpu = snapshot?.gpus.find((g) => g.adapterKind === 'Integrated') ?? null;
   const dedicatedGpu = snapshot?.gpus.find((g) => g.adapterKind === 'Dedicated') ?? null;
-  // Always display the exact GPU whose live temperature/utilization metric is shown on the card (never mislabel NVIDIA as AMD).
+  // Always display the exact GPU whose live temperature/utilization metric is shown on the card.
   const featuredGpu =
     snapshot?.gpus.find((g) => g.temperature.availability === 'Available') ??
     dedicatedGpu ??
@@ -81,8 +89,8 @@ export function DashboardPage({
   const hasDgpuTemp = historyPoints.some((p) => (p.dedicatedGpuTemperature ?? null) !== null);
   const hasIgpuTemp = historyPoints.some((p) => (p.integratedGpuTemperature ?? null) !== null);
 
-  const igpuName = integratedGpu?.name ?? historyIntegratedGpuName ?? igpuTempStats?.hardwareName ?? 'Integrated GPU';
-  const dgpuName = dedicatedGpu?.name ?? historyDedicatedGpuName ?? dgpuTempStats?.hardwareName ?? 'Dedicated GPU';
+  const igpuName = integratedGpu?.name ?? historyIntegratedGpuName ?? igpuTempStats?.hardwareName ?? t('hw.gpu.kindIntegrated');
+  const dgpuName = dedicatedGpu?.name ?? historyDedicatedGpuName ?? dgpuTempStats?.hardwareName ?? t('hw.gpu.kindDedicated');
 
   const primaryTempStats = hasCpuTemp
     ? cpuTempStats
@@ -90,26 +98,34 @@ export function DashboardPage({
       ? dgpuTempStats
       : hasIgpuTemp
         ? igpuTempStats
-        : cpuTempStats;
+        : cpuTempStats ?? dgpuTempStats ?? igpuTempStats;
 
   const primaryTempStatsLabel = hasCpuTemp
-    ? 'CPU Package'
+    ? snapshot?.inventory.cpu.name ?? 'CPU'
     : hasDgpuTemp
-      ? `Dedicated GPU (${dgpuName})`
+      ? `dGPU (${dgpuName})`
       : hasIgpuTemp
-        ? `Integrated GPU (${igpuName})`
-        : null;
+        ? `iGPU (${igpuName})`
+        : undefined;
+
+  const cpuTempSupported = shouldShowTemperatureChart(snapshot?.cpu.temperature, hasCpuTemp);
+  const igpuTempSupported = Boolean(integratedGpu || hasIgpuTemp) && shouldShowTemperatureChart(integratedGpu?.temperature, hasIgpuTemp);
+  const dgpuTempSupported = Boolean(dedicatedGpu || hasDgpuTemp) && shouldShowTemperatureChart(dedicatedGpu?.temperature, hasDgpuTemp);
 
   const chartSeries = [
-    {
-      key: 'cpuTemp',
-      label: snapshot?.cpu.primaryTemperatureSource
-        ? `CPU (${snapshot.cpu.primaryTemperatureSource})`
-        : 'CPU Temperature',
-      color: '#58A6FF',
-      accessor: (p: HistorySamplePoint) => p.cpuTemperature
-    },
-    ...(integratedGpu || hasIgpuTemp
+    ...(cpuTempSupported
+      ? [
+          {
+            key: 'cpuTemp',
+            label: snapshot?.cpu.primaryTemperatureSource
+              ? `CPU (${snapshot.cpu.primaryTemperatureSource})`
+              : 'CPU',
+            color: '#58A6FF',
+            accessor: (p: HistorySamplePoint) => p.cpuTemperature
+          }
+        ]
+      : []),
+    ...(igpuTempSupported
       ? [
           {
             key: 'igpuTemp',
@@ -119,7 +135,7 @@ export function DashboardPage({
           }
         ]
       : []),
-    ...(dedicatedGpu || hasDgpuTemp
+    ...(dgpuTempSupported
       ? [
           {
             key: 'dgpuTemp',
@@ -130,40 +146,59 @@ export function DashboardPage({
         ]
       : [])
   ];
+  const showDashboardTempChart = !snapshot || chartSeries.length > 0;
+
+  // Derive GPU acquisition mode strictly from actual per-adapter telemetry & active vendor polling state.
+  const anyActiveVendorGpu = Boolean(snapshot?.gpus.some((g) => !g.passiveMonitoringOnly));
+  const isHybridHardware = Boolean(snapshot?.inventory.isHybridGpuSystem);
+  const showGpuStatusBanner = isHybridHardware || anyActiveVendorGpu;
 
   const tempEmptyReason = (() => {
     if (!snapshot) {
       return hostAvailable
-        ? 'Waiting for first hardware monitoring sample...'
-        : 'Temperature history requires running inside VERGIL Desktop.';
+        ? t('dashboard.tempEmptyWaiting')
+        : t('dashboard.tempEmptyNoHost');
     }
-    return 'No valid CPU or GPU temperature readings recorded in this range. Enable Advanced Monitoring with active GPU polling for vendor GPU temperatures.';
+    return isAdvancedMode ? t('dashboard.tempEmptyAdvanced') : t('dashboard.tempEmptyStandard');
   })();
 
   const powerBadgeLabel = (() => {
-    if (!snapshot) return 'Power: Unavailable';
+    if (!snapshot) return `${t('hardware.tab.battery')}: ${t('common.unavailable')}`;
     if (battery?.hasBattery) {
-      const pct = battery.chargePercent.value !== null ? `${Math.round(battery.chargePercent.value)}%` : '--';
-      const source = battery.acAdapterStatus === 'Connected' ? 'AC' : 'Battery';
-      return `Battery: ${pct} · ${source}`;
+      const pct =
+        battery.chargePercent.availability === 'Available' && battery.chargePercent.value !== null
+          ? `${formatNumberLocale(Math.round(battery.chargePercent.value), 0, locale)}%`
+          : '--';
+      const source =
+        battery.acAdapterStatus === 'Connected'
+          ? t('dashboard.powerSourceAc')
+          : t('dashboard.powerSourceBattery');
+      return t('dashboard.powerBadgeBattery', { pct, source });
     }
-    return `Power: AC ${battery?.acAdapterStatus ?? 'Connected'}`;
+    const acStatus =
+      battery?.acAdapterStatus === 'Connected'
+        ? t('hw.power.acConnected')
+        : battery?.acAdapterStatus === 'Disconnected'
+          ? t('hw.power.onBattery')
+          : t('common.unknown');
+    return t('dashboard.powerBadgeAc', { status: acStatus });
   })();
 
   const monitoringBadge = (() => {
     if (!hostAvailable) {
-      return <StatusBadge label="Host unavailable" tone="neutral" />;
+      return <StatusBadge label={t('shell.status.previewMode')} tone="neutral" />;
     }
     if (!snapshot) {
-      return <StatusBadge label="Initializing..." tone="accent" />;
+      return <StatusBadge label={t('shell.status.initializing')} tone="accent" />;
     }
     if (snapshot.serviceState === 'Running') {
-      return <StatusBadge label="Monitoring active" tone="normal" />;
+      const secs = Math.max(1, Math.round(snapshot.samplingIntervalMs / 1000));
+      return <StatusBadge label={t('shell.status.monitoringActive', { seconds: secs })} tone="normal" />;
     }
     if (snapshot.serviceState === 'Degraded') {
-      return <StatusBadge label="Monitoring degraded" tone="warning" />;
+      return <StatusBadge label={t('shell.status.monitoringDegraded')} tone="warning" />;
     }
-    return <StatusBadge label={`Status: ${snapshot.serviceState}`} tone="neutral" />;
+    return <StatusBadge label={t('shell.status.monitoringError')} tone="warning" />;
   })();
 
   return (
@@ -179,8 +214,8 @@ export function DashboardPage({
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             {monitoringBadge}
             <StatusBadge
-              label={`${t('dashboard.uptime')}: ${formatDurationSeconds(snapshot?.systemUptimeSeconds)}`}
-              tone={snapshot?.systemUptimeSeconds ? 'neutral' : 'neutral'}
+              label={`${t('dashboard.uptime')}: ${formatDurationSeconds(snapshot?.systemUptimeSeconds, language)}`}
+              tone="neutral"
             />
             <StatusBadge
               label={powerBadgeLabel}
@@ -188,20 +223,33 @@ export function DashboardPage({
             />
             {snapshot && (
               <span className="font-mono tabular-nums" style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-                Updated {formatTimestampTime(snapshot.capturedAtUtc)}
+                {t('common.updated')} {formatTimestampTime(snapshot.capturedAtUtc, locale)}
               </span>
             )}
           </div>
         }
       />
 
-      {/* Hybrid GPU / Monitoring Status Notice */}
-      {snapshot?.inventory.isHybridGpuSystem && (
+      {/* GPU Acquisition Mode Banner — derived from actual per-adapter telemetry & hardware configuration */}
+      {showGpuStatusBanner && (
         <div className="vergil-notice" role="status">
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flexWrap: 'wrap' }}>
-            <StatusBadge label="Passive GPU Mode" tone="accent" />
+            <StatusBadge
+              label={
+                anyActiveVendorGpu
+                  ? isHybridHardware
+                    ? t('dashboard.hybridActiveBadge')
+                    : t('dashboard.activeGpuBadge')
+                  : t('dashboard.hybridPassiveBadge')
+              }
+              tone={anyActiveVendorGpu ? 'normal' : 'accent'}
+            />
             <span style={{ color: 'var(--text-secondary)' }}>
-              Hybrid multi-GPU configuration detected: passive DXGI/PDH monitoring is active to keep inactive dedicated GPUs asleep.
+              {anyActiveVendorGpu
+                ? isHybridHardware
+                  ? t('dashboard.hybridActiveNote')
+                  : t('dashboard.activeGpuNote')
+                : t('dashboard.hybridPassiveNote')}
             </span>
           </div>
           <button
@@ -209,7 +257,7 @@ export function DashboardPage({
             className="vergil-btn vergil-btn-secondary"
             onClick={() => onNavigate('hardware', 'gpu')}
           >
-            GPU details
+            {t('dashboard.gpuDetails')}
           </button>
         </div>
       )}
@@ -217,19 +265,17 @@ export function DashboardPage({
       {!hostAvailable && (
         <div className="vergil-notice warning" role="status">
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
-            <StatusBadge label="Preview Mode" tone="warning" />
-            <span style={{ color: 'var(--text-secondary)' }}>
-              Running outside Vergil.Desktop WebView2 host. Live hardware telemetry is unavailable and never simulated.
-            </span>
+            <StatusBadge label={t('shell.status.previewMode')} tone="warning" />
+            <span style={{ color: 'var(--text-secondary)' }}>{t('dashboard.previewNotice')}</span>
           </div>
         </div>
       )}
 
       {/* Four Primary Overview Cards */}
-      <section className="vergil-grid-4" aria-label="Primary hardware overview">
+      <section className="vergil-grid-4" aria-label={t('dashboard.title')}>
         <TelemetryMetricCard
-          label="CPU"
-          subtitle={snapshot ? snapshot.inventory.cpu.name : 'Discovering processor...'}
+          label={t('dashboard.cpu')}
+          subtitle={snapshot ? snapshot.inventory.cpu.name : t('dashboard.discoveringCpu')}
           icon={<Cpu size={15} />}
           metric={
             snapshot?.cpu.temperature.availability === 'Available'
@@ -240,8 +286,8 @@ export function DashboardPage({
           progressPercent={snapshot?.cpu.overallUtilization.value}
           footerText={
             snapshot
-              ? `Load: ${formatMetricNumber(snapshot.cpu.overallUtilization, 1)}% · ${formatFrequency(snapshot.cpu.averageFrequency.value)}`
-              : 'Awaiting sample'
+              ? `${t('dashboard.loadLabel')}: ${formatMetricNumber(snapshot.cpu.overallUtilization, 1, unitSystem, locale)}% · ${formatFrequency(snapshot.cpu.averageFrequency.value, locale)}`
+              : t('common.awaitingSample')
           }
           onClick={() => onNavigate('hardware', 'cpu')}
         />
@@ -250,9 +296,9 @@ export function DashboardPage({
           label={
             featuredGpu
               ? `${featuredGpu.adapterKind === 'Dedicated' ? 'dGPU' : featuredGpu.adapterKind === 'Integrated' ? 'iGPU' : 'GPU'}${snapshot && snapshot.gpus.length > 1 ? ` (1/${snapshot.gpus.length})` : ''}`
-              : 'GPU'
+              : t('dashboard.gpu')
           }
-          subtitle={featuredGpu ? featuredGpu.name : 'Discovering graphics...'}
+          subtitle={featuredGpu ? featuredGpu.name : t('dashboard.discoveringGpu')}
           icon={<Monitor size={15} />}
           metric={
             featuredGpu?.temperature.availability === 'Available'
@@ -264,19 +310,19 @@ export function DashboardPage({
           footerText={
             featuredGpu
               ? featuredGpu.dedicatedVramTotal.availability === 'Available'
-                ? `VRAM: ${formatMetricNumber(featuredGpu.dedicatedVramUsed, 2)} / ${formatMetricNumber(featuredGpu.dedicatedVramTotal, 1)} GiB`
-                : `Load: ${formatMetricNumber(featuredGpu.utilization, 1)}%`
-              : 'Awaiting sample'
+                ? `VRAM: ${formatMetricWithUnit(featuredGpu.dedicatedVramUsed, 2, unitSystem, locale)} / ${formatMetricWithUnit(featuredGpu.dedicatedVramTotal, 1, unitSystem, locale)}`
+                : `${t('dashboard.loadLabel')}: ${formatMetricNumber(featuredGpu.utilization, 1, unitSystem, locale)}%`
+              : t('common.awaitingSample')
           }
           onClick={() => onNavigate('hardware', 'gpu')}
         />
 
         <TelemetryMetricCard
-          label="Memory"
+          label={t('dashboard.memory')}
           subtitle={
             snapshot
-              ? `${formatMetricNumber(snapshot.memory.totalMemory, 1)} GiB OS-visible RAM`
-              : 'Discovering memory...'
+              ? `${formatMetricWithUnit(snapshot.memory.totalMemory, 1, unitSystem, locale)} ${t('dashboard.osVisibleRam')}`
+              : t('dashboard.discoveringMem')
           }
           icon={<MemoryStick size={15} />}
           metric={snapshot?.memory.usedMemory}
@@ -284,18 +330,18 @@ export function DashboardPage({
           progressPercent={snapshot?.memory.utilization.value}
           footerText={
             snapshot
-              ? `Usage: ${formatMetricNumber(snapshot.memory.utilization, 1)}% · Free: ${formatMetricNumber(snapshot.memory.availableMemory, 1)} GiB`
-              : 'Awaiting sample'
+              ? `${t('dashboard.usageLabel')}: ${formatMetricNumber(snapshot.memory.utilization, 1, unitSystem, locale)}% · ${t('dashboard.freeLabel')}: ${formatMetricWithUnit(snapshot.memory.availableMemory, 1, unitSystem, locale)}`
+              : t('common.awaitingSample')
           }
           onClick={() => onNavigate('hardware', 'memory')}
         />
 
         <TelemetryMetricCard
-          label="Storage"
+          label={t('dashboard.storage')}
           subtitle={
             snapshot
-              ? `${snapshot.storage.physicalDrives.length} drive${snapshot.storage.physicalDrives.length === 1 ? '' : 's'} · ${primaryVolume ? primaryVolume.driveLetter : ''}`
-              : 'Discovering storage...'
+              ? `${t('dashboard.drivesCount', { count: snapshot.storage.physicalDrives.length })}${primaryVolume ? ` · ${primaryVolume.driveLetter}` : ''}`
+              : t('dashboard.discoveringStorage')
           }
           icon={<HardDrive size={15} />}
           metric={primaryVolume?.usedSpace}
@@ -303,14 +349,14 @@ export function DashboardPage({
           progressPercent={primaryVolume?.utilization.value}
           footerText={
             primaryVolume
-              ? `Free: ${formatMetricWithUnit(primaryVolume.availableSpace, 1)} of ${formatMetricWithUnit(primaryVolume.totalCapacity, 0)}`
-              : 'Awaiting sample'
+              ? `${t('dashboard.freeLabel')}: ${formatMetricWithUnit(primaryVolume.availableSpace, 1, unitSystem, locale)} ${t('dashboard.ofLabel')} ${formatMetricWithUnit(primaryVolume.totalCapacity, 0, unitSystem, locale)}`
+              : t('common.awaitingSample')
           }
           onClick={() => onNavigate('hardware', 'storage')}
         />
       </section>
 
-      {/* Conditional Battery Summary Card (Displayed ONLY when compatible battery hardware is detected) */}
+      {/* Conditional Battery Summary Card */}
       {battery?.hasBattery && (
         <section className="vergil-panel" style={{ padding: '12px 16px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
@@ -318,15 +364,25 @@ export function DashboardPage({
               <BatteryCharging size={16} color="#58A6FF" />
               <div>
                 <div style={{ fontSize: '13px', fontWeight: 600 }}>
-                  Battery: {formatMetricWithUnit(battery.chargePercent, 0)} · {battery.chargeState}
+                  {t('dashboard.batterySummary', {
+                    charge: formatMetricWithUnit(battery.chargePercent, 0, unitSystem, locale),
+                    state: battery.chargeState
+                  })}
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                  AC Adapter: {battery.acAdapterStatus}
+                  {t('dashboard.batteryAcAdapter', {
+                    status:
+                      battery.acAdapterStatus === 'Connected'
+                        ? t('hw.power.acConnected')
+                        : battery.acAdapterStatus === 'Disconnected'
+                          ? t('hw.power.onBattery')
+                          : t('common.unknown')
+                  })}
                   {battery.estimatedRemainingTime.availability === 'Available'
-                    ? ` · Remaining: ${formatDurationSeconds(battery.estimatedRemainingTime.value)}`
+                    ? ` · ${t('dashboard.batteryRemaining', { time: formatDurationSeconds(battery.estimatedRemainingTime.value, language) })}`
                     : ''}
                   {battery.batteryWear.availability === 'Available'
-                    ? ` · Wear: ${formatMetricWithUnit(battery.batteryWear, 1)}`
+                    ? ` · ${t('dashboard.batteryWear', { wear: formatMetricWithUnit(battery.batteryWear, 1, unitSystem, locale) })}`
                     : ''}
                 </div>
               </div>
@@ -336,33 +392,37 @@ export function DashboardPage({
               className="vergil-btn vergil-btn-secondary"
               onClick={() => onNavigate('hardware', 'power')}
             >
-              Power details
+              {t('dashboard.powerDetails')}
             </button>
           </div>
         </section>
       )}
 
-      {/* Actual Temperature History Chart (explicitly separated CPU, iGPU, and dGPU series) */}
-      <TemperatureHistoryChart
-        title="Temperature history"
-        selectedRange={selectedRange}
-        onSelectRange={onSelectRange}
-        points={historyPoints}
-        isRangeAvailable={isRangeAvailable}
-        unavailableReason={rangeUnavailableReason}
-        series={chartSeries}
-        primaryStats={primaryTempStats}
-        primaryStatsLabel={primaryTempStatsLabel}
-        unit="°C"
-        emptyDataMessage={tempEmptyReason}
-      />
+      {/* Temperature History Chart (explicitly separated CPU, iGPU, and dGPU series; hidden if all temperature sensors are confirmed unsupported) */}
+      {showDashboardTempChart && (
+        <TemperatureHistoryChart
+          title={t('dashboard.trendsTitle')}
+          selectedRange={selectedRange}
+          onSelectRange={onSelectRange}
+          points={historyPoints}
+          isRangeAvailable={isRangeAvailable}
+          unavailableReason={rangeUnavailableReason}
+          series={chartSeries}
+          primaryStats={primaryTempStats}
+          primaryStatsLabel={primaryTempStatsLabel}
+          unit="°C"
+          emptyDataMessage={tempEmptyReason}
+        />
+      )}
 
       {/* Quick Actions & Recent Activity */}
       <section className="vergil-grid-2">
         <div className="vergil-panel">
           <div className="vergil-panel-header">
-            <h2 className="vergil-panel-title">Quick actions</h2>
-            <span style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>Navigation shortcuts</span>
+            <h2 className="vergil-panel-title">{t('dashboard.quickActions')}</h2>
+            <span style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
+              {t('dashboard.quickActionsHint')}
+            </span>
           </div>
 
           <div className="vergil-grid-2" style={{ gap: '10px' }}>
@@ -373,7 +433,7 @@ export function DashboardPage({
               onClick={() => onNavigate('diagnostics')}
             >
               <Activity size={14} color="#58A6FF" />
-              <span>Diagnostics</span>
+              <span>{t('nav.diagnostics')}</span>
             </button>
             <button
               type="button"
@@ -382,7 +442,7 @@ export function DashboardPage({
               onClick={() => onNavigate('hardware', 'storage')}
             >
               <HardDrive size={14} color="#3FB950" />
-              <span>Storage &amp; Drives</span>
+              <span>{t('dashboard.storageAndDrives')}</span>
             </button>
             <button
               type="button"
@@ -391,7 +451,14 @@ export function DashboardPage({
               onClick={() => onNavigate('hardware', 'processes')}
             >
               <List size={14} color="#58A6FF" />
-              <span>Processes ({snapshot?.totalProcessCount ?? '--'})</span>
+              <span>
+                {t('dashboard.processesCount', {
+                  count:
+                    snapshot?.totalProcessCount !== undefined
+                      ? formatNumberLocale(snapshot.totalProcessCount, 0, locale)
+                      : '--'
+                })}
+              </span>
             </button>
             <button
               type="button"
@@ -400,51 +467,65 @@ export function DashboardPage({
               onClick={() => onNavigate('maintenance')}
             >
               <Wrench size={14} color="#D29922" />
-              <span>Maintenance</span>
+              <span>{t('nav.maintenance')}</span>
             </button>
           </div>
         </div>
 
         <div className="vergil-panel">
           <div className="vergil-panel-header">
-            <h2 className="vergil-panel-title">Recent activity</h2>
+            <h2 className="vergil-panel-title">{t('dashboard.recentActivity')}</h2>
             <button
               type="button"
               className="vergil-btn vergil-btn-secondary"
               style={{ height: '26px', fontSize: '11.5px', padding: '0 8px' }}
               onClick={() => onNavigate('activity')}
             >
-              View full log
+              {t('dashboard.viewFullLog')}
             </button>
           </div>
 
           {recentEvents.length === 0 ? (
             <div className="vergil-empty-state">
-              {hostAvailable
-                ? 'No activity events recorded yet.'
-                : 'Local SQLite activity log requires running inside VERGIL Desktop.'}
+              {hostAvailable ? t('dashboard.noRecentEvents') : t('dashboard.noHostActivity')}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column' }}>
-              {recentEvents.slice(0, 5).map((ev) => (
-                <div key={ev.id} className="vergil-row-item" style={{ padding: '8px 0' }}>
-                  <div style={{ minWidth: 0, flex: 1, paddingRight: '10px' }}>
-                    <div className="vergil-row-title" style={{ fontSize: '12.5px' }}>{ev.title}</div>
-                    <div className="vergil-row-desc" style={{ fontSize: '11.5px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {ev.description}
+              {recentEvents.slice(0, 5).map((ev) => {
+                const localizedEv = localizeActivityEvent(language, ev);
+                const resultKey = `res.${ev.result}` as Parameters<typeof t>[0];
+                return (
+                  <div key={ev.id} className="vergil-row-item" style={{ padding: '8px 0' }}>
+                    <div style={{ minWidth: 0, flex: 1, paddingRight: '10px' }}>
+                      <div className="vergil-row-title" style={{ fontSize: '12.5px' }}>
+                        {localizedEv.title}
+                      </div>
+                      <div
+                        className="vergil-row-desc"
+                        style={{ fontSize: '11.5px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                        title={localizedEv.description}
+                      >
+                        {localizedEv.description}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                      <StatusBadge
+                        label={t(resultKey)}
+                        tone={
+                          ev.severity === 'Critical' || ev.severity === 'Warning' || ev.result === 'Failed' || ev.result === 'Denied'
+                            ? 'warning'
+                            : ev.result === 'Success'
+                              ? 'normal'
+                              : 'neutral'
+                        }
+                      />
+                      <span className="font-mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                        {formatTimestampDateTime(ev.timestampUtc, locale)}
+                      </span>
                     </div>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-                    <StatusBadge
-                      label={ev.result}
-                      tone={ev.severity === 'Critical' || ev.severity === 'Warning' || ev.result === 'Failed' || ev.result === 'Denied' ? 'warning' : ev.result === 'Success' ? 'normal' : 'neutral'}
-                    />
-                    <span className="font-mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                      {formatTimestampDateTime(ev.timestampUtc)}
-                    </span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -52,6 +52,7 @@ public sealed class WebViewHostSecurity
     private readonly IAppSettingsStore? _settingsStore;
     private readonly IWindowsStartupRegistrar? _startupRegistrar;
     private readonly INotificationService? _notificationService;
+    private readonly INativeWindowsToolLauncher? _nativeToolLauncher;
     private readonly Action<AppSettings>? _onSettingsApplied;
     private readonly Action<MonitoringMode>? _onMonitoringModeChanged;
     private readonly Func<string, string, string?>? _selectExportDestination;
@@ -74,7 +75,8 @@ public sealed class WebViewHostSecurity
         IWindowsStartupRegistrar? startupRegistrar = null,
         INotificationService? notificationService = null,
         Action<AppSettings>? onSettingsApplied = null,
-        Action<MonitoringMode>? onMonitoringModeChanged = null)
+        Action<MonitoringMode>? onMonitoringModeChanged = null,
+        INativeWindowsToolLauncher? nativeToolLauncher = null)
     {
         _metadataProvider = metadataProvider;
         _monitoringService = monitoringService;
@@ -87,6 +89,7 @@ public sealed class WebViewHostSecurity
         _settingsStore = settingsStore;
         _startupRegistrar = startupRegistrar;
         _notificationService = notificationService;
+        _nativeToolLauncher = nativeToolLauncher;
         _onSettingsApplied = onSettingsApplied;
         _onMonitoringModeChanged = onMonitoringModeChanged;
         _selectExportDestination = selectExportDestination;
@@ -247,6 +250,8 @@ public sealed class WebViewHostSecurity
             HostBridgeActions.DismissNotification => HandleDismissNotification(request.NotificationId, requestId),
 
             HostBridgeActions.ClearNotifications => HandleClearNotifications(requestId),
+
+            HostBridgeActions.OpenNativeWindowsTool => HandleOpenNativeWindowsTool(request.ToolTarget, request.VolumeLetter, requestId),
 
             _ => SerializeResponse(new HostBridgeResponse(
                 Action: request.Action,
@@ -1233,6 +1238,45 @@ public sealed class WebViewHostSecurity
             Action: HostBridgeActions.ClearNotifications,
             Ok: true,
             Payload: snapshot,
+            RequestId: requestId));
+    }
+
+    private string HandleOpenNativeWindowsTool(string? toolTarget, string? volumeLetter, string? requestId)
+    {
+        if (_nativeToolLauncher is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.OpenNativeWindowsTool,
+                Ok: false,
+                Error: "Native Windows tool launcher is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (string.IsNullOrWhiteSpace(toolTarget) || !HostBridgeActions.AllowedNativeWindowsTools.Contains(toolTarget))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.OpenNativeWindowsTool,
+                Ok: false,
+                Error: "Native Windows tool request rejected: unrecognized or disallowed target.",
+                RequestId: requestId));
+        }
+
+        if (toolTarget == NativeWindowsToolTargets.VolumeProperties
+            && !DiagnosticCatalog.TryNormalizeVolumeLetter(volumeLetter, out _))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.OpenNativeWindowsTool,
+                Ok: false,
+                Error: "Native Windows tool request rejected: a valid local volume letter (e.g. 'C:') is required.",
+                RequestId: requestId));
+        }
+
+        NativeWindowsToolOpenResult result = _nativeToolLauncher.OpenTool(toolTarget, volumeLetter);
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.OpenNativeWindowsTool,
+            Ok: result.Opened,
+            Payload: result,
+            Error: result.Opened ? null : result.Message,
             RequestId: requestId));
     }
 

@@ -20,7 +20,8 @@ import type {
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
-import { formatTimestampDateTime } from '../utils/formatters';
+import { localizeRuntimeText } from '../i18n/domainLocalizer';
+import { formatNumberLocale, formatTimestampDateTime } from '../utils/formatters';
 import {
   discoverWinGetUpdates,
   requestSecurityUpdatesState,
@@ -54,29 +55,6 @@ function protectionBadge(state: DefenderProtectionState): { label: string; tone:
   }
 }
 
-function opStatusLabel(status: SecurityOperationStatus): string {
-  switch (status) {
-    case 'NotRun':
-      return 'Not run';
-    case 'Running':
-      return 'Running';
-    case 'Completed':
-      return 'Completed';
-    case 'PartiallyCompleted':
-      return 'Partially completed';
-    case 'RestartRequired':
-      return 'Restart required';
-    case 'Skipped':
-      return 'Skipped';
-    case 'Failed':
-      return 'Failed';
-    case 'Unavailable':
-      return 'Unavailable';
-    case 'Inconclusive':
-      return 'Inconclusive';
-  }
-}
-
 function opStatusTone(status: SecurityOperationStatus): BadgeTone {
   switch (status) {
     case 'Completed':
@@ -101,10 +79,10 @@ function formatDateTime(iso: string | null | undefined): string {
   return formatTimestampDateTime(iso);
 }
 
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms} ms`;
+function formatDuration(ms: number, locale: string): string {
+  if (ms < 1000) return `${formatNumberLocale(ms, 0, locale)} ms`;
   const sec = ms / 1000;
-  if (sec < 60) return `${sec.toFixed(1)} s`;
+  if (sec < 60) return `${formatNumberLocale(sec, 1, locale)} s`;
   const m = Math.floor(sec / 60);
   const rem = Math.round(sec % 60);
   return `${m}m ${rem}s`;
@@ -117,11 +95,12 @@ export function SecurityPage({
   onRefreshDefender,
   onOperationCompleted
 }: SecurityPageProps) {
-  const { t } = useI18n();
+  const { t, language, locale } = useI18n();
   const [secState, setSecState] = useState<SecurityAndUpdatesStateSnapshot | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [banner, setBanner] = useState<{ text: string; tone: BadgeTone } | null>(null);
+  const [winGetInlineFeedback, setWinGetInlineFeedback] = useState<{ text: string; tone: BadgeTone } | null>(null);
 
   // Explicit Defender review & confirmation state (no auto-execution)
   const [pendingDefenderAction, setPendingDefenderAction] = useState<
@@ -136,6 +115,13 @@ export function SecurityPage({
 
   const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
   const wasRunningRef = useRef(false);
+  const progressBannerRef = useRef<HTMLElement | null>(null);
+
+  const scrollToProgress = useCallback(() => {
+    window.setTimeout(() => {
+      progressBannerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }, []);
 
   const refreshSecState = useCallback(async () => {
     if (!hostAvailable) return;
@@ -143,11 +129,25 @@ export function SecurityPage({
     if (snap) {
       setSecState(snap);
       if (wasRunningRef.current && !snap.progress.isRunning) {
+        const latest = snap.recentResults[0];
+        const completionMsg = snap.progress.statusMessage
+          ? localizeRuntimeText(language, snap.progress.statusMessage)
+          : latest
+            ? localizeRuntimeText(language, latest.summary)
+            : null;
+        if (completionMsg) {
+          const isFailureOrWarn =
+            latest?.status === 'Failed' ||
+            latest?.status === 'PartiallyCompleted' ||
+            latest?.status === 'RestartRequired' ||
+            latest?.status === 'Inconclusive';
+          setBanner({ text: completionMsg, tone: isFailureOrWarn ? 'warning' : 'normal' });
+        }
         onOperationCompleted?.();
       }
       wasRunningRef.current = snap.progress.isRunning;
     }
-  }, [hostAvailable, onOperationCompleted]);
+  }, [hostAvailable, language, onOperationCompleted]);
 
   useEffect(() => {
     void refreshSecState();
@@ -171,8 +171,17 @@ export function SecurityPage({
   };
 
   const badge = effectiveDefender
-    ? protectionBadge(effectiveDefender.protectionState)
-    : { label: hostAvailable ? 'Checking...' : 'Host unavailable', tone: 'neutral' as BadgeTone };
+    ? {
+        label: t(`security.prot.${effectiveDefender.protectionState}` as Parameters<typeof t>[0]),
+        tone: protectionBadge(effectiveDefender.protectionState).tone
+      }
+    : {
+        label: hostAvailable ? t('common.loading') : t('shell.status.previewMode'),
+        tone: 'neutral' as BadgeTone
+      };
+
+  const localizeOpStatus = (status: SecurityOperationStatus): string =>
+    t(`security.op.${status}` as Parameters<typeof t>[0]);
 
   const winGetCap = secState?.winGetCapability;
   const discovery = secState?.latestWinGetDiscovery ?? null;
@@ -190,15 +199,22 @@ export function SecurityPage({
     if (!hostAvailable || isRunning || discovering) return;
     setDiscovering(true);
     setBanner(null);
+    setWinGetInlineFeedback(null);
     setSelectedPkgIds([]);
     setReviewingWinGet(false);
     setWinGetConfirmed(false);
     try {
       const res = await discoverWinGetUpdates();
       if (res) {
-        setBanner({ text: res.summary, tone: res.succeeded ? 'accent' : 'warning' });
+        const msg = localizeRuntimeText(language, res.summary);
+        setBanner({ text: msg, tone: res.succeeded ? 'accent' : 'warning' });
+        setWinGetInlineFeedback({ text: msg, tone: res.succeeded ? 'accent' : 'warning' });
       }
       await refreshSecState();
+    } catch {
+      const fallbackErr = localizeRuntimeText(language, 'Unable to start WinGet package updates.');
+      setBanner({ text: fallbackErr, tone: 'warning' });
+      setWinGetInlineFeedback({ text: fallbackErr, tone: 'warning' });
     } finally {
       setDiscovering(false);
     }
@@ -207,15 +223,15 @@ export function SecurityPage({
   const togglePackage = (packageId: string) => {
     if (isRunning) return;
     setWinGetConfirmed(false);
+    setWinGetInlineFeedback(null);
     setSelectedPkgIds((prev) => {
       if (prev.includes(packageId)) {
         return prev.filter((id) => id !== packageId);
       }
       if (prev.length >= MAX_WINGET_BATCH) {
-        setBanner({
-          text: `A maximum of ${MAX_WINGET_BATCH} packages can be updated in a single reviewed batch.`,
-          tone: 'warning'
-        });
+        const msg = t('security.winget.batchLimit', { max: MAX_WINGET_BATCH });
+        setBanner({ text: msg, tone: 'warning' });
+        setWinGetInlineFeedback({ text: msg, tone: 'warning' });
         return prev;
       }
       return [...prev, packageId];
@@ -225,13 +241,13 @@ export function SecurityPage({
   const selectAllSelectable = () => {
     if (isRunning) return;
     setWinGetConfirmed(false);
+    setWinGetInlineFeedback(null);
     const capped = selectableUpdates.slice(0, MAX_WINGET_BATCH).map((u) => u.packageId);
     setSelectedPkgIds(capped);
     if (selectableUpdates.length > MAX_WINGET_BATCH) {
-      setBanner({
-        text: `Selected first ${MAX_WINGET_BATCH} selectable packages (batch safety limit).`,
-        tone: 'accent'
-      });
+      const msg = t('security.winget.batchCapped', { max: MAX_WINGET_BATCH });
+      setBanner({ text: msg, tone: 'accent' });
+      setWinGetInlineFeedback({ text: msg, tone: 'accent' });
     }
   };
 
@@ -241,15 +257,19 @@ export function SecurityPage({
     setBanner(null);
     try {
       const resp = await startDefenderAction(pendingDefenderAction, true);
+      const localizedMsg = localizeRuntimeText(language, resp.message);
       if (resp.started) {
         wasRunningRef.current = true;
         setPendingDefenderAction(null);
         setDefenderConfirmed(false);
-        setBanner({ text: resp.message, tone: 'accent' });
+        setBanner({ text: localizedMsg, tone: 'accent' });
         await refreshSecState();
+        scrollToProgress();
       } else {
-        setBanner({ text: resp.message, tone: 'warning' });
+        setBanner({ text: localizedMsg, tone: 'warning' });
       }
+    } catch {
+      setBanner({ text: localizeRuntimeText(language, 'Unable to start Microsoft Defender action.'), tone: 'warning' });
     } finally {
       setBusyAction(false);
     }
@@ -259,6 +279,7 @@ export function SecurityPage({
     if (selectedPackages.length === 0 || !winGetConfirmed || isRunning || busyAction) return;
     setBusyAction(true);
     setBanner(null);
+    setWinGetInlineFeedback({ text: t('security.winget.startingUpdates'), tone: 'accent' });
     try {
       const payload = selectedPackages.map((p) => ({
         packageId: p.packageId,
@@ -266,16 +287,24 @@ export function SecurityPage({
         targetVersion: p.availableVersion
       }));
       const resp = await startWinGetUpdates(payload, true);
+      const localizedMsg = localizeRuntimeText(language, resp.message);
       if (resp.started) {
         wasRunningRef.current = true;
         setReviewingWinGet(false);
         setWinGetConfirmed(false);
         setSelectedPkgIds([]);
-        setBanner({ text: resp.message, tone: 'accent' });
+        setBanner({ text: localizedMsg, tone: 'accent' });
+        setWinGetInlineFeedback({ text: localizedMsg, tone: 'accent' });
         await refreshSecState();
+        scrollToProgress();
       } else {
-        setBanner({ text: resp.message, tone: 'warning' });
+        setBanner({ text: localizedMsg, tone: 'warning' });
+        setWinGetInlineFeedback({ text: localizedMsg, tone: 'warning' });
       }
+    } catch {
+      const errMsg = localizeRuntimeText(language, 'Unable to start WinGet package updates.');
+      setBanner({ text: errMsg, tone: 'warning' });
+      setWinGetInlineFeedback({ text: errMsg, tone: 'warning' });
     } finally {
       setBusyAction(false);
     }
@@ -288,7 +317,7 @@ export function SecurityPage({
         subtitle={t('security.subtitle')}
         rightSlot={
           <StatusBadge
-            label={isRunning ? 'Operation in progress' : 'Manual actions only'}
+            label={isRunning ? t('security.badge.running') : t('security.badge.manual')}
             tone={isRunning ? 'accent' : 'normal'}
           />
         }
@@ -296,7 +325,7 @@ export function SecurityPage({
 
       {/* Active Progress / Status Banner */}
       {(isRunning || banner) && (
-        <section className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        <section ref={progressBannerRef} className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           {isRunning && progress && (
             <div
               style={{
@@ -312,15 +341,21 @@ export function SecurityPage({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 }}>
                   <RefreshCw size={15} color="#58A6FF" />
-                  <span>{progress.activeLabel ?? 'Running operation...'}</span>
+                  <span>
+                    {progress.activeLabel
+                      ? localizeRuntimeText(language, progress.activeLabel)
+                      : t('security.runningFallback')}
+                  </span>
                 </div>
                 <span className="vergil-mono" style={{ fontSize: '12px', color: 'var(--accent-primary)' }}>
                   {progress.progressPercent !== null && progress.progressPercent !== undefined
                     ? `${progress.progressPercent}% (${progress.completedCount}/${progress.totalCount})`
-                    : 'In progress...'}
+                    : t('security.inProgress')}
                 </span>
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>{progress.statusMessage}</div>
+              <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                {localizeRuntimeText(language, progress.statusMessage)}
+              </div>
               <div
                 style={{
                   width: '100%',
@@ -345,18 +380,19 @@ export function SecurityPage({
                 />
               </div>
               <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                Active installers and security scans are never forcibly terminated; respond to any trusted Windows installer or UAC prompts as needed.
+                {t('security.winget.activeInstallerNote')}
               </div>
             </div>
           )}
 
           {banner && (
             <div
+              role="status"
               style={{
                 padding: '8px 12px',
                 borderRadius: 'var(--radius-sm)',
                 backgroundColor: 'var(--bg-canvas)',
-                border: '1px solid var(--border-muted)',
+                border: `1px solid ${banner.tone === 'warning' ? 'var(--status-warning-border)' : 'var(--border-muted)'}`,
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
@@ -366,7 +402,13 @@ export function SecurityPage({
             >
               <span>{banner.text}</span>
               <StatusBadge
-                label={banner.tone === 'warning' ? 'Notice' : banner.tone === 'normal' ? 'Done' : 'Status'}
+                label={
+                  banner.tone === 'warning'
+                    ? t('common.notice')
+                    : banner.tone === 'normal'
+                      ? t('common.done')
+                      : t('common.status')
+                }
                 tone={banner.tone}
               />
             </div>
@@ -379,7 +421,7 @@ export function SecurityPage({
         <div className="vergil-panel-header" style={{ flexWrap: 'wrap', gap: '10px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Shield size={16} color="#58A6FF" />
-            <h2 className="vergil-panel-title">Microsoft Defender</h2>
+            <h2 className="vergil-panel-title">{t('security.defenderTitle')}</h2>
             <StatusBadge label={badge.label} tone={badge.tone} />
           </div>
 
@@ -391,38 +433,38 @@ export function SecurityPage({
               onClick={onRefreshDefender}
             >
               <RefreshCw size={13} />
-              <span>{defenderLoading ? 'Refreshing...' : 'Refresh status'}</span>
+              <span>{defenderLoading ? t('common.loading') : t('security.refreshStatus')}</span>
             </button>
             <button
               type="button"
               className="vergil-btn vergil-btn-secondary"
               disabled={!hostAvailable || isRunning || !defenderAvail.canUpdateSignatures}
-              title={defenderAvail.disabledReason ?? 'Review and update Microsoft Defender security intelligence signatures'}
+              title={defenderAvail.disabledReason ?? t('security.updateSignatures')}
               onClick={() => {
                 setPendingDefenderAction('defender:updateSignatures');
                 setDefenderConfirmed(false);
               }}
             >
-              Update signatures
+              {t('security.updateSignatures')}
             </button>
             <button
               type="button"
               className="vergil-btn vergil-btn-primary"
               disabled={!hostAvailable || isRunning || !defenderAvail.canRunQuickScan}
-              title={defenderAvail.disabledReason ?? 'Review and start a Microsoft Defender Quick Scan'}
+              title={defenderAvail.disabledReason ?? t('security.quickScan')}
               onClick={() => {
                 setPendingDefenderAction('defender:quickScan');
                 setDefenderConfirmed(false);
               }}
             >
-              Quick scan
+              {t('security.quickScan')}
             </button>
           </div>
         </div>
 
         {effectiveDefender && (
           <p style={{ margin: '0 0 12px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-            {effectiveDefender.summary}
+            {localizeRuntimeText(language, effectiveDefender.summary)}
           </p>
         )}
 
@@ -442,7 +484,7 @@ export function SecurityPage({
             }}
           >
             <AlertTriangle size={14} color="#D29922" />
-            <span>{defenderAvail.disabledReason}</span>
+            <span>{localizeRuntimeText(language, defenderAvail.disabledReason)}</span>
           </div>
         )}
 
@@ -458,25 +500,25 @@ export function SecurityPage({
           }}
         >
           <div>
-            <div className="vergil-metric-label">Running Mode</div>
+            <div className="vergil-metric-label">{t('security.defender.protectionState')}</div>
             <div style={{ marginTop: '6px', fontSize: '13px', fontWeight: 500 }}>
-              {effectiveDefender?.runningMode ?? 'Unavailable'}
+              {effectiveDefender?.runningMode ?? t('common.unavailable')}
             </div>
           </div>
           <div>
-            <div className="vergil-metric-label">Signature Version</div>
+            <div className="vergil-metric-label">{t('security.defender.signatureVersion')}</div>
             <div className="vergil-mono" style={{ marginTop: '6px', fontSize: '12.5px', color: 'var(--text-primary)' }}>
-              {effectiveDefender?.signatureVersion ?? 'Unavailable'}
+              {effectiveDefender?.signatureVersion ?? t('common.unavailable')}
             </div>
           </div>
           <div>
-            <div className="vergil-metric-label">Last Signature Update</div>
+            <div className="vergil-metric-label">{t('security.defender.signatureUpdated')}</div>
             <div style={{ marginTop: '6px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
               {formatDateTime(effectiveDefender?.signatureLastUpdatedUtc)}
             </div>
           </div>
           <div>
-            <div className="vergil-metric-label">Last Quick Scan</div>
+            <div className="vergil-metric-label">{t('security.defender.lastQuickScan')}</div>
             <div style={{ marginTop: '6px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
               {formatDateTime(effectiveDefender?.lastQuickScanUtc)}
             </div>
@@ -501,10 +543,10 @@ export function SecurityPage({
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13px' }}>
                 <ShieldCheck size={15} color="#58A6FF" />
                 <span>
-                  Confirm:{' '}
+                  {t('security.confirmTitle')}:{' '}
                   {pendingDefenderAction === 'defender:updateSignatures'
-                    ? 'Microsoft Defender Security Intelligence Update (Update-MpSignature)'
-                    : 'Microsoft Defender Quick Scan (Start-MpScan -ScanType QuickScan)'}
+                    ? `${t('security.updateSignatures')} (Update-MpSignature)`
+                    : `${t('security.quickScan')} (Start-MpScan -ScanType QuickScan)`}
                 </span>
               </div>
               <button
@@ -516,7 +558,7 @@ export function SecurityPage({
                   setDefenderConfirmed(false);
                 }}
               >
-                Cancel
+                {t('common.cancel')}
               </button>
             </div>
 
@@ -524,19 +566,23 @@ export function SecurityPage({
               {pendingDefenderAction === 'defender:updateSignatures' ? (
                 <>
                   <div>
-                    <strong>Network disclosure:</strong> Contacts Microsoft security intelligence distribution servers to fetch the latest definitions. VERGIL never transmits telemetry or activity logs externally.
+                    <strong>{t('security.defender.networkDisclosureLabel')}</strong>{' '}
+                    {t('security.defender.networkDisclosureBody')}
                   </div>
                   <div>
-                    <strong>Privilege:</strong> Runs fixed <code className="vergil-mono">Update-MpSignature</code>; reuses Vergil.Elevated only if standard-user access is denied. Never modifies Defender configuration or exclusions.
+                    <strong>{t('security.defender.sigPrivilegeLabel')}</strong>{' '}
+                    {t('security.defender.sigPrivilegeBody')}
                   </div>
                 </>
               ) : (
                 <>
                   <div>
-                    <strong>Remediation disclosure:</strong> Microsoft Defender Quick Scan inspects common system locations and <strong>may quarantine or remediate detected threats automatically according to your existing Windows antivirus policies</strong>.
+                    <strong>{t('security.defender.remediationLabel')}</strong>{' '}
+                    {t('security.defender.remediationBody')}
                   </div>
                   <div>
-                    <strong>Privilege:</strong> Runs fixed <code className="vergil-mono">Start-MpScan -ScanType QuickScan</code>; reuses Vergil.Elevated only if required. Never alters Defender settings or third-party antivirus configuration.
+                    <strong>{t('security.defender.sigPrivilegeLabel')}</strong>{' '}
+                    {t('security.defender.scanPrivilegeBody')}
                   </div>
                 </>
               )}
@@ -549,7 +595,7 @@ export function SecurityPage({
                   checked={defenderConfirmed}
                   onChange={(e) => setDefenderConfirmed(e.target.checked)}
                 />
-                <span>I have reviewed the disclosures and confirm starting this Microsoft Defender action.</span>
+                <span>{t('security.defender.confirmCheckbox')}</span>
               </label>
               <button
                 type="button"
@@ -558,7 +604,7 @@ export function SecurityPage({
                 onClick={() => void handleConfirmDefender()}
               >
                 <Play size={13} />
-                <span>Confirm & Start</span>
+                <span>{busyAction ? t('common.starting') : t('common.confirm')}</span>
               </button>
             </div>
           </div>
@@ -567,15 +613,15 @@ export function SecurityPage({
         {effectiveDefender && effectiveDefender.registeredProducts.length > 0 && (
           <div style={{ marginTop: '12px' }}>
             <div className="vergil-metric-label" style={{ marginBottom: '6px' }}>
-              Registered Windows Security Center Antivirus Products
+              {t('security.defender.registeredProducts')}
             </div>
             <div className="vergil-table-wrap">
               <table className="vergil-table">
                 <thead>
                   <tr>
-                    <th>Product</th>
-                    <th>State</th>
-                    <th>Definitions</th>
+                    <th>{t('security.defender.colProduct')}</th>
+                    <th>{t('security.defender.colState')}</th>
+                    <th>{t('security.defender.colDefinitions')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -584,13 +630,13 @@ export function SecurityPage({
                       <td style={{ fontWeight: 500 }}>{prod.displayName}</td>
                       <td>
                         <StatusBadge
-                          label={prod.isEnabled ? 'Active' : 'Inactive'}
+                          label={prod.isEnabled ? t('security.defender.stateActive') : t('security.defender.stateInactive')}
                           tone={prod.isEnabled ? 'normal' : 'neutral'}
                         />
                       </td>
                       <td>
                         <StatusBadge
-                          label={prod.isUpToDate ? 'Up to date' : 'Out of date'}
+                          label={prod.isUpToDate ? t('security.defender.defsUpToDate') : t('security.defender.defsOutOfDate')}
                           tone={prod.isUpToDate ? 'normal' : 'warning'}
                         />
                       </td>
@@ -604,8 +650,10 @@ export function SecurityPage({
 
         {effectiveDefender && (
           <div style={{ marginTop: '10px', fontSize: '11.5px', color: 'var(--text-secondary)' }}>
-            Source: {effectiveDefender.dataSource}
-            {effectiveDefender.unavailableReason ? ` · Note: ${effectiveDefender.unavailableReason}` : ''}
+            {t('common.source')}: {effectiveDefender.dataSource}
+            {effectiveDefender.unavailableReason
+              ? ` · ${t('security.defender.notePrefix')}: ${localizeRuntimeText(language, effectiveDefender.unavailableReason)}`
+              : ''}
           </div>
         )}
       </section>
@@ -616,15 +664,15 @@ export function SecurityPage({
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <Download size={16} color="#58A6FF" />
-              <h2 className="vergil-panel-title">Software Updates (WinGet)</h2>
+              <h2 className="vergil-panel-title">{t('security.wingetTitle')}</h2>
             </div>
             <StatusBadge
               label={
                 winGetCap?.isAvailable
                   ? winGetCap.version
                     ? `WinGet ${winGetCap.version}`
-                    : 'WinGet detected'
-                  : 'WinGet unavailable'
+                    : 'WinGet'
+                  : `WinGet ${t('common.unavailable')}`
               }
               tone={winGetCap?.isAvailable ? 'normal' : 'warning'}
             />
@@ -636,7 +684,7 @@ export function SecurityPage({
               onClick={() => void handleDiscoverUpdates()}
             >
               <RefreshCw size={12} />
-              <span>{discovering ? 'Checking...' : 'Check for updates'}</span>
+              <span>{discovering ? t('security.checkingUpdates') : t('security.checkUpdates')}</span>
             </button>
           </div>
 
@@ -648,7 +696,7 @@ export function SecurityPage({
               disabled={isRunning || selectableUpdates.length === 0}
               onClick={selectAllSelectable}
             >
-              Select all ({Math.min(selectableUpdates.length, MAX_WINGET_BATCH)})
+              {t('common.all')} ({Math.min(selectableUpdates.length, MAX_WINGET_BATCH)})
             </button>
             <button
               type="button"
@@ -661,7 +709,7 @@ export function SecurityPage({
                 setWinGetConfirmed(false);
               }}
             >
-              Clear ({selectedPkgIds.length})
+              {t('common.clear')} ({selectedPkgIds.length})
             </button>
             <button
               type="button"
@@ -673,24 +721,35 @@ export function SecurityPage({
                 setWinGetConfirmed(false);
               }}
             >
-              Review selected ({selectedPackages.length})
+              {t('security.reviewSelected', { count: selectedPackages.length })}
             </button>
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: 'var(--text-secondary)' }}>
           <Globe size={13} color="#58A6FF" />
-          <span>
-            Runs strictly under your standard user account (never through Vergil.Elevated). Trusted installers request UAC themselves when needed. No silent, force, hash-bypass, or automatic restart flags are used; package pins are respected.
-          </span>
+          <span>{t('security.winget.standardUserDisclosure')}</span>
         </div>
 
         {discovery && (
           <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-            Last checked: {formatDateTime(discovery.discoveredAtUtc)} — {discovery.summary}
+            {t('security.winget.lastChecked')}: {formatDateTime(discovery.discoveredAtUtc)} — {localizeRuntimeText(language, discovery.summary)}
             {winGetCap?.configuredSources && winGetCap.configuredSources.length > 0
-              ? ` · Sources: ${winGetCap.configuredSources.join(', ')}`
+              ? ` · ${t('security.winget.sourcesLabel')}: ${winGetCap.configuredSources.join(', ')}`
               : ''}
+          </div>
+        )}
+
+        {winGetInlineFeedback && !reviewingWinGet && (
+          <div
+            role="status"
+            className={`vergil-notice ${winGetInlineFeedback.tone === 'warning' ? 'warning' : ''}`}
+          >
+            <span>{winGetInlineFeedback.text}</span>
+            <StatusBadge
+              label={winGetInlineFeedback.tone === 'warning' ? t('common.notice') : t('common.status')}
+              tone={winGetInlineFeedback.tone}
+            />
           </div>
         )}
 
@@ -709,7 +768,7 @@ export function SecurityPage({
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
               <strong style={{ fontSize: '13px' }}>
-                Review & confirm {selectedPackages.length} selected software update(s)
+                {t('security.winget.reviewHeading', { count: selectedPackages.length })}
               </strong>
               <button
                 type="button"
@@ -720,22 +779,23 @@ export function SecurityPage({
                   setWinGetConfirmed(false);
                 }}
               >
-                Close review
+                {t('security.winget.closeReview')}
               </button>
             </div>
 
             <div style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              <strong>Network & installer disclosure:</strong> WinGet will contact Microsoft / upstream software distribution servers to download each exact package ID and version below sequentially. VERGIL never transmits VERGIL telemetry or activity logs externally. Installers may display standard interactive or UAC prompts and may require a manual restart afterward.
+              <strong>{t('security.winget.networkInstallerLabel')}</strong>{' '}
+              {t('security.winget.networkInstallerBody')}
             </div>
 
             <div style={{ maxHeight: '160px', overflow: 'auto', border: '1px solid var(--border-muted)', borderRadius: 'var(--radius-sm)' }}>
               <table className="vergil-table">
                 <thead>
                   <tr>
-                    <th>Application</th>
-                    <th>Exact Package ID</th>
-                    <th>Version Change</th>
-                    <th>Source</th>
+                    <th>{t('security.winget.colApp')}</th>
+                    <th>{t('security.winget.colExactId')}</th>
+                    <th>{t('security.winget.colVersionChange')}</th>
+                    <th>{t('security.winget.colSource')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -753,23 +813,41 @@ export function SecurityPage({
               </table>
             </div>
 
+            {winGetInlineFeedback && (
+              <div
+                role="alert"
+                className={`vergil-notice ${winGetInlineFeedback.tone === 'warning' ? 'warning' : ''}`}
+              >
+                <span>{winGetInlineFeedback.text}</span>
+                <StatusBadge
+                  label={winGetInlineFeedback.tone === 'warning' ? t('common.notice') : t('common.status')}
+                  tone={winGetInlineFeedback.tone}
+                />
+              </div>
+            )}
+
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', cursor: 'pointer' }}>
                 <input
                   type="checkbox"
                   checked={winGetConfirmed}
+                  disabled={busyAction || isRunning}
                   onChange={(e) => setWinGetConfirmed(e.target.checked)}
                 />
-                <span>I have reviewed these exact package IDs and target versions and confirm installing them sequentially.</span>
+                <span>{t('security.winget.confirmCheckbox')}</span>
               </label>
               <button
                 type="button"
                 className="vergil-btn vergil-btn-primary"
-                disabled={!winGetConfirmed || busyAction}
+                disabled={!winGetConfirmed || busyAction || isRunning}
                 onClick={() => void handleConfirmWinGet()}
               >
                 <Download size={13} />
-                <span>Confirm & Install ({selectedPackages.length})</span>
+                <span>
+                  {busyAction
+                    ? t('common.starting')
+                    : t('security.updateSelected', { count: selectedPackages.length })}
+                </span>
               </button>
             </div>
           </div>
@@ -779,12 +857,12 @@ export function SecurityPage({
           <table className="vergil-table">
             <thead>
               <tr>
-                <th style={{ width: '36px' }}>Sel</th>
-                <th>Application</th>
-                <th>Package ID</th>
-                <th>Installed</th>
-                <th>Available</th>
-                <th>Source</th>
+                <th style={{ width: '36px' }}>{t('security.winget.colSelect')}</th>
+                <th>{t('security.winget.colName')}</th>
+                <th>{t('security.winget.colId')}</th>
+                <th>{t('security.winget.colInstalled')}</th>
+                <th>{t('security.winget.colAvailable')}</th>
+                <th>{t('security.winget.colSource')}</th>
               </tr>
             </thead>
             <tbody>
@@ -792,16 +870,16 @@ export function SecurityPage({
                 <tr>
                   <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '22px 14px' }}>
                     {winGetCap?.isAvailable
-                      ? 'Click "Check for updates" to inspect available WinGet software updates manually. Nothing is checked or selected automatically.'
-                      : winGetCap?.unavailableReason ?? 'Windows Package Manager (winget.exe) was not detected on this system.'}
+                      ? t('security.winget.noCheckYet')
+                      : winGetCap?.unavailableReason
+                        ? localizeRuntimeText(language, winGetCap.unavailableReason)
+                        : t('common.unavailable')}
                   </td>
                 </tr>
               ) : updates.length === 0 ? (
                 <tr>
                   <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '22px 14px' }}>
-                    {discovery.succeeded
-                      ? 'All discovered WinGet packages are up to date (or pinned/unknown versions were safely excluded).'
-                      : discovery.summary}
+                    {discovery.succeeded ? t('security.winget.upToDate') : localizeRuntimeText(language, discovery.summary)}
                   </td>
                 </tr>
               ) : (
@@ -817,14 +895,14 @@ export function SecurityPage({
                           type="checkbox"
                           checked={checked}
                           disabled={isRunning || u.isAmbiguous}
-                          title={u.ambiguityReason ?? `Select ${u.packageId}`}
+                          title={u.ambiguityReason ? localizeRuntimeText(language, u.ambiguityReason) : `${t('security.winget.colSelect')} ${u.packageId}`}
                           onChange={() => togglePackage(u.packageId)}
                         />
                       </td>
                       <td>
                         <div style={{ fontWeight: 500 }}>{u.name}</div>
                         {u.isAmbiguous && u.ambiguityReason && (
-                          <div style={{ fontSize: '11px', color: '#D29922' }}>{u.ambiguityReason}</div>
+                          <div style={{ fontSize: '11px', color: '#D29922' }}>{localizeRuntimeText(language, u.ambiguityReason)}</div>
                         )}
                       </td>
                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>{u.packageId}</td>
@@ -836,7 +914,7 @@ export function SecurityPage({
                       </td>
                       <td>
                         <StatusBadge
-                          label={u.source || 'Unknown'}
+                          label={u.source || t('common.unknown')}
                           tone={u.isAmbiguous ? 'warning' : 'neutral'}
                         />
                       </td>
@@ -860,28 +938,28 @@ export function SecurityPage({
             justifyContent: 'space-between'
           }}
         >
-          <h3 className="vergil-panel-title">Recent security & update operation results</h3>
+          <h3 className="vergil-panel-title">{t('security.recentHistory')}</h3>
           <StatusBadge
-            label={recentResults.length > 0 ? `${recentResults.length} recorded` : 'No operations recorded'}
+            label={recentResults.length > 0 ? `${recentResults.length}` : t('common.none')}
             tone={recentResults.length > 0 ? 'accent' : 'neutral'}
           />
         </div>
         <table className="vergil-table">
           <thead>
             <tr>
-              <th>Operation / Package</th>
-              <th>Status</th>
-              <th>Summary</th>
-              <th>Executed</th>
-              <th>Duration</th>
-              <th>Details</th>
+              <th>{t('security.winget.colName')}</th>
+              <th>{t('common.status')}</th>
+              <th>{t('diagnostics.latestSummary')}</th>
+              <th>{t('activity.colTime')}</th>
+              <th>ms/s</th>
+              <th>{t('common.details')}</th>
             </tr>
           </thead>
           <tbody>
             {recentResults.length === 0 ? (
               <tr>
                 <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '22px 14px' }}>
-                  No Microsoft Defender actions or WinGet software updates have been executed yet.
+                  {t('security.recentHistoryEmpty')}
                 </td>
               </tr>
             ) : (
@@ -894,23 +972,23 @@ export function SecurityPage({
                       <td>
                         <div style={{ fontWeight: 500 }}>{res.displayName}</div>
                         <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
-                          {res.usedElevation ? 'Elevated' : 'Standard User'}
+                          {res.usedElevation ? t('common.elevated') : t('common.standardUser')}
                           {res.installedVersionBefore && res.targetVersion
                             ? ` · ${res.installedVersionBefore} → ${res.targetVersion}`
                             : ''}
                         </div>
                       </td>
                       <td>
-                        <StatusBadge label={opStatusLabel(res.status)} tone={opStatusTone(res.status)} />
+                        <StatusBadge label={localizeOpStatus(res.status)} tone={opStatusTone(res.status)} />
                       </td>
                       <td style={{ maxWidth: '380px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                        {res.summary}
+                        {localizeRuntimeText(language, res.summary)}
                       </td>
                       <td style={{ fontSize: '12px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
                         {formatDateTime(res.completedAtUtc)}
                       </td>
                       <td className="vergil-mono" style={{ fontSize: '12px', whiteSpace: 'nowrap' }}>
-                        {formatDuration(res.durationMs)}
+                        {formatDuration(res.durationMs, locale)}
                       </td>
                       <td>
                         <button
@@ -923,7 +1001,7 @@ export function SecurityPage({
                           }}
                         >
                           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          <span>{expanded ? 'Hide' : 'Inspect'}</span>
+                          <span>{expanded ? t('common.hide') : t('common.inspect')}</span>
                         </button>
                       </td>
                     </tr>
@@ -943,19 +1021,19 @@ export function SecurityPage({
                               }}
                             >
                               <span>
-                                <strong>Source:</strong> {res.dataSource}
+                                <strong>{t('common.source')}:</strong> {res.dataSource}
                               </span>
                               <span>
-                                <strong>Exit Code:</strong> <span className="vergil-mono">{res.exitCode ?? 'n/a'}</span>
+                                <strong>{t('common.exitCode')}:</strong> <span className="vergil-mono">{res.exitCode ?? 'n/a'}</span>
                               </span>
                               {res.installedVersionAfter && (
                                 <span>
-                                  <strong>Version After:</strong> <span className="vergil-mono">{res.installedVersionAfter}</span>
+                                  <strong>{t('security.winget.versionAfter')}:</strong> <span className="vergil-mono">{res.installedVersionAfter}</span>
                                 </span>
                               )}
                               {res.restartRequired && (
                                 <span style={{ color: '#D29922' }}>
-                                  Manual Windows restart required (never automatic)
+                                  {t('security.winget.manualRestartRequired')}
                                 </span>
                               )}
                             </div>
@@ -963,7 +1041,7 @@ export function SecurityPage({
                             {res.details.length > 0 && (
                               <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
                                 {res.details.map((line, dIdx) => (
-                                  <li key={dIdx}>{line}</li>
+                                  <li key={dIdx}>{localizeRuntimeText(language, line)}</li>
                                 ))}
                               </ul>
                             )}
@@ -971,7 +1049,7 @@ export function SecurityPage({
                             {res.rawOutputExcerpt && (
                               <div>
                                 <div style={{ fontSize: '12px', fontWeight: 600, marginBottom: '6px' }}>
-                                  Bounded Command Output Excerpt
+                                  {t('security.winget.rawOutputTitle')}
                                 </div>
                                 <pre
                                   className="vergil-mono"

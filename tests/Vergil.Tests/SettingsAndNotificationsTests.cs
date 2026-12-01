@@ -591,6 +591,50 @@ public sealed class SettingsAndNotificationsTests
         Assert.Contains("const MIB_TO_MB = (1024 * 1024) / 1_000_000;", formattersText);
         Assert.Contains("const GIB_TO_GB = (1024 * 1024 * 1024) / 1_000_000_000;", formattersText);
         Assert.Contains("const TIB_TO_TB = (1024 * 1024 * 1024 * 1024) / 1_000_000_000_000;", formattersText);
+        Assert.Contains("formatBytesDecimalExplicit", formattersText);
+        Assert.Contains("formatBytesBinaryExplicit", formattersText);
+        Assert.Contains("formatLinkSpeedBits", formattersText);
+
+        // Verify zero misleading NVAPI terminology remains in translations.
+        Assert.DoesNotContain("NVAPI", translationsText, StringComparison.OrdinalIgnoreCase);
+
+        // Verify actual component coverage across every page and hardware view (not just dictionary parity).
+        string[] localizedComponents =
+        [
+            Path.Combine("src", "vergil-ui", "src", "components", "AppShell.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "components", "QuickJumpModal.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "components", "TelemetryMetricCard.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "components", "TemperatureHistoryChart.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "pages", "DashboardPage.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "pages", "HardwarePage.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "pages", "DiagnosticsPage.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "pages", "MaintenancePage.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "pages", "SecurityPage.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "pages", "ActivityPage.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "pages", "SettingsPage.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "components", "hardware", "CpuHardwareView.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "components", "hardware", "GpuHardwareView.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "components", "hardware", "MemoryStorageViews.tsx"),
+            Path.Combine("src", "vergil-ui", "src", "components", "hardware", "SystemPeripheralViews.tsx")
+        ];
+
+        foreach (string relPath in localizedComponents)
+        {
+            string full = Path.Combine(repoRoot, relPath);
+            Assert.True(File.Exists(full), $"Missing component file: {relPath}");
+            string src = File.ReadAllText(full);
+            Assert.Contains("useI18n", src);
+        }
+
+        // Verify native VERGIL multi-resolution .ico exists with valid ICO header.
+        string icoPath = Path.Combine(repoRoot, "src", "Vergil.Desktop", "Assets", "vergil.ico");
+        Assert.True(File.Exists(icoPath));
+        byte[] icoBytes = File.ReadAllBytes(icoPath);
+        Assert.True(icoBytes.Length > 100);
+        Assert.Equal(0, icoBytes[0]);
+        Assert.Equal(0, icoBytes[1]);
+        Assert.Equal(1, icoBytes[2]);
+        Assert.Equal(0, icoBytes[3]);
     }
 
     // -------------------------------------------------------------------------

@@ -250,6 +250,35 @@ public static partial class DiagnosticOutputClassifier
             ]);
     }
 
+    public const string MiddleTruncationMarker = "\n...[middle output truncated to preserve final summary]...\n";
+
+    /// <summary>
+    /// Truncates long diagnostic output while preserving both the opening context (head)
+    /// and the final summary section (tail) so conclusions at the end of CHKDSK/SFC/DISM are never lost.
+    /// </summary>
+    public static string TruncatePreservingHeadAndTail(string? text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || maxChars <= 0 || text.Length <= maxChars)
+        {
+            return text ?? string.Empty;
+        }
+
+        if (maxChars <= MiddleTruncationMarker.Length + 32)
+        {
+            return text[^maxChars..];
+        }
+
+        int budget = maxChars - MiddleTruncationMarker.Length;
+        int headChars = Math.Max(64, (int)(budget * 0.30));
+        int tailChars = Math.Max(64, budget - headChars);
+        if (headChars + tailChars > budget)
+        {
+            headChars = budget - tailChars;
+        }
+
+        return string.Concat(text.AsSpan(0, headChars), MiddleTruncationMarker, text.AsSpan(text.Length - tailChars));
+    }
+
     public static ClassifiedDiagnosticOutput ClassifyChkdskReadOnly(string volumeDrive, int exitCode, string? rawStdOut, string? rawStdErr)
     {
         string text = Combine(rawStdOut, rawStdErr);
@@ -258,13 +287,35 @@ public static partial class DiagnosticOutputClassifier
         const string activeVolumeCaveat =
             "Note: Read-only CHKDSK on a live mounted volume can report transient inconsistencies caused by active writes. VERGIL never runs repair, dismount, or reboot-scheduled CHKDSK flags.";
 
+        const string backupAndFollowUpRecommendation =
+            "Back up important data before running any offline Windows disk check. Repeat the read-only check when disk activity is idle, or open the volume's native Windows Properties -> Tools -> Error checking dialog to inspect the volume safely.";
+
         bool explicitErrorsFound =
-            lower.Contains("found problems", StringComparison.Ordinal)
+            lower.Contains("windows found problems", StringComparison.Ordinal)
+            || lower.Contains("found problems with the file system", StringComparison.Ordinal)
+            || lower.Contains("found problems", StringComparison.Ordinal)
             || lower.Contains("errors found", StringComparison.Ordinal)
             || lower.Contains("errori trovati", StringComparison.Ordinal)
             || lower.Contains("rilevati problemi", StringComparison.Ordinal)
+            || lower.Contains("problemi nel file system", StringComparison.Ordinal)
             || lower.Contains("cannot continue in read-only mode", StringComparison.Ordinal)
-            || lower.Contains("modalità di sola lettura", StringComparison.Ordinal) && lower.Contains("errori", StringComparison.Ordinal);
+            || (lower.Contains("modalità di sola lettura", StringComparison.Ordinal) && lower.Contains("errori", StringComparison.Ordinal))
+            || lower.Contains("non può continuare in modalità di sola lettura", StringComparison.Ordinal);
+
+        bool explicitIncomplete =
+            lower.Contains("cannot lock current drive", StringComparison.Ordinal)
+            || lower.Contains("cannot open volume", StringComparison.Ordinal)
+            || lower.Contains("volume is in use", StringComparison.Ordinal)
+            || lower.Contains("insufficient disk space", StringComparison.Ordinal)
+            || lower.Contains("unable to determine volume", StringComparison.Ordinal)
+            || lower.Contains("cannot check", StringComparison.Ordinal)
+            || lower.Contains("could not check", StringComparison.Ordinal)
+            || lower.Contains("access denied", StringComparison.Ordinal)
+            || lower.Contains("impossibile bloccare", StringComparison.Ordinal)
+            || lower.Contains("impossibile aprire il volume", StringComparison.Ordinal)
+            || lower.Contains("accesso negato", StringComparison.Ordinal)
+            || lower.Contains("impossibile eseguire il controllo", StringComparison.Ordinal)
+            || lower.Contains("controllo interrotto", StringComparison.Ordinal);
 
         bool explicitClean =
             lower.Contains("found no problems", StringComparison.Ordinal)
@@ -274,7 +325,7 @@ public static partial class DiagnosticOutputClassifier
             || lower.Contains("keine probleme festgestellt", StringComparison.Ordinal)
             || lower.Contains("n'a détecté aucun problème", StringComparison.Ordinal);
 
-        if (exitCode == 0 && explicitClean && !explicitErrorsFound)
+        if (exitCode == 0 && explicitClean && !explicitErrorsFound && !explicitIncomplete)
         {
             return new ClassifiedDiagnosticOutput(
                 DiagnosticCheckStatus.Passed,
@@ -287,17 +338,59 @@ public static partial class DiagnosticOutputClassifier
                 ]);
         }
 
-        if (explicitErrorsFound || exitCode is 1 or 2 or 3)
+        if (explicitIncomplete && !explicitErrorsFound)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Inconclusive,
+                $"Read-only CHKDSK on {volumeDrive} could not complete on the active volume (exit code {exitCode}). This does not confirm filesystem corruption.",
+                [
+                    new DiagnosticFinding(
+                        $"Read-only CHKDSK did not complete on {volumeDrive} (exit code {exitCode})",
+                        $"{activeVolumeCaveat} The volume could not be checked completely while active.",
+                        "Warning",
+                        backupAndFollowUpRecommendation)
+                ]);
+        }
+
+        if (explicitErrorsFound)
         {
             return new ClassifiedDiagnosticOutput(
                 DiagnosticCheckStatus.FindingsDetected,
                 $"Read-only CHKDSK on {volumeDrive} reported potential file system findings (exit code {exitCode}).",
                 [
                     new DiagnosticFinding(
-                        $"Read-only CHKDSK reported findings on {volumeDrive}",
-                        $"{activeVolumeCaveat} Exit code: {exitCode}.",
+                        $"Read-only CHKDSK reported potential findings on {volumeDrive}",
+                        $"{activeVolumeCaveat} Exit code: {exitCode}. Inspect the preserved final output summary to confirm whether findings are persistent.",
                         "Warning",
-                        "Back up important data before running any offline Windows disk check. Repeat check when disk activity is idle to rule out active-volume false positives.")
+                        backupAndFollowUpRecommendation)
+                ]);
+        }
+
+        if (exitCode == 3)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Inconclusive,
+                $"Read-only CHKDSK on {volumeDrive} exited with code 3 without confirmed filesystem corruption in captured output.",
+                [
+                    new DiagnosticFinding(
+                        $"Inconclusive CHKDSK exit code 3 on {volumeDrive}",
+                        $"{activeVolumeCaveat} Windows CHKDSK exit code 3 can indicate an incomplete check, transient live-volume activity, or an unverified condition rather than confirmed filesystem corruption.",
+                        "Warning",
+                        backupAndFollowUpRecommendation)
+                ]);
+        }
+
+        if (exitCode is 1 or 2)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Inconclusive,
+                $"Read-only CHKDSK on {volumeDrive} exited with code {exitCode}, but no explicit corruption summary was matched in captured output.",
+                [
+                    new DiagnosticFinding(
+                        $"Unconfirmed CHKDSK exit code {exitCode} on {volumeDrive}",
+                        $"{activeVolumeCaveat} Review the preserved final output summary directly.",
+                        "Warning",
+                        backupAndFollowUpRecommendation)
                 ]);
         }
 
@@ -309,8 +402,9 @@ public static partial class DiagnosticOutputClassifier
                 [
                     new DiagnosticFinding(
                         $"CHKDSK failed on {volumeDrive}",
-                        string.IsNullOrWhiteSpace(text) ? $"Process exited with code {exitCode}." : Truncate(text, 400),
-                        "Error")
+                        string.IsNullOrWhiteSpace(text) ? $"Process exited with code {exitCode}." : TruncatePreservingHeadAndTail(text, 400),
+                        "Error",
+                        backupAndFollowUpRecommendation)
                 ]);
         }
 
@@ -321,7 +415,8 @@ public static partial class DiagnosticOutputClassifier
                 new DiagnosticFinding(
                     $"Inconclusive localized CHKDSK output on {volumeDrive}",
                     activeVolumeCaveat,
-                    "Warning")
+                    "Warning",
+                    backupAndFollowUpRecommendation)
             ]);
     }
 

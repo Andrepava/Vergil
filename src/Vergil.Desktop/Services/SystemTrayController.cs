@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
 using System.Runtime.InteropServices;
 using Vergil.Core.Privilege;
 using Vergil.Core.Settings;
@@ -118,25 +119,40 @@ public sealed class SystemTrayController : IDisposable
     }
 
     /// <summary>
-    /// Renders a crisp 32x32 native icon matching the VERGIL dark-graphite and accent-blue V emblem.
+    /// Loads the bundled VERGIL application icon (Assets\vergil.ico) so the executable, taskbar,
+    /// native window, and system tray share one identical visual emblem, falling back to an
+    /// identical programmatic render if the asset is absent during unit testing.
     /// </summary>
     private static (Icon Icon, IntPtr Handle) CreateVergilTrayIcon()
     {
+        try
+        {
+            string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "vergil.ico");
+            if (File.Exists(icoPath))
+            {
+                using var loaded = new Icon(icoPath, new Size(32, 32));
+                return ((Icon)loaded.Clone(), IntPtr.Zero);
+            }
+        }
+        catch
+        {
+            // Fall back to identical programmatic icon render.
+        }
+
         using var bmp = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
 
-            // Dark-graphite rounded square backdrop (#0D1117 with subtle #30363D border)
             using var bgBrush = new SolidBrush(Color.FromArgb(255, 13, 17, 23));
             using var borderPen = new Pen(Color.FromArgb(255, 48, 54, 61), 1.5f);
             using var path = CreateRoundedRect(new RectangleF(1.5f, 1.5f, 29f, 29f), 6.5f);
             g.FillPath(bgBrush, path);
             g.DrawPath(borderPen, path);
 
-            // Geometric accent-blue V monogram (#58A6FF)
-            using var vPen = new Pen(Color.FromArgb(255, 88, 166, 255), 3.4f)
+            // Exact VergilLogo double-V chevron (#58A6FF)
+            using var vPen = new Pen(Color.FromArgb(255, 88, 166, 255), 2.5f)
             {
                 StartCap = LineCap.Round,
                 EndCap = LineCap.Round,
@@ -144,9 +160,15 @@ public sealed class SystemTrayController : IDisposable
             };
             g.DrawLines(vPen,
             [
-                new PointF(8.5f, 9.5f),
-                new PointF(16.0f, 23.0f),
-                new PointF(23.5f, 9.5f)
+                new PointF(8.6f, 8.6f),
+                new PointF(16.0f, 23.4f),
+                new PointF(23.4f, 8.6f)
+            ]);
+            g.DrawLines(vPen,
+            [
+                new PointF(12.8f, 15.5f),
+                new PointF(16.0f, 20.1f),
+                new PointF(19.2f, 15.5f)
             ]);
         }
 

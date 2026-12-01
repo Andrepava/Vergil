@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="VERGIL — Hardware Monitoring &amp; System Management"
+        Icon="pack://application:,,,/Assets/vergil.ico"
         Width="1440"
         Height="900"
         MinWidth="1024"

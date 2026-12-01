@@ -910,3 +910,18 @@ export interface NotificationCenterSnapshot {
   unreadCount: number;
   items: AppNotification[];
 }
+
+export type NativeWindowsToolTarget =
+  | 'volumeProperties'
+  | 'eventViewer'
+  | 'taskManagerStartup'
+  | 'windowsUpdate';
+
+export interface NativeWindowsToolOpenResult {
+  opened: boolean;
+  toolTarget: string;
+  volumeLetter?: string | null;
+  usedFallback: boolean;
+  message: string;
+  followUpInstructions?: string | null;
+}

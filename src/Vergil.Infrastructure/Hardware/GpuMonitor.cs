@@ -257,38 +257,63 @@ internal sealed class GpuMonitor
                 missingReason: "Shared system GPU memory counter is unavailable.");
 
             // 3. Vendor-dependent sensors (available ONLY when Advanced Monitoring + Active GPU Polling opt-in returns validated active readings).
-            bool hasActiveElevatedReading = elev is not null && !elev.WasSkippedAsAsleep;
-            string passiveReason = elev?.WasSkippedAsAsleep == true
+            bool isVendorSupportedByElevated =
+                gpu.Vendor.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)
+                || gpu.Vendor.Contains("AMD", StringComparison.OrdinalIgnoreCase)
+                || gpu.Vendor.Contains("ATI", StringComparison.OrdinalIgnoreCase);
+            bool isAsleep = elev?.WasSkippedAsAsleep == true;
+            bool hasActiveElevatedReading = elev is not null && !isAsleep;
+            bool activePollingDisabledByUser = advanced is not null
+                && advanced.DiagnosticsNotes.Any(n => n.Contains("disabled by user preference", StringComparison.OrdinalIgnoreCase));
+
+            string passiveReason = isAsleep
                 ? "Dedicated GPU is currently in low-power D3 sleep; skipped to avoid waking it."
-                : (gpu.MonitoringLimitationNote ?? "Passive monitoring active; enable Advanced Monitoring with active GPU opt-in for vendor sensors.");
+                : !isVendorSupportedByElevated
+                    ? $"No driverless NVML/ADL2 vendor sensor provider is available for {gpu.Vendor} adapters; Windows DXGI/PDH utilization and memory remain active."
+                    : (advanced is not null && !activePollingDisabledByUser
+                        ? "Advanced Monitoring is active, but the vendor API (NVML/ADL2) did not expose this sensor for this adapter."
+                        : (gpu.MonitoringLimitationNote ?? "Passive DXGI/PDH monitoring is active; enable Advanced Monitoring with active GPU polling for vendor sensors (NVML/ADL2)."));
+
+            string unsupportedWhenActiveReason = "Active vendor GPU polling (NVML/ADL2) is enabled, but this adapter or driver did not expose this sensor.";
+            string missingReasonForActive = hasActiveElevatedReading ? unsupportedWhenActiveReason : passiveReason;
 
             string fanReason = gpu.AdapterKind == GpuAdapterKind.Integrated
                 ? "Integrated GPUs do not expose an independent GPU fan sensor."
-                : passiveReason;
+                : missingReasonForActive;
 
-            MetricAvailabilityState fanMissingState = gpu.AdapterKind == GpuAdapterKind.Integrated
+            // Distinguish permanently unsupported vendor sensors from temporarily unavailable (sleeping / passive / disabled) ones.
+            bool isConfirmedUnsupportedVendorSensor =
+                !isVendorSupportedByElevated
+                || hasActiveElevatedReading
+                || (advanced is not null && !activePollingDisabledByUser && !isAsleep);
+
+            MetricAvailabilityState vendorMissingState = isConfirmedUnsupportedVendorSensor
                 ? MetricAvailabilityState.Unsupported
                 : MetricAvailabilityState.TemporarilyUnavailable;
 
+            MetricAvailabilityState fanMissingState = gpu.AdapterKind == GpuAdapterKind.Integrated
+                ? MetricAvailabilityState.Unsupported
+                : vendorMissingState;
+
             var tempMetric = hasActiveElevatedReading && elev!.TemperatureC.HasValue
-                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:temperature", "Temperature", elev.TemperatureC, "°C", timestamp, elev.DataSource, TelemetryValidator.MinValidCpuTemperatureC, TelemetryValidator.MaxValidCpuTemperatureC, MetricAvailabilityState.Unsupported, passiveReason)
-                : BuildUnavailableVendorMetric(gpu, "temperature", "Temperature", "°C", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:temperature", "Temperature", elev.TemperatureC, "°C", timestamp, elev.DataSource, TelemetryValidator.MinValidCpuTemperatureC, TelemetryValidator.MaxValidCpuTemperatureC, MetricAvailabilityState.Unsupported, missingReasonForActive)
+                : BuildUnavailableVendorMetric(gpu, "temperature", "Temperature", "°C", timestamp, vendorMissingState, missingReasonForActive);
 
             var hotspotMetric = hasActiveElevatedReading && elev!.HotspotTemperatureC.HasValue
-                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:temperature:hotspot", "Temperature", elev.HotspotTemperatureC, "°C", timestamp, elev.DataSource, TelemetryValidator.MinValidCpuTemperatureC, TelemetryValidator.MaxValidCpuTemperatureC, MetricAvailabilityState.Unsupported, passiveReason)
-                : BuildUnavailableVendorMetric(gpu, "temperature:hotspot", "Temperature", "°C", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:temperature:hotspot", "Temperature", elev.HotspotTemperatureC, "°C", timestamp, elev.DataSource, TelemetryValidator.MinValidCpuTemperatureC, TelemetryValidator.MaxValidCpuTemperatureC, MetricAvailabilityState.Unsupported, missingReasonForActive)
+                : BuildUnavailableVendorMetric(gpu, "temperature:hotspot", "Temperature", "°C", timestamp, vendorMissingState, missingReasonForActive);
 
             var coreClockMetric = hasActiveElevatedReading && elev!.CoreClockMHz.HasValue
-                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:clock:core", "Frequency", elev.CoreClockMHz, "MHz", timestamp, elev.DataSource, 1, 10000, MetricAvailabilityState.Unsupported, passiveReason)
-                : BuildUnavailableVendorMetric(gpu, "clock:core", "Frequency", "MHz", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:clock:core", "Frequency", elev.CoreClockMHz, "MHz", timestamp, elev.DataSource, 1, 10000, MetricAvailabilityState.Unsupported, missingReasonForActive)
+                : BuildUnavailableVendorMetric(gpu, "clock:core", "Frequency", "MHz", timestamp, vendorMissingState, missingReasonForActive);
 
             var memClockMetric = hasActiveElevatedReading && elev!.MemoryClockMHz.HasValue
-                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:clock:memory", "Frequency", elev.MemoryClockMHz, "MHz", timestamp, elev.DataSource, 1, 20000, MetricAvailabilityState.Unsupported, passiveReason)
-                : BuildUnavailableVendorMetric(gpu, "clock:memory", "Frequency", "MHz", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:clock:memory", "Frequency", elev.MemoryClockMHz, "MHz", timestamp, elev.DataSource, 1, 20000, MetricAvailabilityState.Unsupported, missingReasonForActive)
+                : BuildUnavailableVendorMetric(gpu, "clock:memory", "Frequency", "MHz", timestamp, vendorMissingState, missingReasonForActive);
 
             var powerMetric = hasActiveElevatedReading && elev!.PowerW.HasValue
-                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:power", "Power", elev.PowerW, "W", timestamp, elev.DataSource, 0.05, 1500, MetricAvailabilityState.Unsupported, passiveReason)
-                : BuildUnavailableVendorMetric(gpu, "power", "Power", "W", timestamp, MetricAvailabilityState.TemporarilyUnavailable, passiveReason);
+                ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:power", "Power", elev.PowerW, "W", timestamp, elev.DataSource, 0.05, 1500, MetricAvailabilityState.Unsupported, missingReasonForActive)
+                : BuildUnavailableVendorMetric(gpu, "power", "Power", "W", timestamp, vendorMissingState, missingReasonForActive);
 
             var fanMetric = hasActiveElevatedReading && elev!.FanSpeedRpm.HasValue
                 ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:fan", "FanSpeed", elev.FanSpeedRpm, "RPM", timestamp, elev.DataSource, 0, 20000, fanMissingState, fanReason)

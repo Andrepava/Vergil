@@ -8,6 +8,10 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>Vergil.Elevated</AssemblyName>
     <RootNamespace>Vergil.Elevated</RootNamespace>
+    <Version>0.1.0-alpha</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <InformationalVersion>0.1.0-alpha</InformationalVersion>
     <!-- Pre-Main startup security hardening: disable DOTNET_STARTUP_HOOKS, debugging, hot-reload, and binary formatter -->
     <StartupHookSupport>false</StartupHookSupport>
     <DebuggerSupport>false</DebuggerSupport>

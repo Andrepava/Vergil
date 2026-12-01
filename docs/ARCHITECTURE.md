@@ -1,7 +1,7 @@
 # Architecture
 
-- **Baseline Date**: November 30, 2026
-- **Current Stage**: Settings, Notifications & System Integration (Task 009) — Standard Monitoring (`asInvoker`) remains default and is never bypassed on startup; opt-in Advanced Monitoring, administrative diagnostics, confirmed Windows servicing, and fallback Defender actions elevate exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated`; local SQLite (WAL, schema v5) persists 30-second hardware history (`24h`/`7d`), Activity Log (CSV/TXT/HTML export), diagnostic runs, maintenance runs, security/update runs, and local notifications; persistent validated settings (`%LOCALAPPDATA%\VERGIL\settings.json`), EN/IT localization, mathematical decimal/binary display units, configurable 2s/5s/10s monitoring intervals, single-instance guard, optional installed-path-only HKCU startup registration, and native Windows system tray integration are active.
+- **Baseline Date**: December 1, 2026
+- **Current Stage**: Alpha Release Consolidation (`0.1.0-alpha`, Task 010) — Standard Monitoring (`asInvoker`) remains default and is never bypassed on startup; opt-in Advanced Monitoring, administrative diagnostics, confirmed Windows servicing, and fallback Defender actions elevate exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated`; local SQLite (WAL, schema v5) persists 30-second hardware history (`24h`/`7d`), Activity Log (CSV/TXT/HTML export with render-time EN/IT localization), diagnostic runs, maintenance runs, security/update runs, and local notifications; persistent validated settings (`%LOCALAPPDATA%\VERGIL\settings.json`), complete EN/IT localization, mathematical decimal/binary display units, configurable 2s/5s/10s monitoring intervals, single-instance guard, optional installed-path-only HKCU startup registration, native Windows system tray integration with VERGIL branding, and reproducible unsigned `0.1.0-alpha` x64 release packaging (`scripts/package-alpha-release.ps1`, `Install-Vergil.ps1`, `Uninstall-Vergil.ps1`) are complete.
 
 ---
 
@@ -25,10 +25,9 @@
 
 Following project owner approval (November 29, 2026), controlled administrative elevation is implemented exclusively through the two-stage boundary `Vergil.Launcher.exe` (native x64 C++ `requireAdministrator`, zero CLR) -> `Vergil.Elevated.exe` (self-contained `.NET 10` `win-x64`, `asInvoker`, `System.StartupHookProvider.IsSupported = false`) deployed inside an ACL-locked Program Files directory (`C:\Program Files\VERGIL\Elevated\`). `LibreHardwareMonitorLib` has been removed; advanced telemetry relies strictly on documented Windows APIs (Storage WMI `MSFT_StorageReliabilityCounter`, Win32 `IOCTL_STORAGE_QUERY_PROPERTY` NVMe SMART Log Page `0x02` & temperature, Defender WMI) and official signed GPU vendor libraries in `C:\Windows\System32` (`nvml.dll`, `atiadlxx.dll`), with PnP D0 sleep checks and explicit user opt-in. PawnIO remains uninstalled.
 
-### Planned Future Integrations (Not Yet Implemented)
+### Alpha Release Packaging (`0.1.0-alpha`, Task 010)
 
-- **System Diagnostics**: Read-only system reports, pending restart checks, battery reports, and validated storage/Windows integrity checks.
-- **Controlled Maintenance & Security Workflows**: Strictly allowlisted, previewed, user-confirmed cleanup, `DISM`/`SFC`, Microsoft Defender scans/updates, and WinGet workflows.
+Reproducible unsigned x64 packaging is provided by `scripts/package-alpha-release.ps1` (emitting `release/VERGIL-0.1.0-alpha-win-x64/` and `VERGIL-0.1.0-alpha-win-x64.zip` with `SHA256SUMS.txt`, `RELEASE_NOTES.md`, `THIRD_PARTY_NOTICES.md`, `scripts/Install-Vergil.ps1`, and `scripts/Uninstall-Vergil.ps1`). Installation to `C:\Program Files\VERGIL` with hardened NTFS ACLs is always explicit and manual.
 
 ---
 
@@ -110,7 +109,7 @@ VERGIL/
 - **Hardened IPC Allowlist (`WebViewHostSecurity`)**:
   - Verifies origin prefix (`https://app.vergil.local/`).
   - Enforces maximum inbound message size (`4,096` bytes) and sliding-window rate limiting (`40` requests per `10` seconds).
-  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, `security:getDefenderStatus`, `activity:query`, `activity:export`, `storage:getStats`, `storage:clearData`, `diagnostics:getState`, `diagnostics:startRun`, `diagnostics:cancelRun`, `diagnostics:exportBatteryReport`, `maintenance:getState`, `maintenance:preview`, `maintenance:execute`, `security:getState`, `security:runDefenderAction`, `updates:discover`, `updates:installSelected`, `settings:get`, `settings:update`, `notifications:get`, `notifications:markRead`, `notifications:dismiss`, and `notifications:clearAll`.
+  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, `security:getDefenderStatus`, `activity:query`, `activity:export`, `storage:getStats`, `storage:clearData`, `diagnostics:getState`, `diagnostics:startRun`, `diagnostics:cancelRun`, `diagnostics:exportBatteryReport`, `maintenance:getState`, `maintenance:preview`, `maintenance:execute`, `security:getState`, `security:runDefenderAction`, `updates:discover`, `updates:installSelected`, `settings:get`, `settings:update`, `notifications:get`, `notifications:markRead`, `notifications:dismiss`, `notifications:clearAll`, and `system:openNativeTool` (fixed allowlisted targets only: `volumeProperties` with validated local volume letter, `eventViewer`, `taskManagerStartup`, `windowsUpdate`).
   - Validates section, history-range, monitoring-mode, diagnostic check ID, local volume letter, maintenance operation ID, explicit confirmation flag, preview ID, WinGet exact package ID / approved source / target version, language (`en`/`it`), unit system (`binary`/`decimal`), monitoring interval (`2`/`5`/`10` s), and startup path eligibility parameters against explicit allowlists; rejects malformed or unauthorized requests.
   - Delivers live updates via structured JSON host-pushed `telemetry:snapshot`, `notifications:updated`, and `ui:openNotifications` events without exposing native host objects or command execution.
 
@@ -131,20 +130,21 @@ VERGIL/
 
 ## 5. Build, Test & Verification Summary
 
-Verified on Windows 11 (x64) under standard user privileges (`Elevated: False`) after the Task 004B hardware audit:
+Verified on Windows 11 (x64, `it-IT`) under standard user privileges (`Elevated: False`) for the `0.1.0-alpha` release:
 
-- **TypeScript typecheck (`npm run typecheck`)**: Passed (0 errors).
-- **React / Vite production build (`npm run build`)**: Passed (1,650 modules transformed; built `wwwroot/index.html` + 87 local assets).
-- **.NET Release build (`dotnet clean -c Release && dotnet build Vergil.slnx -c Release`)**: Passed (0 warnings, 0 errors across all 4 projects; 0 driver/PawnIO/LHM binaries in output).
-- **Automated unit & regression tests (`dotnet test Vergil.slnx -c Release --no-build`)**: Passed (**33/33** tests in `<1 s`).
-- **Standard-user runtime observation (124 s, single hybrid multi-GPU laptop, no artificial load)**:
-  - `59` sampling cycles completed with `0` sensor errors and `0` invalid fabricated samples (steady-state cycle duration: `27.03–82.60 ms`, avg `33.40 ms`).
-  - CPU package temperature/power reported `AccessDenied` (`null`, excluded from history statistics); active physical Wi-Fi selected as primary on `59/59` samples; dedicated GPU remained idle (`0.0%`); `Vergil.Desktop.exe` launched cleanly (`157.6 MiB` Working Set) and exited cleanly with code `0`.
-  - Full measurements, audit findings, and remaining unvalidated capabilities are documented in [002_hardware_engine_validation.md](reviews/002_hardware_engine_validation.md).
+- **TypeScript typecheck & Vite production build (`npm run typecheck && npm run build`)**: Passed (`0` errors; `1,655` modules bundled into `wwwroot/`; `16 / 16` TypeScript capability/localization assertions).
+- **.NET Release build (`dotnet build Vergil.slnx -c Release`)**: Passed (`0` warnings, `0` errors; zero kernel-driver/PawnIO/LHM binaries in output).
+- **C# xUnit regression suite (`dotnet test Vergil.slnx -c Release --no-build`)**: Passed (**167 / 167** tests, `0` failed, `0` skipped, ~5 s).
+- **Native C++ launcher test suite (`Vergil.Launcher.Tests.exe`)**: Passed (**49 / 49** tests, `0` failed).
+- **Standard-user runtime observation (30 s, single hybrid multi-GPU laptop, live `2s -> 5s -> 2s` interval switch, SQLite v5 WAL)**:
+  - Sampling latency: `min = 30.1 ms`, `avg = 91.2 ms` (steady-state `~30 ms`), `max = 518.5 ms` (initial cold WMI/PDH cycle); average backend host CPU `0.35%`; Working Set `73.6 MiB`; Private Memory `32.9 MiB`.
+  - Global-only CPU clock attribution verified (`3870 MHz` global, per-core `Unsupported`); CPU package temperature reported `AccessDenied`; hybrid GPU defaulted to passive-only (`2` adapters, zero active vendor polling); storage diagnostics returned `Inconclusive` (partial coverage — OS Healthy only, SMART unavailable); Defender detected `ReplacedByThirdParty` with scans/updates disabled; WinGet capability probe succeeded (`v1.29.380.0`) via verified Microsoft App Installer package binding.
+  - Historical hardware engine validation measurements remain archived in [002_hardware_engine_validation.md](reviews/002_hardware_engine_validation.md).
 
 ---
 
-## 6. Remaining Implementation Tasks
+## 6. Remaining Open Validation Items
 
-- Cross-hardware validation on Intel/AMD/NVIDIA desktop and non-hybrid laptop configurations.
-- Optional signed release packaging / installer pipeline for `C:\Program Files\VERGIL`.
+- Cross-hardware validation on Intel/AMD/NVIDIA desktop towers, single-GPU systems, AMD Radeon (`atiadlxx.dll`), and non-hybrid laptops.
+- Live UAC-approved servicing (`SFC`/`DISM`) and Defender/WinGet live update verification on dedicated test hardware.
+- Manual user verification of the packaged unsigned `0.1.0-alpha` release under active antivirus protections without adding exclusions; Authenticode code signing for any future public distribution.

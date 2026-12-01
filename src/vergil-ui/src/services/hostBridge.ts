@@ -20,6 +20,8 @@ import type {
   MaintenanceStateSnapshot,
   MonitoringMode,
   MonitoringModeStatus,
+  NativeWindowsToolOpenResult,
+  NativeWindowsToolTarget,
   NotificationCenterSnapshot,
   ProcessTelemetry,
   SecurityActionStartResponse,
@@ -562,6 +564,30 @@ export async function clearAllNotifications(): Promise<NotificationCenterSnapsho
     return resp.payload;
   }
   return null;
+}
+
+export async function openNativeWindowsTool(
+  toolTarget: NativeWindowsToolTarget,
+  volumeLetter?: string
+): Promise<NativeWindowsToolOpenResult> {
+  const payload: Record<string, unknown> = {
+    action: 'system:openNativeTool',
+    toolTarget
+  };
+  if (volumeLetter && volumeLetter.trim().length > 0) {
+    payload.volumeLetter = volumeLetter.trim();
+  }
+  const resp = await sendHostRequest<NativeWindowsToolOpenResult>(payload, 5000);
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    opened: false,
+    toolTarget,
+    volumeLetter: volumeLetter ?? null,
+    usedFallback: false,
+    message: resp?.error ?? 'Unable to open native Windows tool from the desktop host.'
+  };
 }
 
 export function notifyHostNavigation(section: NavigationSectionId): void {

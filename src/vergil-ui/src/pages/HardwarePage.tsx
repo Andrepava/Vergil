@@ -12,6 +12,7 @@ import type {
   HistoryRange,
   HistorySamplePoint,
   MetricSessionStats,
+  MonitoringModeStatus,
   ProcessTelemetry,
   TelemetrySnapshotEnvelope
 } from '../types/telemetry';
@@ -27,7 +28,7 @@ import {
   PowerHardwareView,
   ProcessesHardwareView
 } from '../components/hardware/SystemPeripheralViews';
-import { formatTimestampTime } from '../utils/formatters';
+import { formatNumberLocale, formatTimestampTime } from '../utils/formatters';
 
 export type HardwareTabId =
   | 'cpu'
@@ -43,6 +44,7 @@ interface HardwarePageProps {
   activeTab: HardwareTabId;
   onChangeTab: (tab: HardwareTabId) => void;
   snapshot: TelemetrySnapshotEnvelope | null;
+  modeStatus: MonitoringModeStatus | null;
   hostAvailable: boolean;
   selectedRange: HistoryRange;
   onSelectRange: (range: HistoryRange) => void;
@@ -53,21 +55,22 @@ interface HardwarePageProps {
   processes: ProcessTelemetry | null;
 }
 
-const HARDWARE_TABS: { id: HardwareTabId; label: string; icon: typeof Cpu }[] = [
-  { id: 'cpu', label: 'CPU', icon: Cpu },
-  { id: 'gpu', label: 'GPU', icon: Monitor },
-  { id: 'memory', label: 'Memory', icon: MemoryStick },
-  { id: 'storage', label: 'Storage', icon: HardDrive },
-  { id: 'cooling', label: 'Cooling', icon: Fan },
-  { id: 'power', label: 'Power', icon: BatteryCharging },
-  { id: 'network', label: 'Network', icon: Network },
-  { id: 'processes', label: 'Processes', icon: List }
+const HARDWARE_TABS: { id: HardwareTabId; icon: typeof Cpu }[] = [
+  { id: 'cpu', icon: Cpu },
+  { id: 'gpu', icon: Monitor },
+  { id: 'memory', icon: MemoryStick },
+  { id: 'storage', icon: HardDrive },
+  { id: 'cooling', icon: Fan },
+  { id: 'power', icon: BatteryCharging },
+  { id: 'network', icon: Network },
+  { id: 'processes', icon: List }
 ];
 
 export function HardwarePage({
   activeTab,
   onChangeTab,
   snapshot,
+  modeStatus,
   hostAvailable,
   selectedRange,
   onSelectRange,
@@ -77,8 +80,10 @@ export function HardwarePage({
   rangeStats,
   processes
 }: HardwarePageProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isAdvancedMode = modeStatus?.activeMode === 'Advanced';
   const hasBattery = snapshot?.battery.hasBattery ?? false;
+
   const localizedTabs = HARDWARE_TABS.map((tab) => ({
     ...tab,
     label:
@@ -98,6 +103,7 @@ export function HardwarePage({
                     ? t('hardware.tab.network')
                     : t('hardware.tab.processes')
   }));
+
   const visibleTabs = snapshot
     ? localizedTabs.filter((tab) => tab.id !== 'power' || hasBattery || activeTab === 'power')
     : localizedTabs;
@@ -108,47 +114,41 @@ export function HardwarePage({
         title={t('hardware.title')}
         subtitle={
           snapshot
-            ? `${t('hardware.subtitle')} · ${formatTimestampTime(snapshot.capturedAtUtc)} (${snapshot.samplingDurationMs.toFixed(0)} ms)`
-            : hostAvailable
-              ? 'Initializing read-only hardware discovery...'
-              : 'Desktop host unavailable — live hardware telemetry requires running inside VERGIL Desktop'
+            ? `${t('hardware.subtitle')} · ${formatTimestampTime(snapshot.capturedAtUtc, locale)} (${formatNumberLocale(snapshot.samplingDurationMs, 0, locale)} ms)`
+            : t('hardware.subtitle')
         }
         rightSlot={
-          <div className="vergil-tabs" role="tablist" aria-label="Hardware categories">
-            {visibleTabs.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = tab.id === activeTab;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  className={`vergil-tab ${isActive ? 'active' : ''}`}
-                  onClick={() => onChangeTab(tab.id)}
-                >
-                  <Icon size={14} aria-hidden="true" />
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <StatusBadge
+            label={isAdvancedMode ? t('common.advancedMode') : t('common.standardMode')}
+            tone={isAdvancedMode ? 'accent' : 'normal'}
+          />
         }
       />
 
+      <div className="vergil-tabs" role="tablist" aria-label={t('hardware.title')}>
+        {visibleTabs.map((tab) => {
+          const Icon = tab.icon;
+          const isActive = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className={`vergil-tab ${isActive ? 'active' : ''}`}
+              onClick={() => onChangeTab(tab.id)}
+            >
+              <Icon size={13} />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {!snapshot ? (
         <section className="vergil-panel">
-          <div className="vergil-panel-header">
-            <h2 className="vergil-panel-title">Hardware discovery</h2>
-            <StatusBadge
-              label={hostAvailable ? 'Initializing' : 'Host unavailable'}
-              tone={hostAvailable ? 'accent' : 'neutral'}
-            />
-          </div>
-          <div className="vergil-empty-state" style={{ padding: '40px 16px' }}>
-            {hostAvailable
-              ? 'Discovering installed CPU, GPU, memory, storage, network, and power sensors...'
-              : 'Live telemetry is only available when launched via Vergil.Desktop. Simulated measurements are never displayed.'}
+          <div className="vergil-empty-state" style={{ padding: '28px 16px' }}>
+            {hostAvailable ? t('hardware.awaitingSnapshot') : t('common.desktopHostRequired')}
           </div>
         </section>
       ) : (
@@ -156,6 +156,7 @@ export function HardwarePage({
           {activeTab === 'cpu' && (
             <CpuHardwareView
               snapshot={snapshot}
+              isAdvancedMode={isAdvancedMode}
               selectedRange={selectedRange}
               onSelectRange={onSelectRange}
               historyPoints={historyPoints}
@@ -167,6 +168,7 @@ export function HardwarePage({
           {activeTab === 'gpu' && (
             <GpuHardwareView
               snapshot={snapshot}
+              isAdvancedMode={isAdvancedMode}
               selectedRange={selectedRange}
               onSelectRange={onSelectRange}
               historyPoints={historyPoints}
@@ -177,7 +179,7 @@ export function HardwarePage({
           )}
           {activeTab === 'memory' && <MemoryHardwareView snapshot={snapshot} />}
           {activeTab === 'storage' && <StorageHardwareView snapshot={snapshot} />}
-          {activeTab === 'cooling' && <CoolingHardwareView snapshot={snapshot} />}
+          {activeTab === 'cooling' && <CoolingHardwareView snapshot={snapshot} isAdvancedMode={isAdvancedMode} />}
           {activeTab === 'power' && <PowerHardwareView snapshot={snapshot} />}
           {activeTab === 'network' && <NetworkHardwareView snapshot={snapshot} />}
           {activeTab === 'processes' && (

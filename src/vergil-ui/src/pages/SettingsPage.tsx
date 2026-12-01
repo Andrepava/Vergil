@@ -54,7 +54,7 @@ export function SettingsPage({
   onChangeMonitoringMode,
   onStorageCleared
 }: SettingsPageProps) {
-  const { t, formatBytesCompact, formatNumber } = useI18n();
+  const { t, formatBytesCompact, formatNumber, formatDateTime } = useI18n();
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const [allowGpuPolling, setAllowGpuPolling] = useState<boolean>(
     modeStatus?.activeGpuPollingOptIn ?? false
@@ -828,72 +828,111 @@ export function SettingsPage({
             <div style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>{t('common.desktopHostRequired')}</div>
           ) : storageStats ? (
             <>
-              <div className="vergil-grid-2" style={{ gap: '10px' }}>
+              <div className="vergil-grid-4" style={{ gap: '10px' }}>
                 <div className="vergil-subpanel">
-                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.dbPath')}</div>
-                  <div style={{ fontSize: '12px', fontFamily: 'monospace', wordBreak: 'break-all', marginTop: '4px' }}>
-                    {storageStats.databasePath}
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.health')}</div>
+                  <div style={{ marginTop: '6px' }}>
+                    <StatusBadge
+                      label={storageStats.isHealthy ? t('settings.storage.healthy') : t('settings.storage.degraded')}
+                      tone={storageStats.isHealthy ? 'normal' : 'warning'}
+                    />
                   </div>
                 </div>
                 <div className="vergil-subpanel">
                   <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.dbSize')}</div>
-                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }}>
+                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }} className="font-mono tabular-nums">
                     {formatBytesCompact(storageStats.databaseSizeBytes)}
                   </div>
                 </div>
                 <div className="vergil-subpanel">
-                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.telemetrySamples')}</div>
-                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }}>
-                    {formatNumber(storageStats.telemetrySampleCount, 0)}
-                  </div>
-                </div>
-                <div className="vergil-subpanel">
-                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.activityEvents')}</div>
-                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }}>
-                    {formatNumber(storageStats.activityEventCount, 0)}
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.retention')}</div>
+                  <div style={{ fontSize: '13px', fontWeight: 600, marginTop: '5px' }}>
+                    {t('settings.storage.retentionValue', {
+                      telemetryDays: storageStats.telemetryRetentionDays,
+                      activityDays: storageStats.activityRetentionDays
+                    })}
                   </div>
                 </div>
                 <div className="vergil-subpanel">
                   <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.schema')}</div>
-                  <div style={{ fontSize: '13px', fontWeight: 600, marginTop: '4px' }}>
+                  <div style={{ fontSize: '13px', fontWeight: 600, marginTop: '5px' }} className="font-mono">
                     v{storageStats.schemaVersion} · {storageStats.journalMode}
+                  </div>
+                </div>
+              </div>
+
+              <div className="vergil-grid-2" style={{ gap: '10px' }}>
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.telemetrySamples')}</div>
+                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }} className="font-mono tabular-nums">
+                    {formatNumber(storageStats.telemetrySampleCount, 0)}
+                    <span style={{ fontSize: '11.5px', fontWeight: 400, color: 'var(--text-secondary)', marginLeft: '8px' }}>
+                      ({formatNumber(storageStats.telemetryTickCount, 0)} {t('settings.storage.telemetryTicks')})
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
+                    {t('settings.storage.telemetrySpan')}:{' '}
+                    {storageStats.oldestTelemetryUtc && storageStats.newestTelemetryUtc
+                      ? `${formatDateTime(storageStats.oldestTelemetryUtc)} → ${formatDateTime(storageStats.newestTelemetryUtc)}`
+                      : t('common.none')}
+                  </div>
+                </div>
+
+                <div className="vergil-subpanel">
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.activityEvents')}</div>
+                  <div style={{ fontSize: '15px', fontWeight: 600, marginTop: '4px' }} className="font-mono tabular-nums">
+                    {formatNumber(storageStats.activityEventCount, 0)}
+                  </div>
+                  <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '4px' }}>
+                    {t('settings.storage.activitySpan')}:{' '}
+                    {storageStats.oldestActivityUtc && storageStats.newestActivityUtc
+                      ? `${formatDateTime(storageStats.oldestActivityUtc)} → ${formatDateTime(storageStats.newestActivityUtc)}`
+                      : t('common.none')}
+                  </div>
+                </div>
+
+                <div className="vergil-subpanel" style={{ gridColumn: '1 / -1' }}>
+                  <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.storage.dbPath')}</div>
+                  <div style={{ fontSize: '12px', fontFamily: 'var(--font-mono)', wordBreak: 'break-all', marginTop: '4px' }}>
+                    {storageStats.databasePath}
                   </div>
                 </div>
               </div>
 
               {clearFeedback && (
                 <div
-                  style={{
-                    fontSize: '12px',
-                    padding: '8px 10px',
-                    borderRadius: '6px',
-                    background: clearFeedback.cleared ? 'rgba(63, 185, 80, 0.08)' : 'rgba(248, 81, 73, 0.08)',
-                    border: `1px solid ${clearFeedback.cleared ? 'rgba(63, 185, 80, 0.35)' : 'rgba(248, 81, 73, 0.35)'}`
-                  }}
+                  className={`vergil-notice ${clearFeedback.cleared ? '' : 'warning'}`}
+                  role="status"
                 >
-                  {clearFeedback.message}
+                  <span>{clearFeedback.message}</span>
                 </div>
               )}
 
-              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="vergil-btn"
-                  disabled={clearBusy}
-                  onClick={() => setPendingClearTarget('telemetry')}
-                >
-                  <Trash2 size={13} />
-                  <span>{t('settings.storage.clearTelemetry')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="vergil-btn"
-                  disabled={clearBusy}
-                  onClick={() => setPendingClearTarget('activity')}
-                >
-                  <Trash2 size={13} />
-                  <span>{t('settings.storage.clearActivity')}</span>
-                </button>
+              <div className="vergil-subpanel" style={{ display: 'flex', flexDirection: 'column', gap: '10px', borderColor: 'rgba(248, 81, 73, 0.35)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: '#FFA198' }}>
+                  <AlertTriangle size={14} color="#F85149" />
+                  <span>{t('settings.storage.destructiveWarning')}</span>
+                </div>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="vergil-btn vergil-btn-danger"
+                    disabled={clearBusy}
+                    onClick={() => setPendingClearTarget('telemetry')}
+                  >
+                    <Trash2 size={13} />
+                    <span>{t('settings.storage.clearTelemetry')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="vergil-btn vergil-btn-danger"
+                    disabled={clearBusy}
+                    onClick={() => setPendingClearTarget('activity')}
+                  >
+                    <Trash2 size={13} />
+                    <span>{t('settings.storage.clearActivity')}</span>
+                  </button>
+                </div>
               </div>
             </>
           ) : (
@@ -908,13 +947,16 @@ export function SettingsPage({
           <section className="vergil-panel">
             <div className="vergil-panel-header">
               <span className="vergil-panel-title">{t('settings.about.title')}</span>
-              <StatusBadge label="v1.0.0" tone="accent" />
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <StatusBadge label="v0.1.0-alpha" tone="accent" />
+                <StatusBadge label={t('settings.about.signingNotice')} tone="warning" />
+              </div>
             </div>
 
             <div className="vergil-grid-2" style={{ gap: '10px', marginBottom: '14px' }}>
               <div className="vergil-subpanel">
                 <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.about.version')}</div>
-                <div style={{ fontSize: '14px', fontWeight: 600, marginTop: '3px' }}>1.0.0</div>
+                <div style={{ fontSize: '14px', fontWeight: 600, marginTop: '3px' }} className="font-mono">0.1.0-alpha</div>
               </div>
               <div className="vergil-subpanel">
                 <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.about.runtime')}</div>
@@ -1014,11 +1056,12 @@ export function SettingsPage({
               </button>
               <button
                 type="button"
-                className="vergil-btn vergil-btn-primary"
+                className="vergil-btn vergil-btn-danger"
                 disabled={clearBusy}
                 onClick={() => void handleConfirmClear()}
               >
-                {t('common.confirm')}
+                <Trash2 size={13} />
+                <span>{t('common.confirm')}</span>
               </button>
             </div>
           </div>

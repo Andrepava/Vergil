@@ -12,24 +12,34 @@ import {
 import type { TelemetrySnapshotEnvelope } from '../../types/telemetry';
 import { TelemetryMetricCard } from '../TelemetryMetricCard';
 import { StatusBadge, type BadgeTone } from '../StatusBadge';
+import { useI18n } from '../../i18n/I18nContext';
 import {
   availabilityLabel,
   availabilityTone,
-  formatBytesDecimalGB,
+  convertMetricForDisplay,
+  formatBytesBinaryExplicit,
+  formatBytesDecimalExplicit,
   formatBytesGiB,
   formatMetricWithUnit,
+  formatNumberLocale,
   shortDataSource
 } from '../../utils/formatters';
 
 export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnvelope }) {
+  const { t, locale, unitSystem } = useI18n();
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const inv = snapshot.inventory.memory;
   const mem = snapshot.memory;
 
   const primaryMod = inv.modules.find((m) => m.memoryType && m.memoryType !== 'Unknown') ?? inv.modules[0];
-  const primaryType = primaryMod?.memoryType && primaryMod.memoryType !== 'Unknown' ? primaryMod.memoryType : 'Physical RAM';
+  const primaryType =
+    primaryMod?.memoryType && primaryMod.memoryType !== 'Unknown'
+      ? primaryMod.memoryType
+      : t('hw.mem.physicalRam');
   const primarySpeedText =
-    primaryMod?.configuredSpeed ? `${primaryMod.configuredSpeed} ${primaryMod.speedUnit}` : null;
+    primaryMod?.configuredSpeed
+      ? `${formatNumberLocale(primaryMod.configuredSpeed, 0, locale)} ${primaryMod.speedUnit}`
+      : null;
 
   const installedBytes = inv.installedPhysicalBytes;
   const osVisibleBytes = inv.totalPhysicalBytes;
@@ -43,17 +53,23 @@ export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEn
       <section style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
         <div>
           <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 600, color: 'var(--text-primary)' }}>
-            System Memory (
-            {installedBytes !== null ? formatBytesGiB(installedBytes, 1) : formatBytesGiB(osVisibleBytes, 1)})
+            {t('hw.mem.title', {
+              size: installedBytes !== null
+                ? formatBytesGiB(installedBytes, 1, unitSystem, locale)
+                : formatBytesGiB(osVisibleBytes, 1, unitSystem, locale)
+            })}
           </h2>
           <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--text-secondary)' }}>
             {primaryType}
             {primarySpeedText ? ` · ${primarySpeedText}` : ''}
             {inv.modules.length > 0
-              ? ` · ${inv.modules.length}${inv.totalSlotCount ? ` of ${inv.totalSlotCount}` : ''} slots populated`
+              ? ` · ${t('hw.mem.slotsPopulated', {
+                  used: inv.modules.length,
+                  total: inv.totalSlotCount ? ` / ${inv.totalSlotCount}` : ''
+                })}`
               : ''}
             {installedBytes !== null && hardwareReservedBytes !== null && hardwareReservedBytes > 64 * 1024 * 1024
-              ? ` · ${formatBytesGiB(osVisibleBytes, 2)} OS-visible`
+              ? ` · ${t('hw.mem.osVisibleSuffix', { size: formatBytesGiB(osVisibleBytes, 2, unitSystem, locale) })}`
               : ''}
           </p>
         </div>
@@ -61,8 +77,8 @@ export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEn
 
       <section className="vergil-grid-4">
         <TelemetryMetricCard
-          label="Used Memory"
-          subtitle="Active physical RAM"
+          label={t('hw.mem.usedLabel')}
+          subtitle={t('hw.mem.usedSub')}
           icon={<MemoryStick size={15} />}
           metric={mem.usedMemory}
           decimals={2}
@@ -70,16 +86,16 @@ export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEn
           footerText={shortDataSource(mem.usedMemory.dataSource)}
         />
         <TelemetryMetricCard
-          label="Available Memory"
-          subtitle="Free and standby RAM"
+          label={t('hw.mem.availLabel')}
+          subtitle={t('hw.mem.availSub')}
           icon={<MemoryStick size={15} />}
           metric={mem.availableMemory}
           decimals={2}
           footerText={shortDataSource(mem.availableMemory.dataSource)}
         />
         <TelemetryMetricCard
-          label="Memory Utilization"
-          subtitle="Share of OS-visible RAM"
+          label={t('hw.mem.utilLabel')}
+          subtitle={t('hw.mem.utilSub')}
           icon={<Activity size={15} />}
           metric={mem.utilization}
           decimals={1}
@@ -87,11 +103,11 @@ export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEn
           footerText={shortDataSource(mem.utilization.dataSource)}
         />
         <TelemetryMetricCard
-          label="OS-Visible RAM"
+          label={t('hw.mem.osVisibleLabel')}
           subtitle={
             installedBytes !== null
-              ? `Installed: ${formatBytesGiB(installedBytes, 1)}`
-              : 'Usable physical capacity'
+              ? t('hw.mem.installedSub', { size: formatBytesGiB(installedBytes, 1, unitSystem, locale) })
+              : t('hw.mem.usableSub')
           }
           icon={<MemoryStick size={15} />}
           metric={mem.totalMemory}
@@ -102,43 +118,49 @@ export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEn
 
       <section className="vergil-panel">
         <div className="vergil-panel-header">
-          <h3 className="vergil-panel-title">Installed memory modules (SMBIOS)</h3>
+          <h3 className="vergil-panel-title">{t('hw.mem.modulesTitle')}</h3>
           <StatusBadge
-            label={inv.modules.length > 0 ? `${inv.modules.length} module${inv.modules.length === 1 ? '' : 's'}` : 'Unavailable'}
+            label={
+              inv.modules.length > 0
+                ? t('hw.mem.modulesCount', { count: inv.modules.length })
+                : t('common.unavailable')
+            }
             tone={inv.modules.length > 0 ? 'normal' : 'neutral'}
           />
         </div>
 
         {inv.modules.length === 0 ? (
           <div className="vergil-empty-state">
-            {inv.modulesLimitationNote ?? 'SMBIOS did not expose individual physical memory modules.'}
+            {inv.modulesLimitationNote ?? t('hw.mem.modulesEmpty')}
           </div>
         ) : (
           <div className="vergil-table-wrap">
             <table className="vergil-table">
               <thead>
                 <tr>
-                  <th>Bank / Channel</th>
-                  <th>Device Locator</th>
-                  <th>Capacity</th>
-                  <th>Type</th>
-                  <th>Transfer Rate</th>
-                  <th>Form Factor</th>
-                  <th>Manufacturer</th>
+                  <th>{t('hw.mem.colBank')}</th>
+                  <th>{t('hw.mem.colLocator')}</th>
+                  <th>{t('hw.mem.colCapacity')}</th>
+                  <th>{t('hw.mem.colType')}</th>
+                  <th>{t('hw.mem.colRate')}</th>
+                  <th>{t('hw.mem.colFormFactor')}</th>
+                  <th>{t('hw.mem.colMfg')}</th>
                 </tr>
               </thead>
               <tbody>
                 {inv.modules.map((mod, idx) => (
                   <tr key={`${mod.bankLabel ?? 'bank'}-${mod.deviceLocator}-${idx}`}>
-                    <td className="font-mono">{mod.bankLabel ?? 'Unavailable'}</td>
+                    <td className="font-mono">{mod.bankLabel ?? t('common.unavailable')}</td>
                     <td className="font-mono">{mod.deviceLocator}</td>
-                    <td className="font-mono tabular-nums">{formatBytesGiB(mod.capacityBytes, 1)}</td>
+                    <td className="font-mono tabular-nums">{formatBytesGiB(mod.capacityBytes, 1, unitSystem, locale)}</td>
                     <td>{mod.memoryType}</td>
                     <td className="font-mono tabular-nums">
-                      {mod.configuredSpeed ? `${mod.configuredSpeed} ${mod.speedUnit}` : 'Unavailable'}
+                      {mod.configuredSpeed
+                        ? `${formatNumberLocale(mod.configuredSpeed, 0, locale)} ${mod.speedUnit}`
+                        : t('common.unavailable')}
                     </td>
-                    <td>{mod.formFactor ?? 'Unavailable'}</td>
-                    <td>{mod.manufacturer ?? 'Unavailable'}</td>
+                    <td>{mod.formFactor ?? t('common.unavailable')}</td>
+                    <td>{mod.manufacturer ?? t('common.unavailable')}</td>
                   </tr>
                 ))}
               </tbody>
@@ -157,14 +179,14 @@ export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEn
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             {advancedOpen ? <ChevronDown size={16} color="#8B949E" /> : <ChevronRight size={16} color="#8B949E" />}
             <div>
-              <div style={{ fontSize: '13.5px', fontWeight: 600 }}>Advanced memory details</div>
+              <div style={{ fontSize: '13.5px', fontWeight: 600 }}>{t('hw.mem.advTitle')}</div>
               <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                Installed vs. OS-visible capacity, slot counts, and sensor provenance
+                {t('hw.mem.advSub')}
               </div>
             </div>
           </div>
           <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-            {advancedOpen ? 'Collapse' : 'Expand'}
+            {advancedOpen ? t('common.collapse') : t('common.expand')}
           </span>
         </button>
 
@@ -172,32 +194,34 @@ export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEn
           <div style={{ padding: '14px 16px 16px', borderTop: '1px solid var(--border-muted)' }}>
             <div className="vergil-kv-grid">
               <div className="vergil-kv-item">
-                <span className="vergil-kv-label">Physically Installed</span>
+                <span className="vergil-kv-label">{t('hw.mem.physInstalled')}</span>
                 <span className="vergil-kv-value font-mono">
-                  {installedBytes !== null ? formatBytesGiB(installedBytes, 2) : 'Unavailable'}
+                  {installedBytes !== null ? formatBytesGiB(installedBytes, 2, unitSystem, locale) : t('common.unavailable')}
                 </span>
               </div>
               <div className="vergil-kv-item">
-                <span className="vergil-kv-label">OS-Visible Physical</span>
-                <span className="vergil-kv-value font-mono">{formatBytesGiB(osVisibleBytes, 2)}</span>
+                <span className="vergil-kv-label">{t('hw.mem.osVisiblePhys')}</span>
+                <span className="vergil-kv-value font-mono">{formatBytesGiB(osVisibleBytes, 2, unitSystem, locale)}</span>
               </div>
               <div className="vergil-kv-item">
-                <span className="vergil-kv-label">Hardware Reserved</span>
+                <span className="vergil-kv-label">{t('hw.mem.hwReserved')}</span>
                 <span className="vergil-kv-value font-mono">
-                  {hardwareReservedBytes !== null ? formatBytesGiB(hardwareReservedBytes, 2) : 'Unavailable'}
+                  {hardwareReservedBytes !== null
+                    ? formatBytesGiB(hardwareReservedBytes, 2, unitSystem, locale)
+                    : t('common.unavailable')}
                 </span>
               </div>
               <div className="vergil-kv-item">
-                <span className="vergil-kv-label">SMBIOS Total Slots</span>
-                <span className="vergil-kv-value font-mono">{inv.totalSlotCount ?? 'Unavailable'}</span>
+                <span className="vergil-kv-label">{t('hw.mem.totalSlots')}</span>
+                <span className="vergil-kv-value font-mono">{inv.totalSlotCount ?? t('common.unavailable')}</span>
               </div>
               <div className="vergil-kv-item">
-                <span className="vergil-kv-label">Telemetry Sources</span>
+                <span className="vergil-kv-label">{t('hw.mem.sources')}</span>
                 <span className="vergil-kv-value">GlobalMemoryStatusEx &amp; Win32_PhysicalMemory (SMBIOS)</span>
               </div>
               <div className="vergil-kv-item">
-                <span className="vergil-kv-label">DIMM Thermal Probing</span>
-                <span className="vergil-kv-value">Disabled (avoids SMBus kernel driver access)</span>
+                <span className="vergil-kv-label">{t('hw.mem.dimmThermal')}</span>
+                <span className="vergil-kv-value">{t('hw.mem.dimmThermalNote')}</span>
               </div>
             </div>
           </div>
@@ -208,6 +232,7 @@ export function MemoryHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEn
 }
 
 export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnvelope }) {
+  const { t, language, locale, unitSystem } = useI18n();
   const [selectedDriveIdx, setSelectedDriveIdx] = useState(0);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
@@ -225,25 +250,38 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
     return 'neutral';
   };
 
+  const ioAvailable =
+    activeDrive &&
+    activeDrive.readRate.availability === 'Available' &&
+    activeDrive.writeRate.availability === 'Available' &&
+    activeDrive.readRate.value !== null &&
+    activeDrive.writeRate.value !== null;
+
+  const readConv = ioAvailable
+    ? convertMetricForDisplay(activeDrive.readRate.value!, activeDrive.readRate.unit || 'MiB/s', unitSystem)
+    : null;
+  const writeConv = ioAvailable
+    ? convertMetricForDisplay(activeDrive.writeRate.value!, activeDrive.writeRate.unit || 'MiB/s', unitSystem)
+    : null;
+
   return (
     <>
       <section style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
         <div>
           <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 600, color: 'var(--text-primary)' }}>
-            {activeDrive ? activeDrive.model : 'Storage Subsystem'}
+            {activeDrive ? activeDrive.model : t('hw.storage.titleDefault')}
           </h2>
           <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--text-secondary)' }}>
-            {drives.length} Physical Drive{drives.length === 1 ? '' : 's'} · {volumes.length} Logical Volume
-            {volumes.length === 1 ? '' : 's'}
+            {t('hw.storage.summary', { drives: drives.length, volumes: volumes.length })}
             {activeInvDrive?.sizeBytes
-              ? ` · ${formatBytesDecimalGB(activeInvDrive.sizeBytes, 1)} (${formatBytesGiB(activeInvDrive.sizeBytes, 1)})`
+              ? ` · ${formatBytesGiB(activeInvDrive.sizeBytes, 1, unitSystem, locale)}`
               : ''}
           </p>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           {drives.length > 1 && (
-            <div className="vergil-tabs" role="tablist" aria-label="Select physical drive">
+            <div className="vergil-tabs" role="tablist" aria-label={t('hw.storage.titleDefault')}>
               {drives.map((d, idx) => (
                 <button
                   key={d.deviceId}
@@ -254,7 +292,7 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
                   style={{ padding: '4px 10px', fontSize: '12px' }}
                   onClick={() => setSelectedDriveIdx(idx)}
                 >
-                  Disk {d.driveIndex}: {d.mediaType}
+                  {t('hw.storage.diskLabel', { index: d.driveIndex })}: {d.mediaType}
                 </button>
               ))}
             </div>
@@ -265,82 +303,84 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
       {activeDrive && (
         <section className="vergil-grid-4">
           <TelemetryMetricCard
-            label="Windows Health"
-            subtitle="OS storage status only"
+            label={t('hw.storage.winHealthLabel')}
+            subtitle={t('hw.storage.winHealthSub')}
             icon={<ShieldCheck size={15} />}
             customValue={activeDrive.healthSummary}
-            customBadgeLabel="OS reported"
+            customBadgeLabel={t('hw.storage.winHealthBadge')}
             customBadgeTone={osHealthTone(activeDrive.healthSummary)}
-            footerText="Not a full SMART check"
-            tooltipText="Windows MSFT_PhysicalDisk.HealthStatus reports high-level OS health only and does not prove all SMART attributes are normal."
+            footerText={t('hw.storage.winHealthFooter')}
+            tooltipText={t('hw.storage.winHealthTooltip')}
           />
           <TelemetryMetricCard
-            label="Remaining Life"
-            subtitle="SMART wear estimate"
+            label={t('hw.storage.lifeLabel')}
+            subtitle={t('hw.storage.lifeSub')}
             icon={<HeartPulse size={15} />}
             metric={activeDrive.health}
             decimals={0}
             footerText={
               activeDrive.health.availability === 'Available'
                 ? shortDataSource(activeDrive.health.dataSource)
-                : 'SMART wear unavailable'
+                : t('hw.storage.lifeUnavailable')
             }
           />
           <TelemetryMetricCard
-            label="Drive Temperature"
-            subtitle={`${activeDrive.mediaType} · Disk ${activeDrive.driveIndex}`}
+            label={t('hw.storage.tempLabel')}
+            subtitle={`${activeDrive.mediaType} · ${t('hw.storage.diskLabel', { index: activeDrive.driveIndex })}`}
             icon={<Thermometer size={15} />}
             metric={activeDrive.temperature}
             decimals={1}
             footerText={
               activeDrive.temperature.availability === 'Available'
                 ? shortDataSource(activeDrive.temperature.dataSource)
-                : 'SMART temp unavailable'
+                : t('hw.storage.tempUnavailable')
             }
           />
           <TelemetryMetricCard
-            label="Read / Write I/O"
-            subtitle="Live physical disk activity"
+            label={t('hw.storage.ioLabel')}
+            subtitle={t('hw.storage.ioSub')}
             icon={<Activity size={15} />}
             metric={activeDrive.readRate}
             decimals={1}
             customValue={
-              activeDrive.readRate.availability === 'Available' && activeDrive.writeRate.availability === 'Available'
-                ? `${(activeDrive.readRate.value ?? 0).toFixed(1)} / ${(activeDrive.writeRate.value ?? 0).toFixed(1)}`
+              readConv && writeConv
+                ? `${formatNumberLocale(readConv.value, 1, locale)} / ${formatNumberLocale(writeConv.value, 1, locale)}`
                 : '--'
             }
-            customUnit={activeDrive.readRate.availability === 'Available' ? 'MiB/s' : undefined}
+            customUnit={readConv ? readConv.unit : undefined}
             footerText={shortDataSource(activeDrive.readRate.dataSource)}
           />
         </section>
       )}
 
-      {/* Logical Volumes (Distinct from Physical Drives, reported consistently in binary GiB) */}
+      {/* Logical Volumes */}
       <section className="vergil-panel">
-        <div className="vergil-panel-header">
+        <div className="vergil-panel-header" style={{ flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <HardDrive size={15} color="#8B949E" />
-            <h3 className="vergil-panel-title">Logical Volumes</h3>
+            <h3 className="vergil-panel-title">{t('hw.storage.volumesTitle')}</h3>
           </div>
           <span style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
-            Binary GiB (1 GiB = 1024 MiB) · Separate from physical drive capacity
+            {unitSystem === 'decimal'
+              ? t('hw.storage.volumesUnitDecimal')
+              : t('hw.storage.volumesUnitBinary')}
           </span>
         </div>
 
         {volumes.length === 0 ? (
-          <div className="vergil-empty-state">No ready logical volumes detected.</div>
+          <div className="vergil-empty-state">{t('hw.storage.volumesEmpty')}</div>
         ) : (
           <div className="vergil-table-wrap">
             <table className="vergil-table">
               <thead>
                 <tr>
-                  <th>Volume</th>
-                  <th>File System</th>
-                  <th>Physical Disk</th>
-                  <th>Used</th>
-                  <th>Available</th>
-                  <th>Total</th>
-                  <th>Usage</th>
+                  <th>{t('hw.storage.colVolume')}</th>
+                  <th>{t('hw.storage.colFs')}</th>
+                  <th>{t('hw.storage.colDisk')}</th>
+                  <th>{t('hw.storage.colUsed')}</th>
+                  <th>{t('hw.storage.colAvail')}</th>
+                  <th>{t('hw.storage.colTotal')}</th>
+                  <th>{t('hw.storage.colUsage')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -352,11 +392,13 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
                     </td>
                     <td className="font-mono">{vol.fileSystem}</td>
                     <td className="font-mono">
-                      {vol.physicalDriveIndex !== null ? `Disk ${vol.physicalDriveIndex}` : 'Unmapped'}
+                      {vol.physicalDriveIndex !== null
+                        ? t('hw.storage.diskLabel', { index: vol.physicalDriveIndex })
+                        : t('hw.storage.unmapped')}
                     </td>
-                    <td className="font-mono tabular-nums">{formatMetricWithUnit(vol.usedSpace, 1)}</td>
-                    <td className="font-mono tabular-nums">{formatMetricWithUnit(vol.availableSpace, 1)}</td>
-                    <td className="font-mono tabular-nums">{formatMetricWithUnit(vol.totalCapacity, 1)}</td>
+                    <td className="font-mono tabular-nums">{formatMetricWithUnit(vol.usedSpace, 1, unitSystem, locale)}</td>
+                    <td className="font-mono tabular-nums">{formatMetricWithUnit(vol.availableSpace, 1, unitSystem, locale)}</td>
+                    <td className="font-mono tabular-nums">{formatMetricWithUnit(vol.totalCapacity, 1, unitSystem, locale)}</td>
                     <td style={{ minWidth: '130px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <div className="vergil-progress-track" style={{ flex: 1, marginTop: 0 }}>
@@ -366,7 +408,9 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
                           />
                         </div>
                         <span className="font-mono tabular-nums" style={{ fontSize: '11.5px', width: '42px', textAlign: 'right' }}>
-                          {vol.utilization.value !== null ? `${vol.utilization.value.toFixed(0)}%` : '--'}
+                          {vol.utilization.value !== null
+                            ? `${formatNumberLocale(vol.utilization.value, 0, locale)}%`
+                            : '--'}
                         </span>
                       </div>
                     </td>
@@ -378,7 +422,7 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
         )}
       </section>
 
-      {/* Progressive Disclosure: Physical Drive & S.M.A.R.T. Details */}
+      {/* Progressive Disclosure: Physical Drive & SMART Details */}
       {activeDrive && (
         <section className="vergil-panel" style={{ padding: 0, overflow: 'hidden' }}>
           <button
@@ -391,20 +435,20 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
               {advancedOpen ? <ChevronDown size={16} color="#8B949E" /> : <ChevronRight size={16} color="#8B949E" />}
               <div>
                 <div style={{ fontSize: '13.5px', fontWeight: 600 }}>
-                  Physical drive &amp; S.M.A.R.T. details (Disk {activeDrive.driveIndex})
+                  {t('hw.storage.advTitle', { index: activeDrive.driveIndex })}
                 </div>
                 <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                  Decimal vs. binary capacity, operating hours, and SMART telemetry status
+                  {t('hw.storage.advSub')}
                 </div>
               </div>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <StatusBadge
-                label={`SMART: ${availabilityLabel(activeDrive.smartAvailability)}`}
+                label={`SMART: ${availabilityLabel(activeDrive.smartAvailability, language)}`}
                 tone={availabilityTone(activeDrive.smartAvailability)}
               />
               <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                {advancedOpen ? 'Collapse' : 'Expand'}
+                {advancedOpen ? t('common.collapse') : t('common.expand')}
               </span>
             </div>
           </button>
@@ -414,37 +458,38 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
               {activeInvDrive && (
                 <div className="vergil-kv-grid">
                   <div className="vergil-kv-item">
-                    <span className="vergil-kv-label">Model</span>
+                    <span className="vergil-kv-label">{t('hw.storage.colModel')}</span>
                     <span className="vergil-kv-value">{activeInvDrive.model}</span>
                   </div>
                   <div className="vergil-kv-item">
-                    <span className="vergil-kv-label">Media / Bus Type</span>
+                    <span className="vergil-kv-label">{t('hw.storage.colMediaBus')}</span>
                     <span className="vergil-kv-value font-mono">
                       {activeInvDrive.mediaType} ({activeInvDrive.busType ?? activeInvDrive.interfaceType})
                     </span>
                   </div>
                   <div className="vergil-kv-item">
-                    <span className="vergil-kv-label">Raw Capacity (Decimal / Binary)</span>
+                    <span className="vergil-kv-label">{t('hw.storage.colRawCap')}</span>
                     <span className="vergil-kv-value font-mono">
-                      {formatBytesDecimalGB(activeInvDrive.sizeBytes, 1)} / {formatBytesGiB(activeInvDrive.sizeBytes, 1)}
+                      {formatBytesDecimalExplicit(activeInvDrive.sizeBytes, 2, locale)} /{' '}
+                      {formatBytesBinaryExplicit(activeInvDrive.sizeBytes, 1, locale)}
                     </span>
                   </div>
                   <div className="vergil-kv-item">
-                    <span className="vergil-kv-label">Operating Hours</span>
+                    <span className="vergil-kv-label">{t('hw.storage.colHours')}</span>
                     <span className="vergil-kv-value font-mono">
                       {activeDrive.operatingHours.availability === 'Available'
-                        ? formatMetricWithUnit(activeDrive.operatingHours, 0)
-                        : availabilityLabel(activeDrive.operatingHours.availability)}
+                        ? formatMetricWithUnit(activeDrive.operatingHours, 0, unitSystem, locale)
+                        : availabilityLabel(activeDrive.operatingHours.availability, language)}
                     </span>
                   </div>
                   <div className="vergil-kv-item">
-                    <span className="vergil-kv-label">Windows Health Status</span>
+                    <span className="vergil-kv-label">{t('hw.storage.colWinStatus')}</span>
                     <span className="vergil-kv-value">{activeDrive.healthSummary} (MSFT_PhysicalDisk)</span>
                   </div>
                   <div className="vergil-kv-item">
-                    <span className="vergil-kv-label">SMART Telemetry</span>
+                    <span className="vergil-kv-label">{t('hw.storage.colSmartStatus')}</span>
                     <span className="vergil-kv-value">
-                      {availabilityLabel(activeDrive.smartAvailability)}
+                      {availabilityLabel(activeDrive.smartAvailability, language)}
                       {activeDrive.smartAvailabilityReason ? ` — ${activeDrive.smartAvailabilityReason}` : ''}
                     </span>
                   </div>
@@ -455,11 +500,11 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
                 <table className="vergil-table">
                   <thead>
                     <tr>
-                      <th>ID</th>
-                      <th>Attribute</th>
-                      <th>Value</th>
-                      <th>Status</th>
-                      <th>Source / Notes</th>
+                      <th>{t('hw.storage.colAttrId')}</th>
+                      <th>{t('hw.storage.colAttrName')}</th>
+                      <th>{t('hw.storage.colAttrVal')}</th>
+                      <th>{t('common.status')}</th>
+                      <th>{t('hw.storage.colAttrNotes')}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -469,11 +514,14 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
                         <td>{attr.name}</td>
                         <td className="font-mono tabular-nums">
                           {attr.availability === 'Available' && attr.value !== null
-                            ? `${attr.value}${attr.unit ? ` ${attr.unit}` : ''}`
+                            ? `${formatNumberLocale(attr.value, Number.isInteger(attr.value) ? 0 : 1, locale)}${attr.unit ? ` ${attr.unit}` : ''}`
                             : '--'}
                         </td>
                         <td>
-                          <StatusBadge label={availabilityLabel(attr.availability)} tone={availabilityTone(attr.availability)} />
+                          <StatusBadge
+                            label={availabilityLabel(attr.availability, language)}
+                            tone={availabilityTone(attr.availability)}
+                          />
                         </td>
                         <td style={{ color: 'var(--text-secondary)', fontSize: '12px' }}>
                           {attr.reason ?? attr.dataSource}

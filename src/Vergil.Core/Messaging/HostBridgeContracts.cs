@@ -37,6 +37,7 @@ public static class HostBridgeActions
     public const string MarkNotificationsRead = "notifications:markRead";
     public const string DismissNotification = "notifications:dismiss";
     public const string ClearNotifications = "notifications:clearAll";
+    public const string OpenNativeWindowsTool = "system:openNativeTool";
 
     // Host-pushed event actions (not accepted as inbound client requests)
     public const string TelemetrySnapshotEvent = "telemetry:snapshot";
@@ -73,7 +74,16 @@ public static class HostBridgeActions
         GetNotifications,
         MarkNotificationsRead,
         DismissNotification,
-        ClearNotifications
+        ClearNotifications,
+        OpenNativeWindowsTool
+    };
+
+    public static readonly IReadOnlySet<string> AllowedNativeWindowsTools = new HashSet<string>(StringComparer.Ordinal)
+    {
+        NativeWindowsToolTargets.VolumeProperties,
+        NativeWindowsToolTargets.EventViewer,
+        NativeWindowsToolTargets.TaskManagerStartup,
+        NativeWindowsToolTargets.WindowsUpdate
     };
 
     public static readonly IReadOnlySet<string> AllowedExportFormats = new HashSet<string>(StringComparer.Ordinal)
@@ -167,7 +177,33 @@ public sealed record HostBridgeRequest(
     [property: JsonPropertyName("packages")] IReadOnlyList<Vergil.Core.Security.WinGetSelectedPackageRequest>? Packages = null,
     [property: JsonPropertyName("settings")] Vergil.Core.Settings.AppSettingsUpdateRequest? Settings = null,
     [property: JsonPropertyName("notificationId")] long? NotificationId = null,
+    [property: JsonPropertyName("toolTarget")] string? ToolTarget = null,
     [property: JsonPropertyName("requestId")] string? RequestId = null);
+
+/// <summary>
+/// Strictly allowlisted native Windows utility navigation targets.
+/// Never accepts arbitrary executables, paths, shell commands, or repair flags.
+/// </summary>
+public static class NativeWindowsToolTargets
+{
+    public const string VolumeProperties = "volumeProperties";
+    public const string EventViewer = "eventViewer";
+    public const string TaskManagerStartup = "taskManagerStartup";
+    public const string WindowsUpdate = "windowsUpdate";
+}
+
+public sealed record NativeWindowsToolOpenResult(
+    bool Opened,
+    string ToolTarget,
+    string? VolumeLetter,
+    bool UsedFallback,
+    string Message,
+    string? FollowUpInstructions = null);
+
+public interface INativeWindowsToolLauncher
+{
+    NativeWindowsToolOpenResult OpenTool(string toolTarget, string? volumeLetter = null);
+}
 
 /// <summary>
 /// Outgoing typed response or push event sent from the WPF host back to the WebView2 frontend.

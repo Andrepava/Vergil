@@ -129,24 +129,29 @@ export function formatMetricWithUnit(
   return converted.unit ? `${formatted} ${converted.unit}` : formatted;
 }
 
-export function formatBytesGiB(
+export function formatBytesDecimalExplicit(
   bytes: number | null | undefined,
   decimals = 1,
-  unitSystem: UnitSystem = activeUnitSystem,
   locale: string = activeLocale
 ): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
     return '--';
   }
-
-  if (unitSystem === 'decimal') {
-    const gb = bytes / 1_000_000_000;
-    if (gb >= 1000) {
-      return `${formatNumberLocale(gb / 1000, 2, locale)} TB`;
-    }
-    return `${formatNumberLocale(gb, decimals, locale)} GB`;
+  const gb = bytes / 1_000_000_000;
+  if (gb >= 1000) {
+    return `${formatNumberLocale(gb / 1000, 2, locale)} TB`;
   }
+  return `${formatNumberLocale(gb, decimals, locale)} GB`;
+}
 
+export function formatBytesBinaryExplicit(
+  bytes: number | null | undefined,
+  decimals = 1,
+  locale: string = activeLocale
+): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
+    return '--';
+  }
   const gib = bytes / (1024 * 1024 * 1024);
   if (gib >= 1024) {
     return `${formatNumberLocale(gib / 1024, 2, locale)} TiB`;
@@ -154,13 +159,37 @@ export function formatBytesGiB(
   return `${formatNumberLocale(gib, decimals, locale)} GiB`;
 }
 
-export function formatBytesDecimalGB(
+export function formatBytesGiB(
   bytes: number | null | undefined,
   decimals = 1,
   unitSystem: UnitSystem = activeUnitSystem,
   locale: string = activeLocale
 ): string {
-  return formatBytesGiB(bytes, decimals, unitSystem, locale);
+  if (unitSystem === 'decimal') {
+    return formatBytesDecimalExplicit(bytes, decimals, locale);
+  }
+  return formatBytesBinaryExplicit(bytes, decimals, locale);
+}
+
+export function formatBytesDecimalGB(
+  bytes: number | null | undefined,
+  decimals = 1,
+  locale: string = activeLocale
+): string {
+  return formatBytesDecimalExplicit(bytes, decimals, locale);
+}
+
+export function formatLinkSpeedBits(
+  mbps: number | null | undefined,
+  locale: string = activeLocale
+): string {
+  if (mbps === null || mbps === undefined || !Number.isFinite(mbps) || mbps <= 0) {
+    return '--';
+  }
+  if (mbps >= 1000) {
+    return `${formatNumberLocale(mbps / 1000, mbps % 1000 === 0 ? 0 : 1, locale)} Gbps`;
+  }
+  return `${formatNumberLocale(Math.round(mbps), 0, locale)} Mbps`;
 }
 
 export function formatBytesMiB(

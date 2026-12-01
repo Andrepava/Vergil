@@ -1,6 +1,7 @@
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import type { AppLanguage, AppNotification, UnitSystem } from '../types/telemetry';
 import { translateMessage, type TranslationKey } from './translations';
+import { localizeNotificationParams, localizeRuntimeText } from './domainLocalizer';
 import {
   formatBytesCompact,
   formatBytesGiB,
@@ -49,10 +50,13 @@ export function I18nProvider({ language, unitSystem, children }: I18nProviderPro
       locale,
       unitSystem,
       t: (key, params) => translateMessage(language, key, params),
-      localizeNotification: (n) => ({
-        title: translateMessage(language, n.titleKey, n.parameters, n.title),
-        message: translateMessage(language, n.messageKey, n.parameters, n.message)
-      }),
+      localizeNotification: (n) => {
+        const localizedParams = localizeNotificationParams(language, n.parameters ?? {});
+        return {
+          title: translateMessage(language, n.titleKey, localizedParams, localizeRuntimeText(language, n.title)),
+          message: translateMessage(language, n.messageKey, localizedParams, localizeRuntimeText(language, n.message))
+        };
+      },
       formatNumber: (v, decimals = 1) => formatNumberLocale(v, decimals, locale),
       formatBytesGiB: (b, decimals = 1) => formatBytesGiB(b, decimals, unitSystem, locale),
       formatBytesMiB: (b) => formatBytesMiB(b, unitSystem, locale),

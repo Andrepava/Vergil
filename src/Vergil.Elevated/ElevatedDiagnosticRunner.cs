@@ -491,35 +491,70 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         return false;
     }
 
-    private static async Task<string> ReadBoundedAsync(StreamReader reader, int maxChars)
+    internal static async Task<string> ReadBoundedAsync(StreamReader reader, int maxChars)
     {
-        var sb = new StringBuilder();
-        char[] buffer = new char[2048];
-        bool truncated = false;
+        const string marker = DiagnosticOutputClassifier.MiddleTruncationMarker;
+        int headLimit = Math.Max(1024, (int)(maxChars * 0.25));
+        int tailLimit = Math.Max(1024, maxChars - headLimit - marker.Length);
 
+        var head = new StringBuilder(Math.Min(headLimit, 4096));
+        char[] tailRing = new char[tailLimit];
+        int tailPos = 0;
+        int tailCount = 0;
+        bool overflowed = false;
+
+        char[] buffer = new char[2048];
         while (true)
         {
             int read = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
             if (read <= 0) break;
 
-            if (sb.Length < maxChars)
+            int offset = 0;
+            if (!overflowed && head.Length < headLimit)
             {
-                int toAppend = Math.Min(read, maxChars - sb.Length);
-                sb.Append(buffer, 0, toAppend);
-                if (toAppend < read) truncated = true;
+                int toHead = Math.Min(read, headLimit - head.Length);
+                head.Append(buffer, 0, toHead);
+                offset = toHead;
             }
-            else
+
+            if (offset < read)
             {
-                truncated = true;
+                overflowed = true;
+                for (int i = offset; i < read; i++)
+                {
+                    tailRing[tailPos] = buffer[i];
+                    tailPos = (tailPos + 1) % tailLimit;
+                    if (tailCount < tailLimit)
+                    {
+                        tailCount++;
+                    }
+                }
             }
         }
 
-        if (truncated)
+        if (!overflowed)
         {
-            sb.Append("\n[Output truncated at 32 KiB limit]");
+            return head.ToString();
         }
 
-        return sb.ToString();
+        var result = new StringBuilder(head.Length + marker.Length + tailCount);
+        result.Append(head);
+        if (tailCount >= tailLimit)
+        {
+            result.Append(marker);
+            int firstChunk = tailLimit - tailPos;
+            result.Append(tailRing, tailPos, firstChunk);
+            if (tailPos > 0)
+            {
+                result.Append(tailRing, 0, tailPos);
+            }
+        }
+        else
+        {
+            result.Append(tailRing, 0, tailCount);
+        }
+
+        return result.ToString();
     }
 
     private void PruneCompletedJobsLocked()

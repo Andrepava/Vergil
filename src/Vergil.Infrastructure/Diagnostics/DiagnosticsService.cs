@@ -816,11 +816,12 @@ public sealed class DiagnosticsService : IDiagnosticsService
             ? DiagnosticCheckStatus.Unavailable
             : hasActionableFindings
                 ? DiagnosticCheckStatus.FindingsDetected
-                : DiagnosticCheckStatus.Passed;
+                : (readWarnings.Count > 0 ? DiagnosticCheckStatus.Inconclusive : DiagnosticCheckStatus.Passed);
 
+        string partialNote = readWarnings.Count == 1 ? " (partial coverage: one Event Log was inaccessible)" : string.Empty;
         string summary = hasActionableFindings
-            ? $"Inspected {totalSystemErrors} System and {totalAppErrors} Application Critical/Error events (last 7d): {unexpectedShutdowns.Count} unexpected shutdown(s), {hardwareErrors.Count} hardware/storage error(s)."
-            : $"Inspected {totalSystemErrors} System and {totalAppErrors} Application Critical/Error events (last 7d): no unexpected shutdowns or hardware/storage errors detected.";
+            ? $"Inspected {totalSystemErrors} System and {totalAppErrors} Application Critical/Error events (last 7d){partialNote}: {unexpectedShutdowns.Count} unexpected shutdown(s), {hardwareErrors.Count} hardware/storage error(s)."
+            : $"Inspected {totalSystemErrors} System and {totalAppErrors} Application Critical/Error events (last 7d){partialNote}: no unexpected shutdowns or hardware/storage errors detected.";
 
         return CreateSimpleResult(
             runGroupId, def, status, started, DateTimeOffset.UtcNow,
@@ -851,15 +852,24 @@ public sealed class DiagnosticsService : IDiagnosticsService
 
         var findings = new List<DiagnosticFinding>();
         int warningCount = 0;
+        int smartUnavailableCount = 0;
         bool usedElevatedSmart = false;
 
         foreach (PhysicalDriveTelemetry drive in drives)
         {
             bool driveWarning = false;
+            bool hasSmartCoverage = drive.SmartAvailability == MetricAvailabilityState.Available;
+            if (!hasSmartCoverage)
+            {
+                smartUnavailableCount++;
+            }
+
             var details = new List<string>
             {
                 $"Media: {drive.MediaType}",
-                $"Health: {drive.HealthSummary}"
+                hasSmartCoverage
+                    ? $"Windows OS Health: {drive.HealthSummary}"
+                    : $"Windows OS Health: {drive.HealthSummary} (OS indicator only — full SMART telemetry unavailable)"
             };
 
             if (drive.Health.Availability == MetricAvailabilityState.Available && drive.Health.Value.HasValue)
@@ -928,16 +938,24 @@ public sealed class DiagnosticsService : IDiagnosticsService
         }
 
         sw.Stop();
+        DiagnosticCheckStatus finalStatus = warningCount > 0
+            ? DiagnosticCheckStatus.FindingsDetected
+            : (smartUnavailableCount > 0 ? DiagnosticCheckStatus.Inconclusive : DiagnosticCheckStatus.Passed);
+
+        string finalSummary = warningCount > 0
+            ? $"Inspected {drives.Count} physical drive(s): {warningCount} drive(s) reported health, temperature, or SMART warnings."
+            : smartUnavailableCount > 0
+                ? $"Inspected {drives.Count} physical drive(s): Windows OS health reported Healthy, but SMART telemetry was unavailable for {smartUnavailableCount} drive(s) (partial coverage — does not confirm full SMART verification)."
+                : $"Inspected {drives.Count} physical drive(s): Windows OS health and supported SMART telemetry reported normal status.";
+
         return CreateSimpleResult(
             runGroupId, def,
-            warningCount > 0 ? DiagnosticCheckStatus.FindingsDetected : DiagnosticCheckStatus.Passed,
+            finalStatus,
             started, DateTimeOffset.UtcNow,
             usedElevation: usedElevatedSmart,
             exitCode: 0,
             dataSource: usedElevatedSmart ? "Windows Storage APIs + Elevated NVMe/SMART IOCTL" : "Windows Storage APIs (Standard User)",
-            summary: warningCount > 0
-                ? $"Inspected {drives.Count} physical drive(s): {warningCount} drive(s) reported health, temperature, or SMART warnings."
-                : $"Inspected {drives.Count} physical drive(s): all reported healthy status.",
+            summary: finalSummary,
             findings: findings, durationMsOverride: sw.ElapsedMilliseconds);
     }
 
@@ -1692,9 +1710,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
         if (!string.IsNullOrWhiteSpace(rawOutput))
         {
             string normalized = DiagnosticOutputClassifier.NormalizeConsoleOutput(rawOutput);
-            excerpt = normalized.Length > MaxRawOutputExcerptChars
-                ? normalized[..MaxRawOutputExcerptChars] + "\n...[truncated]"
-                : normalized;
+            excerpt = DiagnosticOutputClassifier.TruncatePreservingHeadAndTail(normalized, MaxRawOutputExcerptChars);
         }
 
         long durationMs = durationMsOverride ?? Math.Max(0L, (long)(completed - started).TotalMilliseconds);

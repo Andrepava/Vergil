@@ -165,28 +165,22 @@ internal sealed class CpuMonitor : IDisposable
             missingReason: "Awaiting second kernel time sample for utilization delta.");
 
         // 2. Operating frequencies via CallNtPowerInformation (+ % Processor Performance scaling when valid)
-        double?[] perLogicalFreq = SamplePerLogicalFrequencies(inventory.LogicalProcessorCount, inventory.BaseClockMHz);
-        double? avgFreq = null;
-        string freqSource = PowerApiSource;
-
-        var validFreqs = perLogicalFreq.Where(v => v.HasValue).Select(v => v!.Value).ToList();
-        if (validFreqs.Count > 0)
-        {
-            avgFreq = validFreqs.Average();
-        }
+        // Never duplicate a single global frequency across individual cores as if independently measured.
+        var (perLogicalFreq, globalAvgFreq, hasDistinctPerCoreFreq, freqSource) =
+            SamplePerLogicalFrequencies(inventory.LogicalProcessorCount, inventory.BaseClockMHz);
 
         var avgFreqMetric = TelemetryMetric.FromReading(
             DeviceId,
             "cpu:frequency:average",
             "Frequency",
-            avgFreq,
+            globalAvgFreq,
             "MHz",
             timestamp,
             freqSource,
             minValid: 100,
             maxValid: 12000,
             missingState: MetricAvailabilityState.Unsupported,
-            missingReason: "Operating frequency is unavailable from standard-user power interfaces.");
+            missingReason: "Operating frequency is unavailable from Windows user-mode power interfaces.");
 
         // 3. Build physical core and logical processor telemetry using verified topology
         var logicalToPhysical = new Dictionary<int, int>();
@@ -197,6 +191,9 @@ internal sealed class CpuMonitor : IDisposable
                 logicalToPhysical[lp] = core.PhysicalCoreIndex;
             }
         }
+
+        const string globalOnlyFreqReason =
+            "Only a global CPU operating frequency is available from Windows user-mode power APIs; independent per-core clocks are not exposed.";
 
         var logicalMetrics = new List<CpuLogicalTelemetry>(inventory.LogicalProcessorCount);
         for (int i = 0; i < inventory.LogicalProcessorCount; i++)
@@ -215,18 +212,28 @@ internal sealed class CpuMonitor : IDisposable
                 missingState: MetricAvailabilityState.TemporarilyUnavailable,
                 missingReason: "Awaiting kernel time baseline.");
 
-            var lpFreq = TelemetryMetric.FromReading(
-                DeviceId,
-                $"cpu:logical:{i}:frequency",
-                "Frequency",
-                i < perLogicalFreq.Length ? perLogicalFreq[i] : null,
-                "MHz",
-                timestamp,
-                PowerApiSource,
-                minValid: 100,
-                maxValid: 12000,
-                missingState: MetricAvailabilityState.Unsupported,
-                missingReason: "Per-logical frequency not exposed.");
+            var lpFreq = hasDistinctPerCoreFreq
+                ? TelemetryMetric.FromReading(
+                    DeviceId,
+                    $"cpu:logical:{i}:frequency",
+                    "Frequency",
+                    i < perLogicalFreq.Length ? perLogicalFreq[i] : null,
+                    "MHz",
+                    timestamp,
+                    PowerApiSource,
+                    minValid: 100,
+                    maxValid: 12000,
+                    missingState: MetricAvailabilityState.Unsupported,
+                    missingReason: globalOnlyFreqReason)
+                : TelemetryMetric.Unavailable(
+                    DeviceId,
+                    $"cpu:logical:{i}:frequency",
+                    "Frequency",
+                    "MHz",
+                    timestamp,
+                    PowerApiSource,
+                    MetricAvailabilityState.Unsupported,
+                    globalOnlyFreqReason);
 
             logicalMetrics.Add(new CpuLogicalTelemetry(i, physIndex, lpUtil, lpFreq));
         }
@@ -239,10 +246,12 @@ internal sealed class CpuMonitor : IDisposable
                 .Select(idx => perLogicalUtil[idx]!.Value)
                 .ToList();
 
-            var coreFreqs = core.LogicalProcessorIndices
-                .Where(idx => idx >= 0 && idx < perLogicalFreq.Length && perLogicalFreq[idx].HasValue)
-                .Select(idx => perLogicalFreq[idx]!.Value)
-                .ToList();
+            var coreFreqs = hasDistinctPerCoreFreq
+                ? core.LogicalProcessorIndices
+                    .Where(idx => idx >= 0 && idx < perLogicalFreq.Length && perLogicalFreq[idx].HasValue)
+                    .Select(idx => perLogicalFreq[idx]!.Value)
+                    .ToList()
+                : new List<double>();
 
             var coreUtilMetric = TelemetryMetric.FromReading(
                 DeviceId,
@@ -257,18 +266,28 @@ internal sealed class CpuMonitor : IDisposable
                 missingState: MetricAvailabilityState.TemporarilyUnavailable,
                 missingReason: "Awaiting kernel time baseline.");
 
-            var coreFreqMetric = TelemetryMetric.FromReading(
-                DeviceId,
-                $"cpu:core:{core.PhysicalCoreIndex}:frequency",
-                "Frequency",
-                coreFreqs.Count > 0 ? coreFreqs.Average() : null,
-                "MHz",
-                timestamp,
-                PowerApiSource,
-                minValid: 100,
-                maxValid: 12000,
-                missingState: MetricAvailabilityState.Unsupported,
-                missingReason: "Per-core frequency not exposed.");
+            var coreFreqMetric = hasDistinctPerCoreFreq
+                ? TelemetryMetric.FromReading(
+                    DeviceId,
+                    $"cpu:core:{core.PhysicalCoreIndex}:frequency",
+                    "Frequency",
+                    coreFreqs.Count > 0 ? coreFreqs.Average() : null,
+                    "MHz",
+                    timestamp,
+                    PowerApiSource,
+                    minValid: 100,
+                    maxValid: 12000,
+                    missingState: MetricAvailabilityState.Unsupported,
+                    missingReason: globalOnlyFreqReason)
+                : TelemetryMetric.Unavailable(
+                    DeviceId,
+                    $"cpu:core:{core.PhysicalCoreIndex}:frequency",
+                    "Frequency",
+                    "MHz",
+                    timestamp,
+                    PowerApiSource,
+                    MetricAvailabilityState.Unsupported,
+                    globalOnlyFreqReason);
 
             physicalMetrics.Add(new CpuCoreTelemetry(
                 core.PhysicalCoreIndex,
@@ -278,20 +297,29 @@ internal sealed class CpuMonitor : IDisposable
         }
 
         // 4. Primary CPU package temperature:
-        // In Standard Mode (advanced == null), CPU package thermal sensors are inaccessible.
-        // In Advanced Mode, readings are accepted ONLY from a verified official driverless vendor source
-        // (e.g., Official AMD ADL2 PMLog APU) or verified PawnIO backing, and strictly validated through TelemetryValidator
-        // (rejecting 0.0 °C, non-finite values, and ACPI thermal zones).
+        // In Standard Mode (advanced == null), CPU package thermal sensors are not exposed by Windows user-mode APIs.
+        // In Advanced Mode, readings are accepted ONLY from verified driverless vendor APIs (e.g., Official AMD ADL2 PMLog APU)
+        // and strictly validated through TelemetryValidator (rejecting 0.0 °C, non-finite values, and ACPI thermal zones).
         bool isVerifiedDriverlessCpuTemp = advanced is not null
             && !string.IsNullOrWhiteSpace(advanced.CpuTemperatureSource)
             && advanced.CpuTemperatureSource.Contains("AMD ADL2", StringComparison.OrdinalIgnoreCase);
         bool hasVerifiedAdvancedCpuTemp = advanced is not null && (advanced.IsPawnIoAvailable || isVerifiedDriverlessCpuTemp);
 
+        bool isIntelCpu =
+            (inventory.Manufacturer?.Contains("Intel", StringComparison.OrdinalIgnoreCase) ?? false)
+            || (inventory.Name?.Contains("Intel", StringComparison.OrdinalIgnoreCase) ?? false);
+
         string cpuTempUnavailableReason = advanced is null
-            ? "CPU package thermal sensors require Advanced Monitoring."
+            ? (isIntelCpu
+                ? "CPU package temperature requires kernel-level MSR access on Intel processors; VERGIL does not install kernel drivers. ACPI thermal zones are shown separately under Cooling."
+                : "Windows user-mode APIs do not expose CPU package temperature. ACPI thermal zones are shown separately under Cooling.")
             : (!hasVerifiedAdvancedCpuTemp
-                ? "No documented driverless Windows or vendor API exposed CPU package temperature without additional kernel drivers."
+                ? "Advanced Monitoring is active, but no driverless vendor API exposed CPU package temperature on this processor (MSR access requires kernel drivers that VERGIL does not install)."
                 : "CPU package thermal sensor did not return a valid operating reading.");
+
+        MetricAvailabilityState cpuUnavailableState = advanced is null && !isIntelCpu
+            ? MetricAvailabilityState.AccessDenied
+            : MetricAvailabilityState.Unsupported;
 
         TelemetryMetric tempMetric = TelemetryValidator.ValidateCpuTemperature(
             deviceId: DeviceId,
@@ -302,7 +330,7 @@ internal sealed class CpuMonitor : IDisposable
                 ? advanced.CpuTemperatureSource
                 : "CPU Thermal Sensor",
             isVerifiedCpuThermalSource: hasVerifiedAdvancedCpuTemp,
-            unavailableState: advanced is null ? MetricAvailabilityState.AccessDenied : MetricAvailabilityState.Unsupported,
+            unavailableState: cpuUnavailableState,
             unavailableReason: cpuTempUnavailableReason);
 
         string? primaryTempSource = tempMetric.Availability == MetricAvailabilityState.Available
@@ -316,9 +344,11 @@ internal sealed class CpuMonitor : IDisposable
         bool hasVerifiedAdvancedCpuPower = advanced is not null && (advanced.IsPawnIoAvailable || isVerifiedDriverlessCpuPower);
 
         string cpuPowerUnavailableReason = advanced is null
-            ? "CPU package power requires Advanced Monitoring."
+            ? (isIntelCpu
+                ? "CPU package power (RAPL MSR) requires kernel-level access on Intel processors; VERGIL does not install kernel drivers."
+                : "Windows user-mode APIs do not expose CPU package power (RAPL/SMU sensors require kernel-level MSR access).")
             : (!hasVerifiedAdvancedCpuPower
-                ? "No documented driverless Windows or vendor API exposed CPU package power without additional kernel drivers."
+                ? "Advanced Monitoring is active, but no driverless vendor API exposed CPU package power on this processor (MSR access requires kernel drivers that VERGIL does not install)."
                 : "CPU package power sensor did not return a valid positive reading.");
 
         TelemetryMetric powerMetric = TelemetryValidator.ValidateCpuPackagePower(
@@ -330,11 +360,14 @@ internal sealed class CpuMonitor : IDisposable
                 ? advanced.CpuPowerSource
                 : "CPU Package Power",
             isVerifiedCpuPowerSource: hasVerifiedAdvancedCpuPower,
-            unavailableState: advanced is null ? MetricAvailabilityState.AccessDenied : MetricAvailabilityState.Unsupported,
+            unavailableState: cpuUnavailableState,
             unavailableReason: cpuPowerUnavailableReason);
 
         // 6. Thermal throttling
         bool? isThrottling = (hasVerifiedAdvancedCpuTemp || hasVerifiedAdvancedCpuPower) ? advanced!.CpuThermalThrottling : null;
+        string throttleReason = advanced is null
+            ? "CPU thermal throttling registers (MSR) are not exposed to standard user-mode APIs."
+            : "Advanced Monitoring is active, but CPU thermal throttling MSRs require kernel-mode access that VERGIL does not install.";
         TelemetryMetric throttleMetric = isThrottling.HasValue
             ? TelemetryMetric.FromReading(
                 DeviceId,
@@ -343,7 +376,7 @@ internal sealed class CpuMonitor : IDisposable
                 isThrottling.Value ? 1 : 0,
                 string.Empty,
                 timestamp,
-                "Vergil.Elevated / LHM+PawnIO (Thermal Status)",
+                advanced?.CpuTemperatureSource ?? "Vergil.Elevated (Thermal Status)",
                 minValid: 0,
                 maxValid: 1)
             : TelemetryMetric.Unavailable(
@@ -353,8 +386,8 @@ internal sealed class CpuMonitor : IDisposable
                 string.Empty,
                 timestamp,
                 "CPU Thermal Status MSR",
-                advanced is null ? MetricAvailabilityState.AccessDenied : MetricAvailabilityState.Unsupported,
-                "Thermal throttling status requires Advanced Monitoring with PawnIO MSR access.");
+                cpuUnavailableState,
+                throttleReason);
 
         return new CpuTelemetry(
             DeviceId: DeviceId,
@@ -543,7 +576,9 @@ internal sealed class CpuMonitor : IDisposable
         return result;
     }
 
-    private double?[] SamplePerLogicalFrequencies(int logicalCount, double? baseClockMHz)
+    private (double?[] PerLogical, double? GlobalAverage, bool HasDistinctPerLogical, string Source) SamplePerLogicalFrequencies(
+        int logicalCount,
+        double? baseClockMHz)
     {
         var result = new double?[logicalCount];
         int structSize = Marshal.SizeOf<NativeMethods.ProcessorPowerInformation>();
@@ -567,6 +602,10 @@ internal sealed class CpuMonitor : IDisposable
             }
         }
 
+        bool usedGlobalFallback = false;
+        var rawCurrentMhz = new List<uint>(logicalCount);
+        double? maxMhzReference = null;
+
         try
         {
             uint status = NativeMethods.CallNtPowerInformation(
@@ -583,19 +622,28 @@ internal sealed class CpuMonitor : IDisposable
                     var info = Marshal.PtrToStructure<NativeMethods.ProcessorPowerInformation>(
                         IntPtr.Add(buffer, i * structSize));
 
+                    if (info.MaxMhz > 0 && !maxMhzReference.HasValue)
+                    {
+                        maxMhzReference = info.MaxMhz;
+                    }
+
                     if (info.CurrentMhz > 0)
                     {
-                        double mhz = info.CurrentMhz;
-                        // When Windows reports Nominal/MaxMhz via CallNtPowerInformation and % Processor Performance reflects turbo/P-state,
-                        // prefer CurrentMhz when it varies below MaxMhz, or scale MaxMhz when CurrentMhz is pinned at MaxMhz and perfScale is available.
+                        rawCurrentMhz.Add(info.CurrentMhz);
                         if (perfScale.HasValue && info.MaxMhz > 0 && info.CurrentMhz == info.MaxMhz)
                         {
-                            mhz = info.MaxMhz * perfScale.Value;
+                            // Global % Processor Performance scaling applies uniformly, not per-core.
+                            usedGlobalFallback = true;
+                            result[i] = info.MaxMhz * perfScale.Value;
                         }
-                        result[i] = mhz;
+                        else
+                        {
+                            result[i] = info.CurrentMhz;
+                        }
                     }
                     else if (perfScale.HasValue && baseClockMHz.HasValue)
                     {
+                        usedGlobalFallback = true;
                         result[i] = baseClockMHz.Value * perfScale.Value;
                     }
                 }
@@ -610,7 +658,17 @@ internal sealed class CpuMonitor : IDisposable
             Marshal.FreeHGlobal(buffer);
         }
 
-        return result;
+        var valid = result.Where(v => v.HasValue).Select(v => v!.Value).ToList();
+        double? globalAvg = valid.Count > 0 ? valid.Average() : null;
+
+        // If every logical processor returned the exact same pinned value or used global _Total scaling,
+        // treat the reading strictly as a global frequency rather than fabricating per-core measurements.
+        bool hasDistinctRaw = !usedGlobalFallback && rawCurrentMhz.Count > 1 && rawCurrentMhz.Distinct().Count() > 1;
+        string source = usedGlobalFallback
+            ? "Windows Power API (Global _Total % Processor Performance)"
+            : (hasDistinctRaw ? PowerApiSource : "Windows Power API (Global Operating Frequency)");
+
+        return (hasDistinctRaw ? result : new double?[logicalCount], globalAvg, hasDistinctRaw, source);
     }
 
     private static IReadOnlyList<CpuCoreMapping> QueryCoreTopology()

@@ -80,3 +80,6 @@ dist-ssr/
 npm-debug.log*
 src/Vergil.Desktop/wwwroot/
 
+
+# Generated release artifacts
+/release/

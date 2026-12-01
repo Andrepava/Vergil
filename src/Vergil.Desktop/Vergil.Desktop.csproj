@@ -8,14 +8,24 @@
     <UseWindowsForms>true</UseWindowsForms>
     <!-- app.manifest configures PerMonitorV2 DPI for the WPF host; WinForms is used only for NotifyIcon -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
-    <Version>1.0.0</Version>
-    <InformationalVersion>1.0.0</InformationalVersion>
+    <Version>0.1.0-alpha</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <InformationalVersion>0.1.0-alpha</InformationalVersion>
+    <ApplicationIcon>Assets\vergil.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>Vergil.Desktop</AssemblyName>
     <RootNamespace>Vergil.Desktop</RootNamespace>
     <FrontendProjectDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\vergil-ui'))</FrontendProjectDir>
     <FrontendDistDir>$(MSBuildProjectDirectory)\wwwroot</FrontendDistDir>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\vergil.ico" />
+    <Content Include="Assets\vergil.ico">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
