@@ -2,7 +2,7 @@
 
 **Hardware Monitoring & System Management for Windows 11 (`0.1.0-alpha` — Unsigned Educational Alpha)**
 
-> **Release Status:** `0.1.0-alpha` (Unsigned Educational Alpha — Boolean AI Web Developer Final Project).  
+> **Release Status:** `0.1.0-alpha` (Unsigned Educational Alpha — Boolean AI Web Developer Project).  
 > All seven application sections (**Dashboard**, **Hardware**, **Diagnostics**, **Maintenance**, **Security & Updates**, **Activity Log**, and **Settings**), local SQLite persistence, English/Italian localization, notifications, Windows system tray integration, and the two-stage privilege-separated elevation boundary are implemented and verified against automated regression tests.  
 > **Important:** This is an **unsigned educational alpha** release. It is **not** code-signed, **not** certified as production-ready, and requires manual verification under active antivirus protections (see [Unsigned Alpha & Antivirus Compatibility Notice](#unsigned-alpha--antivirus-compatibility-notice)).
 
