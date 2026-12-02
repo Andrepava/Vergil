@@ -10,8 +10,12 @@ internal interface IElevatedOperationHandlers
     AdvancedSensorSnapshotPayload SampleAdvancedSensors(bool allowActiveGpuPolling, bool includeMotherboardFans);
     DefenderStatus GetDefenderStatus();
     ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter);
+    ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter, string? requestId) =>
+        StartDiagnosticJob(operation, volumeLetter);
     ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId);
     ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId);
+    ElevatedServicingEvidencePayload QueryServicingEvidence(string targetOperation, string targetRequestId, string? jobId) =>
+        new(Found: false, RejectionReason: "Servicing evidence queries are not supported by this handler.");
     void RequestShutdown();
 }
 
@@ -219,7 +223,7 @@ internal sealed class PrivilegedRequestDispatcher
                 case PrivilegedOperations.MaintDismRestoreHealth:
                 case PrivilegedOperations.MaintSfcScanNow:
                 {
-                    ElevatedDiagnosticJobStartPayload startPayload = _handlers.StartDiagnosticJob(req.Operation, req.VolumeLetter);
+                    ElevatedDiagnosticJobStartPayload startPayload = _handlers.StartDiagnosticJob(req.Operation, req.VolumeLetter, req.RequestId);
                     operationAccepted = true;
                     string payloadJson = _payloadSerializer(startPayload);
                     return SignAndSerialize(
@@ -251,6 +255,21 @@ internal sealed class PrivilegedRequestDispatcher
                         ok: true,
                         requestId: req.RequestId,
                         payloadJson: _payloadSerializer(cancelPayload),
+                        executionDisposition: PrivilegedExecutionDisposition.Accepted);
+                }
+
+                case PrivilegedOperations.DiagQueryServicingEvidence:
+                {
+                    ElevatedServicingEvidencePayload evidencePayload = _handlers.QueryServicingEvidence(
+                        req.TargetOperation!,
+                        req.TargetRequestId!,
+                        req.JobId);
+                    operationAccepted = true;
+                    return SignAndSerialize(
+                        operation: PrivilegedOperations.DiagQueryServicingEvidence,
+                        ok: true,
+                        requestId: req.RequestId,
+                        payloadJson: _payloadSerializer(evidencePayload),
                         executionDisposition: PrivilegedExecutionDisposition.Accepted);
                 }
 

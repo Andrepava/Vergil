@@ -41,7 +41,11 @@ public partial class MainWindow : Window
     private readonly IDiagnosticsService _diagnosticsService;
     private readonly IMaintenanceService _maintenanceService;
     private readonly ISecurityUpdateService _securityUpdateService;
+    private readonly IServicingOperationCoordinator _servicingCoordinator;
+    private readonly IUiThreadDispatcher _uiDispatcher;
+    private readonly CancellationTokenSource _windowShutdownCts = new();
     private readonly WebViewHostSecurity _hostSecurity;
+    private readonly WebViewBridgeDispatcher _bridgeDispatcher;
     private readonly SystemTrayController _trayController;
     private readonly bool _launchedMinimizedArg;
 
@@ -61,7 +65,7 @@ public partial class MainWindow : Window
         _settingsStore = new JsonAppSettingsStore(activitySink: _persistenceStore);
         AppSettings initialSettings = _settingsStore.GetCurrent();
 
-        _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
+        PersistenceWriteResult startupWrite = _persistenceStore.TryRecordEvent(new ActivityEventCreateRequest(
             ActivityCategory.System,
             ActivitySeverity.Info,
             "app:startup",
@@ -69,12 +73,17 @@ public partial class MainWindow : Window
             $"Desktop host started as standard user (Standard Monitoring default, {initialSettings.MonitoringIntervalSeconds}s interval). Local SQLite storage: {(_persistenceStore.IsHealthy ? "Healthy (WAL)" : "Degraded")}.",
             _persistenceStore.IsHealthy ? ActivityResult.Success : ActivityResult.Warning,
             _persistenceStore.IsHealthy ? null : _persistenceStore.LastError));
+        if (!startupWrite.Succeeded)
+        {
+            System.Diagnostics.Trace.TraceWarning($"[VERGIL] Startup activity event could not be queued: {startupWrite.Error}");
+        }
 
         _startupRegistrar = new WindowsStartupRegistrar(activitySink: _persistenceStore);
         _notificationService = new NotificationService(
             initialSettings: initialSettings.EffectiveNotifications,
             persistenceStore: _persistenceStore,
             activitySink: _persistenceStore);
+        _persistenceStore.PersistenceFailureOccurred += OnPersistenceFailureOccurred;
 
         // Always start in Standard Monitoring — Advanced Monitoring requires explicit user UAC consent.
         _modeController = new ElevatedHelperClient(activitySink: _persistenceStore);
@@ -87,20 +96,24 @@ public partial class MainWindow : Window
             persistenceStore: _persistenceStore,
             persistenceInterval: HardwareMonitoringService.DefaultPersistenceInterval);
 
+        _servicingCoordinator = new ServicingOperationCoordinator(_persistenceStore);
+        _uiDispatcher = new WpfUiThreadDispatcher(Dispatcher);
+
         _diagnosticsService = new DiagnosticsService(
             _monitoringService,
             _modeController,
             _persistenceStore,
             _persistenceStore,
-            notificationService: _notificationService);
-
-        _maintenanceService = new MaintenanceService(
-            _modeController,
-            _diagnosticsService,
-            _persistenceStore,
-            _persistenceStore,
             notificationService: _notificationService,
-            mutationAuthorizer: new NativeDesktopMutationAuthorizer(this, _settingsStore));
+            servicingCoordinator: _servicingCoordinator);
+
+        _maintenanceService = DesktopHostComposition.CreateProductionMaintenanceService(
+            elevatedClient: _modeController,
+            diagnosticsService: _diagnosticsService,
+            persistenceStore: _persistenceStore,
+            notificationService: _notificationService,
+            mutationAuthorizer: new NativeDesktopMutationAuthorizer(this, _settingsStore, _windowShutdownCts.Token),
+            servicingCoordinator: _servicingCoordinator);
 
         _securityUpdateService = new SecurityUpdateService(
             _defenderProvider,
@@ -131,7 +144,13 @@ public partial class MainWindow : Window
             notificationService: _notificationService,
             onSettingsApplied: OnSettingsApplied,
             onMonitoringModeChanged: OnMonitoringModeChanged,
-            nativeToolLauncher: new WindowsNativeToolLauncher());
+            nativeToolLauncher: new WindowsNativeToolLauncher(),
+            uiDispatcher: _uiDispatcher);
+
+        _bridgeDispatcher = new WebViewBridgeDispatcher(
+            _hostSecurity,
+            _uiDispatcher,
+            PostResponseToWebViewOnUiThread);
 
         _monitoringService.SnapshotUpdated += OnSnapshotUpdated;
         _notificationService.NotificationsChanged += OnNotificationsChanged;
@@ -209,8 +228,44 @@ public partial class MainWindow : Window
         _ = _monitoringService.StartAsync();
     }
 
+    private void OnPersistenceFailureOccurred(PersistenceFailureNotice notice)
+    {
+        if (_isClosing)
+        {
+            return;
+        }
+
+        // R-011B-03: Surface persistence degradation to the user via in-memory notification center
+        // with recordActivity: false so failure reporting can NEVER recurse back into SQLite.
+        try
+        {
+            _notificationService.NotifyOperationCompleted(
+                notificationKey: "persistence:degraded",
+                titleKey: "notif.op.maintenance.title",
+                messageKey: "notif.op.maintenance.completed",
+                parameters: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["operation"] = "Local Storage",
+                    ["status"] = notice.WasQueueRejection ? "Queue Saturated" : "Write Failed"
+                },
+                fallbackTitle: "Local SQLite storage warning",
+                fallbackMessage: notice.Message,
+                severity: NotificationSeverity.Warning,
+                recordActivity: false);
+        }
+        catch
+        {
+            // Never let UI notification issues disrupt background persistence.
+        }
+    }
+
     private void OnSettingsApplied(AppSettings updated)
     {
+        if (_isClosing)
+        {
+            return;
+        }
+
         _ = Dispatcher.InvokeAsync(() =>
         {
             if (!_isClosing)
@@ -222,6 +277,11 @@ public partial class MainWindow : Window
 
     private void OnMonitoringModeChanged(MonitoringMode mode)
     {
+        if (_isClosing)
+        {
+            return;
+        }
+
         _ = Dispatcher.InvokeAsync(() =>
         {
             if (!_isClosing)
@@ -233,6 +293,10 @@ public partial class MainWindow : Window
 
     private string? ShowExportSaveDialog(string format, string defaultFileName)
     {
+        if (_isClosing)
+        {
+            return null;
+        }
         var dialog = new Microsoft.Win32.SaveFileDialog
         {
             Title = $"Export VERGIL Activity Log ({format.ToUpperInvariant()})",
@@ -387,6 +451,11 @@ public partial class MainWindow : Window
 
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        if (_isClosing || !_isWebViewReady)
+        {
+            return;
+        }
+
         string rawJson;
         try
         {
@@ -399,25 +468,26 @@ public partial class MainWindow : Window
 
         string source = e.Source;
 
-        // Offload long-running WinGet discovery from the WPF UI thread so monitoring and UI stay responsive.
-        if (rawJson.Contains("\"updates:discover\"", StringComparison.Ordinal))
+        // V-24: Validate and parse ONCE via WebViewHostSecurity, then route strictly by typed
+        // HostBridgeActionKind off the WPF dispatcher thread with bounded concurrency & mutation serialization.
+        _ = _bridgeDispatcher.DispatchAsync(source, rawJson);
+    }
+
+    private void PostResponseToWebViewOnUiThread(string responseJson)
+    {
+        if (_isClosing || !_isWebViewReady)
         {
-            _ = Task.Run(() =>
-            {
-                string asyncResp = _hostSecurity.HandleWebMessage(source, rawJson);
-                _ = Dispatcher.InvokeAsync(() =>
-                {
-                    if (!_isClosing && _isWebViewReady)
-                    {
-                        try { AppWebView.CoreWebView2?.PostWebMessageAsString(asyncResp); } catch { }
-                    }
-                });
-            });
             return;
         }
 
-        string responseJson = _hostSecurity.HandleWebMessage(source, rawJson);
-        AppWebView.CoreWebView2?.PostWebMessageAsString(responseJson);
+        try
+        {
+            AppWebView.CoreWebView2?.PostWebMessageAsString(responseJson);
+        }
+        catch
+        {
+            // Ignore transient WebView teardown races.
+        }
     }
 
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
@@ -589,34 +659,39 @@ public partial class MainWindow : Window
     {
         _isClosing = true;
         _isWebViewReady = false;
+        _persistenceStore.PersistenceFailureOccurred -= OnPersistenceFailureOccurred;
         _monitoringService.SnapshotUpdated -= OnSnapshotUpdated;
         _notificationService.NotificationsChanged -= OnNotificationsChanged;
 
+        // R-011B-04 & R-011B-03:
+        // 1. Cancel UI callbacks & bridge admission before bounded drain (zero UI-dispatcher deadlock).
+        // 2. Dispose owned services immediately when idle, or defer disposal until active non-cancellable
+        //    handlers exit so running background handlers never access already-disposed services.
+        // 3. Consume PersistenceShutdownResult truthfully instead of discarding unclean shutdowns.
+        HostServiceTeardownResult teardown = DesktopHostComposition.ExecuteProductionTeardown(
+            bridgeDispatcher: _bridgeDispatcher,
+            orderedHostServices:
+            [
+                _securityUpdateService,
+                _maintenanceService,
+                _diagnosticsService,
+                _monitoringService,
+                _modeController
+            ],
+            persistenceStore: _persistenceStore,
+            beforeDrainCancelUi: () =>
+            {
+                try { _windowShutdownCts.Cancel(); } catch { }
+            });
+
+        if (teardown.DeferredDisposalArmed)
+        {
+            System.Diagnostics.Trace.TraceWarning(
+                "[VERGIL] UI teardown completed within bounded timeout while background work remained active; service disposal was deferred until active handlers exit.");
+        }
+
         _trayController.Dispose();
-
-        _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
-            ActivityCategory.System,
-            ActivitySeverity.Info,
-            "app:shutdown",
-            "VERGIL closed",
-            "Application shut down cleanly, stopped elevated helper if active, and flushed local SQLite storage.",
-            ActivityResult.Success));
-
-        _securityUpdateService.Dispose();
-        _maintenanceService.Dispose();
-        _diagnosticsService.Dispose();
-        _monitoringService.Dispose();
-        _modeController.Dispose();
-
-        try
-        {
-            _persistenceStore.FlushAsync().Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore shutdown flush race.
-        }
-        _persistenceStore.Dispose();
+        _windowShutdownCts.Dispose();
         AppWebView.Dispose();
 
         System.Windows.Application.Current?.Shutdown(0);

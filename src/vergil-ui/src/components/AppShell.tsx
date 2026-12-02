@@ -227,76 +227,57 @@ export function AppShell({
 
           {notificationsOpen && (
             <div
-              className="vergil-panel"
+              className="vergil-panel vergil-notif-popover"
               role="dialog"
               aria-label={t('shell.notifications')}
-              style={{
-                position: 'absolute',
-                top: '38px',
-                right: 0,
-                width: '390px',
-                maxHeight: '480px',
-                display: 'flex',
-                flexDirection: 'column',
-                zIndex: 60,
-                boxShadow: '0 18px 40px rgba(0,0,0,0.55)'
-              }}
             >
-              <div
-                className="vergil-panel-header"
-                style={{
-                  marginBottom: '10px',
-                  paddingBottom: '8px',
-                  borderBottom: '1px solid var(--border-subtle)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '8px'
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span className="vergil-panel-title">{t('shell.notifications')}</span>
-                  {unreadCount > 0 && (
-                    <StatusBadge
-                      label={t('shell.notifications.unreadCount', { count: unreadCount })}
-                      tone="accent"
-                    />
-                  )}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  {unreadCount > 0 && (
-                    <button
-                      type="button"
-                      className="vergil-btn"
-                      style={{ padding: '4px 8px', fontSize: '11px' }}
-                      onClick={() => onMarkNotificationRead()}
-                      title={t('shell.notifications.markAllRead')}
-                    >
-                      <CheckCheck size={12} />
-                      <span>{t('shell.notifications.markAllRead')}</span>
-                    </button>
-                  )}
-                  {notifications.items.length > 0 && (
-                    <button
-                      type="button"
-                      className="vergil-btn"
-                      style={{ padding: '4px 8px', fontSize: '11px' }}
-                      onClick={onClearAllNotifications}
-                      title={t('shell.notifications.clearAll')}
-                    >
-                      <Trash2 size={12} />
-                      <span>{t('shell.notifications.clearAll')}</span>
-                    </button>
-                  )}
+              <div className="vergil-notif-header">
+                <div className="vergil-notif-header-top">
+                  <div className="vergil-notif-title-group">
+                    <span className="vergil-panel-title">{t('shell.notifications')}</span>
+                    {unreadCount > 0 && (
+                      <StatusBadge
+                        label={t('shell.notifications.unreadCount', { count: unreadCount })}
+                        tone="accent"
+                      />
+                    )}
+                  </div>
                   <button
                     type="button"
                     className="vergil-icon-btn"
+                    style={{ flexShrink: 0 }}
                     aria-label={t('shell.close')}
                     onClick={() => onSetNotificationsOpen(false)}
                   >
                     <X size={13} />
                   </button>
                 </div>
+                {(unreadCount > 0 || notifications.items.length > 0) && (
+                  <div className="vergil-notif-actions">
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        className="vergil-btn vergil-notif-action-btn"
+                        onClick={() => onMarkNotificationRead()}
+                        title={t('shell.notifications.markAllRead')}
+                      >
+                        <CheckCheck size={12} style={{ flexShrink: 0 }} />
+                        <span>{t('shell.notifications.markAllRead')}</span>
+                      </button>
+                    )}
+                    {notifications.items.length > 0 && (
+                      <button
+                        type="button"
+                        className="vergil-btn vergil-notif-action-btn"
+                        onClick={onClearAllNotifications}
+                        title={t('shell.notifications.clearAll')}
+                      >
+                        <Trash2 size={12} style={{ flexShrink: 0 }} />
+                        <span>{t('shell.notifications.clearAll')}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '8px', paddingRight: '2px' }}>

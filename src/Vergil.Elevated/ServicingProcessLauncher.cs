@@ -52,15 +52,42 @@ internal static class ServicingProcessLauncher
         public required int ProcessId { get; init; }
         public required SafeProcessHandle ProcessHandle { get; init; }
         public required string OutputFilePath { get; init; }
+        public long? ProcessCreationTime100ns { get; init; }
+        public DateTimeOffset? ProcessCreationTimeUtc { get; init; }
+        public uint? CaptureFileVolumeSerial { get; init; }
+        public ulong? CaptureFileIndex { get; init; }
 
         public bool WaitForExit(int millisecondsTimeout)
         {
+            const uint WaitObject0 = 0x00000000u;
+            const uint WaitTimeout = 0x00000102u;
+
+            if (ProcessHandle.IsClosed || ProcessHandle.IsInvalid)
+            {
+                throw new InvalidOperationException("Detached servicing process handle is closed or invalid; termination cannot be verified.");
+            }
+
             uint wait = WaitForSingleObject(ProcessHandle.DangerousGetHandle(), millisecondsTimeout < 0 ? 0xFFFFFFFFu : (uint)millisecondsTimeout);
-            return wait == 0;
+            if (wait == WaitObject0)
+            {
+                return true;
+            }
+            if (wait == WaitTimeout)
+            {
+                return false;
+            }
+
+            int err = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException($"WaitForSingleObject failed on detached servicing process handle (result 0x{wait:X8}, Win32 error {err}); termination cannot be verified.");
         }
 
         public bool TryGetExitCode(out int exitCode)
         {
+            if (ProcessHandle.IsClosed || ProcessHandle.IsInvalid)
+            {
+                exitCode = -1;
+                return false;
+            }
             if (GetExitCodeProcess(ProcessHandle.DangerousGetHandle(), out uint code) && code != 259u /* STILL_ACTIVE */)
             {
                 exitCode = unchecked((int)code);
@@ -139,11 +166,19 @@ internal static class ServicingProcessLauncher
 
         if (!IsValidJobIdToken(jobId))
         {
-            throw new InvalidOperationException("Servicing jobId contains invalid characters.");
+            throw PreExecutionRejectionMarker.Create("Servicing jobId contains invalid characters.");
         }
 
         // Verify directory handle before capture-file creation (rejects missing dir, reparse point, or substituted object identity).
-        VerifyOutputDirectoryHandle(outputDirectory, verifiedDirectory);
+        try
+        {
+            VerifyOutputDirectoryHandle(outputDirectory, verifiedDirectory);
+        }
+        catch (Exception ex)
+        {
+            PreExecutionRejectionMarker.Mark(ex);
+            throw;
+        }
 
         string outputPath = Path.Combine(outputDirectory, $"servicing-{jobId}.log");
 
@@ -210,6 +245,14 @@ internal static class ServicingProcessLauncher
                 }
 
                 VerifyOutputDirectoryHandle(outputDirectory, verifiedDirectory);
+            }
+
+            uint? captureVolumeSerial = null;
+            ulong? captureFileIndex = null;
+            if (GetFileInformationByHandle(hOutFile, out ByHandleFileInformation outFileInfo))
+            {
+                captureVolumeSerial = outFileInfo.dwVolumeSerialNumber;
+                captureFileIndex = ((ulong)outFileInfo.nFileIndexHigh << 32) | outFileInfo.nFileIndexLow;
             }
 
             // R-011A-05: Duplicate an inheritable write-only handle (FILE_GENERIC_WRITE only, NO DELETE access)
@@ -338,12 +381,30 @@ internal static class ServicingProcessLauncher
                     CloseHandle(pi.hThread);
                 }
 
+                long? creationTime100ns = null;
+                DateTimeOffset? creationTimeUtc = null;
+                if (TryGetProcessCreationTime(pi.hProcess, out long ctime100ns, out DateTimeOffset ctimeUtc))
+                {
+                    creationTime100ns = ctime100ns;
+                    creationTimeUtc = ctimeUtc;
+                }
+
                 return new DetachedServicingHandle
                 {
                     ProcessId = unchecked((int)pi.dwProcessId),
                     ProcessHandle = new SafeProcessHandle(pi.hProcess, ownsHandle: true),
-                    OutputFilePath = outputPath
+                    OutputFilePath = outputPath,
+                    ProcessCreationTime100ns = creationTime100ns,
+                    ProcessCreationTimeUtc = creationTimeUtc,
+                    CaptureFileVolumeSerial = captureVolumeSerial,
+                    CaptureFileIndex = captureFileIndex
                 };
+            }
+            catch (Exception ex) when (!processStarted)
+            {
+                // R-011B-02: Explicitly mark exceptions proven to occur strictly BEFORE CreateProcessW succeeded.
+                PreExecutionRejectionMarker.Mark(ex);
+                throw;
             }
             finally
             {
@@ -360,6 +421,11 @@ internal static class ServicingProcessLauncher
                     Marshal.FreeHGlobal(handleArrayPtr);
                 }
             }
+        }
+        catch (Exception ex) when (!processStarted)
+        {
+            PreExecutionRejectionMarker.Mark(ex);
+            throw;
         }
         finally
         {
@@ -458,7 +524,7 @@ internal static class ServicingProcessLauncher
         return true;
     }
 
-    private static byte[] BuildRestrictiveCaptureFileSecurityDescriptor()
+    internal static byte[] BuildRestrictiveCaptureFileSecurityDescriptor()
     {
         var fs = new FileSecurity();
         fs.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -471,6 +537,55 @@ internal static class ServicingProcessLauncher
             FileSystemRights.FullControl,
             AccessControlType.Allow));
         return fs.GetSecurityDescriptorBinaryForm();
+    }
+
+    internal static void WriteProtectedFileExclusive(string tempPath, byte[] bytes, bool applyRestrictiveAcl)
+    {
+        const uint FileFlagWriteThrough = 0x80000000;
+        IntPtr sdPtr = IntPtr.Zero;
+        if (applyRestrictiveAcl)
+        {
+            byte[] sdBytes = BuildRestrictiveCaptureFileSecurityDescriptor();
+            sdPtr = Marshal.AllocHGlobal(sdBytes.Length);
+            Marshal.Copy(sdBytes, 0, sdPtr, sdBytes.Length);
+        }
+
+        try
+        {
+            var sa = new SecurityAttributes
+            {
+                nLength = Marshal.SizeOf<SecurityAttributes>(),
+                lpSecurityDescriptor = sdPtr,
+                bInheritHandle = false
+            };
+
+            IntPtr hFile = CreateFileW(
+                tempPath,
+                GenericWrite,
+                0,
+                ref sa,
+                CreateNew,
+                FileAttributeNormal | FileFlagOpenReparsePoint | FileFlagWriteThrough,
+                IntPtr.Zero);
+
+            if (hFile == IntPtr.Zero || hFile == new IntPtr(-1))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, $"Failed to create protected evidence temp file (Win32 error {err}).");
+            }
+
+            using var safeHandle = new SafeFileHandle(hFile, ownsHandle: true);
+            using var fs = new FileStream(safeHandle, FileAccess.Write, bufferSize: 4096, isAsync: false);
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+        }
+        finally
+        {
+            if (sdPtr != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(sdPtr);
+            }
+        }
     }
 
     internal static string ReadBoundedCaptureFile(string path, bool isUtf16, int maxChars)
@@ -701,6 +816,48 @@ internal static class ServicingProcessLauncher
         uint dwDesiredAccess,
         [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
         uint dwOptions);
+
+    internal static bool TryGetProcessCreationTime(IntPtr processHandle, out long creationTime100ns, out DateTimeOffset creationTimeUtc)
+    {
+        creationTime100ns = 0;
+        creationTimeUtc = default;
+        if (processHandle == IntPtr.Zero || processHandle == new IntPtr(-1))
+        {
+            return false;
+        }
+
+        if (!GetProcessTimes(processHandle, out System.Runtime.InteropServices.ComTypes.FILETIME creation, out _, out _, out _))
+        {
+            return false;
+        }
+
+        long raw = (((long)creation.dwHighDateTime) << 32) | unchecked((uint)creation.dwLowDateTime);
+        if (raw <= 0)
+        {
+            return false;
+        }
+
+        creationTime100ns = raw;
+        try
+        {
+            creationTimeUtc = DateTimeOffset.FromFileTime(raw).ToUniversalTime();
+        }
+        catch
+        {
+            creationTimeUtc = DateTimeOffset.UtcNow;
+        }
+        return true;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(
+        IntPtr hProcess,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpCreationTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpExitTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpKernelTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpUserTime);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

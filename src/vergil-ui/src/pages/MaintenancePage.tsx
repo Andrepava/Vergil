@@ -30,6 +30,7 @@ import type {
 import {
   executeMaintenanceOperation,
   previewMaintenanceOperation,
+  reconcileMaintenanceServicing,
   requestMaintenanceState
 } from '../services/hostBridge';
 
@@ -63,6 +64,7 @@ function statusTone(status: MaintenanceOperationStatus): BadgeTone {
     case 'NotRun':
     case 'Skipped':
     case 'Unavailable':
+    case 'ConfirmedNotStarted':
     default:
       return 'neutral';
   }
@@ -239,6 +241,24 @@ export function MaintenancePage({
     }
   };
 
+  const unresolvedOps = state?.unresolvedServicingOperations ?? [];
+
+  const handleReconcile = async () => {
+    if (!hostAvailable || busyAction) return;
+    setBusyAction(true);
+    setBanner(null);
+    try {
+      const resp = await reconcileMaintenanceServicing();
+      setBanner({
+        text: localizeRuntimeText(language, resp.message),
+        tone: resp.remainingUnresolvedCount === 0 ? 'normal' : 'warning'
+      });
+      await refreshState();
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   return (
     <div className="vergil-page">
       <PageHeader
@@ -250,6 +270,17 @@ export function MaintenancePage({
               label={isRunning ? t('maintenance.badge.running') : t('maintenance.badge.manual')}
               tone={isRunning ? 'accent' : 'normal'}
             />
+            {unresolvedOps.length > 0 && (
+              <button
+                type="button"
+                className="vergil-btn vergil-btn-secondary"
+                disabled={!hostAvailable || busyAction}
+                onClick={() => void handleReconcile()}
+              >
+                <ShieldAlert size={13} />
+                <span>{t('maintenance.reconcile.button')}</span>
+              </button>
+            )}
             <button
               type="button"
               className="vergil-btn vergil-btn-secondary"
@@ -262,6 +293,27 @@ export function MaintenancePage({
           </div>
         }
       />
+
+      {unresolvedOps.length > 0 && (
+        <section
+          className="vergil-panel"
+          style={{ borderColor: 'var(--status-warning)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+            <AlertTriangle size={15} style={{ color: 'var(--status-warning)', flexShrink: 0 }} />
+            <span>{t('maintenance.reconcile.banner')}</span>
+          </div>
+          <button
+            type="button"
+            className="vergil-btn vergil-btn-secondary"
+            disabled={!hostAvailable || busyAction}
+            onClick={() => void handleReconcile()}
+          >
+            <ShieldAlert size={13} />
+            <span>{t('maintenance.reconcile.button')}</span>
+          </button>
+        </section>
+      )}
 
       {/* Active Progress & Status Banner */}
       {(isRunning || banner) && (

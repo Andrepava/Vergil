@@ -1127,9 +1127,19 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
 
         try
         {
-            _persistenceStore?.RecordSecurityUpdateResult(result);
+            if (_persistenceStore is not null)
+            {
+                PersistenceWriteResult writeRes = _persistenceStore.TryRecordSecurityUpdateResult(result);
+                if (!writeRes.Succeeded)
+                {
+                    Trace.TraceWarning($"[VERGIL] Security/update result persistence rejected/failed for '{result.TargetId}': {writeRes.Error}");
+                }
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[VERGIL] Security/update result persistence threw for '{result.TargetId}': {ex.Message}");
+        }
 
         NotificationSeverity notifSeverity = result.Status switch
         {

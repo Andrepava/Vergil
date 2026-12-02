@@ -444,15 +444,94 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         }
     }
 
+    public bool TryQueryServicingEvidence(
+        string targetOperation,
+        string targetRequestId,
+        string? jobId,
+        out ElevatedServicingEvidencePayload? payload,
+        out string? error)
+    {
+        payload = null;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsMutatingOperation(targetOperation))
+        {
+            error = "Rejected servicing evidence query: targetOperation is not an allowlisted servicing mutation.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetRequestId) || !PrivilegedRequestValidator.IsValidRequestId(targetRequestId))
+        {
+            error = "Rejected servicing evidence query: targetRequestId is missing or malformed.";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(jobId) && !PrivilegedRequestValidator.IsValidHexJobId(jobId))
+        {
+            error = "Rejected servicing evidence query: jobId is malformed.";
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (_disposed || !IsHelperRunningLocked())
+            {
+                error = "Read-only Vergil.Elevated helper is not connected.";
+                return false;
+            }
+
+            if (!TrySendRequestLocked(
+                    PrivilegedOperations.DiagQueryServicingEvidence,
+                    allowActiveGpuPolling: false,
+                    includeMotherboardFans: false,
+                    out PrivilegedResponse? resp,
+                    out string? stage,
+                    jobId: string.IsNullOrWhiteSpace(jobId) ? null : jobId,
+                    targetOperation: targetOperation,
+                    targetRequestId: targetRequestId))
+            {
+                error = stage ?? "Failed to query protected servicing evidence over authenticated IPC.";
+                return false;
+            }
+
+            if (resp is null || !resp.Ok || string.IsNullOrWhiteSpace(resp.PayloadJson))
+            {
+                error = resp?.Error ?? "Vergil.Elevated rejected the servicing evidence query.";
+                return false;
+            }
+
+            try
+            {
+                payload = JsonSerializer.Deserialize<ElevatedServicingEvidencePayload>(resp.PayloadJson, DeserializerOptions);
+                if (payload is null)
+                {
+                    error = "Failed to parse servicing evidence response.";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = $"Failed to parse servicing evidence response: {ex.Message}";
+                return false;
+            }
+        }
+    }
+
     /// <summary>
     /// V-13 &amp; R-011A-03: Launches an isolated, single-operation-scoped elevated session for an authorized
     /// Windows servicing mutation, NEVER reusing the read-only monitoring/diagnostics helper and NEVER
     /// automatically retrying an indeterminate mutating request.
     /// </summary>
-    public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation)
+    public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation) =>
+        StartScopedMutatingOperation(operation, explicitRequestId: null);
+
+    public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation, string? explicitRequestId)
     {
         DateTimeOffset attemptedAtUtc = DateTimeOffset.UtcNow;
-        string requestId = Guid.NewGuid().ToString("N");
+        string requestId = string.IsNullOrWhiteSpace(explicitRequestId)
+            ? Guid.NewGuid().ToString("N")
+            : explicitRequestId.Trim();
 
         if (_disposed)
         {
@@ -947,7 +1026,9 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         out PrivilegedResponse? response,
         out string? failureStage,
         string? volumeLetter = null,
-        string? jobId = null)
+        string? jobId = null,
+        string? targetOperation = null,
+        string? targetRequestId = null)
     {
         response = null;
         failureStage = null;
@@ -971,7 +1052,9 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             connectTimeout: _connectTimeout,
             writeTimeout: _writeTimeout,
             readTimeout: _readTimeout,
-            cancellationToken: _disposeCts.Token).GetAwaiter().GetResult();
+            cancellationToken: _disposeCts.Token,
+            targetOperation: targetOperation,
+            targetRequestId: targetRequestId).GetAwaiter().GetResult();
 
         if (!res.Succeeded)
         {

@@ -251,7 +251,9 @@ public static class ElevatedPipeTransport
         TimeSpan? connectTimeout = null,
         TimeSpan? writeTimeout = null,
         TimeSpan? readTimeout = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? targetOperation = null,
+        string? targetRequestId = null)
     {
         string requestId = string.IsNullOrWhiteSpace(explicitRequestId)
             ? Guid.NewGuid().ToString("N")
@@ -320,7 +322,9 @@ public static class ElevatedPipeTransport
                 allowActiveGpuPolling: allowActiveGpuPolling,
                 includeMotherboardFans: includeMotherboardFans,
                 volumeLetter: volumeLetter,
-                jobId: jobId);
+                jobId: jobId,
+                targetOperation: targetOperation,
+                targetRequestId: targetRequestId);
 
             string reqJson = JsonSerializer.Serialize(req, PrivilegedJson.SerializerOptions);
 

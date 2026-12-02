@@ -17,6 +17,7 @@ import type {
   HistoryRange,
   MaintenanceExecuteResponse,
   MaintenancePreviewResponse,
+  MaintenanceReconcileResponse,
   MaintenanceStateSnapshot,
   MonitoringMode,
   MonitoringModeStatus,
@@ -313,7 +314,7 @@ export async function exportActivityEvents(
   }
   // Allow generous timeout while user interacts with native Windows SaveFileDialog.
   const resp = await sendHostRequest<ActivityExportResult>(payload, 120000);
-  if (resp?.ok && resp.payload) {
+  if (resp?.payload) {
     return resp.payload;
   }
   return null;
@@ -438,6 +439,22 @@ export async function executeMaintenanceOperation(
     started: false,
     operationId,
     message: resp?.error ?? 'Unable to start maintenance operation.'
+  };
+}
+
+export async function reconcileMaintenanceServicing(): Promise<MaintenanceReconcileResponse> {
+  const resp = await sendHostRequest<MaintenanceReconcileResponse>(
+    { action: 'maintenance:reconcile' },
+    20000
+  );
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    attempted: false,
+    remainingUnresolvedCount: 0,
+    resolvedCount: 0,
+    message: resp?.error ?? 'Unable to reconcile unresolved servicing operations.'
   };
 }
 

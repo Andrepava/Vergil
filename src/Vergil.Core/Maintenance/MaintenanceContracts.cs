@@ -19,17 +19,96 @@ public enum MaintenanceOperationStatus
     Unavailable,
     Inconclusive,
     /// <summary>
-    /// Detached Windows servicing was started outside VERGIL's Job Object, but the IPC worker
-    /// disconnected or shut down before completion could be observed. Never reported as Completed.
-    /// Durable restart reconciliation depends on Task 011B persistence integration.
+    /// Detached Windows servicing was started outside VERGIL's Job Object, or its startup/completion
+    /// could not be verified after worker shutdown, disconnect, or restart. Never reported as Completed.
     /// </summary>
-    PendingReconciliation
+    PendingReconciliation,
+
+    /// <summary>
+    /// Operation was confirmed not to have started (for example, application restarted before dispatch
+    /// began, UAC was declined, or worker returned an authenticated correlated NotDispatched disposition).
+    /// </summary>
+    ConfirmedNotStarted
 }
 
 /// <summary>
+/// Explicit durable lifecycle state machine for Windows servicing operations (V-15).
+/// </summary>
+public enum ServicingReconciliationState
+{
+    /// <summary>Intent durably persisted in SQLite strictly before dispatch began.</summary>
+    IntentPersisted,
+
+    /// <summary>Dispatch boundary entered; transmission to elevated worker may be in flight.</summary>
+    Dispatching,
+
+    /// <summary>Transmission was attempted but no authenticated correlated startup confirmation or rejection arrived.</summary>
+    DispatchedUncertain,
+
+    /// <summary>Worker accepted the job and returned JobId, but detached process identity is not yet recorded.</summary>
+    AcceptedPendingLaunch,
+
+    /// <summary>Detached servicing process is confirmed actively running (matching PID + creation time + image).</summary>
+    RunningDetached,
+
+    /// <summary>Execution cannot be excluded and trustworthy terminal evidence has not been recovered.</summary>
+    PendingReconciliation,
+
+    /// <summary>Resolved with trustworthy terminal evidence establishing successful completion.</summary>
+    Completed,
+
+    /// <summary>Resolved with trustworthy terminal evidence establishing failure.</summary>
+    Failed,
+
+    /// <summary>Resolved with trustworthy terminal evidence whose servicing output was inconclusive.</summary>
+    Inconclusive,
+
+    /// <summary>Confirmed never dispatched or rejected strictly before execution.</summary>
+    ConfirmedNotStarted
+}
+
+public static class ServicingReconciliationStateExtensions
+{
+    public static bool IsUnresolved(this ServicingReconciliationState state) => state is
+        ServicingReconciliationState.IntentPersisted
+        or ServicingReconciliationState.Dispatching
+        or ServicingReconciliationState.DispatchedUncertain
+        or ServicingReconciliationState.AcceptedPendingLaunch
+        or ServicingReconciliationState.RunningDetached
+        or ServicingReconciliationState.PendingReconciliation;
+}
+
+/// <summary>
+/// Durable SQLite record for Windows servicing operation intent, execution identity, and restart reconciliation (V-15).
+/// Unknown fields remain null rather than being fabricated.
+/// </summary>
+public sealed record DurableServicingOperationRecord(
+    string OperationInstanceId,
+    string RequestId,
+    string OperationId,
+    string PrivilegedOperation,
+    string DisplayName,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset? DispatchedAtUtc,
+    DateTimeOffset UpdatedAtUtc,
+    string? JobId,
+    int? ProcessId,
+    long? ProcessCreationTime100ns,
+    DateTimeOffset? ProcessCreationTimeUtc,
+    string? ExpectedExecutableName,
+    string? CaptureFileReference,
+    uint? CaptureFileVolumeSerial,
+    ulong? CaptureFileIndex,
+    ServicingReconciliationState ReconciliationState,
+    bool IsResolved,
+    MaintenanceOperationStatus? TerminalStatus,
+    int? ExitCode,
+    string? TerminalEvidence,
+    string? Reason);
+
+/// <summary>
 /// Lifecycle contract capturing a detached Windows servicing operation whose startup or completion
-/// remains unresolved after worker shutdown, disconnect, or indeterminate dispatch
-/// (V-15 / R-011A-03; durable storage and cross-restart PID+CreationTime reconciliation in Task 011B).
+/// remains active or unresolved after worker shutdown, disconnect, indeterminate dispatch, or restart (V-15).
 /// </summary>
 public sealed record DetachedServicingReconciliationRecord(
     string OperationId,
@@ -41,7 +120,10 @@ public sealed record DetachedServicingReconciliationRecord(
     string Reason,
     string? RequestId = null,
     bool StartupIndeterminate = false,
-    DateTimeOffset? ProcessCreationTimeUtc = null);
+    DateTimeOffset? ProcessCreationTimeUtc = null,
+    string? OperationInstanceId = null,
+    long? ProcessCreationTime100ns = null,
+    ServicingReconciliationState ReconciliationState = ServicingReconciliationState.PendingReconciliation);
 
 public static class MaintenanceOperationIds
 {
@@ -146,7 +228,8 @@ public sealed record MaintenanceExecutionResult(
     string DataSource,
     string Summary,
     IReadOnlyList<string> Details,
-    string? RawOutputExcerpt = null);
+    string? RawOutputExcerpt = null,
+    ServicingReconciliationState? ReconciliationState = null);
 
 public sealed record MaintenanceProgress(
     bool IsRunning,
@@ -164,7 +247,8 @@ public sealed record MaintenanceStateSnapshot(
     RecycleBinPreview? LatestRecycleBinPreview,
     IReadOnlyList<MaintenanceRecommendation> Recommendations,
     IReadOnlyDictionary<string, MaintenanceExecutionResult> LatestByOperationId,
-    IReadOnlyList<MaintenanceExecutionResult> RecentResults);
+    IReadOnlyList<MaintenanceExecutionResult> RecentResults,
+    IReadOnlyList<DetachedServicingReconciliationRecord>? UnresolvedServicingOperations = null);
 
 public sealed record MaintenancePreviewResponse(
     bool Ok,
@@ -267,9 +351,23 @@ public static class MaintenanceCatalog
         Definitions.FirstOrDefault(d => d.OperationId.Equals(operationId, StringComparison.Ordinal));
 }
 
+public sealed record MaintenanceReconcileResponse(
+    bool Attempted,
+    int RemainingUnresolvedCount,
+    int ResolvedCount,
+    string Message);
+
 public interface IMaintenanceService : IDisposable
 {
     MaintenanceStateSnapshot GetStateSnapshot();
     MaintenancePreviewResponse GeneratePreview(string operationId);
     MaintenanceExecuteResponse ExecuteOperation(MaintenanceExecuteRequest request);
+
+    /// <summary>
+    /// Explicitly reconciles unresolved servicing operations (including optional read-only elevated
+    /// protected evidence lookup when <paramref name="allowInteractiveElevation"/> is true).
+    /// Never triggers servicing mutations, retries, or forced termination (R-011B-01).
+    /// </summary>
+    MaintenanceReconcileResponse ReconcileServicingOperations(bool allowInteractiveElevation = true) =>
+        new(false, 0, 0, "Servicing reconciliation is not supported by this maintenance service.");
 }

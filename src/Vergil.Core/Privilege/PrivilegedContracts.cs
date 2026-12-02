@@ -120,6 +120,7 @@ public static class PrivilegedOperations
     public const string DiagQueryVolumeDirtyBit = "diagnostics:queryVolumeDirtyBit";
     public const string DiagPollJob = "diagnostics:pollJob";
     public const string DiagCancelJob = "diagnostics:cancelJob";
+    public const string DiagQueryServicingEvidence = "diagnostics:queryServicingEvidence";
 
     // Strictly allowlisted user-confirmed Windows maintenance/repair servicing operations (never /ResetBase or arbitrary commands).
     public const string MaintDismStartComponentCleanup = "maintenance:dismStartComponentCleanup";
@@ -155,7 +156,8 @@ public static class PrivilegedOperations
         DiagChkdskReadOnly,
         DiagQueryVolumeDirtyBit,
         DiagPollJob,
-        DiagCancelJob
+        DiagCancelJob,
+        DiagQueryServicingEvidence
     };
 
     public static readonly IReadOnlySet<string> MutatingOperations = new HashSet<string>(StringComparer.Ordinal)
@@ -183,6 +185,7 @@ public static class PrivilegedOperations
         DiagQueryVolumeDirtyBit,
         DiagPollJob,
         DiagCancelJob,
+        DiagQueryServicingEvidence,
         MaintDismStartComponentCleanup,
         MaintDismRestoreHealth,
         MaintSfcScanNow
@@ -282,7 +285,9 @@ public sealed record PrivilegedRequest(
     bool AllowActiveGpuPolling = false,
     bool IncludeMotherboardFans = false,
     string? VolumeLetter = null,
-    string? JobId = null);
+    string? JobId = null,
+    string? TargetOperation = null,
+    string? TargetRequestId = null);
 
 public sealed record ElevatedDiagnosticJobStartPayload(
     string JobId,
@@ -290,7 +295,12 @@ public sealed record ElevatedDiagnosticJobStartPayload(
     bool IsServicingOperation,
     DateTimeOffset StartedAtUtc,
     bool DetachedProcessStarted = false,
-    int? DetachedProcessId = null);
+    int? DetachedProcessId = null,
+    long? ProcessCreationTime100ns = null,
+    DateTimeOffset? ProcessCreationTimeUtc = null,
+    string? CaptureFileName = null,
+    uint? CaptureFileVolumeSerial = null,
+    ulong? CaptureFileIndex = null);
 
 public sealed record ElevatedDiagnosticJobStatusPayload(
     string JobId,
@@ -306,7 +316,36 @@ public sealed record ElevatedDiagnosticJobStatusPayload(
     int? ProgressPercent = null,
     int? DetachedProcessId = null,
     string? CaptureFilePath = null,
-    bool PendingReconciliation = false);
+    bool PendingReconciliation = false,
+    long? ProcessCreationTime100ns = null,
+    DateTimeOffset? ProcessCreationTimeUtc = null,
+    string? CaptureFileName = null,
+    uint? CaptureFileVolumeSerial = null,
+    ulong? CaptureFileIndex = null,
+    bool ConfirmedFailedBeforeLaunch = false);
+
+/// <summary>
+/// Authenticated read-only response payload for querying protected worker-side servicing evidence (R-011B-01).
+/// Never exposes arbitrary filesystem paths or contents outside the verified servicing directory.
+/// </summary>
+public sealed record ElevatedServicingEvidencePayload(
+    bool Found,
+    bool Ambiguous = false,
+    string? RejectionReason = null,
+    string? JobId = null,
+    string? RequestId = null,
+    string? Operation = null,
+    string? State = null,
+    DateTimeOffset? UpdatedAtUtc = null,
+    int? ProcessId = null,
+    long? ProcessCreationTime100ns = null,
+    DateTimeOffset? ProcessCreationTimeUtc = null,
+    string? CaptureFileName = null,
+    uint? CaptureFileVolumeSerial = null,
+    ulong? CaptureFileIndex = null,
+    int? ExitCode = null,
+    string? StdOutExcerpt = null,
+    string? Error = null);
 
 public sealed record ElevatedDiagnosticCancelPayload(
     string JobId,
@@ -419,7 +458,9 @@ public static class PrivilegedIpcAuthenticator
         bool allowActiveGpuPolling = false,
         bool includeMotherboardFans = false,
         string? volumeLetter = null,
-        string? jobId = null)
+        string? jobId = null,
+        string? targetOperation = null,
+        string? targetRequestId = null)
     {
         string proof = ComputeRequestProof(
             sessionSecret,
@@ -428,7 +469,9 @@ public static class PrivilegedIpcAuthenticator
             allowActiveGpuPolling,
             includeMotherboardFans,
             volumeLetter,
-            jobId);
+            jobId,
+            targetOperation,
+            targetRequestId);
 
         return new PrivilegedRequest(
             Operation: operation,
@@ -437,7 +480,9 @@ public static class PrivilegedIpcAuthenticator
             AllowActiveGpuPolling: allowActiveGpuPolling,
             IncludeMotherboardFans: includeMotherboardFans,
             VolumeLetter: volumeLetter,
-            JobId: jobId);
+            JobId: jobId,
+            TargetOperation: targetOperation,
+            TargetRequestId: targetRequestId);
     }
 
     public static string ComputeRequestProof(
@@ -447,7 +492,9 @@ public static class PrivilegedIpcAuthenticator
         bool allowActiveGpuPolling,
         bool includeMotherboardFans,
         string? volumeLetter,
-        string? jobId)
+        string? jobId,
+        string? targetOperation = null,
+        string? targetRequestId = null)
     {
         string canonical = string.Join(
             '|',
@@ -457,7 +504,9 @@ public static class PrivilegedIpcAuthenticator
             allowActiveGpuPolling ? "1" : "0",
             includeMotherboardFans ? "1" : "0",
             volumeLetter ?? string.Empty,
-            jobId ?? string.Empty);
+            jobId ?? string.Empty,
+            targetOperation ?? string.Empty,
+            targetRequestId ?? string.Empty);
 
         return ComputePrefixedHmac(sessionSecret, canonical);
     }
@@ -479,7 +528,9 @@ public static class PrivilegedIpcAuthenticator
             request.AllowActiveGpuPolling,
             request.IncludeMotherboardFans,
             request.VolumeLetter,
-            request.JobId);
+            request.JobId,
+            request.TargetOperation,
+            request.TargetRequestId);
 
         return PrivilegedRequestValidator.FixedTimeEquals(request.AuthToken, expected);
     }
@@ -656,24 +707,60 @@ public static class PrivilegedRequestValidator
             return new PrivilegedValidationResult(false, null, "IPC request rejected: unexpected volumeLetter parameter for this operation.");
         }
 
-        // Strict parameter validation for diagnostic job polling/cancellation (32-char hex jobId only).
+        // Strict parameter validation for diagnostic job polling/cancellation and protected servicing evidence queries.
         if (req.Operation is PrivilegedOperations.DiagPollJob or PrivilegedOperations.DiagCancelJob)
         {
             if (!IsValidHexJobId(req.JobId))
             {
                 return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid or missing diagnostic jobId.");
             }
+            if (!string.IsNullOrEmpty(req.TargetOperation) || !string.IsNullOrEmpty(req.TargetRequestId))
+            {
+                return new PrivilegedValidationResult(false, null, "IPC request rejected: unexpected correlation parameters for this operation.");
+            }
         }
-        else if (!string.IsNullOrEmpty(req.JobId))
+        else if (req.Operation == PrivilegedOperations.DiagQueryServicingEvidence)
         {
-            return new PrivilegedValidationResult(false, null, "IPC request rejected: unexpected jobId parameter for this operation.");
+            // R-011B-01: Require strict allowlisted mutating operation + valid RequestId; optional 32-hex JobId.
+            // Missing correlation identifiers MUST NEVER act as unrestricted wildcards.
+            if (string.IsNullOrWhiteSpace(req.TargetOperation) || !PrivilegedOperations.IsMutatingOperation(req.TargetOperation))
+            {
+                return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid or non-servicing targetOperation for evidence query.");
+            }
+
+            if (string.IsNullOrWhiteSpace(req.TargetRequestId)
+                || req.TargetRequestId.Length > MaxRequestIdLength
+                || !IsValidRequestId(req.TargetRequestId))
+            {
+                return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid or missing targetRequestId for evidence query.");
+            }
+
+            if (!string.IsNullOrEmpty(req.JobId) && !IsValidHexJobId(req.JobId))
+            {
+                return new PrivilegedValidationResult(false, null, "IPC request rejected: malformed jobId for evidence query.");
+            }
+        }
+        else
+        {
+            if (!string.IsNullOrEmpty(req.JobId))
+            {
+                return new PrivilegedValidationResult(false, null, "IPC request rejected: unexpected jobId parameter for this operation.");
+            }
+            if (!string.IsNullOrEmpty(req.TargetOperation) || !string.IsNullOrEmpty(req.TargetRequestId))
+            {
+                return new PrivilegedValidationResult(false, null, "IPC request rejected: unexpected correlation parameters for this operation.");
+            }
         }
 
         return new PrivilegedValidationResult(true, req, null);
     }
 
-    private static bool IsValidRequestId(string requestId)
+    public static bool IsValidRequestId(string requestId)
     {
+        if (string.IsNullOrWhiteSpace(requestId) || requestId.Length > MaxRequestIdLength)
+        {
+            return false;
+        }
         foreach (char c in requestId)
         {
             bool ok = (c >= '0' && c <= '9')
@@ -686,7 +773,7 @@ public static class PrivilegedRequestValidator
         return true;
     }
 
-    private static bool IsValidHexJobId(string? jobId)
+    public static bool IsValidHexJobId(string? jobId)
     {
         if (string.IsNullOrEmpty(jobId) || jobId.Length != 32)
         {

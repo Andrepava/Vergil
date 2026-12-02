@@ -2,7 +2,6 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Channels;
 using Microsoft.Data.Sqlite;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
@@ -15,23 +14,139 @@ namespace Vergil.Infrastructure.Persistence;
 
 /// <summary>
 /// Local SQLite persistence store under %LOCALAPPDATA%\VERGIL\vergil.db.
-/// Implements versioned migrations, WAL mode, parameterized queries, asynchronous serialized
-/// transactional writes, 7-day telemetry / 90-day activity retention, bounded downsampled
-/// history queries with missing-data gap preservation, and graceful fault isolation.
+/// Implements versioned migrations (through v6), WAL mode, parameterized queries,
+/// segregated reliability classes (bounded lossy observable telemetry vs. non-evicting reliable
+/// activity/operation records vs. ordered control/flush/clear/shutdown and durable servicing writes),
+/// 7-day telemetry / 90-day activity retention, bounded downsampled history queries with missing-data
+/// gap preservation, and explicit failure reporting (V-12, V-15, V-26).
 /// </summary>
 public sealed class SqlitePersistenceStore : IPersistenceStore
 {
-    public const int CurrentSchemaVersion = 5;
+    public const int CurrentSchemaVersion = 6;
     public const int DefaultTelemetryRetentionDays = 7;
     public const int DefaultActivityRetentionDays = 90;
+    public const int DefaultTelemetryQueueCapacity = 256;
+    public const int DefaultReliableQueueCapacity = 2048;
+    public const int DefaultControlQueueCapacity = 512;
+    public static readonly TimeSpan DefaultShutdownTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan DefaultSyncControlTimeout = TimeSpan.FromSeconds(15);
+
+    private enum ControlWorkKind
+    {
+        Flush,
+        ClearTelemetry,
+        ClearActivity,
+        DurableServicingWrite,
+        Retention,
+        Shutdown
+    }
+
+    private sealed record TelemetryWorkItem(
+        long Seq,
+        DateTimeOffset TickTimestampUtc,
+        PersistedTelemetrySample[] Samples);
+
+    private sealed record ReliableWorkItem(
+        long Seq,
+        string OperationTag,
+        Action<SqlitePersistenceStore> Execute);
+
+    private sealed class ControlWorkItem
+    {
+        public required long Seq { get; set; }
+        public required ControlWorkKind Kind { get; init; }
+        public TaskCompletionSource<PersistenceFlushResult>? FlushTcs { get; init; }
+        public TaskCompletionSource<ClearDataResult>? ClearTcs { get; init; }
+        public TaskCompletionSource<PersistenceWriteResult>? DurableWriteTcs { get; init; }
+        public TaskCompletionSource<int>? RetentionTcs { get; init; }
+        public TaskCompletionSource<bool>? ShutdownTcs { get; init; }
+        public DurableServicingOperationRecord? ServicingRecord { get; init; }
+        public DateTimeOffset RetentionNowUtc { get; init; }
+        public ClearOperationState ClearState { get; set; } = ClearOperationState.Queued;
+        public ClearDataResult? CompletedClearResult { get; set; }
+        public bool CountedInBoundedControl { get; set; }
+        public LinkedListNode<ControlWorkItem>? QueueNode { get; set; }
+    }
+
+    private const int MaxRecentFailures = 16;
+    private static readonly AsyncLocal<bool> SuppressFailureCallbackRecursion = new();
 
     private readonly string _databasePath;
     private readonly string _connectionString;
     private readonly int _telemetryRetentionDays;
     private readonly int _activityRetentionDays;
-    private readonly Channel<Func<Task>> _writeChannel;
+    private readonly int _telemetryQueueCapacity;
+    private readonly int _reliableQueueCapacity;
+    private readonly int _controlQueueCapacity;
+    private readonly Action<string>? _beforeOperationHook;
+
+    private readonly object _queueSync = new();
+    private readonly Queue<TelemetryWorkItem> _telemetryQueue = new();
+    private readonly Queue<ReliableWorkItem> _reliableQueue = new();
+    private readonly LinkedList<ControlWorkItem> _controlQueue = new();
+    private readonly Queue<PersistenceFailureNotice> _recentFailures = new();
+    private readonly SemaphoreSlim _workSignal = new(0, 1);
+    private readonly CancellationTokenSource _writerAbortCts = new();
     private readonly Task _writerLoopTask;
     private readonly object _statusSync = new();
+
+    private long _nextSeq;
+    private bool _acceptingWrites = true;
+    private bool _shutdownRequested;
+    private bool _writerExited;
+    private bool _workSignalPending;
+    private int _pendingBoundedControlCount;
+    private int _pendingFlushCount;
+    private int _failedWritesSinceLastFlush;
+    private string? _lastFailureSinceLastFlush;
+    private int _shutdownFailedWriteCount;
+    private string? _shutdownLastError;
+    private long _droppedTelemetryBatchCount;
+    private long _droppedTelemetrySampleCount;
+    private long _totalFailedWriteCount;
+    private long _reliableFailureCount;
+    private PersistenceShutdownResult? _lastShutdownResult;
+
+    public event Action<PersistenceFailureNotice>? PersistenceFailureOccurred;
+
+    public PersistenceHealthSnapshot GetHealthSnapshot()
+    {
+        lock (_statusSync)
+        {
+            return new PersistenceHealthSnapshot(
+                IsHealthy: _isHealthy,
+                LastError: _lastError,
+                FailedWriteCount: Volatile.Read(ref _totalFailedWriteCount),
+                ReliableFailureCount: Volatile.Read(ref _reliableFailureCount),
+                DroppedTelemetryBatchCount: Volatile.Read(ref _droppedTelemetryBatchCount),
+                DroppedTelemetrySampleCount: Volatile.Read(ref _droppedTelemetrySampleCount),
+                LastShutdownResult: _lastShutdownResult,
+                RecentFailures: _recentFailures.ToArray());
+        }
+    }
+
+    internal (int RetainedControlQueueCount, int PendingBoundedControlCount, int PendingFlushCount, int WorkSignalCount) GetControlQueueDiagnosticsForTesting()
+    {
+        lock (_queueSync)
+        {
+            return (_controlQueue.Count, _pendingBoundedControlCount, _pendingFlushCount, _workSignal.CurrentCount);
+        }
+    }
+
+    private void SignalWriterLocked()
+    {
+        if (!_workSignalPending)
+        {
+            _workSignalPending = true;
+            _workSignal.Release();
+        }
+    }
+
+    private void EnqueueControlItemLocked(ControlWorkItem item)
+    {
+        item.QueueNode = _controlQueue.AddLast(item);
+        SignalWriterLocked();
+    }
 
     private bool _isHealthy;
     private string? _lastError;
@@ -44,12 +159,35 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         string? databasePath = null,
         int telemetryRetentionDays = DefaultTelemetryRetentionDays,
         int activityRetentionDays = DefaultActivityRetentionDays)
+        : this(
+            databasePath,
+            telemetryRetentionDays,
+            activityRetentionDays,
+            DefaultTelemetryQueueCapacity,
+            DefaultReliableQueueCapacity,
+            DefaultControlQueueCapacity,
+            beforeOperationHook: null)
+    {
+    }
+
+    internal SqlitePersistenceStore(
+        string? databasePath,
+        int telemetryRetentionDays,
+        int activityRetentionDays,
+        int telemetryQueueCapacity,
+        int reliableQueueCapacity,
+        int controlQueueCapacity,
+        Action<string>? beforeOperationHook)
     {
         _databasePath = string.IsNullOrWhiteSpace(databasePath)
             ? GetDefaultDatabasePath()
             : Path.GetFullPath(databasePath);
         _telemetryRetentionDays = Math.Max(1, telemetryRetentionDays);
         _activityRetentionDays = Math.Max(1, activityRetentionDays);
+        _telemetryQueueCapacity = Math.Max(1, telemetryQueueCapacity);
+        _reliableQueueCapacity = Math.Max(1, reliableQueueCapacity);
+        _controlQueueCapacity = Math.Max(4, controlQueueCapacity);
+        _beforeOperationHook = beforeOperationHook;
 
         var builder = new SqliteConnectionStringBuilder
         {
@@ -59,13 +197,6 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             Pooling = false
         };
         _connectionString = builder.ToString();
-
-        _writeChannel = Channel.CreateBounded<Func<Task>>(new BoundedChannelOptions(512)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.DropOldest
-        });
 
         InitializeDatabase();
         _writerLoopTask = Task.Run(RunWriterLoopAsync);
@@ -92,6 +223,18 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         get
         {
             lock (_statusSync) { return _lastError; }
+        }
+    }
+
+    public long DroppedTelemetryBatchCount => Interlocked.Read(ref _droppedTelemetryBatchCount);
+    public long DroppedTelemetrySampleCount => Interlocked.Read(ref _droppedTelemetrySampleCount);
+    public long FailedWriteCount => Interlocked.Read(ref _totalFailedWriteCount);
+
+    public PersistenceShutdownResult? LastShutdownResult
+    {
+        get
+        {
+            lock (_statusSync) { return _lastShutdownResult; }
         }
     }
 
@@ -426,6 +569,65 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             currentVersion = 5;
         }
 
+        if (currentVersion < 6)
+        {
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using var mig6 = conn.CreateCommand();
+            mig6.Transaction = tx;
+            mig6.CommandText = """
+                CREATE TABLE IF NOT EXISTS servicing_operations (
+                    operation_instance_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL UNIQUE,
+                    operation_id TEXT NOT NULL,
+                    privileged_operation TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    dispatched_at_utc TEXT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    job_id TEXT NULL,
+                    process_id INTEGER NULL,
+                    process_creation_time_100ns INTEGER NULL,
+                    process_creation_time_utc TEXT NULL,
+                    expected_executable_name TEXT NULL,
+                    capture_file_reference TEXT NULL,
+                    capture_volume_serial INTEGER NULL,
+                    capture_file_index INTEGER NULL,
+                    reconciliation_state TEXT NOT NULL,
+                    is_resolved INTEGER NOT NULL,
+                    terminal_status TEXT NULL,
+                    exit_code INTEGER NULL,
+                    terminal_evidence TEXT NULL,
+                    reason TEXT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_servicing_ops_unresolved
+                    ON servicing_operations (is_resolved, updated_at_ms DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_servicing_ops_request
+                    ON servicing_operations (request_id);
+
+                CREATE INDEX IF NOT EXISTS idx_servicing_ops_job
+                    ON servicing_operations (job_id);
+                """;
+            mig6.ExecuteNonQuery();
+
+            using var recordMig6 = conn.CreateCommand();
+            recordMig6.Transaction = tx;
+            recordMig6.CommandText = """
+                INSERT INTO schema_migrations (version, applied_at_utc, description)
+                VALUES (@ver, @ts, @desc);
+                """;
+            recordMig6.Parameters.AddWithValue("@ver", 6);
+            recordMig6.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToString("O"));
+            recordMig6.Parameters.AddWithValue("@desc", "Add durable servicing_operations table for restart reconciliation (V-15)");
+            recordMig6.ExecuteNonQuery();
+
+            tx.Commit();
+            currentVersion = 6;
+        }
+
         lock (_statusSync)
         {
             _schemaVersion = currentVersion;
@@ -439,159 +641,787 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             return;
         }
 
-        var copy = samples.Count == 0 ? Array.Empty<PersistedTelemetrySample>() : samples.ToArray();
-        _writeChannel.Writer.TryWrite(() =>
+        PersistedTelemetrySample[] copy = samples.Count == 0 ? Array.Empty<PersistedTelemetrySample>() : samples.ToArray();
+        lock (_queueSync)
         {
-            WriteTelemetryBatchSync(tickTimestampUtc, copy);
-            return Task.CompletedTask;
-        });
+            if (!_acceptingWrites || _writerExited)
+            {
+                return;
+            }
+
+            if (_telemetryQueue.Count >= _telemetryQueueCapacity)
+            {
+                TelemetryWorkItem dropped = _telemetryQueue.Dequeue();
+                Interlocked.Increment(ref _droppedTelemetryBatchCount);
+                Interlocked.Add(ref _droppedTelemetrySampleCount, dropped.Samples.Length);
+            }
+
+            long seq = ++_nextSeq;
+            _telemetryQueue.Enqueue(new TelemetryWorkItem(seq, tickTimestampUtc, copy));
+            SignalWriterLocked();
+        }
     }
 
     public void RecordEvent(ActivityEventCreateRequest request)
     {
-        if (request is null || Volatile.Read(ref _disposed) != 0)
+        _ = TryRecordEvent(request);
+    }
+
+    public PersistenceWriteResult TryRecordEvent(ActivityEventCreateRequest request)
+    {
+        if (request is null)
         {
-            return;
+            return new PersistenceWriteResult(false, "Activity event request is null.");
         }
 
-        _writeChannel.Writer.TryWrite(() =>
+        return EnqueueReliableWrite("write:activity", store => store.WriteActivityEventSync(request));
+    }
+
+    private PersistenceWriteResult EnqueueReliableWrite(string operationTag, Action<SqlitePersistenceStore> execute)
+    {
+        // R-011B-03: Guard against recursive persistence failure callbacks trying to re-enqueue writes.
+        if (SuppressFailureCallbackRecursion.Value)
         {
-            WriteActivityEventSync(request);
-            return Task.CompletedTask;
-        });
+            return new PersistenceWriteResult(false, "Skipped recursive persistence write inside a persistence failure callback.");
+        }
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return new PersistenceWriteResult(false, "Persistence store has been disposed.");
+        }
+
+        PersistenceFailureNotice? rejectionNotice = null;
+        PersistenceWriteResult result;
+        lock (_queueSync)
+        {
+            if (!_acceptingWrites || _writerExited)
+            {
+                string closedMsg = $"Persistence store is shutting down and rejected {operationTag}.";
+                rejectionNotice = RecordWriteFailureLocked(operationTag, closedMsg, isReliableFailure: true, wasQueueRejection: true);
+                RecordFailureMessageOnly(closedMsg);
+                result = new PersistenceWriteResult(false, closedMsg);
+            }
+            else if (_reliableQueue.Count >= _reliableQueueCapacity)
+            {
+                // V-12 / R-011B-03: NEVER silently evict reliable activity or operation-result records!
+                string msg = $"Reliable persistence queue is saturated ({_reliableQueueCapacity} pending items); incoming {operationTag} was rejected without evicting earlier records.";
+                rejectionNotice = RecordWriteFailureLocked(operationTag, msg, isReliableFailure: true, wasQueueRejection: true);
+                RecordFailureMessageOnly(msg);
+                result = new PersistenceWriteResult(false, msg, QueueFull: true);
+            }
+            else
+            {
+                long seq = ++_nextSeq;
+                _reliableQueue.Enqueue(new ReliableWorkItem(seq, operationTag, execute));
+                SignalWriterLocked();
+                result = new PersistenceWriteResult(true);
+            }
+        }
+
+        if (rejectionNotice is not null)
+        {
+            NotifyPersistenceFailureNonRecursive(rejectionNotice);
+        }
+
+        return result;
+    }
+
+    public async Task<PersistenceFlushResult> TryFlushAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        TaskCompletionSource<PersistenceFlushResult>? tcs = null;
+        bool awaitWriterShutdown = false;
+
+        lock (_queueSync)
+        {
+            if (Volatile.Read(ref _disposed) != 0 && _writerExited)
+            {
+                int failed = _failedWritesSinceLastFlush;
+                string? err = _lastFailureSinceLastFlush;
+                return failed > 0
+                    ? new PersistenceFlushResult(false, failed, err ?? "One or more persistence writes failed before disposal.")
+                    : new PersistenceFlushResult(true, 0);
+            }
+
+            if (_writerExited)
+            {
+                return new PersistenceFlushResult(false, Math.Max(1, _failedWritesSinceLastFlush), _lastFailureSinceLastFlush ?? "Persistence writer loop terminated unexpectedly.");
+            }
+
+            if (_shutdownRequested)
+            {
+                // Shutdown is already queued; do not enqueue a Flush after Shutdown (which would never run).
+                awaitWriterShutdown = true;
+            }
+            else
+            {
+                // R-011B-03-R2b / R-011B-03-R3: Enforce an explicit hard upper bound on retained flush barriers
+                // while preserving strict monotonic sequence ordering and per-caller cancellation isolation.
+                // Retained _controlQueue capacity invariant (hard upper bound = 2 * _controlQueueCapacity + 1):
+                // - Bounded non-flush control items (Clear*, Retention, DurableServicingWrite): <= _controlQueueCapacity
+                // - Retained Flush barriers (_pendingFlushCount):                               <= _controlQueueCapacity
+                // - Reserved Shutdown slot (independent of flush/control saturation):           <= 1
+                // Admission rules for Flush:
+                // 1. If the TAIL of _controlQueue is already a Flush with identical barrier (Seq == _nextSeq), share it directly
+                //    with zero sequence mutation and zero extra allocation.
+                // 2. If _pendingFlushCount >= _controlQueueCapacity AND the TAIL of _controlQueue is a Flush, advancing that tail
+                //    Flush's Seq to ++_nextSeq preserves strict monotonicity (no control item follows the tail) and covers all prior writes.
+                // 3. If _pendingFlushCount >= _controlQueueCapacity and the TAIL is NOT a Flush (so safe coalescing would invert order
+                //    across pending control work), reject admission explicitly without evicting or corrupting previously admitted work.
+                // 4. Otherwise (_pendingFlushCount < _controlQueueCapacity), enqueue a new Flush barrier at the tail.
+                ControlWorkItem? tailControl = _controlQueue.Last?.Value;
+                if (tailControl is { Kind: ControlWorkKind.Flush, FlushTcs: not null } && tailControl.Seq == _nextSeq)
+                {
+                    tcs = tailControl.FlushTcs;
+                }
+                else if (_pendingFlushCount >= _controlQueueCapacity
+                    && tailControl is { Kind: ControlWorkKind.Flush, FlushTcs: not null })
+                {
+                    tailControl.Seq = ++_nextSeq;
+                    tcs = tailControl.FlushTcs;
+                }
+                else if (_pendingFlushCount >= _controlQueueCapacity)
+                {
+                    return new PersistenceFlushResult(
+                        Succeeded: false,
+                        FailedWriteCount: 0,
+                        Error: $"Persistence flush queue is saturated ({_controlQueueCapacity} pending flush barriers) and safe tail coalescing is unavailable behind pending control work.");
+                }
+                else
+                {
+                    long seq = ++_nextSeq;
+                    tcs = new TaskCompletionSource<PersistenceFlushResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var item = new ControlWorkItem
+                    {
+                        Seq = seq,
+                        Kind = ControlWorkKind.Flush,
+                        FlushTcs = tcs
+                    };
+                    EnqueueControlItemLocked(item);
+                    _pendingFlushCount++;
+                }
+            }
+        }
+
+        if (awaitWriterShutdown)
+        {
+            await _writerLoopTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            lock (_queueSync)
+            {
+                int failed = _shutdownFailedWriteCount;
+                string? err = _shutdownLastError ?? _lastFailureSinceLastFlush;
+                return failed > 0
+                    ? new PersistenceFlushResult(false, failed, err ?? "One or more persistence writes failed before shutdown.")
+                    : new PersistenceFlushResult(true, 0);
+            }
+        }
+
+        // Per-caller cancellation isolation: NEVER cancel the shared FlushTcs; only cancel this caller's wait.
+        return cancellationToken.CanBeCanceled
+            ? await tcs!.Task.WaitAsync(cancellationToken).ConfigureAwait(false)
+            : await tcs!.Task.ConfigureAwait(false);
     }
 
     public async Task FlushAsync(CancellationToken cancellationToken = default)
     {
+        PersistenceFlushResult res = await TryFlushAsync(cancellationToken).ConfigureAwait(false);
+        if (!res.Succeeded)
+        {
+            throw new PersistenceOperationException(
+                res.Error ?? $"SQLite persistence flush detected {res.FailedWriteCount} failed write(s).");
+        }
+    }
+
+    public Task<PersistenceWriteResult> SaveServicingOperationDurableAsync(
+        DurableServicingOperationRecord record,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
         if (Volatile.Read(ref _disposed) != 0)
         {
-            return;
+            return Task.FromResult(new PersistenceWriteResult(false, "Persistence store has been disposed."));
         }
 
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool written = _writeChannel.Writer.TryWrite(() =>
+        TaskCompletionSource<PersistenceWriteResult> tcs;
+        PersistenceFailureNotice? rejectionNotice = null;
+        lock (_queueSync)
         {
-            tcs.TrySetResult();
-            return Task.CompletedTask;
-        });
+            if (!_acceptingWrites || _writerExited)
+            {
+                return Task.FromResult(new PersistenceWriteResult(false, "Persistence store is shutting down and cannot persist servicing intent."));
+            }
 
-        if (!written)
-        {
-            return;
+            if (_pendingBoundedControlCount >= _controlQueueCapacity)
+            {
+                string msg = $"Persistence control queue is saturated ({_controlQueueCapacity} pending items); critical servicing record could not be accepted.";
+                rejectionNotice = RecordWriteFailureLocked("write:servicing", msg, isReliableFailure: true, wasQueueRejection: true);
+                RecordFailureMessageOnly(msg);
+                tcs = null!;
+            }
+            else
+            {
+                tcs = new TaskCompletionSource<PersistenceWriteResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                long seq = ++_nextSeq;
+                EnqueueControlItemLocked(new ControlWorkItem
+                {
+                    Seq = seq,
+                    Kind = ControlWorkKind.DurableServicingWrite,
+                    ServicingRecord = record,
+                    DurableWriteTcs = tcs,
+                    CountedInBoundedControl = true
+                });
+                _pendingBoundedControlCount++;
+            }
         }
 
-        using var reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
-        await tcs.Task.ConfigureAwait(false);
+        if (rejectionNotice is not null)
+        {
+            NotifyPersistenceFailureNonRecursive(rejectionNotice);
+            return Task.FromResult(new PersistenceWriteResult(false, rejectionNotice.Message, QueueFull: true));
+        }
+
+        if (!cancellationToken.CanBeCanceled)
+        {
+            return tcs.Task;
+        }
+
+        return WaitWithCancellationAsync(tcs.Task, cancellationToken);
+    }
+
+    public PersistenceWriteResult SaveServicingOperationDurable(
+        DurableServicingOperationRecord record,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _writerAbortCts.Token);
+            timeoutCts.CancelAfter(DefaultSyncControlTimeout);
+            return SaveServicingOperationDurableAsync(record, timeoutCts.Token).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new PersistenceWriteResult(false, "Durable servicing persistence was cancelled.");
+        }
+        catch (OperationCanceledException)
+        {
+            return new PersistenceWriteResult(false, "Timed out waiting for durable servicing persistence acknowledgement.");
+        }
+        catch (Exception ex)
+        {
+            return new PersistenceWriteResult(false, $"Durable servicing persistence failed: {ex.Message}");
+        }
+    }
+
+    private static async Task<PersistenceWriteResult> WaitWithCancellationAsync(
+        Task<PersistenceWriteResult> task,
+        CancellationToken cancellationToken)
+    {
+        var cancelTcs = new TaskCompletionSource<PersistenceWriteResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using CancellationTokenRegistration reg = cancellationToken.Register(() =>
+            cancelTcs.TrySetResult(new PersistenceWriteResult(false, "Durable persistence operation cancelled before acknowledgement.")));
+        Task<PersistenceWriteResult> completed = await Task.WhenAny(task, cancelTcs.Task).ConfigureAwait(false);
+        return await completed.ConfigureAwait(false);
     }
 
     private async Task RunWriterLoopAsync()
     {
         try
         {
-            await foreach (Func<Task> work in _writeChannel.Reader.ReadAllAsync().ConfigureAwait(false))
+            while (true)
             {
-                try
+                await _workSignal.WaitAsync(_writerAbortCts.Token).ConfigureAwait(false);
+                lock (_queueSync)
                 {
-                    await work().ConfigureAwait(false);
+                    _workSignalPending = false;
                 }
-                catch (Exception ex)
+
+                while (true)
                 {
-                    RecordFailure("Background SQLite write failed", ex, attemptEventLog: false);
+                    (object? nextWork, List<TelemetryWorkItem>? supersededTelemetry) = DequeueNextOrderedWork();
+                    if (nextWork is null)
+                    {
+                        break;
+                    }
+
+                    if (nextWork is ReliableWorkItem reliable)
+                    {
+                        try
+                        {
+                            _beforeOperationHook?.Invoke(reliable.OperationTag);
+                            reliable.Execute(this);
+                        }
+                        catch (Exception ex)
+                        {
+                            HandleWriterItemFailure($"Reliable write '{reliable.OperationTag}' failed", ex, isReliableFailure: true);
+                        }
+                    }
+                    else if (nextWork is TelemetryWorkItem telemetry)
+                    {
+                        try
+                        {
+                            _beforeOperationHook?.Invoke("write:telemetry");
+                            WriteTelemetryBatchSync(telemetry.TickTimestampUtc, telemetry.Samples);
+                        }
+                        catch (Exception ex)
+                        {
+                            HandleWriterItemFailure("Telemetry batch write failed", ex, isReliableFailure: false);
+                        }
+                    }
+                    else if (nextWork is ControlWorkItem control)
+                    {
+                        bool exitLoop = ExecuteControlWorkItem(control, supersededTelemetry);
+                        if (exitLoop)
+                        {
+                            return;
+                        }
+                    }
                 }
             }
         }
-        catch
+        catch (OperationCanceledException)
         {
-            // Writer loop terminated cleanly on disposal.
+            // Abort requested after bounded shutdown timeout.
         }
+        catch (Exception ex)
+        {
+            RecordFailure("Background SQLite writer loop terminated unexpectedly", ex, attemptEventLog: false);
+            PersistenceFailureNotice notice;
+            lock (_queueSync)
+            {
+                notice = RecordWriteFailureLocked("writer:loop", $"Writer loop crashed: {ex.Message}", isReliableFailure: true, wasQueueRejection: false);
+            }
+            NotifyPersistenceFailureNonRecursive(notice);
+        }
+        finally
+        {
+            FailRemainingControlItemsOnExit();
+        }
+    }
+
+    private (object? Work, List<TelemetryWorkItem>? SupersededTelemetry) DequeueNextOrderedWork()
+    {
+        lock (_queueSync)
+        {
+            while (true)
+            {
+                // Safety net: cancelled clears are physically unlinked immediately upon cancellation,
+                // so any cancelled head encountered here is also discarded without executing.
+                while (_controlQueue.First is { Value: { Kind: ControlWorkKind.ClearTelemetry or ControlWorkKind.ClearActivity, ClearState: ClearOperationState.CancelledBeforeExecution } })
+                {
+                    ControlWorkItem cancelled = DequeueControlLocked();
+                    cancelled.ClearTcs?.TrySetResult(new ClearDataResult(
+                        cancelled.Kind == ControlWorkKind.ClearTelemetry ? "telemetry" : "activity",
+                        false,
+                        0,
+                        "Clear operation was cancelled before execution.",
+                        ClearOperationState.CancelledBeforeExecution));
+                }
+
+                ControlWorkItem? ctrlHead = _controlQueue.First?.Value;
+                bool hasControl = ctrlHead is not null;
+                bool hasReliable = _reliableQueue.TryPeek(out ReliableWorkItem? relHead);
+                bool hasTelemetry = _telemetryQueue.TryPeek(out TelemetryWorkItem? telHead);
+
+                if (!hasControl && !hasReliable && !hasTelemetry)
+                {
+                    return (null, null);
+                }
+
+                if (hasControl && ctrlHead is not null)
+                {
+                    switch (ctrlHead.Kind)
+                    {
+                        case ControlWorkKind.DurableServicingWrite:
+                            // Critical servicing safety writes never wait behind lossy telemetry bursts.
+                            return (DequeueControlLocked(), null);
+
+                        case ControlWorkKind.ClearTelemetry:
+                        {
+                            // Drain reliable writes queued before the clear first, then supersede all pre-clear telemetry atomically.
+                            if (hasReliable && relHead is not null && relHead.Seq < ctrlHead.Seq)
+                            {
+                                return (_reliableQueue.Dequeue(), null);
+                            }
+
+                            ControlWorkItem dequeued = DequeueControlLocked();
+                            dequeued.ClearState = ClearOperationState.InProgress;
+                            var superseded = new List<TelemetryWorkItem>();
+                            while (_telemetryQueue.TryPeek(out TelemetryWorkItem? preClearTel) && preClearTel.Seq < dequeued.Seq)
+                            {
+                                superseded.Add(_telemetryQueue.Dequeue());
+                            }
+                            return (dequeued, superseded);
+                        }
+
+                        case ControlWorkKind.ClearActivity:
+                        {
+                            // Ensure all reliable writes queued before ClearActivity execute prior to DELETE so they cannot resurrect.
+                            if (hasReliable && relHead is not null && relHead.Seq < ctrlHead.Seq)
+                            {
+                                return (_reliableQueue.Dequeue(), null);
+                            }
+
+                            ControlWorkItem dequeued = DequeueControlLocked();
+                            dequeued.ClearState = ClearOperationState.InProgress;
+                            return (dequeued, null);
+                        }
+
+                        case ControlWorkKind.Flush:
+                        case ControlWorkKind.Retention:
+                            if (hasReliable && relHead is not null && relHead.Seq < ctrlHead.Seq)
+                            {
+                                return (_reliableQueue.Dequeue(), null);
+                            }
+                            if (hasTelemetry && telHead is not null && telHead.Seq < ctrlHead.Seq)
+                            {
+                                return (_telemetryQueue.Dequeue(), null);
+                            }
+                            return (DequeueControlLocked(), null);
+
+                        case ControlWorkKind.Shutdown:
+                            // Prioritize draining all reliable writes ahead of lossy telemetry during bounded shutdown.
+                            if (hasReliable && relHead is not null && relHead.Seq < ctrlHead.Seq)
+                            {
+                                return (_reliableQueue.Dequeue(), null);
+                            }
+                            if (hasTelemetry && telHead is not null && telHead.Seq < ctrlHead.Seq)
+                            {
+                                return (_telemetryQueue.Dequeue(), null);
+                            }
+                            return (DequeueControlLocked(), null);
+                    }
+                }
+
+                // No blocking control barrier ahead: reliable writes always execute ahead of lossy telemetry.
+                if (hasReliable)
+                {
+                    return (_reliableQueue.Dequeue(), null);
+                }
+
+                if (hasTelemetry)
+                {
+                    return (_telemetryQueue.Dequeue(), null);
+                }
+
+                return (null, null);
+            }
+        }
+    }
+
+    private ControlWorkItem DequeueControlLocked()
+    {
+        LinkedListNode<ControlWorkItem> first = _controlQueue.First!;
+        ControlWorkItem item = first.Value;
+        _controlQueue.RemoveFirst();
+        item.QueueNode = null;
+        if (item.CountedInBoundedControl)
+        {
+            item.CountedInBoundedControl = false;
+            _pendingBoundedControlCount = Math.Max(0, _pendingBoundedControlCount - 1);
+        }
+        if (item.Kind == ControlWorkKind.Flush)
+        {
+            _pendingFlushCount = Math.Max(0, _pendingFlushCount - 1);
+        }
+        return item;
+    }
+
+    private bool ExecuteControlWorkItem(ControlWorkItem control, List<TelemetryWorkItem>? supersededTelemetry)
+    {
+        switch (control.Kind)
+        {
+            case ControlWorkKind.Flush:
+            {
+                int failedCount;
+                string? failureError;
+                lock (_queueSync)
+                {
+                    failedCount = _failedWritesSinceLastFlush;
+                    failureError = _lastFailureSinceLastFlush;
+                    _failedWritesSinceLastFlush = 0;
+                    _lastFailureSinceLastFlush = null;
+                }
+
+                if (failedCount > 0)
+                {
+                    control.FlushTcs?.TrySetResult(new PersistenceFlushResult(
+                        Succeeded: false,
+                        FailedWriteCount: failedCount,
+                        Error: failureError ?? $"Flush completed after {failedCount} write failure(s)."));
+                }
+                else
+                {
+                    control.FlushTcs?.TrySetResult(new PersistenceFlushResult(Succeeded: true, FailedWriteCount: 0));
+                }
+                return false;
+            }
+
+            case ControlWorkKind.ClearTelemetry:
+            {
+                ClearDataResult res = ExecuteClearTelemetrySync();
+                PersistenceFailureNotice? failNotice = null;
+                lock (_queueSync)
+                {
+                    control.ClearState = res.Cleared ? ClearOperationState.Committed : ClearOperationState.Failed;
+                    control.CompletedClearResult = res;
+                    if (!res.Cleared)
+                    {
+                        failNotice = RecordWriteFailureLocked("clear:telemetry", res.Message, isReliableFailure: true, wasQueueRejection: false);
+                    }
+                }
+                if (failNotice is not null)
+                {
+                    NotifyPersistenceFailureNonRecursive(failNotice);
+                }
+                _ = supersededTelemetry;
+                control.ClearTcs?.TrySetResult(res);
+                return false;
+            }
+
+            case ControlWorkKind.ClearActivity:
+            {
+                ClearDataResult res = ExecuteClearActivitySync();
+                PersistenceFailureNotice? failNotice = null;
+                lock (_queueSync)
+                {
+                    control.ClearState = res.Cleared ? ClearOperationState.Committed : ClearOperationState.Failed;
+                    control.CompletedClearResult = res;
+                    if (!res.Cleared)
+                    {
+                        failNotice = RecordWriteFailureLocked("clear:activity", res.Message, isReliableFailure: true, wasQueueRejection: false);
+                    }
+                }
+                if (failNotice is not null)
+                {
+                    NotifyPersistenceFailureNonRecursive(failNotice);
+                }
+                control.ClearTcs?.TrySetResult(res);
+                return false;
+            }
+
+            case ControlWorkKind.DurableServicingWrite:
+            {
+                PersistenceWriteResult writeRes = ExecuteUpsertServicingOperationSync(control.ServicingRecord!);
+                PersistenceFailureNotice? failNotice = null;
+                if (!writeRes.Succeeded)
+                {
+                    lock (_queueSync)
+                    {
+                        failNotice = RecordWriteFailureLocked("write:servicing", writeRes.Error ?? "Durable servicing write failed.", isReliableFailure: true, wasQueueRejection: false);
+                    }
+                    NotifyPersistenceFailureNonRecursive(failNotice);
+                }
+                control.DurableWriteTcs?.TrySetResult(writeRes);
+                return false;
+            }
+
+            case ControlWorkKind.Retention:
+            {
+                int removed = ExecuteRetentionSync(control.RetentionNowUtc);
+                control.RetentionTcs?.TrySetResult(removed);
+                return false;
+            }
+
+            case ControlWorkKind.Shutdown:
+            {
+                control.ShutdownTcs?.TrySetResult(true);
+                return true;
+            }
+
+            default:
+                return false;
+        }
+    }
+
+    private void FailRemainingControlItemsOnExit()
+    {
+        List<ControlWorkItem> remaining;
+        string reason;
+        lock (_queueSync)
+        {
+            _writerExited = true;
+            remaining = new List<ControlWorkItem>(_controlQueue);
+            foreach (ControlWorkItem c in remaining)
+            {
+                c.QueueNode = null;
+            }
+            _controlQueue.Clear();
+            _pendingBoundedControlCount = 0;
+            _pendingFlushCount = 0;
+            reason = _lastFailureSinceLastFlush ?? _shutdownLastError ?? "SQLite persistence writer exited before completing pending control operations.";
+        }
+
+        foreach (ControlWorkItem item in remaining)
+        {
+            item.FlushTcs?.TrySetResult(new PersistenceFlushResult(false, 1, reason));
+            item.ClearTcs?.TrySetResult(new ClearDataResult(
+                item.Kind == ControlWorkKind.ClearTelemetry ? "telemetry" : "activity",
+                false,
+                0,
+                reason,
+                ClearOperationState.Failed));
+            item.DurableWriteTcs?.TrySetResult(new PersistenceWriteResult(false, reason));
+            item.RetentionTcs?.TrySetResult(0);
+            item.ShutdownTcs?.TrySetResult(false);
+        }
+    }
+
+    private PersistenceFailureNotice RecordWriteFailureLocked(
+        string operationTag,
+        string message,
+        bool isReliableFailure,
+        bool wasQueueRejection)
+    {
+        long totalFailed = Interlocked.Increment(ref _totalFailedWriteCount);
+        if (isReliableFailure)
+        {
+            Interlocked.Increment(ref _reliableFailureCount);
+        }
+
+        _failedWritesSinceLastFlush++;
+        _lastFailureSinceLastFlush = message;
+        if (_shutdownRequested || isReliableFailure)
+        {
+            _shutdownFailedWriteCount++;
+            _shutdownLastError = message;
+        }
+
+        var notice = new PersistenceFailureNotice(
+            OccurredAtUtc: DateTimeOffset.UtcNow,
+            OperationTag: operationTag,
+            Message: message,
+            WasQueueRejection: wasQueueRejection,
+            IsReliableWrite: isReliableFailure,
+            TotalFailedWriteCount: totalFailed);
+
+        lock (_statusSync)
+        {
+            _recentFailures.Enqueue(notice);
+            while (_recentFailures.Count > MaxRecentFailures)
+            {
+                _recentFailures.Dequeue();
+            }
+        }
+
+        return notice;
+    }
+
+    private void NotifyPersistenceFailureNonRecursive(PersistenceFailureNotice notice)
+    {
+        Action<PersistenceFailureNotice>? handlers = PersistenceFailureOccurred;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        bool previous = SuppressFailureCallbackRecursion.Value;
+        SuppressFailureCallbackRecursion.Value = true;
+        try
+        {
+            foreach (Delegate d in handlers.GetInvocationList())
+            {
+                try
+                {
+                    ((Action<PersistenceFailureNotice>)d)(notice);
+                }
+                catch
+                {
+                    // Failure observers must never crash the writer loop or producer.
+                }
+            }
+        }
+        finally
+        {
+            SuppressFailureCallbackRecursion.Value = previous;
+        }
+    }
+
+    private void HandleWriterItemFailure(string context, Exception ex, bool isReliableFailure)
+    {
+        RecordFailure(context, ex, attemptEventLog: false);
+        string msg = $"{context}: {ex.Message}";
+        PersistenceFailureNotice notice;
+        lock (_queueSync)
+        {
+            notice = RecordWriteFailureLocked(context, msg, isReliableFailure, wasQueueRejection: false);
+        }
+        NotifyPersistenceFailureNonRecursive(notice);
     }
 
     private void WriteTelemetryBatchSync(DateTimeOffset tickTimestampUtc, IReadOnlyList<PersistedTelemetrySample> samples)
     {
-        try
+        using SqliteConnection conn = OpenConfiguredConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+
+        long tickMs = tickTimestampUtc.ToUnixTimeMilliseconds();
+        using (var tickCmd = conn.CreateCommand())
         {
-            using SqliteConnection conn = OpenConfiguredConnection();
-            using SqliteTransaction tx = conn.BeginTransaction();
-
-            long tickMs = tickTimestampUtc.ToUnixTimeMilliseconds();
-            using (var tickCmd = conn.CreateCommand())
-            {
-                tickCmd.Transaction = tx;
-                tickCmd.CommandText = """
-                    INSERT OR IGNORE INTO telemetry_sample_ticks (timestamp_ms, timestamp_utc)
-                    VALUES (@tsMs, @tsUtc);
-                    """;
-                tickCmd.Parameters.AddWithValue("@tsMs", tickMs);
-                tickCmd.Parameters.AddWithValue("@tsUtc", tickTimestampUtc.ToString("O"));
-                tickCmd.ExecuteNonQuery();
-            }
-
-            if (samples.Count > 0)
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = """
-                    INSERT INTO telemetry_samples (
-                        timestamp_utc, timestamp_ms, hardware_id, hardware_name, hardware_role,
-                        sensor_id, metric_type, value, unit, data_source)
-                    VALUES (
-                        @tsUtc, @tsMs, @hwId, @hwName, @hwRole,
-                        @sensorId, @metricType, @val, @unit, @src);
-                    """;
-
-                var pTsUtc = cmd.Parameters.Add("@tsUtc", SqliteType.Text);
-                var pTsMs = cmd.Parameters.Add("@tsMs", SqliteType.Integer);
-                var pHwId = cmd.Parameters.Add("@hwId", SqliteType.Text);
-                var pHwName = cmd.Parameters.Add("@hwName", SqliteType.Text);
-                var pHwRole = cmd.Parameters.Add("@hwRole", SqliteType.Text);
-                var pSensorId = cmd.Parameters.Add("@sensorId", SqliteType.Text);
-                var pMetricType = cmd.Parameters.Add("@metricType", SqliteType.Text);
-                var pVal = cmd.Parameters.Add("@val", SqliteType.Real);
-                var pUnit = cmd.Parameters.Add("@unit", SqliteType.Text);
-                var pSrc = cmd.Parameters.Add("@src", SqliteType.Text);
-                cmd.Prepare();
-
-                foreach (PersistedTelemetrySample s in samples)
-                {
-                    if (!double.IsFinite(s.Value)) continue;
-
-                    pTsUtc.Value = s.TimestampUtc.ToString("O");
-                    pTsMs.Value = s.TimestampUtc.ToUnixTimeMilliseconds();
-                    pHwId.Value = s.HardwareId;
-                    pHwName.Value = s.HardwareName;
-                    pHwRole.Value = s.HardwareRole;
-                    pSensorId.Value = s.SensorId;
-                    pMetricType.Value = s.MetricType;
-                    pVal.Value = s.Value;
-                    pUnit.Value = s.Unit;
-                    pSrc.Value = s.DataSource;
-                    cmd.ExecuteNonQuery();
-                }
-            }
-
-            tx.Commit();
-            MarkHealthy();
+            tickCmd.Transaction = tx;
+            tickCmd.CommandText = """
+                INSERT OR IGNORE INTO telemetry_sample_ticks (timestamp_ms, timestamp_utc)
+                VALUES (@tsMs, @tsUtc);
+                """;
+            tickCmd.Parameters.AddWithValue("@tsMs", tickMs);
+            tickCmd.Parameters.AddWithValue("@tsUtc", tickTimestampUtc.ToString("O"));
+            tickCmd.ExecuteNonQuery();
         }
-        catch (Exception ex)
+
+        if (samples.Count > 0)
         {
-            RecordFailure("Telemetry batch write failed", ex, attemptEventLog: true);
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO telemetry_samples (
+                    timestamp_utc, timestamp_ms, hardware_id, hardware_name, hardware_role,
+                    sensor_id, metric_type, value, unit, data_source)
+                VALUES (
+                    @tsUtc, @tsMs, @hwId, @hwName, @hwRole,
+                    @sensorId, @metricType, @val, @unit, @src);
+                """;
+
+            var pTsUtc = cmd.Parameters.Add("@tsUtc", SqliteType.Text);
+            var pTsMs = cmd.Parameters.Add("@tsMs", SqliteType.Integer);
+            var pHwId = cmd.Parameters.Add("@hwId", SqliteType.Text);
+            var pHwName = cmd.Parameters.Add("@hwName", SqliteType.Text);
+            var pHwRole = cmd.Parameters.Add("@hwRole", SqliteType.Text);
+            var pSensorId = cmd.Parameters.Add("@sensorId", SqliteType.Text);
+            var pMetricType = cmd.Parameters.Add("@metricType", SqliteType.Text);
+            var pVal = cmd.Parameters.Add("@val", SqliteType.Real);
+            var pUnit = cmd.Parameters.Add("@unit", SqliteType.Text);
+            var pSrc = cmd.Parameters.Add("@src", SqliteType.Text);
+            cmd.Prepare();
+
+            foreach (PersistedTelemetrySample s in samples)
+            {
+                if (!double.IsFinite(s.Value)) continue;
+
+                pTsUtc.Value = s.TimestampUtc.ToString("O");
+                pTsMs.Value = s.TimestampUtc.ToUnixTimeMilliseconds();
+                pHwId.Value = s.HardwareId;
+                pHwName.Value = s.HardwareName;
+                pHwRole.Value = s.HardwareRole;
+                pSensorId.Value = s.SensorId;
+                pMetricType.Value = s.MetricType;
+                pVal.Value = s.Value;
+                pUnit.Value = s.Unit;
+                pSrc.Value = s.DataSource;
+                cmd.ExecuteNonQuery();
+            }
         }
+
+        tx.Commit();
+        MarkHealthy();
     }
 
     private void WriteActivityEventSync(ActivityEventCreateRequest req)
     {
-        try
-        {
-            using SqliteConnection conn = OpenConfiguredConnection();
-            using SqliteTransaction tx = conn.BeginTransaction();
-            InsertActivityRow(conn, tx, req);
-            tx.Commit();
-            MarkHealthy();
-        }
-        catch (Exception ex)
-        {
-            RecordFailure("Activity event write failed", ex, attemptEventLog: false);
-        }
+        using SqliteConnection conn = OpenConfiguredConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        InsertActivityRow(conn, tx, req);
+        tx.Commit();
+        MarkHealthy();
     }
 
     private static void InsertActivityRow(SqliteConnection conn, SqliteTransaction? tx, ActivityEventCreateRequest req)
@@ -1055,97 +1885,139 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
     public IReadOnlyList<ActivityEventRecord> QueryActivityEventsForExport(ActivityLogQuery query, int maxRows = 10000)
     {
+        ActivityExportQueryResult detailed = QueryActivityEventsForExportDetailed(query, maxRows);
+        return detailed.Items;
+    }
+
+    public ActivityExportQueryResult QueryActivityEventsForExportDetailed(
+        ActivityLogQuery query,
+        int maxRows = 10000,
+        CancellationToken cancellationToken = default)
+    {
         int capped = Math.Clamp(maxRows, 1, 50_000);
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            _beforeOperationHook?.Invoke("query:export");
+
             using SqliteConnection conn = OpenConfiguredConnection();
+            using SqliteTransaction tx = conn.BeginTransaction();
             var (whereClause, parameters) = BuildActivityWhereClause(query);
 
-            var items = new List<ActivityEventRecord>();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = $"""
-                SELECT id, timestamp_utc, category, severity, event_type, title, description, result, details
-                FROM activity_events
-                {whereClause}
-                ORDER BY timestamp_ms DESC, id DESC
-                LIMIT @limit;
-                """;
-            AddParameters(cmd, parameters);
-            cmd.Parameters.AddWithValue("@limit", capped);
-
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            int totalMatchingCount;
+            using (var countCmd = conn.CreateCommand())
             {
-                items.Add(ReadActivityRecord(reader));
+                countCmd.Transaction = tx;
+                countCmd.CommandText = $"SELECT COUNT(*) FROM activity_events {whereClause};";
+                AddParameters(countCmd, parameters);
+                totalMatchingCount = Convert.ToInt32(countCmd.ExecuteScalar(), CultureInfo.InvariantCulture);
             }
-            return items;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var items = new List<ActivityEventRecord>(Math.Min(capped, Math.Max(0, totalMatchingCount)));
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = $"""
+                    SELECT id, timestamp_utc, category, severity, event_type, title, description, result, details
+                    FROM activity_events
+                    {whereClause}
+                    ORDER BY timestamp_ms DESC, id DESC
+                    LIMIT @limit;
+                    """;
+                AddParameters(cmd, parameters);
+                cmd.Parameters.AddWithValue("@limit", capped);
+
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    items.Add(ReadActivityRecord(reader));
+                }
+            }
+
+            tx.Commit();
+            MarkHealthy();
+            bool isTruncated = totalMatchingCount > items.Count;
+            return new ActivityExportQueryResult(
+                Succeeded: true,
+                Items: items,
+                TotalMatchingCount: totalMatchingCount,
+                AppliedLimit: capped,
+                IsTruncated: isTruncated,
+                Error: null);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             RecordFailure("Activity log export query failed", ex, attemptEventLog: false);
-            return Array.Empty<ActivityEventRecord>();
+            return new ActivityExportQueryResult(
+                Succeeded: false,
+                Items: Array.Empty<ActivityEventRecord>(),
+                TotalMatchingCount: 0,
+                AppliedLimit: capped,
+                IsTruncated: false,
+                Error: ex.Message);
         }
     }
 
     public void RecordDiagnosticResult(DiagnosticCheckResult result)
     {
-        if (result is null || Volatile.Read(ref _disposed) != 0)
+        _ = TryRecordDiagnosticResult(result);
+    }
+
+    public PersistenceWriteResult TryRecordDiagnosticResult(DiagnosticCheckResult result)
+    {
+        if (result is null)
         {
-            return;
+            return new PersistenceWriteResult(false, "Diagnostic result is null.");
         }
 
-        _writeChannel.Writer.TryWrite(() =>
-        {
-            WriteDiagnosticResultSync(result);
-            return Task.CompletedTask;
-        });
+        return EnqueueReliableWrite("write:diagnostic", store => store.WriteDiagnosticResultSync(result));
     }
 
     private void WriteDiagnosticResultSync(DiagnosticCheckResult result)
     {
-        try
-        {
-            using SqliteConnection conn = OpenConfiguredConnection();
-            using SqliteTransaction tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                INSERT INTO diagnostic_runs (
-                    run_group_id, check_id, domain, display_name, status,
-                    started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
-                    used_elevation, exit_code, data_source, summary,
-                    findings_json, raw_output_excerpt, report_file_path)
-                VALUES (
-                    @groupId, @checkId, @domain, @name, @status,
-                    @startedUtc, @completedUtc, @completedMs, @durationMs,
-                    @usedElev, @exitCode, @source, @summary,
-                    @findingsJson, @rawOutput, @reportPath);
-                """;
-            cmd.Parameters.AddWithValue("@groupId", result.RunGroupId);
-            cmd.Parameters.AddWithValue("@checkId", result.CheckId);
-            cmd.Parameters.AddWithValue("@domain", result.Domain.ToString());
-            cmd.Parameters.AddWithValue("@name", result.DisplayName);
-            cmd.Parameters.AddWithValue("@status", result.Status.ToString());
-            cmd.Parameters.AddWithValue("@startedUtc", result.StartedAtUtc.ToString("O"));
-            cmd.Parameters.AddWithValue("@completedUtc", result.CompletedAtUtc.ToString("O"));
-            cmd.Parameters.AddWithValue("@completedMs", result.CompletedAtUtc.ToUnixTimeMilliseconds());
-            cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
-            cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
-            cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
-            cmd.Parameters.AddWithValue("@source", result.DataSource);
-            cmd.Parameters.AddWithValue("@summary", result.Summary);
-            cmd.Parameters.AddWithValue("@findingsJson", JsonSerializer.Serialize(result.Findings));
-            cmd.Parameters.AddWithValue("@rawOutput", (object?)result.RawOutputExcerpt ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@reportPath", (object?)result.ReportFilePath ?? DBNull.Value);
-            cmd.ExecuteNonQuery();
+        using SqliteConnection conn = OpenConfiguredConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO diagnostic_runs (
+                run_group_id, check_id, domain, display_name, status,
+                started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
+                used_elevation, exit_code, data_source, summary,
+                findings_json, raw_output_excerpt, report_file_path)
+            VALUES (
+                @groupId, @checkId, @domain, @name, @status,
+                @startedUtc, @completedUtc, @completedMs, @durationMs,
+                @usedElev, @exitCode, @source, @summary,
+                @findingsJson, @rawOutput, @reportPath);
+            """;
+        cmd.Parameters.AddWithValue("@groupId", result.RunGroupId);
+        cmd.Parameters.AddWithValue("@checkId", result.CheckId);
+        cmd.Parameters.AddWithValue("@domain", result.Domain.ToString());
+        cmd.Parameters.AddWithValue("@name", result.DisplayName);
+        cmd.Parameters.AddWithValue("@status", result.Status.ToString());
+        cmd.Parameters.AddWithValue("@startedUtc", result.StartedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("@completedUtc", result.CompletedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("@completedMs", result.CompletedAtUtc.ToUnixTimeMilliseconds());
+        cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
+        cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
+        cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("@source", result.DataSource);
+        cmd.Parameters.AddWithValue("@summary", result.Summary);
+        cmd.Parameters.AddWithValue("@findingsJson", JsonSerializer.Serialize(result.Findings));
+        cmd.Parameters.AddWithValue("@rawOutput", (object?)result.RawOutputExcerpt ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@reportPath", (object?)result.ReportFilePath ?? DBNull.Value);
+        cmd.ExecuteNonQuery();
 
-            tx.Commit();
-            MarkHealthy();
-        }
-        catch (Exception ex)
-        {
-            RecordFailure("Diagnostic result write failed", ex, attemptEventLog: true);
-        }
+        tx.Commit();
+        MarkHealthy();
     }
 
     public IReadOnlyList<DiagnosticCheckResult> QueryRecentDiagnosticResults(int maxRows = 50)
@@ -1211,68 +2083,62 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
     public void RecordMaintenanceResult(MaintenanceExecutionResult result)
     {
-        if (result is null || Volatile.Read(ref _disposed) != 0)
+        _ = TryRecordMaintenanceResult(result);
+    }
+
+    public PersistenceWriteResult TryRecordMaintenanceResult(MaintenanceExecutionResult result)
+    {
+        if (result is null)
         {
-            return;
+            return new PersistenceWriteResult(false, "Maintenance result is null.");
         }
 
-        _writeChannel.Writer.TryWrite(() =>
-        {
-            WriteMaintenanceResultSync(result);
-            return Task.CompletedTask;
-        });
+        return EnqueueReliableWrite("write:maintenance", store => store.WriteMaintenanceResultSync(result));
     }
 
     private void WriteMaintenanceResultSync(MaintenanceExecutionResult result)
     {
-        try
-        {
-            using SqliteConnection conn = OpenConfiguredConnection();
-            using SqliteTransaction tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                INSERT INTO maintenance_runs (
-                    operation_id, category, display_name, status,
-                    started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
-                    used_elevation, exit_code, deleted_file_count, deleted_bytes,
-                    skipped_count, failed_count, restart_recommended,
-                    data_source, summary, details_json, raw_output_excerpt)
-                VALUES (
-                    @opId, @cat, @name, @status,
-                    @startedUtc, @completedUtc, @completedMs, @durationMs,
-                    @usedElev, @exitCode, @delFiles, @delBytes,
-                    @skipped, @failed, @restart,
-                    @source, @summary, @detailsJson, @rawOut);
-                """;
-            cmd.Parameters.AddWithValue("@opId", result.OperationId);
-            cmd.Parameters.AddWithValue("@cat", result.Category.ToString());
-            cmd.Parameters.AddWithValue("@name", result.DisplayName);
-            cmd.Parameters.AddWithValue("@status", result.Status.ToString());
-            cmd.Parameters.AddWithValue("@startedUtc", result.StartedAtUtc.ToString("O"));
-            cmd.Parameters.AddWithValue("@completedUtc", result.CompletedAtUtc.ToString("O"));
-            cmd.Parameters.AddWithValue("@completedMs", result.CompletedAtUtc.ToUnixTimeMilliseconds());
-            cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
-            cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
-            cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
-            cmd.Parameters.AddWithValue("@delFiles", result.DeletedFileCount);
-            cmd.Parameters.AddWithValue("@delBytes", result.DeletedBytes);
-            cmd.Parameters.AddWithValue("@skipped", result.SkippedCount);
-            cmd.Parameters.AddWithValue("@failed", result.FailedCount);
-            cmd.Parameters.AddWithValue("@restart", result.RestartRecommended ? 1 : 0);
-            cmd.Parameters.AddWithValue("@source", result.DataSource);
-            cmd.Parameters.AddWithValue("@summary", result.Summary);
-            cmd.Parameters.AddWithValue("@detailsJson", JsonSerializer.Serialize(result.Details));
-            cmd.Parameters.AddWithValue("@rawOut", (object?)result.RawOutputExcerpt ?? DBNull.Value);
-            cmd.ExecuteNonQuery();
+        using SqliteConnection conn = OpenConfiguredConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO maintenance_runs (
+                operation_id, category, display_name, status,
+                started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
+                used_elevation, exit_code, deleted_file_count, deleted_bytes,
+                skipped_count, failed_count, restart_recommended,
+                data_source, summary, details_json, raw_output_excerpt)
+            VALUES (
+                @opId, @cat, @name, @status,
+                @startedUtc, @completedUtc, @completedMs, @durationMs,
+                @usedElev, @exitCode, @delFiles, @delBytes,
+                @skipped, @failed, @restart,
+                @source, @summary, @detailsJson, @rawOut);
+            """;
+        cmd.Parameters.AddWithValue("@opId", result.OperationId);
+        cmd.Parameters.AddWithValue("@cat", result.Category.ToString());
+        cmd.Parameters.AddWithValue("@name", result.DisplayName);
+        cmd.Parameters.AddWithValue("@status", result.Status.ToString());
+        cmd.Parameters.AddWithValue("@startedUtc", result.StartedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("@completedUtc", result.CompletedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("@completedMs", result.CompletedAtUtc.ToUnixTimeMilliseconds());
+        cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
+        cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
+        cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("@delFiles", result.DeletedFileCount);
+        cmd.Parameters.AddWithValue("@delBytes", result.DeletedBytes);
+        cmd.Parameters.AddWithValue("@skipped", result.SkippedCount);
+        cmd.Parameters.AddWithValue("@failed", result.FailedCount);
+        cmd.Parameters.AddWithValue("@restart", result.RestartRecommended ? 1 : 0);
+        cmd.Parameters.AddWithValue("@source", result.DataSource);
+        cmd.Parameters.AddWithValue("@summary", result.Summary);
+        cmd.Parameters.AddWithValue("@detailsJson", JsonSerializer.Serialize(result.Details));
+        cmd.Parameters.AddWithValue("@rawOut", (object?)result.RawOutputExcerpt ?? DBNull.Value);
+        cmd.ExecuteNonQuery();
 
-            tx.Commit();
-            MarkHealthy();
-        }
-        catch (Exception ex)
-        {
-            RecordFailure("Maintenance result write failed", ex, attemptEventLog: true);
-        }
+        tx.Commit();
+        MarkHealthy();
     }
 
     public IReadOnlyList<MaintenanceExecutionResult> QueryRecentMaintenanceResults(int maxRows = 50)
@@ -1342,67 +2208,61 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
     public void RecordSecurityUpdateResult(SecurityOperationResult result)
     {
-        if (result is null || Volatile.Read(ref _disposed) != 0)
+        _ = TryRecordSecurityUpdateResult(result);
+    }
+
+    public PersistenceWriteResult TryRecordSecurityUpdateResult(SecurityOperationResult result)
+    {
+        if (result is null)
         {
-            return;
+            return new PersistenceWriteResult(false, "Security update result is null.");
         }
 
-        _writeChannel.Writer.TryWrite(() =>
-        {
-            WriteSecurityUpdateResultSync(result);
-            return Task.CompletedTask;
-        });
+        return EnqueueReliableWrite("write:security", store => store.WriteSecurityUpdateResultSync(result));
     }
 
     private void WriteSecurityUpdateResultSync(SecurityOperationResult result)
     {
-        try
-        {
-            using SqliteConnection conn = OpenConfiguredConnection();
-            using SqliteTransaction tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                INSERT INTO security_update_runs (
-                    operation_kind, target_id, display_name, status,
-                    started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
-                    used_elevation, exit_code, installed_version_before, target_version,
-                    installed_version_after, restart_required, data_source, summary,
-                    details_json, raw_output_excerpt)
-                VALUES (
-                    @kind, @targetId, @name, @status,
-                    @startedUtc, @completedUtc, @completedMs, @durationMs,
-                    @usedElev, @exitCode, @verBefore, @verTarget,
-                    @verAfter, @restart, @source, @summary,
-                    @detailsJson, @rawOut);
-                """;
-            cmd.Parameters.AddWithValue("@kind", result.OperationKind.ToString());
-            cmd.Parameters.AddWithValue("@targetId", result.TargetId);
-            cmd.Parameters.AddWithValue("@name", result.DisplayName);
-            cmd.Parameters.AddWithValue("@status", result.Status.ToString());
-            cmd.Parameters.AddWithValue("@startedUtc", result.StartedAtUtc.ToString("O"));
-            cmd.Parameters.AddWithValue("@completedUtc", result.CompletedAtUtc.ToString("O"));
-            cmd.Parameters.AddWithValue("@completedMs", result.CompletedAtUtc.ToUnixTimeMilliseconds());
-            cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
-            cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
-            cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
-            cmd.Parameters.AddWithValue("@verBefore", (object?)result.InstalledVersionBefore ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@verTarget", (object?)result.TargetVersion ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@verAfter", (object?)result.InstalledVersionAfter ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("@restart", result.RestartRequired ? 1 : 0);
-            cmd.Parameters.AddWithValue("@source", result.DataSource);
-            cmd.Parameters.AddWithValue("@summary", result.Summary);
-            cmd.Parameters.AddWithValue("@detailsJson", JsonSerializer.Serialize(result.Details));
-            cmd.Parameters.AddWithValue("@rawOut", (object?)result.RawOutputExcerpt ?? DBNull.Value);
-            cmd.ExecuteNonQuery();
+        using SqliteConnection conn = OpenConfiguredConnection();
+        using SqliteTransaction tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO security_update_runs (
+                operation_kind, target_id, display_name, status,
+                started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
+                used_elevation, exit_code, installed_version_before, target_version,
+                installed_version_after, restart_required, data_source, summary,
+                details_json, raw_output_excerpt)
+            VALUES (
+                @kind, @targetId, @name, @status,
+                @startedUtc, @completedUtc, @completedMs, @durationMs,
+                @usedElev, @exitCode, @verBefore, @verTarget,
+                @verAfter, @restart, @source, @summary,
+                @detailsJson, @rawOut);
+            """;
+        cmd.Parameters.AddWithValue("@kind", result.OperationKind.ToString());
+        cmd.Parameters.AddWithValue("@targetId", result.TargetId);
+        cmd.Parameters.AddWithValue("@name", result.DisplayName);
+        cmd.Parameters.AddWithValue("@status", result.Status.ToString());
+        cmd.Parameters.AddWithValue("@startedUtc", result.StartedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("@completedUtc", result.CompletedAtUtc.ToString("O"));
+        cmd.Parameters.AddWithValue("@completedMs", result.CompletedAtUtc.ToUnixTimeMilliseconds());
+        cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
+        cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
+        cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("@verBefore", (object?)result.InstalledVersionBefore ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@verTarget", (object?)result.TargetVersion ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@verAfter", (object?)result.InstalledVersionAfter ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@restart", result.RestartRequired ? 1 : 0);
+        cmd.Parameters.AddWithValue("@source", result.DataSource);
+        cmd.Parameters.AddWithValue("@summary", result.Summary);
+        cmd.Parameters.AddWithValue("@detailsJson", JsonSerializer.Serialize(result.Details));
+        cmd.Parameters.AddWithValue("@rawOut", (object?)result.RawOutputExcerpt ?? DBNull.Value);
+        cmd.ExecuteNonQuery();
 
-            tx.Commit();
-            MarkHealthy();
-        }
-        catch (Exception ex)
-        {
-            RecordFailure("Security/update result write failed", ex, attemptEventLog: true);
-        }
+        tx.Commit();
+        MarkHealthy();
     }
 
     public IReadOnlyList<SecurityOperationResult> QueryRecentSecurityUpdateResults(int maxRows = 50)
@@ -1469,9 +2329,270 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         }
     }
 
+    private PersistenceWriteResult ExecuteUpsertServicingOperationSync(DurableServicingOperationRecord record)
+    {
+        try
+        {
+            _beforeOperationHook?.Invoke("write:servicing");
+            using SqliteConnection conn = OpenConfiguredConnection();
+
+            // Enforce synchronous=FULL for critical servicing safety records so acknowledged commits are durable.
+            using (var syncCmd = conn.CreateCommand())
+            {
+                syncCmd.CommandText = "PRAGMA synchronous = FULL;";
+                syncCmd.ExecuteNonQuery();
+            }
+
+            using SqliteTransaction tx = conn.BeginTransaction();
+
+            // R-011B-02: Enforce monotonic durable state transitions inside the SQLite transaction so stale
+            // or concurrent reconciliation writes can NEVER regress a resolved terminal state or an already-dispatched operation.
+            using (var checkCmd = conn.CreateCommand())
+            {
+                checkCmd.Transaction = tx;
+                checkCmd.CommandText = """
+                    SELECT reconciliation_state, is_resolved, dispatched_at_utc
+                    FROM servicing_operations
+                    WHERE operation_instance_id = @instanceId;
+                    """;
+                checkCmd.Parameters.AddWithValue("@instanceId", record.OperationInstanceId);
+                using var existingReader = checkCmd.ExecuteReader();
+                if (existingReader.Read())
+                {
+                    string existingStateStr = existingReader.GetString(0);
+                    bool existingResolved = existingReader.GetInt64(1) != 0;
+                    bool existingHasDispatch = !existingReader.IsDBNull(2);
+
+                    if (existingResolved)
+                    {
+                        tx.Rollback();
+                        string staleMsg = $"Rejected stale servicing state write for '{record.OperationInstanceId}': row is already resolved in state '{existingStateStr}' and cannot transition to '{record.ReconciliationState}'.";
+                        return new PersistenceWriteResult(false, staleMsg);
+                    }
+
+                    if (Enum.TryParse<ServicingReconciliationState>(existingStateStr, true, out ServicingReconciliationState existingState))
+                    {
+                        bool illegalRegression =
+                            ((existingHasDispatch || existingState != ServicingReconciliationState.IntentPersisted)
+                                && record.ReconciliationState == ServicingReconciliationState.IntentPersisted)
+                            || (existingState is ServicingReconciliationState.AcceptedPendingLaunch or ServicingReconciliationState.RunningDetached
+                                && record.ReconciliationState is ServicingReconciliationState.Dispatching or ServicingReconciliationState.ConfirmedNotStarted)
+                            || (existingState == ServicingReconciliationState.RunningDetached
+                                && record.ReconciliationState == ServicingReconciliationState.AcceptedPendingLaunch);
+
+                        if (illegalRegression)
+                        {
+                            tx.Rollback();
+                            string regressMsg = $"Rejected stale servicing state regression for '{record.OperationInstanceId}': '{existingState}' -> '{record.ReconciliationState}'.";
+                            return new PersistenceWriteResult(false, regressMsg);
+                        }
+                    }
+                }
+            }
+
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO servicing_operations (
+                    operation_instance_id, request_id, operation_id, privileged_operation, display_name,
+                    created_at_utc, created_at_ms, dispatched_at_utc, updated_at_utc, updated_at_ms,
+                    job_id, process_id, process_creation_time_100ns, process_creation_time_utc,
+                    expected_executable_name, capture_file_reference, capture_volume_serial, capture_file_index,
+                    reconciliation_state, is_resolved, terminal_status, exit_code, terminal_evidence, reason)
+                VALUES (
+                    @instanceId, @reqId, @opId, @privOp, @displayName,
+                    @createdUtc, @createdMs, @dispatchedUtc, @updatedUtc, @updatedMs,
+                    @jobId, @pid, @procCtime100ns, @procCtimeUtc,
+                    @expectedExe, @captureRef, @captureVol, @captureIdx,
+                    @state, @isResolved, @terminalStatus, @exitCode, @terminalEvidence, @reason)
+                ON CONFLICT(operation_instance_id) DO UPDATE SET
+                    dispatched_at_utc = COALESCE(excluded.dispatched_at_utc, servicing_operations.dispatched_at_utc),
+                    updated_at_utc = excluded.updated_at_utc,
+                    updated_at_ms = excluded.updated_at_ms,
+                    job_id = COALESCE(excluded.job_id, servicing_operations.job_id),
+                    process_id = COALESCE(excluded.process_id, servicing_operations.process_id),
+                    process_creation_time_100ns = COALESCE(excluded.process_creation_time_100ns, servicing_operations.process_creation_time_100ns),
+                    process_creation_time_utc = COALESCE(excluded.process_creation_time_utc, servicing_operations.process_creation_time_utc),
+                    expected_executable_name = COALESCE(excluded.expected_executable_name, servicing_operations.expected_executable_name),
+                    capture_file_reference = COALESCE(excluded.capture_file_reference, servicing_operations.capture_file_reference),
+                    capture_volume_serial = COALESCE(excluded.capture_volume_serial, servicing_operations.capture_volume_serial),
+                    capture_file_index = COALESCE(excluded.capture_file_index, servicing_operations.capture_file_index),
+                    reconciliation_state = excluded.reconciliation_state,
+                    is_resolved = excluded.is_resolved,
+                    terminal_status = COALESCE(excluded.terminal_status, servicing_operations.terminal_status),
+                    exit_code = COALESCE(excluded.exit_code, servicing_operations.exit_code),
+                    terminal_evidence = COALESCE(excluded.terminal_evidence, servicing_operations.terminal_evidence),
+                    reason = excluded.reason;
+                """;
+            cmd.Parameters.AddWithValue("@instanceId", record.OperationInstanceId);
+            cmd.Parameters.AddWithValue("@reqId", record.RequestId);
+            cmd.Parameters.AddWithValue("@opId", record.OperationId);
+            cmd.Parameters.AddWithValue("@privOp", record.PrivilegedOperation);
+            cmd.Parameters.AddWithValue("@displayName", record.DisplayName);
+            cmd.Parameters.AddWithValue("@createdUtc", record.CreatedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@createdMs", record.CreatedAtUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@dispatchedUtc", record.DispatchedAtUtc.HasValue ? record.DispatchedAtUtc.Value.ToString("O") : DBNull.Value);
+            cmd.Parameters.AddWithValue("@updatedUtc", record.UpdatedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@updatedMs", record.UpdatedAtUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@jobId", (object?)record.JobId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@pid", record.ProcessId.HasValue ? record.ProcessId.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@procCtime100ns", record.ProcessCreationTime100ns.HasValue ? record.ProcessCreationTime100ns.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@procCtimeUtc", record.ProcessCreationTimeUtc.HasValue ? record.ProcessCreationTimeUtc.Value.ToString("O") : DBNull.Value);
+            cmd.Parameters.AddWithValue("@expectedExe", (object?)record.ExpectedExecutableName ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@captureRef", (object?)record.CaptureFileReference ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@captureVol", record.CaptureFileVolumeSerial.HasValue ? (long)record.CaptureFileVolumeSerial.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@captureIdx", record.CaptureFileIndex.HasValue ? unchecked((long)record.CaptureFileIndex.Value) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@state", record.ReconciliationState.ToString());
+            cmd.Parameters.AddWithValue("@isResolved", record.IsResolved ? 1 : 0);
+            cmd.Parameters.AddWithValue("@terminalStatus", record.TerminalStatus.HasValue ? record.TerminalStatus.Value.ToString() : DBNull.Value);
+            cmd.Parameters.AddWithValue("@exitCode", record.ExitCode.HasValue ? record.ExitCode.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@terminalEvidence", (object?)record.TerminalEvidence ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@reason", (object?)record.Reason ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+
+            tx.Commit();
+            MarkHealthy();
+            return new PersistenceWriteResult(true);
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Durable servicing operation write failed", ex, attemptEventLog: false);
+            return new PersistenceWriteResult(false, $"Durable servicing operation write failed: {ex.Message}");
+        }
+    }
+
+    public IReadOnlyList<DurableServicingOperationRecord> QueryUnresolvedServicingOperations()
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            var list = new List<DurableServicingOperationRecord>();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT operation_instance_id, request_id, operation_id, privileged_operation, display_name,
+                       created_at_utc, dispatched_at_utc, updated_at_utc,
+                       job_id, process_id, process_creation_time_100ns, process_creation_time_utc,
+                       expected_executable_name, capture_file_reference, capture_volume_serial, capture_file_index,
+                       reconciliation_state, is_resolved, terminal_status, exit_code, terminal_evidence, reason
+                FROM servicing_operations
+                WHERE is_resolved = 0
+                ORDER BY created_at_ms ASC, operation_instance_id ASC;
+                """;
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadServicingOperationRecord(reader));
+            }
+            return list;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Unresolved servicing operations query failed", ex, attemptEventLog: false);
+            throw new PersistenceOperationException($"Failed to query unresolved servicing operations: {ex.Message}", ex);
+        }
+    }
+
+    public IReadOnlyList<DurableServicingOperationRecord> QueryRecentServicingOperations(int maxRows = 50)
+    {
+        int capped = Math.Clamp(maxRows, 1, 500);
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            var list = new List<DurableServicingOperationRecord>();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT operation_instance_id, request_id, operation_id, privileged_operation, display_name,
+                       created_at_utc, dispatched_at_utc, updated_at_utc,
+                       job_id, process_id, process_creation_time_100ns, process_creation_time_utc,
+                       expected_executable_name, capture_file_reference, capture_volume_serial, capture_file_index,
+                       reconciliation_state, is_resolved, terminal_status, exit_code, terminal_evidence, reason
+                FROM servicing_operations
+                ORDER BY updated_at_ms DESC, operation_instance_id DESC
+                LIMIT @limit;
+                """;
+            cmd.Parameters.AddWithValue("@limit", capped);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadServicingOperationRecord(reader));
+            }
+            return list;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Recent servicing operations query failed", ex, attemptEventLog: false);
+            return Array.Empty<DurableServicingOperationRecord>();
+        }
+    }
+
+    private static DurableServicingOperationRecord ReadServicingOperationRecord(SqliteDataReader reader)
+    {
+        string instanceId = reader.GetString(0);
+        string requestId = reader.GetString(1);
+        string opId = reader.GetString(2);
+        string privOp = reader.GetString(3);
+        string displayName = reader.GetString(4);
+        DateTimeOffset createdUtc = DateTimeOffset.TryParse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var cDt)
+            ? cDt
+            : DateTimeOffset.UtcNow;
+        DateTimeOffset? dispatchedUtc = reader.IsDBNull(6)
+            ? null
+            : (DateTimeOffset.TryParse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dDt) ? dDt : null);
+        DateTimeOffset updatedUtc = DateTimeOffset.TryParse(reader.GetString(7), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var uDt)
+            ? uDt
+            : createdUtc;
+        string? jobId = reader.IsDBNull(8) ? null : reader.GetString(8);
+        int? pid = reader.IsDBNull(9) ? null : reader.GetInt32(9);
+        long? procCtime100ns = reader.IsDBNull(10) ? null : reader.GetInt64(10);
+        DateTimeOffset? procCtimeUtc = reader.IsDBNull(11)
+            ? null
+            : (DateTimeOffset.TryParse(reader.GetString(11), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var pDt) ? pDt : null);
+        string? expectedExe = reader.IsDBNull(12) ? null : reader.GetString(12);
+        string? captureRef = reader.IsDBNull(13) ? null : reader.GetString(13);
+        uint? captureVol = reader.IsDBNull(14) ? null : unchecked((uint)reader.GetInt64(14));
+        ulong? captureIdx = reader.IsDBNull(15) ? null : unchecked((ulong)reader.GetInt64(15));
+        ServicingReconciliationState state = Enum.TryParse<ServicingReconciliationState>(reader.GetString(16), ignoreCase: true, out var parsedState)
+            ? parsedState
+            : ServicingReconciliationState.PendingReconciliation;
+        bool isResolved = reader.GetInt64(17) != 0;
+        MaintenanceOperationStatus? terminalStatus = reader.IsDBNull(18)
+            ? null
+            : (Enum.TryParse<MaintenanceOperationStatus>(reader.GetString(18), ignoreCase: true, out var parsedTerm) ? parsedTerm : null);
+        int? exitCode = reader.IsDBNull(19) ? null : reader.GetInt32(19);
+        string? terminalEvidence = reader.IsDBNull(20) ? null : reader.GetString(20);
+        string? reason = reader.IsDBNull(21) ? null : reader.GetString(21);
+
+        return new DurableServicingOperationRecord(
+            OperationInstanceId: instanceId,
+            RequestId: requestId,
+            OperationId: opId,
+            PrivilegedOperation: privOp,
+            DisplayName: displayName,
+            CreatedAtUtc: createdUtc,
+            DispatchedAtUtc: dispatchedUtc,
+            UpdatedAtUtc: updatedUtc,
+            JobId: jobId,
+            ProcessId: pid,
+            ProcessCreationTime100ns: procCtime100ns,
+            ProcessCreationTimeUtc: procCtimeUtc,
+            ExpectedExecutableName: expectedExe,
+            CaptureFileReference: captureRef,
+            CaptureFileVolumeSerial: captureVol,
+            CaptureFileIndex: captureIdx,
+            ReconciliationState: state,
+            IsResolved: isResolved,
+            TerminalStatus: terminalStatus,
+            ExitCode: exitCode,
+            TerminalEvidence: terminalEvidence,
+            Reason: reason);
+    }
+
     public StorageStatistics GetStorageStatistics()
     {
         long fileSize = ComputeTotalDatabaseBytes(_databasePath);
+        long droppedBatches = DroppedTelemetryBatchCount;
+        long droppedSamples = DroppedTelemetrySampleCount;
+        long failedWrites = FailedWriteCount;
         string journal;
         int schemaVer;
         bool healthy;
@@ -1508,7 +2629,10 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 OldestActivityUtc: oldAct,
                 NewestActivityUtc: newAct,
                 TelemetryRetentionDays: _telemetryRetentionDays,
-                ActivityRetentionDays: _activityRetentionDays);
+                ActivityRetentionDays: _activityRetentionDays,
+                DroppedTelemetryBatchCount: droppedBatches,
+                DroppedTelemetrySampleCount: droppedSamples,
+                FailedWriteCount: failedWrites);
         }
         catch (Exception ex)
         {
@@ -1527,14 +2651,142 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 OldestActivityUtc: null,
                 NewestActivityUtc: null,
                 TelemetryRetentionDays: _telemetryRetentionDays,
-                ActivityRetentionDays: _activityRetentionDays);
+                ActivityRetentionDays: _activityRetentionDays,
+                DroppedTelemetryBatchCount: droppedBatches,
+                DroppedTelemetrySampleCount: droppedSamples,
+                FailedWriteCount: failedWrites);
         }
     }
 
-    public ClearDataResult ClearTelemetryHistory()
+    public ClearDataResult ClearTelemetryHistory() =>
+        ClearTelemetryHistory(DefaultSyncControlTimeout, CancellationToken.None);
+
+    public ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) =>
+        EnqueueAndWaitClear(ControlWorkKind.ClearTelemetry, "telemetry", timeout ?? DefaultSyncControlTimeout, cancellationToken);
+
+    public ClearDataResult ClearActivityLog() =>
+        ClearActivityLog(DefaultSyncControlTimeout, CancellationToken.None);
+
+    public ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) =>
+        EnqueueAndWaitClear(ControlWorkKind.ClearActivity, "activity", timeout ?? DefaultSyncControlTimeout, cancellationToken);
+
+    private ClearDataResult EnqueueAndWaitClear(
+        ControlWorkKind kind,
+        string target,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return new ClearDataResult(target, false, 0, "Persistence store has been disposed.", ClearOperationState.RejectedBeforeAdmission);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new ClearDataResult(target, false, 0, $"Clear ({target}) was cancelled before admission.", ClearOperationState.CancelledBeforeExecution);
+        }
+
+        TimeSpan effectiveTimeout = timeout <= TimeSpan.Zero ? TimeSpan.FromMilliseconds(50) : timeout;
+        ControlWorkItem item;
+        TaskCompletionSource<ClearDataResult> tcs;
+        PersistenceFailureNotice? rejectionNotice = null;
+
+        lock (_queueSync)
+        {
+            if (!_acceptingWrites || _writerExited)
+            {
+                return new ClearDataResult(target, false, 0, "Persistence store is shutting down and cannot clear data.", ClearOperationState.RejectedBeforeAdmission);
+            }
+
+            if (_pendingBoundedControlCount >= _controlQueueCapacity)
+            {
+                string msg = $"Persistence control queue is saturated ({_controlQueueCapacity} pending items); clear ({target}) rejected before admission.";
+                rejectionNotice = RecordWriteFailureLocked($"clear:{target}", msg, isReliableFailure: true, wasQueueRejection: true);
+                RecordFailureMessageOnly(msg);
+                item = null!;
+                tcs = null!;
+            }
+            else
+            {
+                tcs = new TaskCompletionSource<ClearDataResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                long seq = ++_nextSeq;
+                item = new ControlWorkItem
+                {
+                    Seq = seq,
+                    Kind = kind,
+                    ClearTcs = tcs,
+                    ClearState = ClearOperationState.Queued,
+                    CountedInBoundedControl = true
+                };
+                EnqueueControlItemLocked(item);
+                _pendingBoundedControlCount++;
+            }
+        }
+
+        if (rejectionNotice is not null)
+        {
+            NotifyPersistenceFailureNonRecursive(rejectionNotice);
+            return new ClearDataResult(target, false, 0, rejectionNotice.Message, ClearOperationState.RejectedBeforeAdmission);
+        }
+
+        try
+        {
+            return tcs.Task.WaitAsync(effectiveTimeout, cancellationToken).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            lock (_queueSync)
+            {
+                // R-011B-03 / R-011B-03-R2a: Atomically cancel before execution AND physically unlink the node
+                // from _controlQueue so cancelled items never accumulate unboundedly under a stalled writer.
+                if (item.ClearState == ClearOperationState.Queued)
+                {
+                    item.ClearState = ClearOperationState.CancelledBeforeExecution;
+                    if (item.QueueNode is not null && ReferenceEquals(item.QueueNode.List, _controlQueue))
+                    {
+                        _controlQueue.Remove(item.QueueNode);
+                        item.QueueNode = null;
+                    }
+                    if (item.CountedInBoundedControl)
+                    {
+                        item.CountedInBoundedControl = false;
+                        _pendingBoundedControlCount = Math.Max(0, _pendingBoundedControlCount - 1);
+                    }
+                    var cancelledResult = new ClearDataResult(
+                        target,
+                        Cleared: false,
+                        DeletedRecords: 0,
+                        Message: $"Clear ({target}) timed out or was cancelled before execution started and will not run.",
+                        State: ClearOperationState.CancelledBeforeExecution);
+                    item.CompletedClearResult = cancelledResult;
+                    item.ClearTcs?.TrySetResult(cancelledResult);
+                    return cancelledResult;
+                }
+
+                if (item.ClearState is ClearOperationState.Committed or ClearOperationState.Failed && item.CompletedClearResult is not null)
+                {
+                    return item.CompletedClearResult;
+                }
+
+                return new ClearDataResult(
+                    target,
+                    Cleared: false,
+                    DeletedRecords: 0,
+                    Message: $"Clear ({target}) is already executing in SQLite; final outcome is indeterminate within the caller deadline.",
+                    State: ClearOperationState.OutcomeIndeterminate);
+            }
+        }
+        catch (Exception ex)
+        {
+            return new ClearDataResult(target, false, 0, $"Failed to clear {target}: {ex.Message}", ClearOperationState.Failed);
+        }
+    }
+
+    private ClearDataResult ExecuteClearTelemetrySync()
     {
         try
         {
+            _beforeOperationHook?.Invoke("clear:telemetry");
             using SqliteConnection conn = OpenConfiguredConnection();
             using SqliteTransaction tx = conn.BeginTransaction();
             long deleted = 0;
@@ -1562,19 +2814,20 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
             tx.Commit();
             MarkHealthy();
-            return new ClearDataResult("telemetry", true, deleted, $"Cleared {deleted} persisted hardware telemetry records.");
+            return new ClearDataResult("telemetry", true, deleted, $"Cleared {deleted} persisted hardware telemetry records.", ClearOperationState.Committed);
         }
         catch (Exception ex)
         {
             RecordFailure("Failed to clear telemetry history", ex, attemptEventLog: false);
-            return new ClearDataResult("telemetry", false, 0, $"Failed to clear telemetry history: {ex.Message}");
+            return new ClearDataResult("telemetry", false, 0, $"Failed to clear telemetry history: {ex.Message}", ClearOperationState.Failed);
         }
     }
 
-    public ClearDataResult ClearActivityLog()
+    private ClearDataResult ExecuteClearActivitySync()
     {
         try
         {
+            _beforeOperationHook?.Invoke("clear:activity");
             using SqliteConnection conn = OpenConfiguredConnection();
             using SqliteTransaction tx = conn.BeginTransaction();
             long deleted;
@@ -1596,21 +2849,77 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
             tx.Commit();
             MarkHealthy();
-            return new ClearDataResult("activity", true, deleted, $"Cleared {deleted} persisted activity log events.");
+            return new ClearDataResult("activity", true, deleted, $"Cleared {deleted} persisted activity log events.", ClearOperationState.Committed);
         }
         catch (Exception ex)
         {
             RecordFailure("Failed to clear activity log", ex, attemptEventLog: false);
-            return new ClearDataResult("activity", false, 0, $"Failed to clear activity log: {ex.Message}");
+            return new ClearDataResult("activity", false, 0, $"Failed to clear activity log: {ex.Message}", ClearOperationState.Failed);
         }
     }
 
     public int EnforceRetention(DateTimeOffset? nowUtc = null)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return 0;
+        }
+
+        TaskCompletionSource<int> tcs;
+        PersistenceFailureNotice? rejectionNotice = null;
+        lock (_queueSync)
+        {
+            if (!_acceptingWrites || _writerExited)
+            {
+                return 0;
+            }
+
+            if (_pendingBoundedControlCount >= _controlQueueCapacity)
+            {
+                string msg = $"Persistence control queue is saturated ({_controlQueueCapacity} pending items); retention request rejected before admission.";
+                rejectionNotice = RecordWriteFailureLocked("retention", msg, isReliableFailure: false, wasQueueRejection: true);
+                RecordFailureMessageOnly(msg);
+                tcs = null!;
+            }
+            else
+            {
+                tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                long seq = ++_nextSeq;
+                EnqueueControlItemLocked(new ControlWorkItem
+                {
+                    Seq = seq,
+                    Kind = ControlWorkKind.Retention,
+                    RetentionNowUtc = nowUtc ?? DateTimeOffset.UtcNow,
+                    RetentionTcs = tcs,
+                    CountedInBoundedControl = true
+                });
+                _pendingBoundedControlCount++;
+            }
+        }
+
+        if (rejectionNotice is not null)
+        {
+            NotifyPersistenceFailureNonRecursive(rejectionNotice);
+            return 0;
+        }
+
         try
         {
+            return tcs.Task.WaitAsync(DefaultSyncControlTimeout).GetAwaiter().GetResult();
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private int ExecuteRetentionSync(DateTimeOffset nowUtc)
+    {
+        try
+        {
+            _beforeOperationHook?.Invoke("retention");
             using SqliteConnection conn = OpenConfiguredConnection();
-            int removed = EnforceRetentionInternal(conn, nowUtc ?? DateTimeOffset.UtcNow);
+            int removed = EnforceRetentionInternal(conn, nowUtc);
             MarkHealthy();
             return removed;
         }
@@ -1683,6 +2992,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             delNotifs.CommandText = "DELETE FROM notifications WHERE created_at_ms < @cutoff;";
             delNotifs.Parameters.AddWithValue("@cutoff", activityCutoffMs);
             removed += delNotifs.ExecuteNonQuery();
+        }
+
+        // V-15: NEVER remove unresolved operational safety records (is_resolved = 0) during retention cleanup!
+        using (var delServicing = conn.CreateCommand())
+        {
+            delServicing.Transaction = tx;
+            delServicing.CommandText = "DELETE FROM servicing_operations WHERE is_resolved = 1 AND updated_at_ms < @cutoff;";
+            delServicing.Parameters.AddWithValue("@cutoff", activityCutoffMs);
+            removed += delServicing.ExecuteNonQuery();
         }
 
         tx.Commit();
@@ -2009,6 +3327,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         }
     }
 
+    private void RecordFailureMessageOnly(string message)
+    {
+        lock (_statusSync)
+        {
+            _isHealthy = false;
+            _lastError = message;
+        }
+    }
+
     private void RecordFailure(string context, Exception ex, bool attemptEventLog)
     {
         string msg = $"{context}: {ex.Message}";
@@ -2044,6 +3371,95 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         }
     }
 
+    public async Task<PersistenceShutdownResult> ShutdownAsync(
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        TimeSpan effectiveTimeout = timeout ?? DefaultShutdownTimeout;
+        if (effectiveTimeout <= TimeSpan.Zero)
+        {
+            effectiveTimeout = TimeSpan.FromMilliseconds(100);
+        }
+
+        TaskCompletionSource<bool>? shutdownTcs = null;
+        lock (_queueSync)
+        {
+            if (!_shutdownRequested)
+            {
+                _shutdownRequested = true;
+                _acceptingWrites = false;
+                if (!_writerExited)
+                {
+                    shutdownTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    long seq = ++_nextSeq;
+                    EnqueueControlItemLocked(new ControlWorkItem
+                    {
+                        Seq = seq,
+                        Kind = ControlWorkKind.Shutdown,
+                        ShutdownTcs = shutdownTcs
+                    });
+                }
+            }
+        }
+
+        bool timedOut = false;
+        try
+        {
+            await _writerLoopTask.WaitAsync(effectiveTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            timedOut = true;
+            try { _writerAbortCts.Cancel(); } catch { }
+        }
+        catch (OperationCanceledException)
+        {
+            timedOut = true;
+            try { _writerAbortCts.Cancel(); } catch { }
+        }
+        catch
+        {
+            // Writer failure captured below.
+        }
+
+        int failedWrites;
+        int unflushedReliable;
+        string? err;
+        lock (_queueSync)
+        {
+            failedWrites = _shutdownFailedWriteCount;
+            unflushedReliable = _reliableQueue.Count
+                + _controlQueue.Count(c => c.Kind is ControlWorkKind.DurableServicingWrite or ControlWorkKind.ClearActivity or ControlWorkKind.ClearTelemetry);
+            err = _shutdownLastError ?? _lastFailureSinceLastFlush;
+        }
+
+        if (timedOut && string.IsNullOrWhiteSpace(err))
+        {
+            err = $"SQLite persistence shutdown timed out after {effectiveTimeout.TotalMilliseconds:F0} ms with {unflushedReliable} unflushed reliable/control item(s).";
+        }
+
+        bool clean = !timedOut && failedWrites == 0 && unflushedReliable == 0;
+        var result = new PersistenceShutdownResult(
+            CleanShutdown: clean,
+            TimedOut: timedOut,
+            FailedWriteCount: failedWrites,
+            UnflushedReliableCount: unflushedReliable,
+            DroppedTelemetryBatches: DroppedTelemetryBatchCount,
+            Error: clean ? null : err);
+
+        lock (_statusSync)
+        {
+            _lastShutdownResult = result;
+            if (!clean && !string.IsNullOrWhiteSpace(err))
+            {
+                _isHealthy = false;
+                _lastError = err;
+            }
+        }
+
+        return result;
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -2051,14 +3467,11 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             return;
         }
 
-        _writeChannel.Writer.TryComplete();
-        try
+        _ = await ShutdownAsync(DefaultShutdownTimeout).ConfigureAwait(false);
+        if (_writerLoopTask.IsCompleted)
         {
-            await _writerLoopTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Ignore shutdown wait timeout.
+            _writerAbortCts.Dispose();
+            _workSignal.Dispose();
         }
     }
 
@@ -2069,14 +3482,21 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             return;
         }
 
-        _writeChannel.Writer.TryComplete();
         try
         {
-            _writerLoopTask.Wait(TimeSpan.FromSeconds(3));
+            _ = ShutdownAsync(DefaultShutdownTimeout).GetAwaiter().GetResult();
         }
         catch
         {
-            // Ignore shutdown wait timeout.
+            // Bounded shutdown already captured error status.
+        }
+        finally
+        {
+            if (_writerLoopTask.IsCompleted)
+            {
+                _writerAbortCts.Dispose();
+                _workSignal.Dispose();
+            }
         }
     }
 }

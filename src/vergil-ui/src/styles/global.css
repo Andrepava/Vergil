@@ -739,6 +739,65 @@ input[type='checkbox']:disabled {
   overflow: hidden;
 }
 
+.vergil-notif-popover {
+  position: absolute;
+  top: 38px;
+  right: 0;
+  width: min(410px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: 480px;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  z-index: 60;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+}
+
+.vergil-notif-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.vergil-notif-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vergil-notif-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.vergil-notif-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vergil-notif-action-btn {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 11px;
+  white-space: normal;
+  text-align: left;
+  max-width: 100%;
+}
+
 /* Live Telemetry Extensions */
 .vergil-metric-card-clickable {
   transition: border-color 0.15s ease, background-color 0.15s ease;

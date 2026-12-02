@@ -3,6 +3,46 @@ using System.Text.Json.Serialization;
 namespace Vergil.Core.Messaging;
 
 /// <summary>
+/// Strongly typed enum of allowlisted inbound host bridge actions (V-24).
+/// Dispatch and execution-lane routing strictly use this validated typed identifier,
+/// never raw JSON substring matching.
+/// </summary>
+public enum HostBridgeActionKind
+{
+    GetMetadata,
+    NavigationChanged,
+    GetTelemetrySnapshot,
+    GetTelemetryHistory,
+    GetProcesses,
+    GetMonitoringModeStatus,
+    SetMonitoringMode,
+    GetDefenderStatus,
+    QueryActivityEvents,
+    ExportActivityEvents,
+    GetStorageStatistics,
+    ClearStorageData,
+    GetDiagnosticsState,
+    StartDiagnosticsRun,
+    CancelDiagnosticsRun,
+    ExportBatteryReport,
+    GetMaintenanceState,
+    PreviewMaintenanceOperation,
+    ExecuteMaintenanceOperation,
+    ReconcileMaintenanceServicing,
+    GetSecurityUpdatesState,
+    RunDefenderAction,
+    DiscoverWinGetUpdates,
+    ExecuteWinGetUpdates,
+    GetSettings,
+    UpdateSettings,
+    GetNotifications,
+    MarkNotificationsRead,
+    DismissNotification,
+    ClearNotifications,
+    OpenNativeWindowsTool
+}
+
+/// <summary>
 /// Defines the strictly allowlisted IPC action names accepted by the WPF host
 /// and host-pushed event action names sent to the local React UI.
 /// </summary>
@@ -27,6 +67,7 @@ public static class HostBridgeActions
     public const string GetMaintenanceState = "maintenance:getState";
     public const string PreviewMaintenanceOperation = "maintenance:preview";
     public const string ExecuteMaintenanceOperation = "maintenance:execute";
+    public const string ReconcileMaintenanceServicing = "maintenance:reconcile";
     public const string GetSecurityUpdatesState = "security:getState";
     public const string RunDefenderAction = "security:runDefenderAction";
     public const string DiscoverWinGetUpdates = "updates:discover";
@@ -44,39 +85,54 @@ public static class HostBridgeActions
     public const string NotificationsUpdatedEvent = "notifications:updated";
     public const string OpenNotificationsUiEvent = "ui:openNotifications";
 
-    public static readonly IReadOnlySet<string> AllowedRequests = new HashSet<string>(StringComparer.Ordinal)
+    public static readonly IReadOnlyDictionary<string, HostBridgeActionKind> ActionMap =
+        new Dictionary<string, HostBridgeActionKind>(StringComparer.Ordinal)
+        {
+            [GetMetadata] = HostBridgeActionKind.GetMetadata,
+            [NavigationChanged] = HostBridgeActionKind.NavigationChanged,
+            [GetTelemetrySnapshot] = HostBridgeActionKind.GetTelemetrySnapshot,
+            [GetTelemetryHistory] = HostBridgeActionKind.GetTelemetryHistory,
+            [GetProcesses] = HostBridgeActionKind.GetProcesses,
+            [GetMonitoringModeStatus] = HostBridgeActionKind.GetMonitoringModeStatus,
+            [SetMonitoringMode] = HostBridgeActionKind.SetMonitoringMode,
+            [GetDefenderStatus] = HostBridgeActionKind.GetDefenderStatus,
+            [QueryActivityEvents] = HostBridgeActionKind.QueryActivityEvents,
+            [ExportActivityEvents] = HostBridgeActionKind.ExportActivityEvents,
+            [GetStorageStatistics] = HostBridgeActionKind.GetStorageStatistics,
+            [ClearStorageData] = HostBridgeActionKind.ClearStorageData,
+            [GetDiagnosticsState] = HostBridgeActionKind.GetDiagnosticsState,
+            [StartDiagnosticsRun] = HostBridgeActionKind.StartDiagnosticsRun,
+            [CancelDiagnosticsRun] = HostBridgeActionKind.CancelDiagnosticsRun,
+            [ExportBatteryReport] = HostBridgeActionKind.ExportBatteryReport,
+            [GetMaintenanceState] = HostBridgeActionKind.GetMaintenanceState,
+            [PreviewMaintenanceOperation] = HostBridgeActionKind.PreviewMaintenanceOperation,
+            [ExecuteMaintenanceOperation] = HostBridgeActionKind.ExecuteMaintenanceOperation,
+            [ReconcileMaintenanceServicing] = HostBridgeActionKind.ReconcileMaintenanceServicing,
+            [GetSecurityUpdatesState] = HostBridgeActionKind.GetSecurityUpdatesState,
+            [RunDefenderAction] = HostBridgeActionKind.RunDefenderAction,
+            [DiscoverWinGetUpdates] = HostBridgeActionKind.DiscoverWinGetUpdates,
+            [ExecuteWinGetUpdates] = HostBridgeActionKind.ExecuteWinGetUpdates,
+            [GetSettings] = HostBridgeActionKind.GetSettings,
+            [UpdateSettings] = HostBridgeActionKind.UpdateSettings,
+            [GetNotifications] = HostBridgeActionKind.GetNotifications,
+            [MarkNotificationsRead] = HostBridgeActionKind.MarkNotificationsRead,
+            [DismissNotification] = HostBridgeActionKind.DismissNotification,
+            [ClearNotifications] = HostBridgeActionKind.ClearNotifications,
+            [OpenNativeWindowsTool] = HostBridgeActionKind.OpenNativeWindowsTool
+        };
+
+    public static bool TryParseAction(string? action, out HostBridgeActionKind kind)
     {
-        GetMetadata,
-        NavigationChanged,
-        GetTelemetrySnapshot,
-        GetTelemetryHistory,
-        GetProcesses,
-        GetMonitoringModeStatus,
-        SetMonitoringMode,
-        GetDefenderStatus,
-        QueryActivityEvents,
-        ExportActivityEvents,
-        GetStorageStatistics,
-        ClearStorageData,
-        GetDiagnosticsState,
-        StartDiagnosticsRun,
-        CancelDiagnosticsRun,
-        ExportBatteryReport,
-        GetMaintenanceState,
-        PreviewMaintenanceOperation,
-        ExecuteMaintenanceOperation,
-        GetSecurityUpdatesState,
-        RunDefenderAction,
-        DiscoverWinGetUpdates,
-        ExecuteWinGetUpdates,
-        GetSettings,
-        UpdateSettings,
-        GetNotifications,
-        MarkNotificationsRead,
-        DismissNotification,
-        ClearNotifications,
-        OpenNativeWindowsTool
-    };
+        if (string.IsNullOrWhiteSpace(action))
+        {
+            kind = default;
+            return false;
+        }
+
+        return ActionMap.TryGetValue(action, out kind);
+    }
+
+    public static readonly IReadOnlySet<string> AllowedRequests = new HashSet<string>(ActionMap.Keys, StringComparer.Ordinal);
 
     public static readonly IReadOnlySet<string> AllowedNativeWindowsTools = new HashSet<string>(StringComparer.Ordinal)
     {

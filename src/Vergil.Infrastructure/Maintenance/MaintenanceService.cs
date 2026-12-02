@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Maintenance;
@@ -29,11 +30,21 @@ public sealed class MaintenanceService : IMaintenanceService
     private readonly SafeTempCleanupEngine _tempCleanupEngine;
     private readonly IRecycleBinProvider _recycleBinProvider;
     private readonly IPrivilegedMutationAuthorizer? _mutationAuthorizer;
+    private readonly IServicingOperationCoordinator _servicingCoordinator;
+    private readonly IServicingProcessInspector _processInspector;
+    private readonly IServicingReconciliationEvidenceProvider? _evidenceProvider;
+    private readonly bool _requireDurableServicingPersistence;
+    private readonly Action<string>? _servicingPhaseHook;
 
     private readonly object _stateLock = new();
+    private readonly object _reconciliationSync = new();
     private readonly Dictionary<string, MaintenanceExecutionResult> _latestByOp = new(StringComparer.Ordinal);
     private readonly List<MaintenanceExecutionResult> _recentResults = new();
     private readonly List<DetachedServicingReconciliationRecord> _unresolvedDetachedOperations = new();
+    private readonly HashSet<string> _activeOperationInstanceIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _recordedTerminalHistoryInstanceIds = new(StringComparer.Ordinal);
+
+    internal IServicingReconciliationEvidenceProvider? EvidenceProvider => _evidenceProvider;
 
     private MaintenanceProgress _progress = IdleProgress();
     private TempCleanupPreview? _latestTempPreview;
@@ -58,7 +69,42 @@ public sealed class MaintenanceService : IMaintenanceService
         SafeTempCleanupEngine? tempCleanupEngine = null,
         IRecycleBinProvider? recycleBinProvider = null,
         INotificationService? notificationService = null,
-        IPrivilegedMutationAuthorizer? mutationAuthorizer = null)
+        IPrivilegedMutationAuthorizer? mutationAuthorizer = null,
+        IServicingOperationCoordinator? servicingCoordinator = null,
+        IServicingProcessInspector? processInspector = null,
+        IServicingReconciliationEvidenceProvider? evidenceProvider = null,
+        bool requireDurableServicingPersistence = false)
+        : this(
+            elevatedClient,
+            diagnosticsService,
+            persistenceStore,
+            activitySink,
+            tempCleanupEngine,
+            recycleBinProvider,
+            notificationService,
+            mutationAuthorizer,
+            servicingCoordinator,
+            processInspector,
+            evidenceProvider,
+            requireDurableServicingPersistence,
+            servicingPhaseHook: null)
+    {
+    }
+
+    internal MaintenanceService(
+        IElevatedDiagnosticsClient elevatedClient,
+        IDiagnosticsService? diagnosticsService,
+        IPersistenceStore? persistenceStore,
+        IActivityEventSink? activitySink,
+        SafeTempCleanupEngine? tempCleanupEngine,
+        IRecycleBinProvider? recycleBinProvider,
+        INotificationService? notificationService,
+        IPrivilegedMutationAuthorizer? mutationAuthorizer,
+        IServicingOperationCoordinator? servicingCoordinator,
+        IServicingProcessInspector? processInspector,
+        IServicingReconciliationEvidenceProvider? evidenceProvider,
+        bool requireDurableServicingPersistence,
+        Action<string>? servicingPhaseHook)
     {
         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
         _diagnosticsService = diagnosticsService;
@@ -68,8 +114,36 @@ public sealed class MaintenanceService : IMaintenanceService
         _tempCleanupEngine = tempCleanupEngine ?? new SafeTempCleanupEngine();
         _recycleBinProvider = recycleBinProvider ?? new WindowsRecycleBinProvider();
         _mutationAuthorizer = mutationAuthorizer;
+        _servicingCoordinator = servicingCoordinator ?? new ServicingOperationCoordinator(persistenceStore);
+        _processInspector = processInspector ?? new WindowsServicingProcessInspector();
+        _evidenceProvider = evidenceProvider;
+        _requireDurableServicingPersistence = requireDurableServicingPersistence || persistenceStore is not null;
+        _servicingPhaseHook = servicingPhaseHook;
 
+        _servicingCoordinator.RegisterInMemoryUnresolvedCheck(GetUnresolvedDetachedOperations);
         HydrateFromPersistence();
+        // R-011B-01: Startup reconciliation MUST NEVER trigger interactive UAC prompts.
+        ReconcileDurableServicingOperations(allowInteractiveElevation: false);
+    }
+
+    public MaintenanceReconcileResponse ReconcileServicingOperations(bool allowInteractiveElevation = true)
+    {
+        int beforeCount = GetUnresolvedDetachedOperations().Count;
+        ReconcileDurableServicingOperations(allowInteractiveElevation);
+        int afterCount = GetUnresolvedDetachedOperations().Count;
+        int resolved = Math.Max(0, beforeCount - afterCount);
+
+        string message = afterCount == 0
+            ? (resolved > 0
+                ? $"Reconciled and verified {resolved} previously unresolved Windows servicing operation(s). Servicing is now available."
+                : "No unresolved Windows servicing operations remain.")
+            : $"{afterCount} Windows servicing operation(s) remain unresolved (PendingReconciliation or actively running). Incompatible servicing remains blocked until trustworthy terminal evidence is verified.";
+
+        return new MaintenanceReconcileResponse(
+            Attempted: true,
+            RemainingUnresolvedCount: afterCount,
+            ResolvedCount: resolved,
+            Message: message);
     }
 
     public MaintenanceStateSnapshot GetStateSnapshot()
@@ -84,7 +158,8 @@ public sealed class MaintenanceService : IMaintenanceService
                 LatestRecycleBinPreview: _latestRecycleBinPreview,
                 Recommendations: recommendations,
                 LatestByOperationId: new Dictionary<string, MaintenanceExecutionResult>(_latestByOp, StringComparer.Ordinal),
-                RecentResults: _recentResults.ToList());
+                RecentResults: _recentResults.ToList(),
+                UnresolvedServicingOperations: _unresolvedDetachedOperations.ToList());
         }
     }
 
@@ -175,26 +250,20 @@ public sealed class MaintenanceService : IMaintenanceService
             return new MaintenanceExecuteResponse(false, request.OperationId, "Unknown maintenance operation.");
         }
 
-        // Prevent overlapping Windows servicing between Diagnostics and Maintenance.
-        if (def.IsServicingOperation && IsDiagnosticServicingActive())
-        {
-            return new MaintenanceExecuteResponse(false, request.OperationId, "A Windows servicing diagnostic (SFC/DISM) is currently running. Wait for it to finish before starting a servicing maintenance operation.");
-        }
-
-        // R-011A-03: Block incompatible servicing operations while any unresolved PendingReconciliation
-        // servicing operation remains pending within the current application session.
+        // Prevent overlapping Windows servicing between Diagnostics and Maintenance, and check durable unresolved safety records.
         if (def.IsServicingOperation)
         {
-            lock (_stateLock)
+            if (IsDiagnosticServicingActive())
             {
-                if (_unresolvedDetachedOperations.Count > 0)
-                {
-                    DetachedServicingReconciliationRecord activePending = _unresolvedDetachedOperations[^1];
-                    return new MaintenanceExecuteResponse(
-                        false,
-                        request.OperationId,
-                        $"A previous Windows servicing operation ('{activePending.OperationId}') is in PendingReconciliation state and may still be running in the background. Additional Windows servicing operations are blocked until completion is verified.");
-                }
+                return new MaintenanceExecuteResponse(false, request.OperationId, "A Windows servicing diagnostic (SFC/DISM) is currently running. Wait for it to finish before starting a servicing maintenance operation.");
+            }
+
+            if (_servicingCoordinator.HasBlockingCondition(out string? preBlockReason))
+            {
+                return new MaintenanceExecuteResponse(
+                    false,
+                    request.OperationId,
+                    preBlockReason ?? "Another Windows servicing operation is active or in PendingReconciliation state.");
             }
         }
 
@@ -236,62 +305,181 @@ public sealed class MaintenanceService : IMaintenanceService
             }
         }
 
+        IDisposable? servicingLease = null;
+        DurableServicingOperationRecord? durableIntent = null;
+        if (def.IsServicingOperation)
+        {
+            // Concurrency-safe atomic check & reservation AFTER native confirmation (protects against concurrent requests!).
+            if (!_servicingCoordinator.TryReserveServicing("maintenance", def.OperationId, out servicingLease, out string? reserveBlockReason))
+            {
+                return new MaintenanceExecuteResponse(
+                    false,
+                    request.OperationId,
+                    reserveBlockReason ?? "Another Windows servicing operation is already reserved, running, or pending reconciliation.");
+            }
+
+            if (IsDiagnosticServicingActive())
+            {
+                servicingLease?.Dispose();
+                return new MaintenanceExecuteResponse(false, request.OperationId, "A Windows servicing diagnostic (SFC/DISM) is currently running. Wait for it to finish before starting a servicing maintenance operation.");
+            }
+
+            // V-15: Persist durable servicing operation intent BEFORE dispatching any mutating servicing request!
+            string privilegedOp = MapPrivilegedOperation(def.OperationId);
+            string expectedExe = ResolveExpectedServicingExecutableName(privilegedOp);
+            DateTimeOffset intentNow = DateTimeOffset.UtcNow;
+            durableIntent = new DurableServicingOperationRecord(
+                OperationInstanceId: Guid.NewGuid().ToString("N"),
+                RequestId: Guid.NewGuid().ToString("N"),
+                OperationId: def.OperationId,
+                PrivilegedOperation: privilegedOp,
+                DisplayName: def.DisplayName,
+                CreatedAtUtc: intentNow,
+                DispatchedAtUtc: null,
+                UpdatedAtUtc: intentNow,
+                JobId: null,
+                ProcessId: null,
+                ProcessCreationTime100ns: null,
+                ProcessCreationTimeUtc: null,
+                ExpectedExecutableName: expectedExe,
+                CaptureFileReference: null,
+                CaptureFileVolumeSerial: null,
+                CaptureFileIndex: null,
+                ReconciliationState: ServicingReconciliationState.IntentPersisted,
+                IsResolved: false,
+                TerminalStatus: null,
+                ExitCode: null,
+                TerminalEvidence: null,
+                Reason: "Servicing intent persisted durably prior to dispatch.");
+
+            // R-011B-02: Mark instance active BEFORE persisting IntentPersisted so concurrent reconciliation
+            // can never race with active dispatch and prematurely mark it ConfirmedNotStarted.
+            lock (_stateLock)
+            {
+                _activeOperationInstanceIds.Add(durableIntent.OperationInstanceId);
+            }
+
+            if (_requireDurableServicingPersistence)
+            {
+                if (_persistenceStore is null)
+                {
+                    RemoveActiveInstanceId(durableIntent.OperationInstanceId);
+                    servicingLease?.Dispose();
+                    return new MaintenanceExecuteResponse(
+                        false,
+                        request.OperationId,
+                        "Windows servicing mutation rejected: durable persistence store is unavailable; operation intent could not be recorded.");
+                }
+
+                PersistenceWriteResult intentPersist = _persistenceStore.SaveServicingOperationDurable(durableIntent);
+                if (!intentPersist.Succeeded)
+                {
+                    RemoveActiveInstanceId(durableIntent.OperationInstanceId);
+                    servicingLease?.Dispose();
+                    string err = intentPersist.Error ?? "Durable servicing intent could not be persisted to SQLite.";
+                    RecordMaintenanceResult(CreateResult(
+                        def,
+                        MaintenanceOperationStatus.Failed,
+                        intentNow,
+                        DateTimeOffset.UtcNow,
+                        0,
+                        usedElevation: false,
+                        exitCode: null,
+                        0, 0, 0,
+                        failed: 1,
+                        restartRecommended: false,
+                        dataSource: "VERGIL Durable Persistence Guard",
+                        summary: $"Blocked before dispatch: failed to durably persist servicing operation intent ({err}).",
+                        details:
+                        [
+                            err,
+                            "Because operation intent could not be durably recorded, VERGIL refused to dispatch the elevated servicing mutation."
+                        ],
+                        reconciliationState: ServicingReconciliationState.ConfirmedNotStarted));
+
+                    return new MaintenanceExecuteResponse(
+                        false,
+                        request.OperationId,
+                        $"Windows servicing mutation blocked before dispatch: unable to persist durable operation intent ({err}).");
+                }
+            }
+        }
+
         IReadOnlyList<TempFileCandidate>? tempCandidatesSnapshot = null;
         IReadOnlyList<string>? tempRootsSnapshot = null;
         RecycleBinPreview? rbPreviewSnapshot = null;
 
-        lock (_stateLock)
+        try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (_progress.IsRunning)
+            lock (_stateLock)
             {
-                return new MaintenanceExecuteResponse(false, request.OperationId, "Another maintenance operation is already running.");
-            }
+                ObjectDisposedException.ThrowIf(_disposed, this);
 
-            if (request.OperationId == MaintenanceOperationIds.TempFilesCleanup)
-            {
-                if (_latestTempPreview is null
-                    || _approvedTempCandidates is null
-                    || _approvedTempRoots is null
-                    || string.IsNullOrWhiteSpace(request.PreviewId)
-                    || !string.Equals(_latestTempPreview.PreviewId, request.PreviewId, StringComparison.Ordinal))
+                if (_progress.IsRunning)
                 {
-                    return new MaintenanceExecuteResponse(false, request.OperationId, "Generate and review a fresh temporary files preview before confirming deletion.");
+                    if (durableIntent is not null)
+                    {
+                        TryMarkConfirmedNotStarted(durableIntent, "Another maintenance operation started concurrently before dispatch.");
+                        _activeOperationInstanceIds.Remove(durableIntent.OperationInstanceId);
+                    }
+                    servicingLease?.Dispose();
+                    return new MaintenanceExecuteResponse(false, request.OperationId, "Another maintenance operation is already running.");
                 }
 
-                tempCandidatesSnapshot = _approvedTempCandidates;
-                tempRootsSnapshot = _approvedTempRoots;
-                // Consume preview so a stale preview cannot be replayed twice.
-                _latestTempPreview = null;
-                _approvedTempCandidates = null;
-                _approvedTempRoots = null;
-            }
-            else if (request.OperationId == MaintenanceOperationIds.RecycleBinEmpty)
-            {
-                if (_latestRecycleBinPreview is null
-                    || !_latestRecycleBinPreview.IsAvailable
-                    || string.IsNullOrWhiteSpace(request.PreviewId)
-                    || !string.Equals(_latestRecycleBinPreview.PreviewId, request.PreviewId, StringComparison.Ordinal))
+                if (request.OperationId == MaintenanceOperationIds.TempFilesCleanup)
                 {
-                    return new MaintenanceExecuteResponse(false, request.OperationId, "Preview the Recycle Bin first before confirming permanent emptying.");
+                    if (_latestTempPreview is null
+                        || _approvedTempCandidates is null
+                        || _approvedTempRoots is null
+                        || string.IsNullOrWhiteSpace(request.PreviewId)
+                        || !string.Equals(_latestTempPreview.PreviewId, request.PreviewId, StringComparison.Ordinal))
+                    {
+                        return new MaintenanceExecuteResponse(false, request.OperationId, "Generate and review a fresh temporary files preview before confirming deletion.");
+                    }
+
+                    tempCandidatesSnapshot = _approvedTempCandidates;
+                    tempRootsSnapshot = _approvedTempRoots;
+                    // Consume preview so a stale preview cannot be replayed twice.
+                    _latestTempPreview = null;
+                    _approvedTempCandidates = null;
+                    _approvedTempRoots = null;
+                }
+                else if (request.OperationId == MaintenanceOperationIds.RecycleBinEmpty)
+                {
+                    if (_latestRecycleBinPreview is null
+                        || !_latestRecycleBinPreview.IsAvailable
+                        || string.IsNullOrWhiteSpace(request.PreviewId)
+                        || !string.Equals(_latestRecycleBinPreview.PreviewId, request.PreviewId, StringComparison.Ordinal))
+                    {
+                        return new MaintenanceExecuteResponse(false, request.OperationId, "Preview the Recycle Bin first before confirming permanent emptying.");
+                    }
+
+                    rbPreviewSnapshot = _latestRecycleBinPreview;
+                    _latestRecycleBinPreview = null;
                 }
 
-                rbPreviewSnapshot = _latestRecycleBinPreview;
-                _latestRecycleBinPreview = null;
+                _progress = new MaintenanceProgress(
+                    IsRunning: true,
+                    ActiveOperationId: def.OperationId,
+                    ActiveOperationName: def.DisplayName,
+                    IsServicingOperation: def.IsServicingOperation,
+                    ProgressPercent: def.IsServicingOperation ? null : 0,
+                    StatusMessage: $"Starting {def.DisplayName}...",
+                    StartedAtUtc: DateTimeOffset.UtcNow);
             }
-
-            _progress = new MaintenanceProgress(
-                IsRunning: true,
-                ActiveOperationId: def.OperationId,
-                ActiveOperationName: def.DisplayName,
-                IsServicingOperation: def.IsServicingOperation,
-                ProgressPercent: def.IsServicingOperation ? null : 0,
-                StatusMessage: $"Starting {def.DisplayName}...",
-                StartedAtUtc: DateTimeOffset.UtcNow);
+        }
+        catch
+        {
+            if (durableIntent is not null)
+            {
+                TryMarkConfirmedNotStarted(durableIntent, "Maintenance service rejected execution before dispatch.");
+                RemoveActiveInstanceId(durableIntent.OperationInstanceId);
+            }
+            servicingLease?.Dispose();
+            throw;
         }
 
-        _ = Task.Run(() => RunOperationAsync(def, tempCandidatesSnapshot, tempRootsSnapshot, rbPreviewSnapshot));
+        _ = Task.Run(() => RunOperationAsync(def, tempCandidatesSnapshot, tempRootsSnapshot, rbPreviewSnapshot, durableIntent, servicingLease));
         return new MaintenanceExecuteResponse(true, def.OperationId, $"Started {def.DisplayName}.");
     }
 
@@ -299,7 +487,9 @@ public sealed class MaintenanceService : IMaintenanceService
         MaintenanceOperationDefinition def,
         IReadOnlyList<TempFileCandidate>? tempCandidates,
         IReadOnlyList<string>? tempRoots,
-        RecycleBinPreview? rbPreview)
+        RecycleBinPreview? rbPreview,
+        DurableServicingOperationRecord? durableIntent,
+        IDisposable? servicingLease)
     {
         MaintenanceExecutionResult result;
         try
@@ -310,7 +500,7 @@ public sealed class MaintenanceService : IMaintenanceService
                 MaintenanceOperationIds.RecycleBinEmpty => ExecuteRecycleBinEmpty(def, rbPreview!),
                 MaintenanceOperationIds.DismStartComponentCleanup
                 or MaintenanceOperationIds.DismRestoreHealth
-                or MaintenanceOperationIds.SfcScanNow => await ExecuteElevatedServicingAsync(def).ConfigureAwait(false),
+                or MaintenanceOperationIds.SfcScanNow => await ExecuteElevatedServicingAsync(def, durableIntent!).ConfigureAwait(false),
                 _ => CreateResult(def, MaintenanceOperationStatus.Failed, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 0,
                     false, null, 0, 0, 0, 1, false, "VERGIL Maintenance", "Unsupported operation.", Array.Empty<string>())
             };
@@ -318,9 +508,50 @@ public sealed class MaintenanceService : IMaintenanceService
         catch (Exception ex)
         {
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            result = CreateResult(def, MaintenanceOperationStatus.Failed, now, now, 0,
-                def.RequiresElevation, null, 0, 0, 0, 1, false, "VERGIL Maintenance",
-                $"Maintenance operation failed unexpectedly: {ex.Message}", [ex.Message]);
+            if (durableIntent is not null)
+            {
+                // R-011B-02: Unexpected exception during servicing execution must NEVER release incompatible-operation
+                // protection; retain PendingReconciliation conservatively.
+                string reason = $"Unexpected error during Windows servicing execution ({ex.Message}); retaining PendingReconciliation.";
+                _ = TryCommitDurableServicingTransition(durableIntent with
+                {
+                    UpdatedAtUtc = now,
+                    ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                    IsResolved = false,
+                    Reason = reason
+                });
+                UpsertInMemoryUnresolved(new DetachedServicingReconciliationRecord(
+                    OperationId: def.OperationId,
+                    PrivilegedOperation: durableIntent.PrivilegedOperation,
+                    JobId: durableIntent.JobId,
+                    StartedAtUtc: durableIntent.DispatchedAtUtc ?? durableIntent.CreatedAtUtc,
+                    DetachedProcessId: durableIntent.ProcessId,
+                    CaptureFilePath: durableIntent.CaptureFileReference,
+                    Reason: reason,
+                    RequestId: durableIntent.RequestId,
+                    StartupIndeterminate: true,
+                    ProcessCreationTimeUtc: durableIntent.ProcessCreationTimeUtc,
+                    OperationInstanceId: durableIntent.OperationInstanceId,
+                    ProcessCreationTime100ns: durableIntent.ProcessCreationTime100ns,
+                    ReconciliationState: ServicingReconciliationState.PendingReconciliation));
+                result = CreateResult(def, MaintenanceOperationStatus.PendingReconciliation, now, now, 0,
+                    true, null, 0, 0, 0, 0, false, "VERGIL Maintenance",
+                    reason, [ex.Message], reconciliationState: ServicingReconciliationState.PendingReconciliation);
+            }
+            else
+            {
+                result = CreateResult(def, MaintenanceOperationStatus.Failed, now, now, 0,
+                    def.RequiresElevation, null, 0, 0, 0, 1, false, "VERGIL Maintenance",
+                    $"Maintenance operation failed unexpectedly: {ex.Message}", [ex.Message]);
+            }
+        }
+        finally
+        {
+            if (durableIntent is not null)
+            {
+                RemoveActiveInstanceId(durableIntent.OperationInstanceId);
+            }
+            servicingLease?.Dispose();
         }
 
         RecordMaintenanceResult(result);
@@ -444,39 +675,115 @@ public sealed class MaintenanceService : IMaintenanceService
             details: ["Emptied under current standard-user identity via SHEmptyRecycleBinW."]);
     }
 
-    private async Task<MaintenanceExecutionResult> ExecuteElevatedServicingAsync(MaintenanceOperationDefinition def)
+    private async Task<MaintenanceExecutionResult> ExecuteElevatedServicingAsync(
+        MaintenanceOperationDefinition def,
+        DurableServicingOperationRecord durableRecord)
     {
         DateTimeOffset started = DateTimeOffset.UtcNow;
         var sw = Stopwatch.StartNew();
 
-        string privilegedOp = def.OperationId switch
-        {
-            MaintenanceOperationIds.DismStartComponentCleanup => PrivilegedOperations.MaintDismStartComponentCleanup,
-            MaintenanceOperationIds.DismRestoreHealth => PrivilegedOperations.MaintDismRestoreHealth,
-            MaintenanceOperationIds.SfcScanNow => PrivilegedOperations.MaintSfcScanNow,
-            _ => throw new InvalidOperationException("Unsupported servicing operation.")
-        };
+        string privilegedOp = durableRecord.PrivilegedOperation;
+        _servicingPhaseHook?.Invoke("after-intent-before-dispatch");
 
         UpdateProgress(null, $"Requesting operation-scoped administrative elevation for {def.DisplayName}...");
 
-        // V-13 / R-011A-02 / R-011A-03: Always launch a dedicated single-operation-scoped elevated session
-        // (never falling back to a read-only session) and handle NotStarted / Started / Indeterminate explicitly.
-        PrivilegedOperationStartResult startResult = _elevatedClient.StartScopedMutatingOperation(privilegedOp);
+        // V-15: Durably mark dispatch boundary immediately before invoking elevated client/IPC.
+        DateTimeOffset dispatchUtc = DateTimeOffset.UtcNow;
+        durableRecord = durableRecord with
+        {
+            DispatchedAtUtc = dispatchUtc,
+            UpdatedAtUtc = dispatchUtc,
+            ReconciliationState = ServicingReconciliationState.Dispatching,
+            Reason = "Dispatching operation-scoped elevated servicing request."
+        };
+        if (_requireDurableServicingPersistence && _persistenceStore is not null)
+        {
+            PersistenceWriteResult dispatchPersist = _persistenceStore.SaveServicingOperationDurable(durableRecord);
+            if (!dispatchPersist.Succeeded)
+            {
+                sw.Stop();
+                string err = dispatchPersist.Error ?? "Failed to persist dispatching state before IPC transmission.";
+                TryMarkConfirmedNotStarted(durableRecord, $"Dispatch aborted before IPC because durable state transition failed: {err}");
+                return CreateResult(
+                    def,
+                    MaintenanceOperationStatus.Failed,
+                    started,
+                    DateTimeOffset.UtcNow,
+                    sw.ElapsedMilliseconds,
+                    usedElevation: false,
+                    exitCode: null,
+                    0, 0, 0,
+                    failed: 1,
+                    restartRecommended: false,
+                    dataSource: "VERGIL Durable Persistence Guard",
+                    summary: $"Blocked before dispatch: failed to record dispatch boundary ({err}).",
+                    details: [err],
+                    reconciliationState: ServicingReconciliationState.ConfirmedNotStarted);
+            }
+        }
+
+        // V-13 / R-011A-02 / R-011A-03 / V-15: Always launch a dedicated single-operation-scoped elevated session
+        // carrying our durably persisted RequestId, and handle NotStarted / Started / Indeterminate explicitly.
+        PrivilegedOperationStartResult startResult = _elevatedClient.StartScopedMutatingOperation(privilegedOp, durableRecord.RequestId);
 
         if (startResult.Outcome == PrivilegedOperationStartOutcome.NotStarted)
         {
             sw.Stop();
+            DateTimeOffset notStartedAt = DateTimeOffset.UtcNow;
             string reason = startResult.Error ?? "Administrative elevation was unavailable, declined, or rejected before operation start.";
             bool isUnavailable = reason.Contains("declined", StringComparison.OrdinalIgnoreCase)
                 || reason.Contains("Program Files", StringComparison.OrdinalIgnoreCase)
                 || reason.Contains("untrusted", StringComparison.OrdinalIgnoreCase)
                 || reason.Contains("blocked", StringComparison.OrdinalIgnoreCase);
 
+            MaintenanceOperationStatus notStartedStatus = isUnavailable
+                ? MaintenanceOperationStatus.Unavailable
+                : MaintenanceOperationStatus.Failed;
+
+            DurableServicingOperationRecord notStartedRecord = durableRecord with
+            {
+                UpdatedAtUtc = notStartedAt,
+                ReconciliationState = ServicingReconciliationState.ConfirmedNotStarted,
+                IsResolved = true,
+                TerminalStatus = notStartedStatus,
+                TerminalEvidence = "ConfirmedNotStarted (pre-dispatch or authenticated NotDispatched)",
+                Reason = reason
+            };
+
+            PersistenceWriteResult notStartedCommit = TryCommitDurableServicingTransition(notStartedRecord);
+            if (!notStartedCommit.Succeeded)
+            {
+                string persistErr = notStartedCommit.Error ?? "Failed to persist ConfirmedNotStarted terminal transition.";
+                string combined = $"Operation did not start ({reason}), but durable reconciliation update failed ({persistErr}); retaining servicing protection until persisted cleanly.";
+                UpsertInMemoryUnresolved(ToDetachedRecord(durableRecord with
+                {
+                    UpdatedAtUtc = notStartedAt,
+                    ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                    IsResolved = false,
+                    Reason = combined
+                }));
+
+                return CreateResult(
+                    def,
+                    MaintenanceOperationStatus.PendingReconciliation,
+                    started,
+                    notStartedAt,
+                    sw.ElapsedMilliseconds,
+                    usedElevation: !isUnavailable,
+                    exitCode: null,
+                    0, 0, 0, 0,
+                    restartRecommended: false,
+                    dataSource: "Vergil.Launcher / Vergil.Elevated",
+                    summary: combined,
+                    details: [reason, $"Durable persistence error: {persistErr}"],
+                    reconciliationState: ServicingReconciliationState.PendingReconciliation);
+            }
+
             return CreateResult(
                 def,
-                isUnavailable ? MaintenanceOperationStatus.Unavailable : MaintenanceOperationStatus.Failed,
+                notStartedStatus,
                 started,
-                DateTimeOffset.UtcNow,
+                notStartedAt,
                 sw.ElapsedMilliseconds,
                 usedElevation: !isUnavailable,
                 exitCode: null,
@@ -485,7 +792,8 @@ public sealed class MaintenanceService : IMaintenanceService
                 restartRecommended: false,
                 dataSource: "Vergil.Launcher / Vergil.Elevated",
                 summary: reason,
-                details: [reason]);
+                details: [reason],
+                reconciliationState: ServicingReconciliationState.ConfirmedNotStarted);
         }
 
         if (startResult.Outcome == PrivilegedOperationStartOutcome.Indeterminate
@@ -497,19 +805,28 @@ public sealed class MaintenanceService : IMaintenanceService
             string indeterminateReason = startResult.Error
                 ?? "Privileged operation dispatch outcome is indeterminate; the Windows servicing operation may have started and may still be running in the background.";
 
-            lock (_stateLock)
+            durableRecord = durableRecord with
             {
-                _unresolvedDetachedOperations.Add(new DetachedServicingReconciliationRecord(
-                    OperationId: def.OperationId,
-                    PrivilegedOperation: privilegedOp,
-                    JobId: startResult.Payload?.JobId,
-                    StartedAtUtc: startResult.AttemptedAtUtc,
-                    DetachedProcessId: null,
-                    CaptureFilePath: null,
-                    Reason: indeterminateReason,
-                    RequestId: startResult.RequestId,
-                    StartupIndeterminate: true));
-            }
+                UpdatedAtUtc = indeterminateAt,
+                JobId = startResult.Payload?.JobId ?? durableRecord.JobId,
+                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                IsResolved = false,
+                Reason = indeterminateReason
+            };
+            _ = TryCommitDurableServicingTransition(durableRecord);
+
+            UpsertInMemoryUnresolved(new DetachedServicingReconciliationRecord(
+                OperationId: def.OperationId,
+                PrivilegedOperation: privilegedOp,
+                JobId: durableRecord.JobId,
+                StartedAtUtc: startResult.AttemptedAtUtc,
+                DetachedProcessId: null,
+                CaptureFilePath: null,
+                Reason: indeterminateReason,
+                RequestId: startResult.RequestId,
+                StartupIndeterminate: true,
+                OperationInstanceId: durableRecord.OperationInstanceId,
+                ReconciliationState: ServicingReconciliationState.PendingReconciliation));
 
             return CreateResult(
                 def,
@@ -526,18 +843,41 @@ public sealed class MaintenanceService : IMaintenanceService
                 details:
                 [
                     indeterminateReason,
-                    $"RequestId: {startResult.RequestId}",
+                    $"OperationInstanceId: {durableRecord.OperationInstanceId}; RequestId: {startResult.RequestId}",
                     "VERGIL did not automatically retry or forcibly terminate any potentially active Windows servicing process.",
-                    "Additional Windows servicing operations are blocked in this session until completion is verified in C:\\Windows\\Logs\\DISM\\dism.log or C:\\Windows\\Logs\\CBS\\CBS.log."
-                ]);
+                    "Additional Windows servicing operations and servicing diagnostics remain blocked across restarts until trustworthy terminal evidence is verified."
+                ],
+                reconciliationState: ServicingReconciliationState.PendingReconciliation);
         }
 
         ElevatedDiagnosticJobStartPayload job = startResult.Payload;
+        bool initialIdentityKnown = job.DetachedProcessId.HasValue && job.ProcessCreationTime100ns.HasValue;
+        durableRecord = durableRecord with
+        {
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            JobId = job.JobId,
+            ProcessId = job.DetachedProcessId ?? durableRecord.ProcessId,
+            ProcessCreationTime100ns = job.ProcessCreationTime100ns ?? durableRecord.ProcessCreationTime100ns,
+            ProcessCreationTimeUtc = job.ProcessCreationTimeUtc ?? durableRecord.ProcessCreationTimeUtc,
+            CaptureFileReference = job.CaptureFileName ?? durableRecord.CaptureFileReference,
+            CaptureFileVolumeSerial = job.CaptureFileVolumeSerial ?? durableRecord.CaptureFileVolumeSerial,
+            CaptureFileIndex = job.CaptureFileIndex ?? durableRecord.CaptureFileIndex,
+            ReconciliationState = initialIdentityKnown
+                ? ServicingReconciliationState.RunningDetached
+                : ServicingReconciliationState.AcceptedPendingLaunch,
+            IsResolved = false,
+            Reason = initialIdentityKnown
+                ? $"Detached servicing process PID {job.DetachedProcessId} started."
+                : "Worker accepted servicing job; awaiting detached process identity."
+        };
+        _ = TryCommitDurableServicingTransition(durableRecord);
+
         UpdateProgress(null, $"Running {def.DisplayName} (Windows servicing — cannot be force-cancelled)...");
 
         ElevatedDiagnosticJobStatusPayload? finalStatus = null;
         ElevatedDiagnosticJobStatusPayload? lastObservedStatus = null;
         string? pollError = null;
+        bool persistedProcessIdentity = initialIdentityKnown;
 
         using (startResult.Session)
         {
@@ -552,6 +892,27 @@ public sealed class MaintenanceService : IMaintenanceService
                 }
 
                 lastObservedStatus = status;
+
+                // Persist newly observed detached PID + creation time + verified capture reference as soon as observed.
+                if (!persistedProcessIdentity && status.DetachedProcessId.HasValue)
+                {
+                    durableRecord = durableRecord with
+                    {
+                        UpdatedAtUtc = DateTimeOffset.UtcNow,
+                        ProcessId = status.DetachedProcessId,
+                        ProcessCreationTime100ns = status.ProcessCreationTime100ns ?? durableRecord.ProcessCreationTime100ns,
+                        ProcessCreationTimeUtc = status.ProcessCreationTimeUtc ?? durableRecord.ProcessCreationTimeUtc,
+                        CaptureFileReference = status.CaptureFileName
+                            ?? (string.IsNullOrWhiteSpace(status.CaptureFilePath) ? durableRecord.CaptureFileReference : Path.GetFileName(status.CaptureFilePath)),
+                        CaptureFileVolumeSerial = status.CaptureFileVolumeSerial ?? durableRecord.CaptureFileVolumeSerial,
+                        CaptureFileIndex = status.CaptureFileIndex ?? durableRecord.CaptureFileIndex,
+                        ReconciliationState = ServicingReconciliationState.RunningDetached,
+                        IsResolved = false,
+                        Reason = $"Detached servicing process PID {status.DetachedProcessId.Value} active."
+                    };
+                    _ = TryCommitDurableServicingTransition(durableRecord);
+                    persistedProcessIdentity = true;
+                }
 
                 if (status.PendingReconciliation)
                 {
@@ -581,22 +942,43 @@ public sealed class MaintenanceService : IMaintenanceService
         // V-15: Never report Completed when worker disconnected or exited while detached servicing was in flight.
         if (finalStatus is null)
         {
-            int? observedDetachedPid = lastObservedStatus?.DetachedProcessId ?? job.DetachedProcessId;
+            int? observedDetachedPid = lastObservedStatus?.DetachedProcessId ?? job.DetachedProcessId ?? durableRecord.ProcessId;
+            long? observedCtime100ns = lastObservedStatus?.ProcessCreationTime100ns ?? job.ProcessCreationTime100ns ?? durableRecord.ProcessCreationTime100ns;
+            DateTimeOffset? observedCtimeUtc = lastObservedStatus?.ProcessCreationTimeUtc ?? job.ProcessCreationTimeUtc ?? durableRecord.ProcessCreationTimeUtc;
+            string? observedCaptureRef = lastObservedStatus?.CaptureFileName
+                ?? (string.IsNullOrWhiteSpace(lastObservedStatus?.CaptureFilePath) ? durableRecord.CaptureFileReference : Path.GetFileName(lastObservedStatus.CaptureFilePath));
             bool confirmedDetachedLaunch = observedDetachedPid.HasValue || job.DetachedProcessStarted;
             string unresolvedReason = pollError ?? "IPC disconnected while detached Windows servicing was running.";
-            lock (_stateLock)
+
+            durableRecord = durableRecord with
             {
-                _unresolvedDetachedOperations.Add(new DetachedServicingReconciliationRecord(
-                    OperationId: def.OperationId,
-                    PrivilegedOperation: privilegedOp,
-                    JobId: job.JobId,
-                    StartedAtUtc: started,
-                    DetachedProcessId: observedDetachedPid,
-                    CaptureFilePath: lastObservedStatus?.CaptureFilePath,
-                    Reason: unresolvedReason,
-                    RequestId: startResult.RequestId,
-                    StartupIndeterminate: !confirmedDetachedLaunch));
-            }
+                UpdatedAtUtc = completedAt,
+                ProcessId = observedDetachedPid,
+                ProcessCreationTime100ns = observedCtime100ns,
+                ProcessCreationTimeUtc = observedCtimeUtc,
+                CaptureFileReference = observedCaptureRef,
+                CaptureFileVolumeSerial = lastObservedStatus?.CaptureFileVolumeSerial ?? durableRecord.CaptureFileVolumeSerial,
+                CaptureFileIndex = lastObservedStatus?.CaptureFileIndex ?? durableRecord.CaptureFileIndex,
+                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                IsResolved = false,
+                Reason = unresolvedReason
+            };
+            _ = TryCommitDurableServicingTransition(durableRecord);
+
+            UpsertInMemoryUnresolved(new DetachedServicingReconciliationRecord(
+                OperationId: def.OperationId,
+                PrivilegedOperation: privilegedOp,
+                JobId: job.JobId,
+                StartedAtUtc: started,
+                DetachedProcessId: observedDetachedPid,
+                CaptureFilePath: lastObservedStatus?.CaptureFilePath ?? observedCaptureRef,
+                Reason: unresolvedReason,
+                RequestId: startResult.RequestId,
+                StartupIndeterminate: !confirmedDetachedLaunch,
+                ProcessCreationTimeUtc: observedCtimeUtc,
+                OperationInstanceId: durableRecord.OperationInstanceId,
+                ProcessCreationTime100ns: observedCtime100ns,
+                ReconciliationState: ServicingReconciliationState.PendingReconciliation));
 
             var details = new List<string>
             {
@@ -604,7 +986,7 @@ public sealed class MaintenanceService : IMaintenanceService
                     ? "The Windows servicing process was confirmed launched detached from VERGIL's Job Object and was NOT forcibly terminated."
                     : "The servicing job was accepted by Vergil.Elevated, but the connection ended before detached process creation could be confirmed; no servicing process was forcibly terminated.",
                 "Outcome is PendingReconciliation (not Completed) because the elevated worker exited or disconnected before exit status could be observed.",
-                $"RequestId: {startResult.RequestId}; JobId: {job.JobId}",
+                $"OperationInstanceId: {durableRecord.OperationInstanceId}; RequestId: {startResult.RequestId}; JobId: {job.JobId}",
                 "Inspect C:\\Windows\\Logs\\DISM\\dism.log or C:\\Windows\\Logs\\CBS\\CBS.log to verify final completion."
             };
             if (observedDetachedPid is int detachedPid)
@@ -617,33 +999,198 @@ public sealed class MaintenanceService : IMaintenanceService
                 usedElevation: true, exitCode: null, 0, 0, 0, 0, false,
                 dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
                 summary: unresolvedReason,
-                details: details);
+                details: details,
+                reconciliationState: ServicingReconciliationState.PendingReconciliation);
         }
 
         string combinedOutput = CombineOutput(finalStatus.StdOut, finalStatus.StdErr);
-        if (!string.IsNullOrWhiteSpace(finalStatus.Error) && finalStatus.ExitCode is null)
+        int? finalPid = finalStatus.DetachedProcessId ?? durableRecord.ProcessId;
+        long? finalCtime100ns = finalStatus.ProcessCreationTime100ns ?? durableRecord.ProcessCreationTime100ns;
+        DateTimeOffset? finalCtimeUtc = finalStatus.ProcessCreationTimeUtc ?? durableRecord.ProcessCreationTimeUtc;
+        string? finalCaptureRef = finalStatus.CaptureFileName
+            ?? (string.IsNullOrWhiteSpace(finalStatus.CaptureFilePath) ? durableRecord.CaptureFileReference : Path.GetFileName(finalStatus.CaptureFilePath));
+
+        // R-011B-02: Separate confirmed pre-launch failure from unverified worker errors without exit codes.
+        // Never mark an operation resolved merely because the worker reported an exception!
+        if (finalStatus.ExitCode is null)
         {
+            bool confirmedFailedBeforeLaunch = finalStatus.ConfirmedFailedBeforeLaunch
+                && finalPid is null
+                && !job.DetachedProcessStarted;
+
+            if (confirmedFailedBeforeLaunch && !string.IsNullOrWhiteSpace(finalStatus.Error))
+            {
+                DurableServicingOperationRecord preLaunchFailRec = durableRecord with
+                {
+                    UpdatedAtUtc = completedAt,
+                    ReconciliationState = ServicingReconciliationState.Failed,
+                    IsResolved = true,
+                    TerminalStatus = MaintenanceOperationStatus.Failed,
+                    ExitCode = null,
+                    TerminalEvidence = $"ConfirmedFailedBeforeLaunch: {finalStatus.Error}",
+                    Reason = finalStatus.Error
+                };
+
+                PersistenceWriteResult preFailCommit = TryCommitDurableServicingTransition(preLaunchFailRec);
+                if (!preFailCommit.Succeeded)
+                {
+                    string persistErr = preFailCommit.Error ?? "Failed to commit FailedBeforeLaunch transition.";
+                    string msg = $"Servicing failed before process launch ({finalStatus.Error}), but durable state commit failed ({persistErr}); retaining servicing protection until persisted.";
+                    UpsertInMemoryUnresolved(ToDetachedRecord(durableRecord with
+                    {
+                        UpdatedAtUtc = completedAt,
+                        ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                        IsResolved = false,
+                        Reason = msg
+                    }));
+
+                    return CreateResult(
+                        def, MaintenanceOperationStatus.PendingReconciliation, started, completedAt, sw.ElapsedMilliseconds,
+                        usedElevation: true, exitCode: null, 0, 0, 0, 0, false,
+                        dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
+                        summary: msg,
+                        details: [finalStatus.Error, $"Durable persistence error: {persistErr}"],
+                        rawOutput: combinedOutput,
+                        reconciliationState: ServicingReconciliationState.PendingReconciliation);
+                }
+
+                MarkTerminalHistoryRecorded(durableRecord.OperationInstanceId);
+                return CreateResult(
+                    def, MaintenanceOperationStatus.Failed, started, completedAt, sw.ElapsedMilliseconds,
+                    usedElevation: true, exitCode: null, 0, 0, 0, 1, false,
+                    dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
+                    summary: finalStatus.Error,
+                    details: [finalStatus.Error],
+                    rawOutput: combinedOutput,
+                    reconciliationState: ServicingReconciliationState.Failed);
+            }
+
+            // Worker reported an error or completion without a trustworthy exit code and without confirmed pre-launch rejection.
+            string unverifiedReason = !string.IsNullOrWhiteSpace(finalStatus.Error)
+                ? $"Worker reported an error without verified process termination ({finalStatus.Error}); retaining PendingReconciliation."
+                : "Worker reported completion without a verified servicing exit code; retaining PendingReconciliation.";
+
+            durableRecord = durableRecord with
+            {
+                UpdatedAtUtc = completedAt,
+                ProcessId = finalPid,
+                ProcessCreationTime100ns = finalCtime100ns,
+                ProcessCreationTimeUtc = finalCtimeUtc,
+                CaptureFileReference = finalCaptureRef,
+                CaptureFileVolumeSerial = finalStatus.CaptureFileVolumeSerial ?? durableRecord.CaptureFileVolumeSerial,
+                CaptureFileIndex = finalStatus.CaptureFileIndex ?? durableRecord.CaptureFileIndex,
+                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                IsResolved = false,
+                Reason = unverifiedReason
+            };
+            _ = TryCommitDurableServicingTransition(durableRecord);
+            UpsertInMemoryUnresolved(ToDetachedRecord(durableRecord));
+
             return CreateResult(
-                def, MaintenanceOperationStatus.Failed, started, completedAt, sw.ElapsedMilliseconds,
-                usedElevation: true, exitCode: null, 0, 0, 0, 1, false,
+                def, MaintenanceOperationStatus.PendingReconciliation, started, completedAt, sw.ElapsedMilliseconds,
+                usedElevation: true, exitCode: null, 0, 0, 0, 0, false,
                 dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
-                summary: finalStatus.Error,
-                details: [finalStatus.Error],
-                rawOutput: combinedOutput);
+                summary: unverifiedReason,
+                details:
+                [
+                    unverifiedReason,
+                    $"OperationInstanceId: {durableRecord.OperationInstanceId}; RequestId: {startResult.RequestId}; JobId: {job.JobId}",
+                    "Incompatible Windows servicing operations remain blocked until trustworthy terminal evidence is verified."
+                ],
+                rawOutput: combinedOutput,
+                reconciliationState: ServicingReconciliationState.PendingReconciliation);
         }
 
-        int exitCode = finalStatus.ExitCode ?? -1;
-        ClassifiedMaintenanceOutput classified = def.OperationId switch
+        int exitCode = finalStatus.ExitCode.Value;
+        ClassifiedMaintenanceOutput classified = ClassifyServicingOutput(def.OperationId, exitCode, finalStatus.StdOut, finalStatus.StdErr);
+
+        // Conservative guard: never resolve exit code 0 as Completed when output is incomplete/ambiguous.
+        if (classified.Status == MaintenanceOperationStatus.Inconclusive && exitCode == 0)
         {
-            MaintenanceOperationIds.DismStartComponentCleanup =>
-                MaintenanceOutputClassifier.ClassifyDismStartComponentCleanup(exitCode, finalStatus.StdOut, finalStatus.StdErr),
-            MaintenanceOperationIds.DismRestoreHealth =>
-                MaintenanceOutputClassifier.ClassifyDismRestoreHealth(exitCode, finalStatus.StdOut, finalStatus.StdErr),
-            MaintenanceOperationIds.SfcScanNow =>
-                MaintenanceOutputClassifier.ClassifySfcScanNow(exitCode, finalStatus.StdOut, finalStatus.StdErr),
-            _ => new ClassifiedMaintenanceOutput(MaintenanceOperationStatus.Inconclusive, false, "Unclassified servicing output.", Array.Empty<string>())
+            string ambigReason = $"Servicing exited with code 0 for '{def.OperationId}', but captured output was incomplete or ambiguous; retaining PendingReconciliation.";
+            durableRecord = durableRecord with
+            {
+                UpdatedAtUtc = completedAt,
+                ProcessId = finalPid,
+                ProcessCreationTime100ns = finalCtime100ns,
+                ProcessCreationTimeUtc = finalCtimeUtc,
+                CaptureFileReference = finalCaptureRef,
+                CaptureFileVolumeSerial = finalStatus.CaptureFileVolumeSerial ?? durableRecord.CaptureFileVolumeSerial,
+                CaptureFileIndex = finalStatus.CaptureFileIndex ?? durableRecord.CaptureFileIndex,
+                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                IsResolved = false,
+                Reason = ambigReason
+            };
+            _ = TryCommitDurableServicingTransition(durableRecord);
+            UpsertInMemoryUnresolved(ToDetachedRecord(durableRecord));
+
+            return CreateResult(
+                def, MaintenanceOperationStatus.PendingReconciliation, started, completedAt, sw.ElapsedMilliseconds,
+                usedElevation: true, exitCode: exitCode, 0, 0, 0, 0, false,
+                dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
+                summary: ambigReason,
+                details: [ambigReason],
+                rawOutput: combinedOutput,
+                reconciliationState: ServicingReconciliationState.PendingReconciliation);
+        }
+
+        ServicingReconciliationState terminalReconState = MapStatusToReconciliationState(classified.Status);
+        DurableServicingOperationRecord terminalRecord = durableRecord with
+        {
+            UpdatedAtUtc = completedAt,
+            ProcessId = finalPid,
+            ProcessCreationTime100ns = finalCtime100ns,
+            ProcessCreationTimeUtc = finalCtimeUtc,
+            CaptureFileReference = finalCaptureRef,
+            CaptureFileVolumeSerial = finalStatus.CaptureFileVolumeSerial ?? durableRecord.CaptureFileVolumeSerial,
+            CaptureFileIndex = finalStatus.CaptureFileIndex ?? durableRecord.CaptureFileIndex,
+            ReconciliationState = terminalReconState,
+            IsResolved = true,
+            TerminalStatus = classified.Status,
+            ExitCode = exitCode,
+            TerminalEvidence = $"ExitCode={exitCode}; Summary={classified.Summary}",
+            Reason = classified.Summary
         };
 
+        // R-011B-02: Do NOT release unresolved-operation protection unless the terminal transition commits durably!
+        PersistenceWriteResult terminalCommit = TryCommitDurableServicingTransition(terminalRecord);
+        if (!terminalCommit.Succeeded)
+        {
+            string persistErr = terminalCommit.Error ?? "Failed to persist terminal servicing transition.";
+            string persistenceFailureSummary =
+                $"Observed servicing outcome: {classified.Status} (exit code {exitCode}: {classified.Summary}), " +
+                $"but durable terminal state could not be persisted ({persistErr}). Incompatible servicing remains blocked until reconciliation commits cleanly.";
+
+            UpsertInMemoryUnresolved(ToDetachedRecord(durableRecord with
+            {
+                UpdatedAtUtc = completedAt,
+                ProcessId = finalPid,
+                ProcessCreationTime100ns = finalCtime100ns,
+                ProcessCreationTimeUtc = finalCtimeUtc,
+                CaptureFileReference = finalCaptureRef,
+                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                IsResolved = false,
+                Reason = persistenceFailureSummary
+            }));
+
+            return CreateResult(
+                def, MaintenanceOperationStatus.PendingReconciliation, started, completedAt, sw.ElapsedMilliseconds,
+                usedElevation: true, exitCode: exitCode,
+                deletedFiles: 0, deletedBytes: 0, skipped: 0, failed: 0,
+                restartRecommended: classified.RestartRecommended,
+                dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
+                summary: persistenceFailureSummary,
+                details:
+                [
+                    $"Observed process outcome: {classified.Status} (ExitCode={exitCode}) — {classified.Summary}",
+                    $"Durable persistence failure: {persistErr}",
+                    "Incompatible Windows servicing operations remain blocked until subsequent reconciliation commits this terminal transition durably."
+                ],
+                rawOutput: combinedOutput,
+                reconciliationState: ServicingReconciliationState.PendingReconciliation);
+        }
+
+        MarkTerminalHistoryRecorded(durableRecord.OperationInstanceId);
         return CreateResult(
             def, classified.Status, started, completedAt, sw.ElapsedMilliseconds,
             usedElevation: true, exitCode: exitCode,
@@ -653,7 +1200,8 @@ public sealed class MaintenanceService : IMaintenanceService
             dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
             summary: classified.Summary,
             details: classified.Details,
-            rawOutput: combinedOutput);
+            rawOutput: combinedOutput,
+            reconciliationState: terminalReconState);
     }
 
     private IReadOnlyList<MaintenanceRecommendation> BuildRecommendationsFromDiagnostics()
@@ -770,11 +1318,18 @@ public sealed class MaintenanceService : IMaintenanceService
 
         try
         {
-            _persistenceStore?.RecordMaintenanceResult(result);
+            if (_persistenceStore is not null)
+            {
+                PersistenceWriteResult writeRes = _persistenceStore.TryRecordMaintenanceResult(result);
+                if (!writeRes.Succeeded)
+                {
+                    Trace.TraceWarning($"[VERGIL] Maintenance result persistence rejected/failed for '{result.OperationId}': {writeRes.Error}");
+                }
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            // Persistence failure must never interrupt maintenance reporting.
+            Trace.TraceWarning($"[VERGIL] Maintenance result persistence threw for '{result.OperationId}': {ex.Message}");
         }
 
         NotificationSeverity notifSeverity = result.Status switch
@@ -830,16 +1385,26 @@ public sealed class MaintenanceService : IMaintenanceService
 
         try
         {
-            _activitySink?.RecordEvent(new ActivityEventCreateRequest(
-                ActivityCategory.Maintenance,
-                severity,
-                eventType,
-                $"{result.DisplayName}: {result.Status}",
-                result.Summary,
-                actResult,
-                $"Op={result.OperationId}; DeletedFiles={result.DeletedFileCount}; DeletedBytes={result.DeletedBytes}; Skipped={result.SkippedCount}; Failed={result.FailedCount}; ExitCode={result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}"));
+            if (_activitySink is not null)
+            {
+                PersistenceWriteResult actWrite = _activitySink.TryRecordEvent(new ActivityEventCreateRequest(
+                    ActivityCategory.Maintenance,
+                    severity,
+                    eventType,
+                    $"{result.DisplayName}: {result.Status}",
+                    result.Summary,
+                    actResult,
+                    $"Op={result.OperationId}; DeletedFiles={result.DeletedFileCount}; DeletedBytes={result.DeletedBytes}; Skipped={result.SkippedCount}; Failed={result.FailedCount}; ExitCode={result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}"));
+                if (!actWrite.Succeeded)
+                {
+                    Trace.TraceWarning($"[VERGIL] Maintenance activity persistence rejected/failed for '{result.OperationId}': {actWrite.Error}");
+                }
+            }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[VERGIL] Maintenance activity persistence threw for '{result.OperationId}': {ex.Message}");
+        }
     }
 
     private void HydrateFromPersistence()
@@ -865,6 +1430,650 @@ public sealed class MaintenanceService : IMaintenanceService
         catch { }
     }
 
+    /// <summary>
+    /// Reconciles all unresolved durable Windows servicing records across restarts idempotently (V-15):
+    /// - Never retries an indeterminate mutation automatically.
+    /// - Never forcibly terminates an active servicing process.
+    /// - Never infers completion from PID disappearance alone or ambiguous/incomplete logs.
+    /// - Never classifies PID reuse as the original servicing process.
+    /// - Retains PendingReconciliation whenever trustworthy terminal evidence cannot be recovered.
+    /// </summary>
+    public void ReconcileDurableServicingOperations() =>
+        ReconcileDurableServicingOperations(allowInteractiveElevation: false);
+
+    public void ReconcileDurableServicingOperations(bool allowInteractiveElevation)
+    {
+        if (_persistenceStore is null)
+        {
+            return;
+        }
+
+        lock (_reconciliationSync)
+        {
+            IReadOnlyList<DurableServicingOperationRecord> unresolvedRows;
+            try
+            {
+                unresolvedRows = _persistenceStore.QueryUnresolvedServicingOperations();
+            }
+            catch (Exception ex)
+            {
+                // Fail closed: if durable unresolved servicing records cannot be queried, add a protective sentinel.
+                UpsertInMemoryUnresolved(new DetachedServicingReconciliationRecord(
+                    OperationId: "servicing:unknown",
+                    PrivilegedOperation: "maintenance:unknown",
+                    JobId: null,
+                    StartedAtUtc: DateTimeOffset.UtcNow,
+                    DetachedProcessId: null,
+                    CaptureFilePath: null,
+                    Reason: $"Unable to load durable servicing reconciliation state ({ex.Message}); incompatible servicing operations are blocked.",
+                    StartupIndeterminate: true,
+                    ReconciliationState: ServicingReconciliationState.PendingReconciliation));
+                return;
+            }
+
+            HashSet<string> activeInstanceSnapshot;
+            lock (_stateLock)
+            {
+                activeInstanceSnapshot = new HashSet<string>(_activeOperationInstanceIds, StringComparer.Ordinal);
+            }
+
+            var activeUnresolved = new List<DetachedServicingReconciliationRecord>();
+
+            foreach (DurableServicingOperationRecord original in unresolvedRows)
+            {
+                // R-011B-02: Never race with an operation currently dispatching or executing in this process!
+                if (activeInstanceSnapshot.Contains(original.OperationInstanceId))
+                {
+                    continue;
+                }
+
+                DurableServicingOperationRecord rec = original;
+                MaintenanceOperationDefinition? def = MaintenanceCatalog.Find(rec.OperationId);
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+
+                // Boundary 1: Intent persisted strictly before dispatch began -> ConfirmedNotStarted.
+                if (rec.ReconciliationState == ServicingReconciliationState.IntentPersisted && rec.DispatchedAtUtc is null)
+                {
+                    string reason = "Application restarted after persisting operation intent but before dispatch began; confirmed no privileged operation was transmitted.";
+                    DurableServicingOperationRecord resolved = rec with
+                    {
+                        UpdatedAtUtc = now,
+                        ReconciliationState = ServicingReconciliationState.ConfirmedNotStarted,
+                        IsResolved = true,
+                        TerminalStatus = MaintenanceOperationStatus.ConfirmedNotStarted,
+                        TerminalEvidence = "Restarted before dispatch boundary (dispatched_at_utc IS NULL).",
+                        Reason = reason
+                    };
+
+                    PersistenceWriteResult commit = TryCommitDurableServicingTransition(resolved);
+                    if (!commit.Succeeded)
+                    {
+                        string failReason = $"Confirmed operation never dispatched, but durable commit failed ({commit.Error ?? "unknown error"}); retaining servicing protection until persisted.";
+                        activeUnresolved.Add(ToDetachedRecord(rec with
+                        {
+                            UpdatedAtUtc = now,
+                            ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                            IsResolved = false,
+                            Reason = failReason
+                        }));
+                        continue;
+                    }
+
+                    if (def is not null && TryClaimTerminalHistoryRecord(rec.OperationInstanceId))
+                    {
+                        RecordMaintenanceResult(CreateResult(
+                            def,
+                            MaintenanceOperationStatus.ConfirmedNotStarted,
+                            rec.CreatedAtUtc,
+                            now,
+                            0,
+                            usedElevation: false,
+                            exitCode: null,
+                            0, 0, 0, 0,
+                            restartRecommended: false,
+                            dataSource: "VERGIL Restart Reconciliation",
+                            summary: reason,
+                            details:
+                            [
+                                reason,
+                                $"OperationInstanceId: {rec.OperationInstanceId}; RequestId: {rec.RequestId}"
+                            ],
+                            reconciliationState: ServicingReconciliationState.ConfirmedNotStarted));
+                    }
+                    continue;
+                }
+
+                // Boundaries 3, 4, 5, 6: Check trusted worker-side evidence (never triggering UAC unless explicitly allowed).
+                ServicingTerminalEvidence? trustedEvidence = TryQueryValidatedTrustedEvidence(rec, allowInteractiveElevation);
+                if (trustedEvidence is not null)
+                {
+                    if (trustedEvidence.State == ServicingWorkerEvidenceState.FailedBeforeLaunch)
+                    {
+                        string reason = trustedEvidence.Error ?? "Worker-side evidence confirmed the servicing process failed before launch.";
+                        DurableServicingOperationRecord resolved = rec with
+                        {
+                            UpdatedAtUtc = now,
+                            JobId = trustedEvidence.JobId ?? rec.JobId,
+                            ReconciliationState = ServicingReconciliationState.Failed,
+                            IsResolved = true,
+                            TerminalStatus = MaintenanceOperationStatus.Failed,
+                            TerminalEvidence = $"TrustedWorkerEvidence:FailedBeforeLaunch ({reason})",
+                            Reason = reason
+                        };
+
+                        PersistenceWriteResult commit = TryCommitDurableServicingTransition(resolved);
+                        if (!commit.Succeeded)
+                        {
+                            string failReason = $"Observed FailedBeforeLaunch ({reason}), but durable commit failed ({commit.Error ?? "unknown error"}); retaining servicing protection until persisted.";
+                            activeUnresolved.Add(ToDetachedRecord(rec with
+                            {
+                                UpdatedAtUtc = now,
+                                JobId = trustedEvidence.JobId ?? rec.JobId,
+                                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                                IsResolved = false,
+                                Reason = failReason
+                            }));
+                            continue;
+                        }
+
+                        if (def is not null && TryClaimTerminalHistoryRecord(rec.OperationInstanceId))
+                        {
+                            RecordMaintenanceResult(CreateResult(
+                                def,
+                                MaintenanceOperationStatus.Failed,
+                                rec.CreatedAtUtc,
+                                trustedEvidence.ObservedAtUtc ?? now,
+                                (long)Math.Max(0, ((trustedEvidence.ObservedAtUtc ?? now) - rec.CreatedAtUtc).TotalMilliseconds),
+                                usedElevation: true,
+                                exitCode: null,
+                                0, 0, 0, 1,
+                                restartRecommended: false,
+                                dataSource: "VERGIL Restart Reconciliation (Verified Worker Evidence)",
+                                summary: reason,
+                                details: [reason, $"OperationInstanceId: {rec.OperationInstanceId}"],
+                                reconciliationState: ServicingReconciliationState.Failed));
+                        }
+                        continue;
+                    }
+
+                    if (trustedEvidence.State == ServicingWorkerEvidenceState.Completed && trustedEvidence.ExitCode.HasValue)
+                    {
+                        int exitCode = trustedEvidence.ExitCode.Value;
+                        ClassifiedMaintenanceOutput classified = ClassifyServicingOutput(
+                            rec.OperationId,
+                            exitCode,
+                            trustedEvidence.StdOut,
+                            trustedEvidence.StdErr);
+
+                        // Conservative guard: never resolve as Completed if classifier could not establish trustworthy completion from output!
+                        if (classified.Status == MaintenanceOperationStatus.Inconclusive && exitCode == 0)
+                        {
+                            string ambiguousReason = $"Worker evidence reported exit code 0 for '{rec.OperationId}', but captured servicing output was incomplete or ambiguous; retaining PendingReconciliation.";
+                            DurableServicingOperationRecord keptPending = rec with
+                            {
+                                UpdatedAtUtc = now,
+                                JobId = trustedEvidence.JobId ?? rec.JobId,
+                                ProcessId = trustedEvidence.ProcessId ?? rec.ProcessId,
+                                ProcessCreationTime100ns = trustedEvidence.ProcessCreationTime100ns ?? rec.ProcessCreationTime100ns,
+                                ProcessCreationTimeUtc = trustedEvidence.ProcessCreationTimeUtc ?? rec.ProcessCreationTimeUtc,
+                                CaptureFileReference = trustedEvidence.CaptureFileName ?? rec.CaptureFileReference,
+                                CaptureFileVolumeSerial = trustedEvidence.CaptureFileVolumeSerial ?? rec.CaptureFileVolumeSerial,
+                                CaptureFileIndex = trustedEvidence.CaptureFileIndex ?? rec.CaptureFileIndex,
+                                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                                IsResolved = false,
+                                Reason = ambiguousReason
+                            };
+                            if (HasMaterialChange(original, keptPending))
+                            {
+                                _ = TryCommitDurableServicingTransition(keptPending);
+                            }
+                            activeUnresolved.Add(ToDetachedRecord(keptPending));
+                            UpdateLatestResultInMemoryOnlyIfMissing(def, keptPending, MaintenanceOperationStatus.PendingReconciliation);
+                            continue;
+                        }
+
+                        ServicingReconciliationState terminalState = MapStatusToReconciliationState(classified.Status);
+                        DateTimeOffset finishedAt = trustedEvidence.ObservedAtUtc ?? now;
+                        DurableServicingOperationRecord resolved = rec with
+                        {
+                            UpdatedAtUtc = finishedAt,
+                            JobId = trustedEvidence.JobId ?? rec.JobId,
+                            ProcessId = trustedEvidence.ProcessId ?? rec.ProcessId,
+                            ProcessCreationTime100ns = trustedEvidence.ProcessCreationTime100ns ?? rec.ProcessCreationTime100ns,
+                            ProcessCreationTimeUtc = trustedEvidence.ProcessCreationTimeUtc ?? rec.ProcessCreationTimeUtc,
+                            CaptureFileReference = trustedEvidence.CaptureFileName ?? rec.CaptureFileReference,
+                            CaptureFileVolumeSerial = trustedEvidence.CaptureFileVolumeSerial ?? rec.CaptureFileVolumeSerial,
+                            CaptureFileIndex = trustedEvidence.CaptureFileIndex ?? rec.CaptureFileIndex,
+                            ReconciliationState = terminalState,
+                            IsResolved = true,
+                            TerminalStatus = classified.Status,
+                            ExitCode = exitCode,
+                            TerminalEvidence = $"TrustedWorkerEvidence:ExitCode={exitCode}; Summary={classified.Summary}",
+                            Reason = classified.Summary
+                        };
+
+                        // R-011B-02: Require durable terminal commit to succeed BEFORE unblocking or recording history!
+                        PersistenceWriteResult commit = TryCommitDurableServicingTransition(resolved);
+                        if (!commit.Succeeded)
+                        {
+                            string failReason = $"Observed terminal servicing outcome ({classified.Status}, exit code {exitCode}), but durable commit failed ({commit.Error ?? "unknown error"}); retaining servicing protection until persisted.";
+                            DurableServicingOperationRecord retained = rec with
+                            {
+                                UpdatedAtUtc = now,
+                                JobId = trustedEvidence.JobId ?? rec.JobId,
+                                ProcessId = trustedEvidence.ProcessId ?? rec.ProcessId,
+                                ProcessCreationTime100ns = trustedEvidence.ProcessCreationTime100ns ?? rec.ProcessCreationTime100ns,
+                                ProcessCreationTimeUtc = trustedEvidence.ProcessCreationTimeUtc ?? rec.ProcessCreationTimeUtc,
+                                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                                IsResolved = false,
+                                Reason = failReason
+                            };
+                            activeUnresolved.Add(ToDetachedRecord(retained));
+                            UpdateLatestResultInMemoryOnlyIfMissing(def, retained, MaintenanceOperationStatus.PendingReconciliation);
+                            continue;
+                        }
+
+                        if (def is not null && TryClaimTerminalHistoryRecord(rec.OperationInstanceId))
+                        {
+                            RecordMaintenanceResult(CreateResult(
+                                def,
+                                classified.Status,
+                                rec.CreatedAtUtc,
+                                finishedAt,
+                                (long)Math.Max(0, (finishedAt - rec.CreatedAtUtc).TotalMilliseconds),
+                                usedElevation: true,
+                                exitCode: exitCode,
+                                0, 0, 0,
+                                failed: classified.Status == MaintenanceOperationStatus.Failed ? 1 : 0,
+                                restartRecommended: classified.RestartRecommended,
+                                dataSource: "VERGIL Restart Reconciliation (Verified Worker Evidence)",
+                                summary: classified.Summary,
+                                details: classified.Details,
+                                rawOutput: CombineOutput(trustedEvidence.StdOut, trustedEvidence.StdErr),
+                                reconciliationState: terminalState));
+                        }
+                        continue;
+                    }
+
+                    // Enrich missing job/process/capture identity from non-terminal worker evidence (Boundary 4/5) without resolving!
+                    if (trustedEvidence.State is ServicingWorkerEvidenceState.Launched
+                        or ServicingWorkerEvidenceState.WorkerExitedWhileRunning
+                        or ServicingWorkerEvidenceState.UncertainAfterLaunch
+                        or ServicingWorkerEvidenceState.AcceptedPendingLaunch)
+                    {
+                        rec = rec with
+                        {
+                            JobId = trustedEvidence.JobId ?? rec.JobId,
+                            ProcessId = trustedEvidence.ProcessId ?? rec.ProcessId,
+                            ProcessCreationTime100ns = trustedEvidence.ProcessCreationTime100ns ?? rec.ProcessCreationTime100ns,
+                            ProcessCreationTimeUtc = trustedEvidence.ProcessCreationTimeUtc ?? rec.ProcessCreationTimeUtc,
+                            CaptureFileReference = trustedEvidence.CaptureFileName ?? rec.CaptureFileReference,
+                            CaptureFileVolumeSerial = trustedEvidence.CaptureFileVolumeSerial ?? rec.CaptureFileVolumeSerial,
+                            CaptureFileIndex = trustedEvidence.CaptureFileIndex ?? rec.CaptureFileIndex
+                        };
+                    }
+                }
+
+                // Boundary 5: If PID + CreationTime100ns are known, inspect live OS process identity.
+                if (rec.ProcessId.HasValue && rec.ProcessCreationTime100ns.HasValue)
+                {
+                    ServicingProcessInspectionResult procCheck = _processInspector.InspectProcess(
+                        rec.ProcessId.Value,
+                        rec.ProcessCreationTime100ns.Value,
+                        rec.ExpectedExecutableName);
+
+                    if (procCheck.Status == ServicingProcessInspectionStatus.RunningMatchingProcess)
+                    {
+                        DurableServicingOperationRecord activeRec = rec with
+                        {
+                            UpdatedAtUtc = now,
+                            ReconciliationState = ServicingReconciliationState.RunningDetached,
+                            IsResolved = false,
+                            Reason = procCheck.Detail ?? $"Detached servicing process PID {rec.ProcessId.Value} is still actively running."
+                        };
+                        if (HasMaterialChange(original, activeRec))
+                        {
+                            _ = TryCommitDurableServicingTransition(activeRec);
+                        }
+                        activeUnresolved.Add(ToDetachedRecord(activeRec));
+                        UpdateLatestResultInMemoryOnlyIfMissing(def, activeRec, MaintenanceOperationStatus.Running);
+                        continue;
+                    }
+
+                    string pendingReason = procCheck.Status switch
+                    {
+                        ServicingProcessInspectionStatus.PidReusedByDifferentProcess =>
+                            $"Original servicing PID {rec.ProcessId.Value} was reused by a different process ({procCheck.Detail}) and trustworthy terminal evidence was not recovered; retaining PendingReconciliation.",
+                        ServicingProcessInspectionStatus.ProcessNotFound =>
+                            $"Detached servicing PID {rec.ProcessId.Value} is no longer running, but trustworthy terminal evidence was not recovered; retaining PendingReconciliation (never inferring completion from process disappearance).",
+                        _ =>
+                            $"Unable to verify servicing PID {rec.ProcessId.Value} ({procCheck.Detail}); retaining PendingReconciliation."
+                    };
+
+                    DurableServicingOperationRecord pendingRec = rec with
+                    {
+                        UpdatedAtUtc = now,
+                        ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                        IsResolved = false,
+                        Reason = pendingReason
+                    };
+                    if (HasMaterialChange(original, pendingRec))
+                    {
+                        _ = TryCommitDurableServicingTransition(pendingRec);
+                    }
+                    activeUnresolved.Add(ToDetachedRecord(pendingRec));
+                    UpdateLatestResultInMemoryOnlyIfMissing(def, pendingRec, MaintenanceOperationStatus.PendingReconciliation);
+                    continue;
+                }
+
+                // Boundaries 2, 3, 4 without recoverable identity or terminal evidence -> retain PendingReconciliation.
+                string fallbackReason = rec.ReconciliationState switch
+                {
+                    ServicingReconciliationState.Dispatching or ServicingReconciliationState.DispatchedUncertain =>
+                        "Application restarted after servicing transmission may have begun without an authenticated startup confirmation; retaining PendingReconciliation.",
+                    ServicingReconciliationState.AcceptedPendingLaunch =>
+                        $"Application restarted after worker accepted servicing job '{rec.JobId ?? "unknown"}' before detached process identity was recorded; retaining PendingReconciliation.",
+                    _ => rec.Reason ?? "Servicing operation remains unresolved across restart; retaining PendingReconciliation."
+                };
+
+                DurableServicingOperationRecord unresolvedRec = rec with
+                {
+                    UpdatedAtUtc = now,
+                    ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                    IsResolved = false,
+                    Reason = fallbackReason
+                };
+                if (HasMaterialChange(original, unresolvedRec))
+                {
+                    _ = TryCommitDurableServicingTransition(unresolvedRec);
+                }
+                activeUnresolved.Add(ToDetachedRecord(unresolvedRec));
+                UpdateLatestResultInMemoryOnlyIfMissing(def, unresolvedRec, MaintenanceOperationStatus.PendingReconciliation);
+            }
+
+            lock (_stateLock)
+            {
+                // Preserve any in-memory unresolved entries belonging to currently active in-flight instances.
+                List<DetachedServicingReconciliationRecord> preservedActive = _unresolvedDetachedOperations
+                    .Where(u => !string.IsNullOrWhiteSpace(u.OperationInstanceId)
+                        && _activeOperationInstanceIds.Contains(u.OperationInstanceId))
+                    .ToList();
+                _unresolvedDetachedOperations.Clear();
+                _unresolvedDetachedOperations.AddRange(preservedActive);
+                _unresolvedDetachedOperations.AddRange(activeUnresolved);
+            }
+        }
+    }
+
+    private ServicingTerminalEvidence? TryQueryValidatedTrustedEvidence(
+        DurableServicingOperationRecord rec,
+        bool allowInteractiveElevation)
+    {
+        if (_evidenceProvider is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            ServicingTerminalEvidence? ev = _evidenceProvider.TryGetTrustedEvidence(rec, allowInteractiveElevation);
+            if (ev is null)
+            {
+                return null;
+            }
+
+            // R-011B-01: Strict correlation check — missing identifiers MUST NOT act as wildcards,
+            // and mismatched operation, RequestId, JobId, or conflicting process identity are rejected.
+            if (string.IsNullOrWhiteSpace(ev.PrivilegedOperation)
+                || !string.Equals(ev.PrivilegedOperation, rec.PrivilegedOperation, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            // Require explicit RequestId match (or exact JobId match when RequestId is absent on legacy fixture,
+            // NEVER accepting evidence where both RequestId and JobId are missing!).
+            bool hasRecordJobId = !string.IsNullOrWhiteSpace(rec.JobId);
+            bool hasEvJobId = !string.IsNullOrWhiteSpace(ev.JobId);
+            bool hasEvReqId = !string.IsNullOrWhiteSpace(ev.RequestId);
+
+            if (!hasEvReqId && !hasEvJobId)
+            {
+                return null;
+            }
+
+            if (hasEvReqId && !string.Equals(ev.RequestId, rec.RequestId, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            if (hasRecordJobId)
+            {
+                if (!hasEvJobId || !string.Equals(ev.JobId, rec.JobId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+            }
+            else
+            {
+                // JobId is unknown on the durable record: MUST correlate via exact RequestId!
+                if (!hasEvReqId || !string.Equals(ev.RequestId, rec.RequestId, StringComparison.Ordinal))
+                {
+                    return null;
+                }
+            }
+
+            // Reject conflicting process identity (PID or creation time mismatch).
+            if (rec.ProcessId.HasValue && ev.ProcessId.HasValue && rec.ProcessId.Value != ev.ProcessId.Value)
+            {
+                return null;
+            }
+
+            if (rec.ProcessCreationTime100ns.HasValue
+                && ev.ProcessCreationTime100ns.HasValue
+                && rec.ProcessCreationTime100ns.Value != ev.ProcessCreationTime100ns.Value)
+            {
+                return null;
+            }
+
+            return ev;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void UpdateLatestResultInMemoryOnlyIfMissing(
+        MaintenanceOperationDefinition? def,
+        DurableServicingOperationRecord rec,
+        MaintenanceOperationStatus status)
+    {
+        if (def is null)
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            if (_latestByOp.TryGetValue(def.OperationId, out MaintenanceExecutionResult? existing)
+                && existing.Status == status
+                && existing.ReconciliationState == rec.ReconciliationState)
+            {
+                return;
+            }
+
+            var synthesized = CreateResult(
+                def,
+                status,
+                rec.CreatedAtUtc,
+                rec.UpdatedAtUtc,
+                0,
+                usedElevation: true,
+                exitCode: rec.ExitCode,
+                0, 0, 0, 0,
+                restartRecommended: false,
+                dataSource: "VERGIL Restart Reconciliation",
+                summary: rec.Reason ?? $"Servicing operation is in {rec.ReconciliationState} state.",
+                details:
+                [
+                    rec.Reason ?? $"State: {rec.ReconciliationState}",
+                    $"OperationInstanceId: {rec.OperationInstanceId}; RequestId: {rec.RequestId}"
+                ],
+                reconciliationState: rec.ReconciliationState);
+
+            _latestByOp[def.OperationId] = synthesized;
+        }
+    }
+
+    private static bool HasMaterialChange(DurableServicingOperationRecord before, DurableServicingOperationRecord after) =>
+        before.ReconciliationState != after.ReconciliationState
+        || before.IsResolved != after.IsResolved
+        || before.ProcessId != after.ProcessId
+        || before.ProcessCreationTime100ns != after.ProcessCreationTime100ns
+        || !string.Equals(before.JobId, after.JobId, StringComparison.Ordinal)
+        || !string.Equals(before.Reason, after.Reason, StringComparison.Ordinal);
+
+    private static DetachedServicingReconciliationRecord ToDetachedRecord(DurableServicingOperationRecord rec) =>
+        new(
+            OperationId: rec.OperationId,
+            PrivilegedOperation: rec.PrivilegedOperation,
+            JobId: rec.JobId,
+            StartedAtUtc: rec.DispatchedAtUtc ?? rec.CreatedAtUtc,
+            DetachedProcessId: rec.ProcessId,
+            CaptureFilePath: rec.CaptureFileReference,
+            Reason: rec.Reason ?? $"Servicing operation is in {rec.ReconciliationState} state.",
+            RequestId: rec.RequestId,
+            StartupIndeterminate: rec.ProcessId is null,
+            ProcessCreationTimeUtc: rec.ProcessCreationTimeUtc,
+            OperationInstanceId: rec.OperationInstanceId,
+            ProcessCreationTime100ns: rec.ProcessCreationTime100ns,
+            ReconciliationState: rec.ReconciliationState);
+
+    private void UpsertInMemoryUnresolved(DetachedServicingReconciliationRecord record)
+    {
+        lock (_stateLock)
+        {
+            if (!string.IsNullOrWhiteSpace(record.OperationInstanceId))
+            {
+                int idx = _unresolvedDetachedOperations.FindIndex(r =>
+                    string.Equals(r.OperationInstanceId, record.OperationInstanceId, StringComparison.Ordinal));
+                if (idx >= 0)
+                {
+                    _unresolvedDetachedOperations[idx] = record;
+                    return;
+                }
+            }
+
+            _unresolvedDetachedOperations.Add(record);
+        }
+    }
+
+    private void RemoveActiveInstanceId(string operationInstanceId)
+    {
+        lock (_stateLock)
+        {
+            _activeOperationInstanceIds.Remove(operationInstanceId);
+        }
+    }
+
+    private void MarkTerminalHistoryRecorded(string operationInstanceId)
+    {
+        lock (_stateLock)
+        {
+            _recordedTerminalHistoryInstanceIds.Add(operationInstanceId);
+        }
+    }
+
+    private bool TryClaimTerminalHistoryRecord(string operationInstanceId)
+    {
+        lock (_stateLock)
+        {
+            return _recordedTerminalHistoryInstanceIds.Add(operationInstanceId);
+        }
+    }
+
+    private PersistenceWriteResult TryCommitDurableServicingTransition(DurableServicingOperationRecord record)
+    {
+        if (_persistenceStore is null)
+        {
+            return _requireDurableServicingPersistence
+                ? new PersistenceWriteResult(false, "Durable persistence store is unavailable.")
+                : new PersistenceWriteResult(true);
+        }
+
+        try
+        {
+            return _persistenceStore.SaveServicingOperationDurable(record);
+        }
+        catch (Exception ex)
+        {
+            return new PersistenceWriteResult(false, $"Durable servicing transition failed: {ex.Message}");
+        }
+    }
+
+    private void TryMarkConfirmedNotStarted(DurableServicingOperationRecord record, string reason)
+    {
+        PersistenceWriteResult res = TryCommitDurableServicingTransition(record with
+        {
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            ReconciliationState = ServicingReconciliationState.ConfirmedNotStarted,
+            IsResolved = true,
+            TerminalStatus = MaintenanceOperationStatus.ConfirmedNotStarted,
+            TerminalEvidence = "ConfirmedNotStarted (aborted before IPC dispatch)",
+            Reason = reason
+        });
+
+        if (!res.Succeeded)
+        {
+            UpsertInMemoryUnresolved(ToDetachedRecord(record with
+            {
+                UpdatedAtUtc = DateTimeOffset.UtcNow,
+                ReconciliationState = ServicingReconciliationState.PendingReconciliation,
+                IsResolved = false,
+                Reason = $"Aborted before dispatch ({reason}), but durable update failed ({res.Error ?? "unknown error"})."
+            }));
+        }
+    }
+
+    private static string MapPrivilegedOperation(string operationId) => operationId switch
+    {
+        MaintenanceOperationIds.DismStartComponentCleanup => PrivilegedOperations.MaintDismStartComponentCleanup,
+        MaintenanceOperationIds.DismRestoreHealth => PrivilegedOperations.MaintDismRestoreHealth,
+        MaintenanceOperationIds.SfcScanNow => PrivilegedOperations.MaintSfcScanNow,
+        _ => throw new InvalidOperationException($"Unsupported servicing operation '{operationId}'.")
+    };
+
+    private static string ResolveExpectedServicingExecutableName(string privilegedOp) => privilegedOp switch
+    {
+        PrivilegedOperations.MaintSfcScanNow => "sfc.exe",
+        PrivilegedOperations.MaintDismStartComponentCleanup
+        or PrivilegedOperations.MaintDismRestoreHealth => "dism.exe",
+        _ => string.Empty
+    };
+
+    private static ClassifiedMaintenanceOutput ClassifyServicingOutput(
+        string operationId,
+        int exitCode,
+        string? stdOut,
+        string? stdErr) => operationId switch
+    {
+        MaintenanceOperationIds.DismStartComponentCleanup =>
+            MaintenanceOutputClassifier.ClassifyDismStartComponentCleanup(exitCode, stdOut, stdErr),
+        MaintenanceOperationIds.DismRestoreHealth =>
+            MaintenanceOutputClassifier.ClassifyDismRestoreHealth(exitCode, stdOut, stdErr),
+        MaintenanceOperationIds.SfcScanNow =>
+            MaintenanceOutputClassifier.ClassifySfcScanNow(exitCode, stdOut, stdErr),
+        _ => new ClassifiedMaintenanceOutput(MaintenanceOperationStatus.Inconclusive, false, "Unclassified servicing output.", Array.Empty<string>())
+    };
+
+    private static ServicingReconciliationState MapStatusToReconciliationState(MaintenanceOperationStatus status) => status switch
+    {
+        MaintenanceOperationStatus.Completed => ServicingReconciliationState.Completed,
+        MaintenanceOperationStatus.Failed => ServicingReconciliationState.Failed,
+        MaintenanceOperationStatus.ConfirmedNotStarted => ServicingReconciliationState.ConfirmedNotStarted,
+        _ => ServicingReconciliationState.Inconclusive
+    };
+
     private static MaintenanceExecutionResult CreateResult(
         MaintenanceOperationDefinition def,
         MaintenanceOperationStatus status,
@@ -881,7 +2090,8 @@ public sealed class MaintenanceService : IMaintenanceService
         string dataSource,
         string summary,
         IReadOnlyList<string> details,
-        string? rawOutput = null)
+        string? rawOutput = null,
+        ServicingReconciliationState? reconciliationState = null)
     {
         string? excerpt = null;
         if (!string.IsNullOrWhiteSpace(rawOutput))
@@ -911,7 +2121,8 @@ public sealed class MaintenanceService : IMaintenanceService
             DataSource: dataSource,
             Summary: summary,
             Details: details,
-            RawOutputExcerpt: excerpt);
+            RawOutputExcerpt: excerpt,
+            ReconciliationState: reconciliationState);
     }
 
     private static string CombineOutput(string? a, string? b)

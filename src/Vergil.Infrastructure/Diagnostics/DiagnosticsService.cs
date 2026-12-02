@@ -11,6 +11,7 @@ using Vergil.Core.Notifications;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
 using Vergil.Core.Telemetry;
+using Vergil.Infrastructure.Maintenance;
 
 namespace Vergil.Infrastructure.Diagnostics;
 
@@ -31,6 +32,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
     private readonly IPersistenceStore? _persistenceStore;
     private readonly IActivityEventSink? _activitySink;
     private readonly INotificationService? _notificationService;
+    private readonly IServicingOperationCoordinator _servicingCoordinator;
     private readonly string _reportsDirectory;
 
     private readonly object _stateLock = new();
@@ -50,13 +52,15 @@ public sealed class DiagnosticsService : IDiagnosticsService
         IPersistenceStore? persistenceStore = null,
         IActivityEventSink? activitySink = null,
         string? reportsDirectory = null,
-        INotificationService? notificationService = null)
+        INotificationService? notificationService = null,
+        IServicingOperationCoordinator? servicingCoordinator = null)
     {
         _monitoringService = monitoringService ?? throw new ArgumentNullException(nameof(monitoringService));
         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
         _persistenceStore = persistenceStore;
         _activitySink = activitySink;
         _notificationService = notificationService;
+        _servicingCoordinator = servicingCoordinator ?? new ServicingOperationCoordinator(persistenceStore);
         _reportsDirectory = string.IsNullOrWhiteSpace(reportsDirectory)
             ? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -137,33 +141,56 @@ public sealed class DiagnosticsService : IDiagnosticsService
             normalizedVolume = drive;
         }
 
-        lock (_stateLock)
+        bool includesServicingCheck = orderedChecks.Any(c => c.IsServicingOperation);
+        IDisposable? servicingLease = null;
+        if (includesServicingCheck)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-
-            if (_progress.IsRunning)
+            string firstServicingCheck = orderedChecks.First(c => c.IsServicingOperation).CheckId;
+            if (!_servicingCoordinator.TryReserveServicing("diagnostics", firstServicingCheck, out servicingLease, out string? blockReason))
             {
-                return new DiagnosticRunStartResponse(false, _progress.ActiveRunGroupId, "A diagnostic run is already in progress. Wait for it to finish or cancel it first.");
+                return new DiagnosticRunStartResponse(
+                    false,
+                    null,
+                    blockReason ?? "Windows servicing diagnostics (SFC/DISM) are blocked while another servicing operation is active or pending reconciliation.");
             }
+        }
 
-            string runGroupId = Guid.NewGuid().ToString("N")[..12];
-            var cts = new CancellationTokenSource();
-            _activeRunCts = cts;
-            _activeElevatedJobId = null;
-            _progress = new DiagnosticRunProgress(
-                IsRunning: true,
-                ActiveRunGroupId: runGroupId,
-                ActiveCheckId: orderedChecks[0].CheckId,
-                ActiveCheckName: orderedChecks[0].DisplayName,
-                ActiveCheckIsServicing: orderedChecks[0].IsServicingOperation,
-                CancellationRequested: false,
-                CompletedCount: 0,
-                TotalCount: orderedChecks.Count,
-                StatusMessage: $"Starting {orderedChecks.Count} diagnostic check(s)...",
-                StartedAtUtc: DateTimeOffset.UtcNow);
+        try
+        {
+            lock (_stateLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
 
-            _activeRunTask = Task.Run(() => ExecuteRunAsync(runGroupId, orderedChecks, normalizedVolume, cts.Token));
-            return new DiagnosticRunStartResponse(true, runGroupId, $"Started {orderedChecks.Count} diagnostic check(s).");
+                if (_progress.IsRunning)
+                {
+                    servicingLease?.Dispose();
+                    return new DiagnosticRunStartResponse(false, _progress.ActiveRunGroupId, "A diagnostic run is already in progress. Wait for it to finish or cancel it first.");
+                }
+
+                string runGroupId = Guid.NewGuid().ToString("N")[..12];
+                var cts = new CancellationTokenSource();
+                _activeRunCts = cts;
+                _activeElevatedJobId = null;
+                _progress = new DiagnosticRunProgress(
+                    IsRunning: true,
+                    ActiveRunGroupId: runGroupId,
+                    ActiveCheckId: orderedChecks[0].CheckId,
+                    ActiveCheckName: orderedChecks[0].DisplayName,
+                    ActiveCheckIsServicing: orderedChecks[0].IsServicingOperation,
+                    CancellationRequested: false,
+                    CompletedCount: 0,
+                    TotalCount: orderedChecks.Count,
+                    StatusMessage: $"Starting {orderedChecks.Count} diagnostic check(s)...",
+                    StartedAtUtc: DateTimeOffset.UtcNow);
+
+                _activeRunTask = Task.Run(() => ExecuteRunAsync(runGroupId, orderedChecks, normalizedVolume, servicingLease, cts.Token));
+                return new DiagnosticRunStartResponse(true, runGroupId, $"Started {orderedChecks.Count} diagnostic check(s).");
+            }
+        }
+        catch
+        {
+            servicingLease?.Dispose();
+            throw;
         }
     }
 
@@ -235,6 +262,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
         string runGroupId,
         IReadOnlyList<DiagnosticCheckDefinition> checks,
         string? volumeLetter,
+        IDisposable? servicingLease,
         CancellationToken ct)
     {
         int completed = 0;
@@ -325,6 +353,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
         }
         finally
         {
+            servicingLease?.Dispose();
             lock (_stateLock)
             {
                 _activeElevatedJobId = null;
@@ -1599,11 +1628,18 @@ public sealed class DiagnosticsService : IDiagnosticsService
 
         try
         {
-            _persistenceStore?.RecordDiagnosticResult(result);
+            if (_persistenceStore is not null)
+            {
+                PersistenceWriteResult writeRes = _persistenceStore.TryRecordDiagnosticResult(result);
+                if (!writeRes.Succeeded)
+                {
+                    Trace.TraceWarning($"[VERGIL] Diagnostic result persistence rejected/failed for '{result.CheckId}': {writeRes.Error}");
+                }
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            // Database failures must never break diagnostics execution.
+            Trace.TraceWarning($"[VERGIL] Diagnostic result persistence threw for '{result.CheckId}': {ex.Message}");
         }
 
         ActivitySeverity severity = result.Status switch

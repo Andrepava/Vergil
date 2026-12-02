@@ -513,11 +513,17 @@ internal static class Program
         public ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter) =>
             _diagnostics.StartJob(operation, volumeLetter);
 
+        public ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter, string? requestId) =>
+            _diagnostics.StartJob(operation, volumeLetter, requestId);
+
         public ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId) =>
             _diagnostics.PollJob(jobId);
 
         public ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId) =>
             _diagnostics.CancelJob(jobId);
+
+        public ElevatedServicingEvidencePayload QueryServicingEvidence(string targetOperation, string targetRequestId, string? jobId) =>
+            _diagnostics.QueryServicingEvidence(targetOperation, targetRequestId, jobId);
 
         public void RequestShutdown()
         {

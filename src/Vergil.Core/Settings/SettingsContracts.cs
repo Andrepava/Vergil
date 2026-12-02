@@ -108,21 +108,63 @@ public sealed record AppSettings(
 }
 
 /// <summary>
+/// Ownership classification of the HKCU Run value named "VERGIL" (V-29).
+/// </summary>
+public enum StartupEntryOwnership
+{
+    NotPresent,
+    OwnedByCurrentVergil,
+    UnrelatedEntry,
+    Unreadable
+}
+
+/// <summary>
 /// Validated startup registration state for the current executable path.
 /// </summary>
 public sealed record StartupRegistrationStatus(
     bool IsRegistered,
     bool IsCurrentPathEligible,
     string CurrentExecutablePath,
-    string? IneligibleReason = null);
+    string? IneligibleReason = null,
+    StartupEntryOwnership EntryOwnership = StartupEntryOwnership.NotPresent,
+    bool? RegisteredStartMinimized = null,
+    bool HasUnrelatedEntry = false,
+    bool HasStateDiscrepancy = false,
+    string? DiscrepancyMessage = null,
+    string? RegistryReadError = null);
+
+public enum StartupRegistryValueKind
+{
+    None = 0,
+    String = 1,
+    ExpandString = 2,
+    Other = 3
+}
 
 /// <summary>
-/// Result of applying or updating Windows startup registration.
+/// Result of applying or updating Windows startup registration (V-29 / R-011B-05).
+/// Distinguishes registry modification from verified final state.
 /// </summary>
 public sealed record StartupRegistrationUpdateResult(
     bool Succeeded,
     StartupRegistrationStatus Status,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    string? PreviousRegistryValue = null,
+    string? AppliedRegistryValue = null,
+    bool RegistryModified = false,
+    bool FinalStateVerified = false,
+    StartupRegistryValueKind PreviousValueKind = StartupRegistryValueKind.None,
+    StartupRegistryValueKind AppliedValueKind = StartupRegistryValueKind.None);
+
+/// <summary>
+/// Result of safely compensating (rolling back) a startup registry change after a settings save failure (V-29 / R-011B-05).
+/// </summary>
+public sealed record StartupRegistrationCompensationResult(
+    bool Compensated,
+    bool SkippedDueToConcurrentModification,
+    StartupRegistrationStatus Status,
+    string? ErrorMessage = null,
+    bool FinalStateVerified = false);
 
 /// <summary>
 /// Full settings payload returned to the UI host bridge.
@@ -249,4 +291,31 @@ public interface IWindowsStartupRegistrar
 {
     StartupRegistrationStatus GetStatus();
     StartupRegistrationUpdateResult Apply(bool enable, bool startMinimized);
+
+    /// <summary>
+    /// Safely rolls back a startup registry modification if and only if the live registry value
+    /// still matches expectedCurrentValue (never overwriting independent external changes).
+    /// </summary>
+    StartupRegistrationCompensationResult Compensate(string? expectedCurrentValue, string? valueToRestore) =>
+        new(false, false, GetStatus(), "Compensation is not supported by this startup registrar.");
+
+    /// <summary>
+    /// Overload preserving the original registry value kind (e.g., REG_SZ vs REG_EXPAND_SZ) during compensation (R-011B-05).
+    /// </summary>
+    StartupRegistrationCompensationResult Compensate(
+        string? expectedCurrentValue,
+        string? valueToRestore,
+        StartupRegistryValueKind valueToRestoreKind) =>
+        Compensate(expectedCurrentValue, valueToRestore);
+
+    /// <summary>
+    /// Overload verifying BOTH expected applied string value AND expected applied registry value kind
+    /// before performing compensation (R-011B-05-R2).
+    /// </summary>
+    StartupRegistrationCompensationResult Compensate(
+        string? expectedCurrentValue,
+        StartupRegistryValueKind expectedCurrentValueKind,
+        string? valueToRestore,
+        StartupRegistryValueKind valueToRestoreKind) =>
+        Compensate(expectedCurrentValue, valueToRestore, valueToRestoreKind);
 }

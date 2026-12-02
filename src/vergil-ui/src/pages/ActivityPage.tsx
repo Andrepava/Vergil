@@ -86,7 +86,7 @@ export function ActivityPage({ hostAvailable }: ActivityPageProps) {
       } else if (res.canceled) {
         setExportNotice({ text: t('activity.exportCanceled') });
       } else if (res.exported) {
-        setExportNotice({ text: res.message });
+        setExportNotice({ text: res.message, isError: Boolean(res.isTruncated) });
         void loadEvents();
       } else {
         setExportNotice({ text: res.message, isError: true });

@@ -151,7 +151,7 @@ export function SettingsPage({
         {settingsBusy && <StatusBadge label={t('settings.saving')} tone="accent" />}
       </div>
 
-      {settingsState.recoveredFromCorruption && settingsState.warningMessage && (
+      {settingsState.warningMessage && (
         <div
           className="vergil-panel"
           style={{
@@ -164,7 +164,11 @@ export function SettingsPage({
           }}
         >
           <AlertTriangle size={16} color="#D29922" />
-          <span>{t('settings.recoveredBanner', { warning: settingsState.warningMessage })}</span>
+          <span>
+            {settingsState.recoveredFromCorruption
+              ? t('settings.recoveredBanner', { warning: settingsState.warningMessage })
+              : settingsState.warningMessage}
+          </span>
         </div>
       )}
 

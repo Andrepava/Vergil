@@ -56,6 +56,8 @@ public sealed class WebViewHostSecurity
     private readonly Action<AppSettings>? _onSettingsApplied;
     private readonly Action<MonitoringMode>? _onMonitoringModeChanged;
     private readonly Func<string, string, string?>? _selectExportDestination;
+    private readonly IUiThreadDispatcher? _uiDispatcher;
+    private readonly int _exportMaxRows;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _rateSync = new();
     private readonly Queue<DateTimeOffset> _requestTimestamps = new();
@@ -76,7 +78,9 @@ public sealed class WebViewHostSecurity
         INotificationService? notificationService = null,
         Action<AppSettings>? onSettingsApplied = null,
         Action<MonitoringMode>? onMonitoringModeChanged = null,
-        INativeWindowsToolLauncher? nativeToolLauncher = null)
+        INativeWindowsToolLauncher? nativeToolLauncher = null,
+        IUiThreadDispatcher? uiDispatcher = null,
+        int exportMaxRows = 10000)
     {
         _metadataProvider = metadataProvider;
         _monitoringService = monitoringService;
@@ -93,6 +97,8 @@ public sealed class WebViewHostSecurity
         _onSettingsApplied = onSettingsApplied;
         _onMonitoringModeChanged = onMonitoringModeChanged;
         _selectExportDestination = selectExportDestination;
+        _uiDispatcher = uiDispatcher;
+        _exportMaxRows = Math.Clamp(exportMaxRows, 1, 50_000);
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
     }
 
@@ -135,30 +141,56 @@ public sealed class WebViewHostSecurity
             Ok: true,
             Payload: new { open = true }));
 
-    public string HandleWebMessage(string? sourceUri, string rawJson)
+    public static string BuildBusyErrorResponse(string action, string? requestId, string error) =>
+        SerializeResponse(new HostBridgeResponse(
+            Action: string.IsNullOrWhiteSpace(action) ? "unknown" : action,
+            Ok: false,
+            Error: error,
+            RequestId: SanitizeRequestId(requestId)));
+
+    /// <summary>
+    /// Phase 1 (V-24): Validates origin, payload size, rate limit, JSON syntax, and typed action
+    /// allowlist ONCE before any background scheduling occurs. Invalid requests never reach handlers.
+    /// </summary>
+    public ValidatedWebMessage ValidateAndParseWebMessage(string? sourceUri, string rawJson)
     {
         if (!IsAllowedMessageOrigin(sourceUri))
         {
-            return SerializeResponse(new HostBridgeResponse(
-                Action: "unknown",
-                Ok: false,
-                Error: "Message rejected: untrusted origin."));
+            return new ValidatedWebMessage(
+                IsValid: false,
+                ActionKind: default,
+                Request: null,
+                RequestId: null,
+                ImmediateErrorResponseJson: SerializeResponse(new HostBridgeResponse(
+                    Action: "unknown",
+                    Ok: false,
+                    Error: "Message rejected: untrusted origin.")));
         }
 
         if (string.IsNullOrWhiteSpace(rawJson) || Encoding.UTF8.GetByteCount(rawJson) > MaxIncomingMessageBytes)
         {
-            return SerializeResponse(new HostBridgeResponse(
-                Action: "unknown",
-                Ok: false,
-                Error: "Message rejected: payload empty or exceeds maximum allowed size."));
+            return new ValidatedWebMessage(
+                IsValid: false,
+                ActionKind: default,
+                Request: null,
+                RequestId: null,
+                ImmediateErrorResponseJson: SerializeResponse(new HostBridgeResponse(
+                    Action: "unknown",
+                    Ok: false,
+                    Error: "Message rejected: payload empty or exceeds maximum allowed size.")));
         }
 
         if (!TryConsumeRateLimitToken())
         {
-            return SerializeResponse(new HostBridgeResponse(
-                Action: "unknown",
-                Ok: false,
-                Error: "Message rejected: request frequency limit exceeded."));
+            return new ValidatedWebMessage(
+                IsValid: false,
+                ActionKind: default,
+                Request: null,
+                RequestId: null,
+                ImmediateErrorResponseJson: SerializeResponse(new HostBridgeResponse(
+                    Action: "unknown",
+                    Ok: false,
+                    Error: "Message rejected: request frequency limit exceeded.")));
         }
 
         HostBridgeRequest? request;
@@ -168,90 +200,141 @@ public sealed class WebViewHostSecurity
         }
         catch (JsonException)
         {
-            return SerializeResponse(new HostBridgeResponse(
-                Action: "unknown",
-                Ok: false,
-                Error: "Message rejected: invalid JSON payload."));
+            return new ValidatedWebMessage(
+                IsValid: false,
+                ActionKind: default,
+                Request: null,
+                RequestId: null,
+                ImmediateErrorResponseJson: SerializeResponse(new HostBridgeResponse(
+                    Action: "unknown",
+                    Ok: false,
+                    Error: "Message rejected: invalid JSON payload.")));
         }
 
         if (request is null
             || string.IsNullOrWhiteSpace(request.Action)
-            || !HostBridgeActions.AllowedRequests.Contains(request.Action))
+            || !HostBridgeActions.TryParseAction(request.Action, out HostBridgeActionKind actionKind))
         {
-            return SerializeResponse(new HostBridgeResponse(
-                Action: request?.Action ?? "unknown",
-                Ok: false,
-                Error: "Action rejected: unsupported or unauthorized host action.",
-                RequestId: SanitizeRequestId(request?.RequestId)));
+            return new ValidatedWebMessage(
+                IsValid: false,
+                ActionKind: default,
+                Request: null,
+                RequestId: SanitizeRequestId(request?.RequestId),
+                ImmediateErrorResponseJson: SerializeResponse(new HostBridgeResponse(
+                    Action: request?.Action ?? "unknown",
+                    Ok: false,
+                    Error: "Action rejected: unsupported or unauthorized host action.",
+                    RequestId: SanitizeRequestId(request?.RequestId))));
         }
 
         string? requestId = SanitizeRequestId(request.RequestId);
+        return new ValidatedWebMessage(
+            IsValid: true,
+            ActionKind: actionKind,
+            Request: request,
+            RequestId: requestId);
+    }
 
-        return request.Action switch
+    public string HandleWebMessage(string? sourceUri, string rawJson)
+    {
+        ValidatedWebMessage validated = ValidateAndParseWebMessage(sourceUri, rawJson);
+        if (!validated.IsValid || validated.Request is null)
         {
-            HostBridgeActions.GetMetadata => SerializeResponse(new HostBridgeResponse(
+            return validated.ImmediateErrorResponseJson ?? SerializeResponse(new HostBridgeResponse(
+                Action: "unknown",
+                Ok: false,
+                Error: "Message rejected."));
+        }
+
+        return ExecuteValidatedRequest(validated, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Phase 2 (V-24): Dispatches a previously validated request strictly by typed HostBridgeActionKind.
+    /// </summary>
+    public string ExecuteValidatedRequest(ValidatedWebMessage validated, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(validated);
+        if (!validated.IsValid || validated.Request is null)
+        {
+            return validated.ImmediateErrorResponseJson ?? SerializeResponse(new HostBridgeResponse(
+                Action: "unknown",
+                Ok: false,
+                Error: "Message rejected."));
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        HostBridgeRequest request = validated.Request;
+        string? requestId = validated.RequestId;
+
+        return validated.ActionKind switch
+        {
+            HostBridgeActionKind.GetMetadata => SerializeResponse(new HostBridgeResponse(
                 Action: HostBridgeActions.GetMetadata,
                 Ok: true,
                 Payload: _metadataProvider.GetApplicationMetadata(),
                 RequestId: requestId)),
 
-            HostBridgeActions.NavigationChanged => HandleNavigationChanged(request.Section, requestId),
+            HostBridgeActionKind.NavigationChanged => HandleNavigationChanged(request.Section, requestId),
 
-            HostBridgeActions.GetTelemetrySnapshot => HandleGetTelemetrySnapshot(requestId),
+            HostBridgeActionKind.GetTelemetrySnapshot => HandleGetTelemetrySnapshot(requestId),
 
-            HostBridgeActions.GetTelemetryHistory => HandleGetTelemetryHistory(request.Range, requestId),
+            HostBridgeActionKind.GetTelemetryHistory => HandleGetTelemetryHistory(request.Range, requestId),
 
-            HostBridgeActions.GetProcesses => HandleGetProcesses(requestId),
+            HostBridgeActionKind.GetProcesses => HandleGetProcesses(requestId),
 
-            HostBridgeActions.GetMonitoringModeStatus => HandleGetMonitoringModeStatus(requestId),
+            HostBridgeActionKind.GetMonitoringModeStatus => HandleGetMonitoringModeStatus(requestId),
 
-            HostBridgeActions.SetMonitoringMode => HandleSetMonitoringMode(request.Mode, request.AllowActiveGpuPolling, requestId),
+            HostBridgeActionKind.SetMonitoringMode => HandleSetMonitoringMode(request.Mode, request.AllowActiveGpuPolling, requestId),
 
-            HostBridgeActions.GetDefenderStatus => HandleGetDefenderStatus(requestId),
+            HostBridgeActionKind.GetDefenderStatus => HandleGetDefenderStatus(requestId),
 
-            HostBridgeActions.QueryActivityEvents => HandleQueryActivityEvents(request, requestId),
+            HostBridgeActionKind.QueryActivityEvents => HandleQueryActivityEvents(request, requestId),
 
-            HostBridgeActions.ExportActivityEvents => HandleExportActivityEvents(request, requestId),
+            HostBridgeActionKind.ExportActivityEvents => HandleExportActivityEvents(request, requestId, cancellationToken),
 
-            HostBridgeActions.GetStorageStatistics => HandleGetStorageStatistics(requestId),
+            HostBridgeActionKind.GetStorageStatistics => HandleGetStorageStatistics(requestId),
 
-            HostBridgeActions.ClearStorageData => HandleClearStorageData(request.Target, request.Confirmed, requestId),
+            HostBridgeActionKind.ClearStorageData => HandleClearStorageData(request.Target, request.Confirmed, requestId, cancellationToken),
 
-            HostBridgeActions.GetDiagnosticsState => HandleGetDiagnosticsState(requestId),
+            HostBridgeActionKind.GetDiagnosticsState => HandleGetDiagnosticsState(requestId),
 
-            HostBridgeActions.StartDiagnosticsRun => HandleStartDiagnosticsRun(request.CheckIds, request.VolumeLetter, requestId),
+            HostBridgeActionKind.StartDiagnosticsRun => HandleStartDiagnosticsRun(request.CheckIds, request.VolumeLetter, requestId),
 
-            HostBridgeActions.CancelDiagnosticsRun => HandleCancelDiagnosticsRun(requestId),
+            HostBridgeActionKind.CancelDiagnosticsRun => HandleCancelDiagnosticsRun(requestId),
 
-            HostBridgeActions.ExportBatteryReport => HandleExportBatteryReport(requestId),
+            HostBridgeActionKind.ExportBatteryReport => HandleExportBatteryReport(requestId, cancellationToken),
 
-            HostBridgeActions.GetMaintenanceState => HandleGetMaintenanceState(requestId),
+            HostBridgeActionKind.GetMaintenanceState => HandleGetMaintenanceState(requestId),
 
-            HostBridgeActions.PreviewMaintenanceOperation => HandlePreviewMaintenanceOperation(request.OperationId, requestId),
+            HostBridgeActionKind.PreviewMaintenanceOperation => HandlePreviewMaintenanceOperation(request.OperationId, requestId),
 
-            HostBridgeActions.ExecuteMaintenanceOperation => HandleExecuteMaintenanceOperation(request.OperationId, request.Confirmed, request.PreviewId, requestId),
+            HostBridgeActionKind.ExecuteMaintenanceOperation => HandleExecuteMaintenanceOperation(request.OperationId, request.Confirmed, request.PreviewId, requestId),
 
-            HostBridgeActions.GetSecurityUpdatesState => HandleGetSecurityUpdatesState(requestId),
+            HostBridgeActionKind.ReconcileMaintenanceServicing => HandleReconcileMaintenanceServicing(requestId),
 
-            HostBridgeActions.RunDefenderAction => HandleRunDefenderAction(request.OperationId, request.Confirmed, requestId),
+            HostBridgeActionKind.GetSecurityUpdatesState => HandleGetSecurityUpdatesState(requestId),
 
-            HostBridgeActions.DiscoverWinGetUpdates => HandleDiscoverWinGetUpdates(requestId),
+            HostBridgeActionKind.RunDefenderAction => HandleRunDefenderAction(request.OperationId, request.Confirmed, requestId),
 
-            HostBridgeActions.ExecuteWinGetUpdates => HandleExecuteWinGetUpdates(request.Packages, request.Confirmed, requestId),
+            HostBridgeActionKind.DiscoverWinGetUpdates => HandleDiscoverWinGetUpdates(requestId),
 
-            HostBridgeActions.GetSettings => HandleGetSettings(requestId),
+            HostBridgeActionKind.ExecuteWinGetUpdates => HandleExecuteWinGetUpdates(request.Packages, request.Confirmed, requestId),
 
-            HostBridgeActions.UpdateSettings => HandleUpdateSettings(request.Settings, requestId),
+            HostBridgeActionKind.GetSettings => HandleGetSettings(requestId),
 
-            HostBridgeActions.GetNotifications => HandleGetNotifications(requestId),
+            HostBridgeActionKind.UpdateSettings => HandleUpdateSettings(request.Settings, requestId),
 
-            HostBridgeActions.MarkNotificationsRead => HandleMarkNotificationsRead(request.NotificationId, requestId),
+            HostBridgeActionKind.GetNotifications => HandleGetNotifications(requestId),
 
-            HostBridgeActions.DismissNotification => HandleDismissNotification(request.NotificationId, requestId),
+            HostBridgeActionKind.MarkNotificationsRead => HandleMarkNotificationsRead(request.NotificationId, requestId),
 
-            HostBridgeActions.ClearNotifications => HandleClearNotifications(requestId),
+            HostBridgeActionKind.DismissNotification => HandleDismissNotification(request.NotificationId, requestId),
 
-            HostBridgeActions.OpenNativeWindowsTool => HandleOpenNativeWindowsTool(request.ToolTarget, request.VolumeLetter, requestId),
+            HostBridgeActionKind.ClearNotifications => HandleClearNotifications(requestId),
+
+            HostBridgeActionKind.OpenNativeWindowsTool => HandleOpenNativeWindowsTool(request.ToolTarget, request.VolumeLetter, requestId),
 
             _ => SerializeResponse(new HostBridgeResponse(
                 Action: request.Action,
@@ -448,7 +531,7 @@ public sealed class WebViewHostSecurity
             RequestId: requestId));
     }
 
-    private string HandleExportActivityEvents(HostBridgeRequest request, string? requestId)
+    private string HandleExportActivityEvents(HostBridgeRequest request, string? requestId, CancellationToken cancellationToken = default)
     {
         if (_persistenceStore is null)
         {
@@ -489,7 +572,19 @@ public sealed class WebViewHostSecurity
 
         DateTimeOffset now = _clock();
         string defaultFileName = $"vergil-activity-log-{now:yyyyMMdd-HHmmss}.{format}";
-        string? destinationPath = _selectExportDestination(format, defaultFileName);
+        string? destinationPath;
+        try
+        {
+            destinationPath = SelectExportDestinationOnUi(format, defaultFileName, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: true,
+                Payload: new ActivityExportResult(false, true, format, null, 0, "Export canceled."),
+                RequestId: requestId));
+        }
 
         if (string.IsNullOrWhiteSpace(destinationPath))
         {
@@ -502,24 +597,75 @@ public sealed class WebViewHostSecurity
 
         try
         {
-            IReadOnlyList<ActivityEventRecord> events = _persistenceStore.QueryActivityEventsForExport(query!);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // V-26: Query SQLite with explicit success/failure and truncation metadata BEFORE touching destinationPath!
+            ActivityExportQueryResult queryResult = _persistenceStore.QueryActivityEventsForExportDetailed(
+                query!,
+                _exportMaxRows,
+                cancellationToken);
+
+            if (!queryResult.Succeeded)
+            {
+                string queryErr = $"Failed to query activity log for export: {queryResult.Error ?? "database query failed"}. Existing destination file was not modified.";
+                return SerializeResponse(new HostBridgeResponse(
+                    Action: HostBridgeActions.ExportActivityEvents,
+                    Ok: false,
+                    Payload: new ActivityExportResult(
+                        Exported: false,
+                        Canceled: false,
+                        Format: format,
+                        FilePath: null,
+                        ExportedCount: 0,
+                        Message: queryErr,
+                        Failed: true,
+                        IsTruncated: false,
+                        TotalMatchingCount: 0,
+                        AppliedLimit: queryResult.AppliedLimit,
+                        Error: queryResult.Error),
+                    Error: queryErr,
+                    RequestId: requestId));
+            }
+
+            IReadOnlyList<ActivityEventRecord> events = queryResult.Items;
             string content = format switch
             {
                 "csv" => ActivityLogExporter.FormatCsv(events),
-                "txt" => ActivityLogExporter.FormatTxt(events, now),
-                "html" => ActivityLogExporter.FormatHtml(events, now),
+                "txt" => ActivityLogExporter.FormatTxt(
+                    events,
+                    now,
+                    isTruncated: queryResult.IsTruncated,
+                    totalMatchingCount: queryResult.TotalMatchingCount,
+                    appliedLimit: queryResult.AppliedLimit),
+                "html" => ActivityLogExporter.FormatHtml(
+                    events,
+                    now,
+                    isTruncated: queryResult.IsTruncated,
+                    totalMatchingCount: queryResult.TotalMatchingCount,
+                    appliedLimit: queryResult.AppliedLimit),
                 _ => throw new InvalidOperationException("Unsupported export format.")
             };
 
-            File.WriteAllText(destinationPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // V-26: Atomic temp-file write and replacement with guaranteed temp cleanup on failure.
+            WriteTextAtomic(destinationPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            string fileName = Path.GetFileName(destinationPath);
+            string summaryMessage = queryResult.IsTruncated
+                ? $"Exported {events.Count:N0} of {queryResult.TotalMatchingCount:N0} matching events to {fileName} (truncated at export limit of {queryResult.AppliedLimit:N0})."
+                : $"Exported {events.Count:N0} event{(events.Count == 1 ? string.Empty : "s")} to {fileName}.";
+
             _persistenceStore.RecordEvent(new ActivityEventCreateRequest(
                 ActivityCategory.System,
-                ActivitySeverity.Info,
+                queryResult.IsTruncated ? ActivitySeverity.Warning : ActivitySeverity.Info,
                 "activity:exported",
                 $"Activity Log exported ({format.ToUpperInvariant()})",
-                $"Exported {events.Count} activity event{(events.Count == 1 ? string.Empty : "s")} to user-selected {format.ToUpperInvariant()} file.",
+                queryResult.IsTruncated
+                    ? $"Exported {events.Count:N0} of {queryResult.TotalMatchingCount:N0} matching activity events (truncated at limit {queryResult.AppliedLimit:N0}) to user-selected {format.ToUpperInvariant()} file."
+                    : $"Exported {events.Count:N0} activity event{(events.Count == 1 ? string.Empty : "s")} to user-selected {format.ToUpperInvariant()} file.",
                 ActivityResult.Success,
-                Path.GetFileName(destinationPath)));
+                fileName));
 
             return SerializeResponse(new HostBridgeResponse(
                 Action: HostBridgeActions.ExportActivityEvents,
@@ -530,16 +676,138 @@ public sealed class WebViewHostSecurity
                     Format: format,
                     FilePath: destinationPath,
                     ExportedCount: events.Count,
-                    Message: $"Exported {events.Count} event{(events.Count == 1 ? string.Empty : "s")} to {Path.GetFileName(destinationPath)}."),
+                    Message: summaryMessage,
+                    Failed: false,
+                    IsTruncated: queryResult.IsTruncated,
+                    TotalMatchingCount: queryResult.TotalMatchingCount,
+                    AppliedLimit: queryResult.AppliedLimit,
+                    Error: null),
+                RequestId: requestId));
+        }
+        catch (OperationCanceledException)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportActivityEvents,
+                Ok: true,
+                Payload: new ActivityExportResult(false, true, format, null, 0, "Export canceled before writing destination."),
                 RequestId: requestId));
         }
         catch (Exception ex)
         {
+            string writeErr = $"Failed to write export file: {ex.Message}";
             return SerializeResponse(new HostBridgeResponse(
                 Action: HostBridgeActions.ExportActivityEvents,
                 Ok: false,
-                Error: $"Failed to write export file: {ex.Message}",
+                Payload: new ActivityExportResult(
+                    Exported: false,
+                    Canceled: false,
+                    Format: format,
+                    FilePath: null,
+                    ExportedCount: 0,
+                    Message: writeErr,
+                    Failed: true,
+                    Error: ex.Message),
+                Error: writeErr,
                 RequestId: requestId));
+        }
+    }
+
+    private string? SelectExportDestinationOnUi(string format, string defaultFileName, CancellationToken cancellationToken)
+    {
+        if (_selectExportDestination is null)
+        {
+            return null;
+        }
+
+        if (_uiDispatcher is null || _uiDispatcher.CheckAccess())
+        {
+            return _selectExportDestination(format, defaultFileName);
+        }
+
+        return _uiDispatcher
+            .InvokeAsync(() => _selectExportDestination(format, defaultFileName), cancellationToken)
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    internal static void WriteTextAtomic(string destinationPath, string content, Encoding encoding)
+    {
+        string fullDest = Path.GetFullPath(destinationPath);
+        string directory = Path.GetDirectoryName(fullDest)
+            ?? throw new InvalidOperationException("Export destination directory could not be determined.");
+        if (!Directory.Exists(directory))
+        {
+            throw new DirectoryNotFoundException($"Destination directory does not exist: '{directory}'.");
+        }
+
+        string tempPath = Path.Combine(directory, $".{Path.GetFileName(fullDest)}.{Guid.NewGuid():N}.vergil.tmp");
+        byte[] bytes = encoding.GetBytes(content);
+
+        try
+        {
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, FileOptions.WriteThrough))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, fullDest, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Best-effort temp cleanup.
+            }
+
+            throw;
+        }
+    }
+
+    internal static void CopyFileAtomic(string sourcePath, string destinationPath)
+    {
+        string fullDest = Path.GetFullPath(destinationPath);
+        string directory = Path.GetDirectoryName(fullDest)
+            ?? throw new InvalidOperationException("Export destination directory could not be determined.");
+        if (!Directory.Exists(directory))
+        {
+            throw new DirectoryNotFoundException($"Destination directory does not exist: '{directory}'.");
+        }
+
+        string tempPath = Path.Combine(directory, $".{Path.GetFileName(fullDest)}.{Guid.NewGuid():N}.vergil.tmp");
+        try
+        {
+            using (var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var dst = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, FileOptions.WriteThrough))
+            {
+                src.CopyTo(dst);
+                dst.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, fullDest, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Best-effort temp cleanup.
+            }
+
+            throw;
         }
     }
 
@@ -562,7 +830,7 @@ public sealed class WebViewHostSecurity
             RequestId: requestId));
     }
 
-    private string HandleClearStorageData(string? targetText, bool? confirmed, string? requestId)
+    private string HandleClearStorageData(string? targetText, bool? confirmed, string? requestId, CancellationToken cancellationToken = default)
     {
         if (_persistenceStore is null)
         {
@@ -594,9 +862,9 @@ public sealed class WebViewHostSecurity
 
         ClearDataResult result = target switch
         {
-            "telemetry" => ClearTelemetryBoth(),
-            "activity" => _persistenceStore.ClearActivityLog(),
-            _ => new ClearDataResult(target, false, 0, "Unsupported target.")
+            "telemetry" => ClearTelemetryBoth(cancellationToken),
+            "activity" => _persistenceStore.ClearActivityLog(timeout: null, cancellationToken),
+            _ => new ClearDataResult(target, false, 0, "Unsupported target.", ClearOperationState.RejectedBeforeAdmission)
         };
 
         return SerializeResponse(new HostBridgeResponse(
@@ -607,9 +875,9 @@ public sealed class WebViewHostSecurity
             RequestId: requestId));
     }
 
-    private ClearDataResult ClearTelemetryBoth()
+    private ClearDataResult ClearTelemetryBoth(CancellationToken cancellationToken)
     {
-        ClearDataResult result = _persistenceStore!.ClearTelemetryHistory();
+        ClearDataResult result = _persistenceStore!.ClearTelemetryHistory(timeout: null, cancellationToken);
         if (result.Cleared)
         {
             _monitoringService?.ClearSessionHistory();
@@ -712,7 +980,7 @@ public sealed class WebViewHostSecurity
             RequestId: requestId));
     }
 
-    private string HandleExportBatteryReport(string? requestId)
+    private string HandleExportBatteryReport(string? requestId, CancellationToken cancellationToken = default)
     {
         if (_diagnosticsService is null)
         {
@@ -744,7 +1012,19 @@ public sealed class WebViewHostSecurity
 
         DateTimeOffset now = _clock();
         string defaultFileName = $"vergil-battery-report-{now:yyyyMMdd-HHmmss}.html";
-        string? destinationPath = _selectExportDestination("html", defaultFileName);
+        string? destinationPath;
+        try
+        {
+            destinationPath = SelectExportDestinationOnUi("html", defaultFileName, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ExportBatteryReport,
+                Ok: true,
+                Payload: new BatteryReportExportResult(false, true, null, "Battery report export canceled."),
+                RequestId: requestId));
+        }
 
         if (string.IsNullOrWhiteSpace(destinationPath))
         {
@@ -757,7 +1037,8 @@ public sealed class WebViewHostSecurity
 
         try
         {
-            File.Copy(sourceReportPath, destinationPath, overwrite: true);
+            cancellationToken.ThrowIfCancellationRequested();
+            CopyFileAtomic(sourceReportPath, destinationPath);
             _persistenceStore?.RecordEvent(new ActivityEventCreateRequest(
                 ActivityCategory.Diagnostics,
                 ActivitySeverity.Info,
@@ -802,6 +1083,26 @@ public sealed class WebViewHostSecurity
             Action: HostBridgeActions.GetMaintenanceState,
             Ok: true,
             Payload: state,
+            RequestId: requestId));
+    }
+
+    private string HandleReconcileMaintenanceServicing(string? requestId)
+    {
+        if (_maintenanceService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ReconcileMaintenanceServicing,
+                Ok: false,
+                Error: "Maintenance service is not initialized.",
+                RequestId: requestId));
+        }
+
+        MaintenanceReconcileResponse result = _maintenanceService.ReconcileServicingOperations(allowInteractiveElevation: true);
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.ReconcileMaintenanceServicing,
+            Ok: result.Attempted,
+            Payload: result,
+            Error: result.Attempted ? null : result.Message,
             RequestId: requestId));
     }
 
@@ -1025,20 +1326,19 @@ public sealed class WebViewHostSecurity
         }
 
         AppSettings current = _settingsStore.GetCurrent();
-        StartupRegistrationStatus startupStatus = _startupRegistrar?.GetStatus()
+        StartupRegistrationStatus rawStartupStatus = _startupRegistrar?.GetStatus()
             ?? new StartupRegistrationStatus(false, false, string.Empty, "Startup registrar is not available.");
 
-        // Ensure UI reflects actual HKCU registration if it was cleared externally.
-        if (current.StartWithWindows && !startupStatus.IsRegistered && !startupStatus.IsCurrentPathEligible)
-        {
-            current = _settingsStore.Save(current with { StartWithWindows = false });
-        }
+        // V-29: Detect and report discrepancies between persisted settings and live HKCU Run state
+        // without silently hiding mismatches or overwriting unrelated registry entries.
+        StartupRegistrationStatus startupStatus = ReconcileStartupStatusWithSettings(current, rawStartupStatus);
+        string? combinedWarning = CombineWarnings(_settingsStore.RecoveryWarning, startupStatus.DiscrepancyMessage);
 
         var payload = new SettingsStatePayload(
             Settings: current,
             StartupStatus: startupStatus,
             RecoveredFromCorruption: _settingsStore.RecoveredFromCorruption,
-            WarningMessage: _settingsStore.RecoveryWarning);
+            WarningMessage: combinedWarning);
 
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.GetSettings,
@@ -1102,11 +1402,12 @@ public sealed class WebViewHostSecurity
         string? startupError = null;
         StartupRegistrationStatus startupStatus = _startupRegistrar?.GetStatus()
             ?? new StartupRegistrationStatus(false, false, string.Empty, "Startup registrar is not available.");
+        StartupRegistrationUpdateResult? regResult = null;
 
-        bool startupToggled = merged.StartWithWindows != previous.StartWithWindows
-            || (merged.StartWithWindows && merged.StartMinimized != previous.StartMinimized);
+        bool startupActionRequested = update.StartWithWindows.HasValue
+            || (merged.StartWithWindows && update.StartMinimized.HasValue && merged.StartMinimized != previous.StartMinimized);
 
-        if (startupToggled)
+        if (startupActionRequested)
         {
             if (_startupRegistrar is null)
             {
@@ -1115,10 +1416,11 @@ public sealed class WebViewHostSecurity
             }
             else
             {
-                StartupRegistrationUpdateResult regResult = _startupRegistrar.Apply(merged.StartWithWindows, merged.StartMinimized);
+                regResult = _startupRegistrar.Apply(merged.StartWithWindows, merged.StartMinimized);
                 startupStatus = regResult.Status;
                 if (!regResult.Succeeded)
                 {
+                    // V-29: Never claim activation or persist requested startup state when registration failed.
                     merged = merged with { StartWithWindows = startupStatus.IsRegistered };
                     startupError = regResult.ErrorMessage ?? "Windows startup registration could not be updated.";
                 }
@@ -1132,10 +1434,75 @@ public sealed class WebViewHostSecurity
         }
         catch (Exception ex)
         {
+            // V-29: Settings persistence failed AFTER registry update -> perform safe ownership-checked compensation!
+            string saveError = $"Failed to save local settings: {ex.Message}";
+            StartupRegistrationStatus postFailureStatus = _startupRegistrar?.GetStatus() ?? startupStatus;
+
+            if (regResult is { Succeeded: true, RegistryModified: true } && _startupRegistrar is not null)
+            {
+                StartupRegistrationCompensationResult comp = _startupRegistrar.Compensate(
+                    expectedCurrentValue: regResult.AppliedRegistryValue,
+                    expectedCurrentValueKind: regResult.AppliedValueKind,
+                    valueToRestore: regResult.PreviousRegistryValue,
+                    valueToRestoreKind: regResult.PreviousValueKind);
+
+                postFailureStatus = ReconcileStartupStatusWithSettings(previous, comp.Status);
+
+                if (comp.Compensated && comp.FinalStateVerified)
+                {
+                    saveError = $"Failed to save local settings ({ex.Message}). Windows startup registry modification was safely rolled back and verified.";
+                }
+                else if (comp.SkippedDueToConcurrentModification)
+                {
+                    string detail = comp.ErrorMessage ?? "HKCU Run entry changed independently before rollback could run.";
+                    saveError = $"Failed to save local settings ({ex.Message}). {detail}";
+                    postFailureStatus = postFailureStatus with
+                    {
+                        HasStateDiscrepancy = true,
+                        DiscrepancyMessage = detail
+                    };
+                    _persistenceStore?.RecordEvent(new ActivityEventCreateRequest(
+                        ActivityCategory.System,
+                        ActivitySeverity.Warning,
+                        "startup:compensationSkipped",
+                        "Startup registration rollback skipped",
+                        saveError,
+                        ActivityResult.Warning));
+                }
+                else
+                {
+                    string compErr = comp.ErrorMessage ?? "unknown rollback error";
+                    saveError = $"Failed to save local settings ({ex.Message}) AND failed to roll back Windows startup registration ({compErr}). Settings and HKCU Run startup state may be out of sync.";
+                    postFailureStatus = postFailureStatus with
+                    {
+                        HasStateDiscrepancy = true,
+                        DiscrepancyMessage = $"Startup registry rollback failed: {compErr}"
+                    };
+                    _persistenceStore?.RecordEvent(new ActivityEventCreateRequest(
+                        ActivityCategory.System,
+                        ActivitySeverity.Critical,
+                        "startup:compensationFailed",
+                        "Startup registration rollback failed",
+                        saveError,
+                        ActivityResult.Failed));
+                }
+            }
+            else
+            {
+                postFailureStatus = ReconcileStartupStatusWithSettings(previous, postFailureStatus);
+            }
+
+            var failedPayload = new SettingsStatePayload(
+                Settings: previous,
+                StartupStatus: postFailureStatus,
+                RecoveredFromCorruption: false,
+                WarningMessage: postFailureStatus.DiscrepancyMessage ?? saveError);
+
             return SerializeResponse(new HostBridgeResponse(
                 Action: HostBridgeActions.UpdateSettings,
                 Ok: false,
-                Error: $"Failed to save local settings: {ex.Message}",
+                Payload: failedPayload,
+                Error: saveError,
                 RequestId: requestId));
         }
 
@@ -1143,11 +1510,14 @@ public sealed class WebViewHostSecurity
         _notificationService?.ApplySettings(saved.EffectiveNotifications);
         try { _onSettingsApplied?.Invoke(saved); } catch { }
 
+        StartupRegistrationStatus reconciledStatus = ReconcileStartupStatusWithSettings(saved, startupStatus);
+        string? warningMessage = CombineWarnings(startupError, reconciledStatus.DiscrepancyMessage);
+
         var payload = new SettingsStatePayload(
             Settings: saved,
-            StartupStatus: startupStatus,
+            StartupStatus: reconciledStatus,
             RecoveredFromCorruption: false,
-            WarningMessage: startupError);
+            WarningMessage: warningMessage);
 
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.UpdateSettings,
@@ -1155,6 +1525,76 @@ public sealed class WebViewHostSecurity
             Payload: payload,
             Error: startupError,
             RequestId: requestId));
+    }
+
+    internal static StartupRegistrationStatus ReconcileStartupStatusWithSettings(
+        AppSettings settings,
+        StartupRegistrationStatus rawStatus)
+    {
+        if (!string.IsNullOrWhiteSpace(rawStatus.RegistryReadError))
+        {
+            return rawStatus with
+            {
+                HasStateDiscrepancy = true,
+                DiscrepancyMessage = $"Unable to verify Windows startup registration in HKCU Run: {rawStatus.RegistryReadError}"
+            };
+        }
+
+        if (rawStatus.HasUnrelatedEntry)
+        {
+            return rawStatus with
+            {
+                HasStateDiscrepancy = true,
+                DiscrepancyMessage = "An unrelated HKCU Run startup entry named 'VERGIL' exists and will not be overwritten or removed."
+            };
+        }
+
+        if (settings.StartWithWindows && !rawStatus.IsRegistered)
+        {
+            string reason = rawStatus.IsCurrentPathEligible
+                ? "Saved settings have Start with Windows enabled, but no matching VERGIL entry is registered in HKCU Run."
+                : $"Saved settings have Start with Windows enabled, but the current executable path is ineligible ({rawStatus.IneligibleReason ?? rawStatus.CurrentExecutablePath}) and no matching entry is registered.";
+            return rawStatus with
+            {
+                HasStateDiscrepancy = true,
+                DiscrepancyMessage = reason
+            };
+        }
+
+        if (!settings.StartWithWindows && rawStatus.IsRegistered)
+        {
+            return rawStatus with
+            {
+                HasStateDiscrepancy = true,
+                DiscrepancyMessage = "Saved settings have Start with Windows disabled, but a VERGIL startup entry is currently registered in HKCU Run."
+            };
+        }
+
+        if (settings.StartWithWindows
+            && rawStatus.IsRegistered
+            && rawStatus.RegisteredStartMinimized.HasValue
+            && rawStatus.RegisteredStartMinimized.Value != settings.StartMinimized)
+        {
+            return rawStatus with
+            {
+                HasStateDiscrepancy = true,
+                DiscrepancyMessage = "The registered HKCU Run startup arguments (--minimized) do not match the saved Start Minimized setting."
+            };
+        }
+
+        return rawStatus with
+        {
+            HasStateDiscrepancy = false,
+            DiscrepancyMessage = null
+        };
+    }
+
+    private static string? CombineWarnings(string? first, string? second)
+    {
+        if (string.IsNullOrWhiteSpace(first)) return string.IsNullOrWhiteSpace(second) ? null : second;
+        if (string.IsNullOrWhiteSpace(second)) return first;
+        if (string.Equals(first, second, StringComparison.Ordinal)) return first;
+        return $"{first} {second}";
     }
 
     private string HandleGetNotifications(string? requestId)

@@ -483,6 +483,9 @@ export const EN_TRANSLATIONS = {
   'maintenance.status.Unavailable': 'Unavailable',
   'maintenance.status.Inconclusive': 'Inconclusive',
   'maintenance.status.PendingReconciliation': 'Pending reconciliation (may still be running)',
+  'maintenance.status.ConfirmedNotStarted': 'Confirmed not started',
+  'maintenance.reconcile.button': 'Verify Servicing Status',
+  'maintenance.reconcile.banner': 'Unresolved Windows servicing operation detected. Verify protected servicing evidence (read-only) to resume servicing safely.',
 
   // Security & Updates
   'security.title': 'Security & Software Updates',
@@ -1250,6 +1253,9 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'maintenance.status.Unavailable': 'Non disponibile',
   'maintenance.status.Inconclusive': 'Non conclusivo',
   'maintenance.status.PendingReconciliation': 'In attesa di riconciliazione (potrebbe essere ancora in esecuzione)',
+  'maintenance.status.ConfirmedNotStarted': 'Confermato non avviato',
+  'maintenance.reconcile.button': 'Verifica stato manutenzione',
+  'maintenance.reconcile.banner': 'Rilevata operazione di manutenzione Windows non risolta. Verifica le prove protette in sola lettura per riprendere in sicurezza.',
 
   // Security & Updates
   'security.title': 'Sicurezza e Aggiornamenti Software',

@@ -479,6 +479,11 @@ export interface ActivityExportResult {
   filePath?: string | null;
   exportedCount: number;
   message: string;
+  failed?: boolean;
+  isTruncated?: boolean;
+  totalMatchingCount?: number;
+  appliedLimit?: number;
+  error?: string | null;
 }
 
 export interface StorageStatistics {
@@ -497,6 +502,9 @@ export interface StorageStatistics {
   newestActivityUtc?: string | null;
   telemetryRetentionDays: number;
   activityRetentionDays: number;
+  droppedTelemetryBatchCount?: number;
+  droppedTelemetrySampleCount?: number;
+  failedWriteCount?: number;
 }
 
 export interface ClearDataResult {
@@ -609,7 +617,8 @@ export type MaintenanceOperationStatus =
   | 'Skipped'
   | 'Unavailable'
   | 'Inconclusive'
-  | 'PendingReconciliation';
+  | 'PendingReconciliation'
+  | 'ConfirmedNotStarted';
 
 export interface MaintenanceOperationDefinition {
   operationId: string;
@@ -701,6 +710,19 @@ export interface MaintenanceProgress {
   startedAtUtc?: string | null;
 }
 
+export interface DetachedServicingReconciliationRecord {
+  operationId: string;
+  privilegedOperation: string;
+  jobId?: string | null;
+  startedAtUtc: string;
+  detachedProcessId?: number | null;
+  captureFilePath?: string | null;
+  reason: string;
+  requestId?: string | null;
+  startupIndeterminate?: boolean;
+  reconciliationState?: string;
+}
+
 export interface MaintenanceStateSnapshot {
   catalog: MaintenanceOperationDefinition[];
   progress: MaintenanceProgress;
@@ -709,6 +731,14 @@ export interface MaintenanceStateSnapshot {
   recommendations: MaintenanceRecommendation[];
   latestByOperationId: Record<string, MaintenanceExecutionResult>;
   recentResults: MaintenanceExecutionResult[];
+  unresolvedServicingOperations?: DetachedServicingReconciliationRecord[];
+}
+
+export interface MaintenanceReconcileResponse {
+  attempted: boolean;
+  remainingUnresolvedCount: number;
+  resolvedCount: number;
+  message: string;
 }
 
 export interface MaintenancePreviewResponse {
@@ -880,6 +910,12 @@ export interface StartupRegistrationStatus {
   isCurrentPathEligible: boolean;
   currentExecutablePath: string;
   ineligibleReason?: string | null;
+  entryOwnership?: 'NotPresent' | 'OwnedByCurrentVergil' | 'UnrelatedEntry' | 'Unreadable';
+  registeredStartMinimized?: boolean | null;
+  hasUnrelatedEntry?: boolean;
+  hasStateDiscrepancy?: boolean;
+  discrepancyMessage?: string | null;
+  registryReadError?: string | null;
 }
 
 export interface SettingsStatePayload {

@@ -12,6 +12,14 @@ internal sealed record VerifiedServicingDirectory(
     uint VolumeSerialNumber,
     ulong FileIndex);
 
+internal sealed record VerifiedEvidenceFileReadResult(
+    bool Succeeded,
+    bool NotFound,
+    byte[]? ContentBytes,
+    uint VolumeSerialNumber = 0,
+    ulong FileIndex = 0,
+    string? Error = null);
+
 internal sealed record DirectoryHandleInspectionResult(
     bool Opened,
     bool IsDirectory,
@@ -176,6 +184,124 @@ internal sealed class Win32ServicingDirectoryFileSystem : IServicingDirectoryFil
             VolumeSerialNumber: info.dwVolumeSerialNumber,
             FileIndex: fileIndex,
             SecurityDescriptor: sd);
+    }
+
+    /// <summary>
+    /// R-011B-01: Handle-bound verification and bounded read of a worker-side servicing evidence file.
+    /// Opens ONE Win32 handle with FILE_FLAG_OPEN_REPARSE_POINT and validates reparse-point safety,
+    /// non-directory type, canonical parent directory, file identity, maximum size, and owner/ACL
+    /// BEFORE reading bytes from that exact handle.
+    /// </summary>
+    internal static VerifiedEvidenceFileReadResult ReadVerifiedEvidenceFile(
+        string fullPath,
+        VerifiedServicingDirectory expectedParentDir,
+        int maxBytes,
+        bool enforceTrustedAcl)
+    {
+        const uint FileGenericReadAccess = 0x00120089;
+        const uint FileShareReadOnly = 0x00000001;
+        const int ErrorFileNotFound = 2;
+        const int ErrorPathNotFound = 3;
+
+        IntPtr rawHandle = CreateFileW(
+            fullPath,
+            FileGenericReadAccess | ReadControl,
+            FileShareReadOnly,
+            IntPtr.Zero,
+            OpenExisting,
+            FileFlagOpenReparsePoint,
+            IntPtr.Zero);
+
+        if (rawHandle == IntPtr.Zero || rawHandle == new IntPtr(-1))
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err is ErrorFileNotFound or ErrorPathNotFound)
+            {
+                return new VerifiedEvidenceFileReadResult(false, NotFound: true, null, Error: "Evidence file does not exist.");
+            }
+            return new VerifiedEvidenceFileReadResult(false, NotFound: false, null, Error: $"Unable to open evidence file handle (Win32 error {err}).");
+        }
+
+        using var safeHandle = new SafeFileHandle(rawHandle, ownsHandle: true);
+        IntPtr h = safeHandle.DangerousGetHandle();
+
+        if (!GetFileInformationByHandle(h, out ByHandleFileInformation info))
+        {
+            int err = Marshal.GetLastWin32Error();
+            return new VerifiedEvidenceFileReadResult(false, false, null, Error: $"GetFileInformationByHandle failed on evidence file (Win32 error {err}).");
+        }
+
+        if ((info.dwFileAttributes & FileAttributeReparsePoint) != 0)
+        {
+            return new VerifiedEvidenceFileReadResult(false, false, null, Error: "Rejected evidence file: file is a reparse point/symlink.");
+        }
+
+        if ((info.dwFileAttributes & FileAttributeDirectory) != 0)
+        {
+            return new VerifiedEvidenceFileReadResult(false, false, null, Error: "Rejected evidence file: target is a directory.");
+        }
+
+        if (!TryGetFinalPath(h, out string canonicalFilePath) || string.IsNullOrWhiteSpace(canonicalFilePath))
+        {
+            return new VerifiedEvidenceFileReadResult(false, false, null, Error: "Rejected evidence file: unable to resolve canonical path from handle.");
+        }
+
+        string? actualParent = Path.GetDirectoryName(canonicalFilePath)?.TrimEnd(Path.DirectorySeparatorChar);
+        string expectedParent = expectedParentDir.CanonicalPath.TrimEnd(Path.DirectorySeparatorChar);
+        if (string.IsNullOrWhiteSpace(actualParent)
+            || !actualParent.Equals(expectedParent, StringComparison.OrdinalIgnoreCase))
+        {
+            return new VerifiedEvidenceFileReadResult(false, false, null, Error: "Rejected evidence file: canonical path is outside the verified servicing directory.");
+        }
+
+        ulong fileSize = ((ulong)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+        if (fileSize == 0 || fileSize > (ulong)maxBytes)
+        {
+            return new VerifiedEvidenceFileReadResult(false, false, null, Error: $"Rejected evidence file: size {fileSize} bytes is empty or exceeds maximum {maxBytes} bytes.");
+        }
+
+        if (enforceTrustedAcl)
+        {
+            SecurityDescriptorSnapshot sd = ReadHandleSecurityDescriptorNative(h);
+            SecurityDescriptorEvaluationResult policy = TrustedPrincipalPolicy.Evaluate(
+                sd,
+                SecurityDescriptorScope.ApplicationOwned,
+                canonicalFilePath);
+            if (!policy.IsTrusted)
+            {
+                return new VerifiedEvidenceFileReadResult(false, false, null, Error: $"Rejected untrusted evidence file ACL/owner: {policy.FailureReason}");
+            }
+        }
+
+        ulong fileIndex = ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+
+        using var fs = new FileStream(safeHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+        int expectedLen = checked((int)fileSize);
+        byte[] buffer = new byte[expectedLen + 1];
+        int totalRead = 0;
+        while (totalRead < buffer.Length)
+        {
+            int n = fs.Read(buffer, totalRead, buffer.Length - totalRead);
+            if (n <= 0) break;
+            totalRead += n;
+            if (totalRead > maxBytes)
+            {
+                return new VerifiedEvidenceFileReadResult(false, false, null, Error: $"Rejected evidence file: read exceeded maximum {maxBytes} bytes.");
+            }
+        }
+
+        if (totalRead == 0)
+        {
+            return new VerifiedEvidenceFileReadResult(false, false, null, Error: "Rejected evidence file: empty content.");
+        }
+
+        byte[] content = totalRead == buffer.Length ? buffer : buffer[..totalRead];
+        return new VerifiedEvidenceFileReadResult(
+            Succeeded: true,
+            NotFound: false,
+            ContentBytes: content,
+            VolumeSerialNumber: info.dwVolumeSerialNumber,
+            FileIndex: fileIndex);
     }
 
     internal static SecurityDescriptorSnapshot ReadHandleSecurityDescriptorNative(IntPtr handle)

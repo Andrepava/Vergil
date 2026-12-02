@@ -76,6 +76,28 @@ public interface IElevatedDiagnosticsClient
     /// Returns a structured NotStarted / Started / Indeterminate startup outcome (R-011A-03).
     /// </summary>
     PrivilegedOperationStartResult StartScopedMutatingOperation(string operation);
+
+    /// <summary>
+    /// Overload allowing the caller to bind a pre-persisted durable RequestId to the IPC request (V-15).
+    /// </summary>
+    PrivilegedOperationStartResult StartScopedMutatingOperation(string operation, string? explicitRequestId) =>
+        StartScopedMutatingOperation(operation);
+
+    /// <summary>
+    /// Strictly read-only authenticated query for protected worker-side servicing evidence (R-011B-01).
+    /// Runs only in ReadOnlyMonitoringAndDiagnostics scope; never executes mutations or arbitrary file reads.
+    /// </summary>
+    bool TryQueryServicingEvidence(
+        string targetOperation,
+        string targetRequestId,
+        string? jobId,
+        out ElevatedServicingEvidencePayload? payload,
+        out string? error)
+    {
+        payload = null;
+        error = "Elevated servicing evidence queries are not supported by this client.";
+        return false;
+    }
 }
 
 /// <summary>

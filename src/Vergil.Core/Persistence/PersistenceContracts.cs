@@ -90,13 +90,54 @@ public sealed record StorageStatistics(
     DateTimeOffset? OldestActivityUtc,
     DateTimeOffset? NewestActivityUtc,
     int TelemetryRetentionDays,
-    int ActivityRetentionDays);
+    int ActivityRetentionDays,
+    long DroppedTelemetryBatchCount = 0,
+    long DroppedTelemetrySampleCount = 0,
+    long FailedWriteCount = 0);
+
+public enum ClearOperationState
+{
+    RejectedBeforeAdmission,
+    Queued,
+    CancelledBeforeExecution,
+    InProgress,
+    Committed,
+    Failed,
+    OutcomeIndeterminate
+}
 
 public sealed record ClearDataResult(
     string Target,
     bool Cleared,
     long DeletedRecords,
-    string Message);
+    string Message,
+    ClearOperationState State = ClearOperationState.Failed);
+
+public sealed record PersistenceFailureNotice(
+    DateTimeOffset OccurredAtUtc,
+    string OperationTag,
+    string Message,
+    bool WasQueueRejection,
+    bool IsReliableWrite,
+    long TotalFailedWriteCount);
+
+public sealed record PersistenceHealthSnapshot(
+    bool IsHealthy,
+    string? LastError,
+    long FailedWriteCount,
+    long ReliableFailureCount,
+    long DroppedTelemetryBatchCount,
+    long DroppedTelemetrySampleCount,
+    PersistenceShutdownResult? LastShutdownResult,
+    IReadOnlyList<PersistenceFailureNotice> RecentFailures);
+
+public sealed record ActivityExportQueryResult(
+    bool Succeeded,
+    IReadOnlyList<ActivityEventRecord> Items,
+    int TotalMatchingCount,
+    int AppliedLimit,
+    bool IsTruncated,
+    string? Error = null);
 
 public sealed record ActivityExportResult(
     bool Exported,
@@ -104,11 +145,48 @@ public sealed record ActivityExportResult(
     string Format,
     string? FilePath,
     int ExportedCount,
-    string Message);
+    string Message,
+    bool Failed = false,
+    bool IsTruncated = false,
+    int TotalMatchingCount = 0,
+    int AppliedLimit = 0,
+    string? Error = null);
+
+public sealed class PersistenceOperationException : IOException
+{
+    public PersistenceOperationException(string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+    }
+}
+
+public sealed record PersistenceWriteResult(
+    bool Succeeded,
+    string? Error = null,
+    bool QueueFull = false);
+
+public sealed record PersistenceFlushResult(
+    bool Succeeded,
+    int FailedWriteCount,
+    string? Error = null);
+
+public sealed record PersistenceShutdownResult(
+    bool CleanShutdown,
+    bool TimedOut,
+    int FailedWriteCount,
+    int UnflushedReliableCount,
+    long DroppedTelemetryBatches,
+    string? Error = null);
 
 public interface IActivityEventSink
 {
     void RecordEvent(ActivityEventCreateRequest request);
+
+    PersistenceWriteResult TryRecordEvent(ActivityEventCreateRequest request)
+    {
+        RecordEvent(request);
+        return new PersistenceWriteResult(true);
+    }
 }
 
 public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisposable
@@ -116,24 +194,66 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
     string DatabasePath { get; }
     bool IsHealthy { get; }
     string? LastError { get; }
+    long DroppedTelemetryBatchCount { get; }
+    long DroppedTelemetrySampleCount { get; }
+    long FailedWriteCount { get; }
+    PersistenceShutdownResult? LastShutdownResult { get; }
+
+    /// <summary>
+    /// Raised whenever a reliable write is rejected at admission, fails asynchronously during persistence,
+    /// or a bounded control operation fails (R-011B-03). Subscribers MUST NOT write back into the persistence queue.
+    /// </summary>
+    event Action<PersistenceFailureNotice>? PersistenceFailureOccurred
+    {
+        add { }
+        remove { }
+    }
+
+    PersistenceHealthSnapshot GetHealthSnapshot() => new(
+        IsHealthy,
+        LastError,
+        FailedWriteCount,
+        0,
+        DroppedTelemetryBatchCount,
+        DroppedTelemetrySampleCount,
+        LastShutdownResult,
+        Array.Empty<PersistenceFailureNotice>());
 
     void EnqueueTelemetryBatch(DateTimeOffset tickTimestampUtc, IReadOnlyList<PersistedTelemetrySample> samples);
+    new PersistenceWriteResult TryRecordEvent(ActivityEventCreateRequest request);
+    Task<PersistenceFlushResult> TryFlushAsync(CancellationToken cancellationToken = default);
     Task FlushAsync(CancellationToken cancellationToken = default);
+    Task<PersistenceShutdownResult> ShutdownAsync(TimeSpan? timeout = null, CancellationToken cancellationToken = default);
 
     Vergil.Core.Telemetry.TelemetryHistoryResponse QueryPersistedHistory(string range, DateTimeOffset? nowUtc = null);
     IReadOnlyList<Vergil.Core.Telemetry.HistorySamplePoint> LoadRecentHistoryPoints(TimeSpan window, DateTimeOffset? nowUtc = null);
 
     ActivityLogPageResult QueryActivityEvents(ActivityLogQuery query);
     IReadOnlyList<ActivityEventRecord> QueryActivityEventsForExport(ActivityLogQuery query, int maxRows = 10000);
+    ActivityExportQueryResult QueryActivityEventsForExportDetailed(ActivityLogQuery query, int maxRows = 10000, CancellationToken cancellationToken = default);
 
     void RecordDiagnosticResult(Vergil.Core.Diagnostics.DiagnosticCheckResult result);
+    PersistenceWriteResult TryRecordDiagnosticResult(Vergil.Core.Diagnostics.DiagnosticCheckResult result);
     IReadOnlyList<Vergil.Core.Diagnostics.DiagnosticCheckResult> QueryRecentDiagnosticResults(int maxRows = 50);
 
     void RecordMaintenanceResult(Vergil.Core.Maintenance.MaintenanceExecutionResult result);
+    PersistenceWriteResult TryRecordMaintenanceResult(Vergil.Core.Maintenance.MaintenanceExecutionResult result);
     IReadOnlyList<Vergil.Core.Maintenance.MaintenanceExecutionResult> QueryRecentMaintenanceResults(int maxRows = 50);
 
     void RecordSecurityUpdateResult(Vergil.Core.Security.SecurityOperationResult result);
+    PersistenceWriteResult TryRecordSecurityUpdateResult(Vergil.Core.Security.SecurityOperationResult result);
     IReadOnlyList<Vergil.Core.Security.SecurityOperationResult> QueryRecentSecurityUpdateResults(int maxRows = 50);
+
+    Task<PersistenceWriteResult> SaveServicingOperationDurableAsync(
+        Vergil.Core.Maintenance.DurableServicingOperationRecord record,
+        CancellationToken cancellationToken = default);
+
+    PersistenceWriteResult SaveServicingOperationDurable(
+        Vergil.Core.Maintenance.DurableServicingOperationRecord record,
+        CancellationToken cancellationToken = default);
+
+    IReadOnlyList<Vergil.Core.Maintenance.DurableServicingOperationRecord> QueryUnresolvedServicingOperations();
+    IReadOnlyList<Vergil.Core.Maintenance.DurableServicingOperationRecord> QueryRecentServicingOperations(int maxRows = 50);
 
     long RecordNotification(Vergil.Core.Notifications.AppNotification notification);
     IReadOnlyList<Vergil.Core.Notifications.AppNotification> QueryActiveNotifications(int maxRows = 100);
@@ -143,6 +263,8 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
 
     StorageStatistics GetStorageStatistics();
     ClearDataResult ClearTelemetryHistory();
+    ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) => ClearTelemetryHistory();
     ClearDataResult ClearActivityLog();
+    ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) => ClearActivityLog();
     int EnforceRetention(DateTimeOffset? nowUtc = null);
 }

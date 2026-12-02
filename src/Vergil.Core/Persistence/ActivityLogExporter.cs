@@ -36,12 +36,21 @@ public static class ActivityLogExporter
         return sb.ToString();
     }
 
-    public static string FormatTxt(IReadOnlyList<ActivityEventRecord> events, DateTimeOffset generatedAtUtc)
+    public static string FormatTxt(
+        IReadOnlyList<ActivityEventRecord> events,
+        DateTimeOffset generatedAtUtc,
+        bool isTruncated = false,
+        int? totalMatchingCount = null,
+        int? appliedLimit = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine("VERGIL Activity Log Export");
         sb.AppendLine($"Generated (UTC): {generatedAtUtc:O}");
         sb.AppendLine($"Total Events: {events.Count}");
+        if (isTruncated)
+        {
+            sb.AppendLine($"Truncation Notice: Export truncated to {events.Count} of {totalMatchingCount ?? events.Count} matching events (limit: {appliedLimit ?? events.Count}).");
+        }
         sb.AppendLine(new string('-', 76));
 
         foreach (ActivityEventRecord ev in events)
@@ -59,7 +68,12 @@ public static class ActivityLogExporter
         return sb.ToString();
     }
 
-    public static string FormatHtml(IReadOnlyList<ActivityEventRecord> events, DateTimeOffset generatedAtUtc)
+    public static string FormatHtml(
+        IReadOnlyList<ActivityEventRecord> events,
+        DateTimeOffset generatedAtUtc,
+        bool isTruncated = false,
+        int? totalMatchingCount = null,
+        int? appliedLimit = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine("<!DOCTYPE html>");
@@ -72,6 +86,7 @@ public static class ActivityLogExporter
         sb.AppendLine("    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0D1117; color: #E6EDF3; margin: 24px; }");
         sb.AppendLine("    h1 { font-size: 20px; margin: 0 0 6px; }");
         sb.AppendLine("    .meta { color: #8B949E; font-size: 13px; margin-bottom: 18px; }");
+        sb.AppendLine("    .trunc { color: #D29922; font-size: 13px; margin-bottom: 14px; }");
         sb.AppendLine("    table { width: 100%; border-collapse: collapse; background: #161B22; border: 1px solid #30363D; font-size: 13px; }");
         sb.AppendLine("    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #21262D; vertical-align: top; }");
         sb.AppendLine("    th { background: #1C2128; color: #8B949E; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }");
@@ -85,6 +100,12 @@ public static class ActivityLogExporter
         sb.AppendLine("<body>");
         sb.AppendLine("  <h1>VERGIL Activity Log Report</h1>");
         sb.AppendLine($"  <div class=\"meta\">Generated: {WebUtility.HtmlEncode(generatedAtUtc.ToString("yyyy-MM-dd HH:mm:ss 'UTC'"))} &middot; Events: {events.Count}</div>");
+        if (isTruncated)
+        {
+            string truncNotice = WebUtility.HtmlEncode(
+                $"Truncated export: showing {events.Count} of {totalMatchingCount ?? events.Count} matching events (export limit: {appliedLimit ?? events.Count}).");
+            sb.AppendLine($"  <div class=\"trunc\">{truncNotice}</div>");
+        }
         sb.AppendLine("  <table>");
         sb.AppendLine("    <thead><tr><th>Timestamp (UTC)</th><th>Category</th><th>Event</th><th>Severity</th><th>Result</th></tr></thead>");
         sb.AppendLine("    <tbody>");
