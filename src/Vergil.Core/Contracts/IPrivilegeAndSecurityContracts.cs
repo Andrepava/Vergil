@@ -22,6 +22,19 @@ public interface IMonitoringModeController : IDisposable
 public interface IPrivilegedMutationAuthorizer
 {
     bool ConfirmPrivilegedMutation(string operationId, string displayName, string exactCommandOrScope, string consequences);
+
+    /// <summary>
+    /// Native desktop host confirmation gate for clearing an interrupted WinGet update lock (011C-R3).
+    /// Fails closed (returns false) unless explicitly authorized by the user through the native desktop UI.
+    /// </summary>
+    bool ConfirmInterruptedUpdateRecovery(
+        string operationInstanceId,
+        string packageId,
+        string packageName,
+        string targetVersion,
+        bool rebootEvidenceRequired,
+        bool rebootEvidenceEstablished,
+        string? bootSessionDetail = null) => false;
 }
 
 /// <summary>

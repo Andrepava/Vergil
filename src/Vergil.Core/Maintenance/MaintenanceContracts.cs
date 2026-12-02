@@ -28,7 +28,13 @@ public enum MaintenanceOperationStatus
     /// Operation was confirmed not to have started (for example, application restarted before dispatch
     /// began, UAC was declined, or worker returned an authenticated correlated NotDispatched disposition).
     /// </summary>
-    ConfirmedNotStarted
+    ConfirmedNotStarted,
+
+    /// <summary>
+    /// VERGIL withheld direct destructive execution and transferred control to an allowlisted native
+    /// Windows interface (for example, Windows Recycle Bin). No items were deleted by VERGIL itself.
+    /// </summary>
+    DelegatedToNativeInterface
 }
 
 /// <summary>
@@ -169,7 +175,10 @@ public sealed record MaintenanceOperationDefinition(
     bool IsIrreversible,
     bool UsesWindowsUpdate,
     bool MayRequireRestart,
-    string ExactCommandOrScope);
+    string ExactCommandOrScope,
+    bool DelegatesToNativeInterface = false,
+    bool DirectExecutionWithheld = false,
+    string? NativeToolTarget = null);
 
 public sealed record TempFileCandidate(
     string CandidateId,
@@ -179,7 +188,9 @@ public sealed record TempFileCandidate(
     long SizeBytes,
     DateTimeOffset LastWriteUtc,
     uint VolumeSerial,
-    ulong FileIndex);
+    ulong FileIndex,
+    string EligibilityClass = "VerifiedTemporaryArtifact",
+    bool DefaultSelected = false);
 
 public sealed record TempCleanupPreview(
     string PreviewId,
@@ -192,7 +203,14 @@ public sealed record TempCleanupPreview(
     int ExcludedReparseOrHardLinkCount,
     int ExcludedProtectedCount,
     IReadOnlyList<TempFileCandidate> SampleCandidates,
-    IReadOnlyList<string> Notes);
+    IReadOnlyList<string> Notes,
+    int ExcludedUnclassifiedOrPersonalCount = 0,
+    bool IsTruncated = false,
+    int PreviewCandidateLimit = 500,
+    int OmittedEligibleCount = 0,
+    bool DirectDeletionWithheld = false,
+    int ObservedFileCount = 0,
+    long ObservedTotalBytes = 0);
 
 public sealed record RecycleBinPreview(
     string PreviewId,
@@ -200,7 +218,10 @@ public sealed record RecycleBinPreview(
     long ItemCount,
     long EstimatedRecoverableBytes,
     bool IsAvailable,
-    string? UnavailableReason = null);
+    string? UnavailableReason = null,
+    bool IsSnapshotEstimate = true,
+    bool DirectPurgeWithheld = true,
+    string? SnapshotDisclaimer = null);
 
 public sealed record MaintenanceRecommendation(
     string OperationId,
@@ -260,7 +281,8 @@ public sealed record MaintenancePreviewResponse(
 public sealed record MaintenanceExecuteRequest(
     string OperationId,
     bool Confirmed,
-    string? PreviewId = null);
+    string? PreviewId = null,
+    IReadOnlyList<string>? SelectedCandidateIds = null);
 
 public sealed record MaintenanceExecuteResponse(
     bool Started,
@@ -275,8 +297,8 @@ public static class MaintenanceCatalog
             MaintenanceOperationIds.TempFilesCleanup,
             MaintenanceCategory.Cleanup,
             "Temporary Files Cleanup",
-            "Safely removes old, unlocked temporary files from allowlisted current-user temporary directories after individual preview and handle-based identity revalidation.",
-            "Deletes only individually previewed and validated temporary files under your user Temp directory. Active, recently modified (<15 min), locked, protected, reparse-point, and hard-linked files are automatically excluded. Personal files, Downloads, browser profiles, Windows folders, and Prefetch are never touched.",
+            "Discovers candidate temporary artifacts in verified %LOCALAPPDATA%\\Temp for explicit user inspection and selection, then permanently removes only the selected files after handle-bound revalidation.",
+            "IRREVERSIBLE DELETION: Temporary locations may contain useful user data; contextual indicators (temporary attributes, recognized cache folders, diagnostic log patterns, and content checks) do not prove a file has no personal value. Review and explicitly select only the candidates you want deleted (max 500 per preview). Protected document, media, archive, executable, and recovery formats, plus recent (<15 min), locked, reparse-point, and hard-linked files are automatically excluded.",
             "Seconds (standard user)",
             RequiresElevation: false,
             IsServicingOperation: false,
@@ -284,22 +306,28 @@ public static class MaintenanceCatalog
             IsIrreversible: true,
             UsesWindowsUpdate: false,
             MayRequireRestart: false,
-            ExactCommandOrScope: "Standard-user allowlisted %LOCALAPPDATA%\\Temp (handle-validated individual files only)"),
+            ExactCommandOrScope: "Verified %LOCALAPPDATA%\\Temp only (explicitly user-selected preview candidates, handle-validated individual files, max 500 per preview)",
+            DelegatesToNativeInterface: false,
+            DirectExecutionWithheld: false,
+            NativeToolTarget: Vergil.Core.Messaging.NativeWindowsToolTargets.StorageSettings),
 
         new(
             MaintenanceOperationIds.RecycleBinEmpty,
             MaintenanceCategory.Cleanup,
-            "Empty Recycle Bin",
-            "Permanently empties deleted items from the current user's Windows Recycle Bin via documented Windows Shell APIs.",
-            "IRREVERSIBLE: All items currently in your Recycle Bin will be permanently deleted and cannot be restored through Windows.",
-            "Seconds (standard user)",
+            "Recycle Bin (Open in Windows)",
+            "Inspects read-only Recycle Bin aggregate estimates and opens the native Windows Recycle Bin interface so you can review live contents and empty them directly in Windows.",
+            "DIRECT PURGE WITHHELD: VERGIL does not execute silent or aggregate Recycle Bin deletion because preview counts and byte totals are point-in-time estimates that cannot guarantee live contents have not changed. Confirming opens the native Windows Recycle Bin; VERGIL deletes 0 files.",
+            "Immediate (opens native Windows Recycle Bin)",
             RequiresElevation: false,
             IsServicingOperation: false,
             SupportsPreview: true,
-            IsIrreversible: true,
+            IsIrreversible: false,
             UsesWindowsUpdate: false,
             MayRequireRestart: false,
-            ExactCommandOrScope: "Windows Shell API (SHQueryRecycleBinW / SHEmptyRecycleBinW, current user)"),
+            ExactCommandOrScope: "Read-only SHQueryRecycleBinW estimate + native Windows Recycle Bin (%SystemRoot%\\explorer.exe shell:RecycleBinFolder); direct purge withheld",
+            DelegatesToNativeInterface: true,
+            DirectExecutionWithheld: true,
+            NativeToolTarget: Vergil.Core.Messaging.NativeWindowsToolTargets.RecycleBin),
 
         new(
             MaintenanceOperationIds.DismStartComponentCleanup,

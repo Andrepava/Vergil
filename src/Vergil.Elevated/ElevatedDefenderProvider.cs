@@ -5,14 +5,16 @@ namespace Vergil.Elevated;
 
 /// <summary>
 /// Strictly read-only Microsoft Defender & SecurityCenter2 query executed inside Vergil.Elevated
-/// only when standard-user WMI access is denied.
+/// only when standard-user WMI access is denied (V-18).
+/// Uses supported SecurityCenter2 product identity fields (instanceGuid, signed executable paths)
+/// rather than display-name substrings, and evaluates contradictory/incomplete status conservatively.
 /// </summary>
 internal static class ElevatedDefenderProvider
 {
     public static DefenderStatus QueryReadOnly()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        var registered = QuerySecurityCenterProducts();
+        var (scSucceeded, registered, scError) = QuerySecurityCenterProducts();
 
         try
         {
@@ -39,7 +41,18 @@ internal static class ElevatedDefenderProvider
                     DateTimeOffset? lastQuick = ParseCimDate(obj["QuickScanEndTime"]?.ToString());
                     DateTimeOffset? lastFull = ParseCimDate(obj["FullScanEndTime"]?.ToString());
 
-                    var (state, summary) = DefenderStatus.ClassifyState(serviceEnabled, avEnabled, rtEnabled, mode, registered);
+                    var (state, summary) = DefenderStatus.ClassifyState(
+                        serviceEnabled,
+                        avEnabled,
+                        rtEnabled,
+                        mode,
+                        registered,
+                        securityCenterQuerySucceeded: scSucceeded,
+                        defenderProviderQuerySucceeded: true);
+
+                    string? note = !scSucceeded
+                        ? $"Windows Security Center query failed ({scError ?? "unavailable"}); third-party antivirus presence could not be ruled out."
+                        : null;
 
                     return new DefenderStatus(
                         CapturedAtUtc: now,
@@ -56,51 +69,84 @@ internal static class ElevatedDefenderProvider
                         LastQuickScanUtc: lastQuick,
                         LastFullScanUtc: lastFull,
                         RegisteredProducts: registered,
-                        DataSource: "Vergil.Elevated (MSFT_MpComputerStatus + SecurityCenter2)",
+                        DataSource: scSucceeded
+                            ? "Vergil.Elevated (MSFT_MpComputerStatus + SecurityCenter2)"
+                            : "Vergil.Elevated (MSFT_MpComputerStatus; SecurityCenter2 unavailable)",
                         UsedElevatedAccess: true,
-                        UnavailableReason: null);
+                        UnavailableReason: note,
+                        SecurityCenterQuerySucceeded: scSucceeded,
+                        DefenderProviderQuerySucceeded: true);
                 }
             }
         }
         catch (Exception ex)
         {
-            var (fallbackState, fallbackSummary) = DefenderStatus.ClassifyState(null, null, null, null, registered);
+            var (fallbackState, fallbackSummary) = DefenderStatus.ClassifyState(
+                null,
+                null,
+                null,
+                null,
+                registered,
+                securityCenterQuerySucceeded: scSucceeded,
+                defenderProviderQuerySucceeded: false);
             return new DefenderStatus(
                 now, fallbackState, fallbackSummary, null, null, null, null, null, null, null, null, null, null,
-                registered, "Vergil.Elevated (SecurityCenter2)", true, ex.Message);
+                registered, "Vergil.Elevated (SecurityCenter2)", true, ex.Message,
+                SecurityCenterQuerySucceeded: scSucceeded,
+                DefenderProviderQuerySucceeded: false);
         }
 
+        var (emptyState, emptySummary) = DefenderStatus.ClassifyState(
+            null,
+            null,
+            null,
+            null,
+            registered,
+            securityCenterQuerySucceeded: scSucceeded,
+            defenderProviderQuerySucceeded: false);
+
         return new DefenderStatus(
-            now, DefenderProtectionState.Unavailable, "Microsoft Defender WMI provider returned no status record.",
+            now, emptyState, emptySummary,
             null, null, null, null, null, null, null, null, null, null,
-            registered, "Vergil.Elevated (MSFT_MpComputerStatus)", true, "No MSFT_MpComputerStatus instance returned.");
+            registered, "Vergil.Elevated (MSFT_MpComputerStatus)", true, "No MSFT_MpComputerStatus instance returned.",
+            SecurityCenterQuerySucceeded: scSucceeded,
+            DefenderProviderQuerySucceeded: false);
     }
 
-    private static IReadOnlyList<RegisteredAntivirusProduct> QuerySecurityCenterProducts()
+    private static (bool Succeeded, IReadOnlyList<RegisteredAntivirusProduct> Products, string? Error) QuerySecurityCenterProducts()
     {
         var list = new List<RegisteredAntivirusProduct>();
         try
         {
             var scope = new ManagementScope(@"\\.\root\SecurityCenter2");
             scope.Connect();
-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT displayName, productState FROM AntiVirusProduct"));
+            using var searcher = new ManagementObjectSearcher(
+                scope,
+                new ObjectQuery("SELECT displayName, instanceGuid, pathToSignedProductExe, pathToSignedReportingExe, productState FROM AntiVirusProduct"));
             foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
             {
                 using (obj)
                 {
-                    string name = obj["displayName"]?.ToString()?.Trim() ?? "Unknown Antivirus";
-                    uint rawState = obj["productState"] is uint u ? u : (obj["productState"] is int i ? unchecked((uint)i) : 0u);
-                    var (isEnabled, isUpToDate) = DefenderStatus.DecodeSecurityCenterProductState(rawState);
-                    bool isDefender = name.Contains("Defender", StringComparison.OrdinalIgnoreCase);
-                    list.Add(new RegisteredAntivirusProduct(name, isEnabled, isUpToDate, isDefender));
+                    string? name = obj["displayName"]?.ToString();
+                    string? instanceGuid = obj["instanceGuid"]?.ToString();
+                    string? signedProductExe = obj["pathToSignedProductExe"]?.ToString();
+                    string? signedReportingExe = obj["pathToSignedReportingExe"]?.ToString();
+                    object? rawProductState = obj["productState"];
+
+                    list.Add(DefenderStatus.CreateRegisteredProductFromSecurityCenter(
+                        name,
+                        instanceGuid,
+                        signedProductExe,
+                        signedReportingExe,
+                        rawProductState));
                 }
             }
+            return (true, list, null);
         }
-        catch
+        catch (Exception ex)
         {
-            // SecurityCenter2 unavailable on Server SKUs or restricted hosts.
+            return (false, Array.Empty<RegisteredAntivirusProduct>(), ex.Message);
         }
-        return list;
     }
 
     private static DateTimeOffset? ParseCimDate(string? cim)

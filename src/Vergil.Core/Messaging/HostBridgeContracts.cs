@@ -33,6 +33,8 @@ public enum HostBridgeActionKind
     RunDefenderAction,
     DiscoverWinGetUpdates,
     ExecuteWinGetUpdates,
+    ReconcileSoftwareUpdates,
+    RecoverInterruptedSoftwareUpdate,
     GetSettings,
     UpdateSettings,
     GetNotifications,
@@ -72,6 +74,8 @@ public static class HostBridgeActions
     public const string RunDefenderAction = "security:runDefenderAction";
     public const string DiscoverWinGetUpdates = "updates:discover";
     public const string ExecuteWinGetUpdates = "updates:installSelected";
+    public const string ReconcileSoftwareUpdates = "updates:reconcile";
+    public const string RecoverInterruptedSoftwareUpdate = "updates:recoverInterrupted";
     public const string GetSettings = "settings:get";
     public const string UpdateSettings = "settings:update";
     public const string GetNotifications = "notifications:get";
@@ -112,6 +116,8 @@ public static class HostBridgeActions
             [RunDefenderAction] = HostBridgeActionKind.RunDefenderAction,
             [DiscoverWinGetUpdates] = HostBridgeActionKind.DiscoverWinGetUpdates,
             [ExecuteWinGetUpdates] = HostBridgeActionKind.ExecuteWinGetUpdates,
+            [ReconcileSoftwareUpdates] = HostBridgeActionKind.ReconcileSoftwareUpdates,
+            [RecoverInterruptedSoftwareUpdate] = HostBridgeActionKind.RecoverInterruptedSoftwareUpdate,
             [GetSettings] = HostBridgeActionKind.GetSettings,
             [UpdateSettings] = HostBridgeActionKind.UpdateSettings,
             [GetNotifications] = HostBridgeActionKind.GetNotifications,
@@ -139,7 +145,11 @@ public static class HostBridgeActions
         NativeWindowsToolTargets.VolumeProperties,
         NativeWindowsToolTargets.EventViewer,
         NativeWindowsToolTargets.TaskManagerStartup,
-        NativeWindowsToolTargets.WindowsUpdate
+        NativeWindowsToolTargets.WindowsUpdate,
+        NativeWindowsToolTargets.RecycleBin,
+        NativeWindowsToolTargets.WindowsSecurity,
+        NativeWindowsToolTargets.StorageSettings,
+        NativeWindowsToolTargets.MicrosoftStoreUpdates
     };
 
     public static readonly IReadOnlySet<string> AllowedExportFormats = new HashSet<string>(StringComparer.Ordinal)
@@ -229,7 +239,9 @@ public sealed record HostBridgeRequest(
     [property: JsonPropertyName("checkIds")] IReadOnlyList<string>? CheckIds = null,
     [property: JsonPropertyName("volumeLetter")] string? VolumeLetter = null,
     [property: JsonPropertyName("operationId")] string? OperationId = null,
+    [property: JsonPropertyName("operationInstanceId")] string? OperationInstanceId = null,
     [property: JsonPropertyName("previewId")] string? PreviewId = null,
+    [property: JsonPropertyName("selectedCandidateIds")] IReadOnlyList<string>? SelectedCandidateIds = null,
     [property: JsonPropertyName("packages")] IReadOnlyList<Vergil.Core.Security.WinGetSelectedPackageRequest>? Packages = null,
     [property: JsonPropertyName("settings")] Vergil.Core.Settings.AppSettingsUpdateRequest? Settings = null,
     [property: JsonPropertyName("notificationId")] long? NotificationId = null,
@@ -246,6 +258,10 @@ public static class NativeWindowsToolTargets
     public const string EventViewer = "eventViewer";
     public const string TaskManagerStartup = "taskManagerStartup";
     public const string WindowsUpdate = "windowsUpdate";
+    public const string RecycleBin = "recycleBin";
+    public const string WindowsSecurity = "windowsSecurity";
+    public const string StorageSettings = "storageSettings";
+    public const string MicrosoftStoreUpdates = "microsoftStoreUpdates";
 }
 
 public sealed record NativeWindowsToolOpenResult(

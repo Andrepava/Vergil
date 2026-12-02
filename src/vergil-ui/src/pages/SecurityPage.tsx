@@ -24,6 +24,9 @@ import { localizeRuntimeText } from '../i18n/domainLocalizer';
 import { formatNumberLocale, formatTimestampDateTime } from '../utils/formatters';
 import {
   discoverWinGetUpdates,
+  openNativeWindowsTool,
+  reconcileSoftwareUpdates,
+  recoverInterruptedSoftwareUpdate,
   requestSecurityUpdatesState,
   startDefenderAction,
   startWinGetUpdates
@@ -48,7 +51,8 @@ function protectionBadge(state: DefenderProtectionState): { label: string; tone:
     case 'ReplacedByThirdParty':
       return { label: 'Managed by third-party AV', tone: 'accent' };
     case 'Disabled':
-      return { label: 'Disabled', tone: 'warning' };
+    case 'UnknownOrContradictory':
+      return { label: state === 'Disabled' ? 'Disabled' : 'Uncertain / Contradictory', tone: 'warning' };
     case 'Unavailable':
     default:
       return { label: 'Unavailable', tone: 'neutral' };
@@ -65,6 +69,7 @@ function opStatusTone(status: SecurityOperationStatus): BadgeTone {
     case 'PartiallyCompleted':
     case 'Failed':
     case 'Inconclusive':
+    case 'PendingReconciliation':
       return 'warning';
     case 'NotRun':
     case 'Skipped':
@@ -112,6 +117,8 @@ export function SecurityPage({
   const [selectedPkgIds, setSelectedPkgIds] = useState<string[]>([]);
   const [reviewingWinGet, setReviewingWinGet] = useState(false);
   const [winGetConfirmed, setWinGetConfirmed] = useState(false);
+  const [recoveringOpId, setRecoveringOpId] = useState<string | null>(null);
+  const [recoveryInFlight, setRecoveryInFlight] = useState(false);
 
   const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
   const wasRunningRef = useRef(false);
@@ -140,7 +147,8 @@ export function SecurityPage({
             latest?.status === 'Failed' ||
             latest?.status === 'PartiallyCompleted' ||
             latest?.status === 'RestartRequired' ||
-            latest?.status === 'Inconclusive';
+            latest?.status === 'Inconclusive' ||
+            latest?.status === 'PendingReconciliation';
           setBanner({ text: completionMsg, tone: isFailureOrWarn ? 'warning' : 'normal' });
         }
         onOperationCompleted?.();
@@ -184,11 +192,78 @@ export function SecurityPage({
     t(`security.op.${status}` as Parameters<typeof t>[0]);
 
   const winGetCap = secState?.winGetCapability;
+  const winGetDirectWithheld = winGetCap?.directExecutionWithheld === true;
   const discovery = secState?.latestWinGetDiscovery ?? null;
   const updates = discovery?.updates ?? [];
   const selectableUpdates = useMemo(() => updates.filter((u) => !u.isAmbiguous), [updates]);
   const recentResults = secState?.recentResults ?? [];
+  const unresolvedWinGetOps = secState?.unresolvedWinGetOperations ?? [];
   const progress = secState?.progress;
+
+  const handleOpenWindowsSecurity = async () => {
+    if (!hostAvailable || busyAction) return;
+    setBusyAction(true);
+    try {
+      const resp = await openNativeWindowsTool('windowsSecurity');
+      setBanner({
+        text: localizeRuntimeText(language, resp.message),
+        tone: resp.opened ? 'accent' : 'warning'
+      });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleOpenMicrosoftStoreUpdates = async () => {
+    if (!hostAvailable || busyAction) return;
+    setBusyAction(true);
+    try {
+      const resp = await openNativeWindowsTool('microsoftStoreUpdates');
+      setBanner({
+        text: localizeRuntimeText(language, resp.message),
+        tone: resp.opened ? 'accent' : 'warning'
+      });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleReconcileWinGet = async () => {
+    if (!hostAvailable || busyAction || isRunning || recoveryInFlight) return;
+    setBusyAction(true);
+    setBanner(null);
+    try {
+      const resp = await reconcileSoftwareUpdates();
+      const msg = localizeRuntimeText(language, resp.message);
+      setBanner({ text: msg, tone: resp.remainingUnresolvedCount === 0 ? 'normal' : 'warning' });
+      setWinGetInlineFeedback({ text: msg, tone: resp.remainingUnresolvedCount === 0 ? 'normal' : 'warning' });
+      await refreshSecState();
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRecoverInterruptedUpdate = async (operationInstanceId: string) => {
+    if (!hostAvailable || busyAction || isRunning || recoveryInFlight) return;
+    setRecoveryInFlight(true);
+    setBusyAction(true);
+    setBanner(null);
+    try {
+      const resp = await recoverInterruptedSoftwareUpdate(operationInstanceId, true);
+      const msg = localizeRuntimeText(language, resp.message);
+      const tone: BadgeTone = resp.cleared ? 'normal' : 'warning';
+      setBanner({ text: msg, tone });
+      setWinGetInlineFeedback({ text: msg, tone });
+      if (resp.cleared) {
+        setRecoveringOpId(null);
+        onOperationCompleted?.();
+      }
+      await refreshSecState();
+    } finally {
+      setRecoveryInFlight(false);
+      setBusyAction(false);
+    }
+  };
 
   const selectedPackages: WinGetAvailableUpdate[] = useMemo(
     () => selectableUpdates.filter((u) => selectedPkgIds.includes(u.packageId)),
@@ -459,6 +534,15 @@ export function SecurityPage({
             >
               {t('security.quickScan')}
             </button>
+            <button
+              type="button"
+              className="vergil-btn vergil-btn-secondary"
+              disabled={!hostAvailable || busyAction}
+              onClick={() => void handleOpenWindowsSecurity()}
+            >
+              <Shield size={13} />
+              <span>{t('security.defender.openWindowsSecurity')}</span>
+            </button>
           </div>
         </div>
 
@@ -625,23 +709,39 @@ export function SecurityPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {effectiveDefender.registeredProducts.map((prod, idx) => (
-                    <tr key={`${prod.displayName}-${idx}`}>
-                      <td style={{ fontWeight: 500 }}>{prod.displayName}</td>
-                      <td>
-                        <StatusBadge
-                          label={prod.isEnabled ? t('security.defender.stateActive') : t('security.defender.stateInactive')}
-                          tone={prod.isEnabled ? 'normal' : 'neutral'}
-                        />
-                      </td>
-                      <td>
-                        <StatusBadge
-                          label={prod.isUpToDate ? t('security.defender.defsUpToDate') : t('security.defender.defsOutOfDate')}
-                          tone={prod.isUpToDate ? 'normal' : 'warning'}
-                        />
-                      </td>
-                    </tr>
-                  ))}
+                  {effectiveDefender.registeredProducts.map((prod, idx) => {
+                    const isStateUnknown = prod.protectionStatus === 'Unknown' || prod.isEnabled === null || prod.isEnabled === undefined;
+                    const isDefsUnknown = prod.definitionStatus === 'Unknown' || prod.isUpToDate === null || prod.isUpToDate === undefined;
+                    return (
+                      <tr key={`${prod.displayName}-${idx}`}>
+                        <td style={{ fontWeight: 500 }}>{prod.displayName}</td>
+                        <td>
+                          <StatusBadge
+                            label={
+                              isStateUnknown
+                                ? t('security.defender.stateUnknown')
+                                : prod.isEnabled
+                                  ? t('security.defender.stateActive')
+                                  : t('security.defender.stateInactive')
+                            }
+                            tone={isStateUnknown ? 'warning' : prod.isEnabled ? 'normal' : 'neutral'}
+                          />
+                        </td>
+                        <td>
+                          <StatusBadge
+                            label={
+                              isDefsUnknown
+                                ? t('security.defender.defsUnknown')
+                                : prod.isUpToDate
+                                  ? t('security.defender.defsUpToDate')
+                                  : t('security.defender.defsOutOfDate')
+                            }
+                            tone={isDefsUnknown ? 'warning' : prod.isUpToDate ? 'normal' : 'warning'}
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -689,47 +789,227 @@ export function SecurityPage({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="vergil-btn vergil-btn-secondary"
-              style={{ height: '28px', fontSize: '12px' }}
-              disabled={isRunning || selectableUpdates.length === 0}
-              onClick={selectAllSelectable}
-            >
-              {t('common.all')} ({Math.min(selectableUpdates.length, MAX_WINGET_BATCH)})
-            </button>
-            <button
-              type="button"
-              className="vergil-btn vergil-btn-secondary"
-              style={{ height: '28px', fontSize: '12px' }}
-              disabled={selectedPkgIds.length === 0 || isRunning}
-              onClick={() => {
-                setSelectedPkgIds([]);
-                setReviewingWinGet(false);
-                setWinGetConfirmed(false);
-              }}
-            >
-              {t('common.clear')} ({selectedPkgIds.length})
-            </button>
-            <button
-              type="button"
-              className="vergil-btn vergil-btn-primary"
-              style={{ height: '28px', fontSize: '12px' }}
-              disabled={selectedPackages.length === 0 || isRunning}
-              onClick={() => {
-                setReviewingWinGet(true);
-                setWinGetConfirmed(false);
-              }}
-            >
-              {t('security.reviewSelected', { count: selectedPackages.length })}
-            </button>
+            {winGetDirectWithheld ? (
+              <button
+                type="button"
+                className="vergil-btn vergil-btn-secondary"
+                style={{ height: '28px', fontSize: '12px' }}
+                disabled={!hostAvailable || busyAction}
+                onClick={() => void handleOpenMicrosoftStoreUpdates()}
+              >
+                <Download size={12} />
+                <span>{t('security.winget.openStoreUpdatesButton')}</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="vergil-btn vergil-btn-secondary"
+                  style={{ height: '28px', fontSize: '12px' }}
+                  disabled={isRunning || selectableUpdates.length === 0}
+                  onClick={selectAllSelectable}
+                >
+                  {t('common.all')} ({Math.min(selectableUpdates.length, MAX_WINGET_BATCH)})
+                </button>
+                <button
+                  type="button"
+                  className="vergil-btn vergil-btn-secondary"
+                  style={{ height: '28px', fontSize: '12px' }}
+                  disabled={selectedPkgIds.length === 0 || isRunning}
+                  onClick={() => {
+                    setSelectedPkgIds([]);
+                    setReviewingWinGet(false);
+                    setWinGetConfirmed(false);
+                  }}
+                >
+                  {t('common.clear')} ({selectedPkgIds.length})
+                </button>
+                <button
+                  type="button"
+                  className="vergil-btn vergil-btn-primary"
+                  style={{ height: '28px', fontSize: '12px' }}
+                  disabled={selectedPackages.length === 0 || isRunning || unresolvedWinGetOps.length > 0}
+                  onClick={() => {
+                    setReviewingWinGet(true);
+                    setWinGetConfirmed(false);
+                  }}
+                >
+                  {t('security.reviewSelected', { count: selectedPackages.length })}
+                </button>
+                <button
+                  type="button"
+                  className="vergil-btn vergil-btn-secondary"
+                  style={{ height: '28px', fontSize: '12px' }}
+                  disabled={!hostAvailable || busyAction}
+                  onClick={() => void handleOpenMicrosoftStoreUpdates()}
+                >
+                  <span>{t('security.winget.openStoreUpdatesButton')}</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
+
+        {winGetDirectWithheld && (
+          <div className="vergil-notice warning" style={{ fontSize: '12px' }}>
+            <span>{t('security.winget.directWithheldNotice')}</span>
+          </div>
+        )}
+
+        {unresolvedWinGetOps.length > 0 && (
+          <div
+            className="vergil-notice warning"
+            style={{ display: 'flex', flexDirection: 'column', gap: '10px', alignItems: 'stretch' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px' }}>
+                <AlertTriangle size={14} color="#D29922" />
+                <span>
+                  {t('security.winget.reconcileBanner')} ({unresolvedWinGetOps.map((u) => `${u.packageId} → ${u.targetVersion}`).join(', ')})
+                </span>
+              </div>
+              <button
+                type="button"
+                className="vergil-btn vergil-btn-secondary"
+                disabled={!hostAvailable || busyAction || isRunning || recoveryInFlight}
+                onClick={() => void handleReconcileWinGet()}
+              >
+                <RefreshCw size={12} />
+                <span>{t('security.winget.reconcileButton')}</span>
+              </button>
+            </div>
+
+            {unresolvedWinGetOps.map((op) => {
+              const isExpanded = recoveringOpId === op.operationInstanceId;
+              const isExplicitlyBlocked = op.recoveryEligible === false && Boolean(op.recoveryBlockedReason);
+              return (
+                <div
+                  key={op.operationInstanceId}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-sm)',
+                    backgroundColor: 'var(--bg-canvas)',
+                    border: '1px solid var(--border-muted)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px'
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '12px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <strong>
+                          {op.packageName} ({op.packageId}) → {op.targetVersion}
+                        </strong>
+                        <span className="vergil-mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                          {t('security.winget.recoverOperationId')}: {op.operationInstanceId}
+                        </span>
+                        {op.recoveryEligible && (
+                          <StatusBadge label={t('security.winget.recoverEligibleBadge')} tone="accent" />
+                        )}
+                        {op.rebootEvidenceRequired && op.rebootEvidenceEstablished && (
+                          <StatusBadge label={t('security.winget.recoverRebootVerifiedBadge')} tone="normal" />
+                        )}
+                        {isExplicitlyBlocked && (
+                          <StatusBadge label={t('security.winget.recoverBlockedBadge')} tone="warning" />
+                        )}
+                      </div>
+                      {op.reason && (
+                        <div style={{ color: 'var(--text-secondary)', fontSize: '11.5px' }}>
+                          {localizeRuntimeText(language, op.reason)}
+                        </div>
+                      )}
+                      {isExplicitlyBlocked && op.recoveryBlockedReason && (
+                        <div style={{ color: '#D29922', fontSize: '11.5px' }}>
+                          {localizeRuntimeText(language, op.recoveryBlockedReason)}
+                        </div>
+                      )}
+                      {!op.recoveryEligible && !op.recoveryBlockedReason && (
+                        <div style={{ color: 'var(--text-secondary)', fontSize: '11.5px' }}>
+                          {t('security.winget.recoverVerifyFirstHint')}
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      className="vergil-btn vergil-btn-secondary"
+                      style={{ height: '28px', fontSize: '12px' }}
+                      disabled={!hostAvailable || isRunning || busyAction || recoveryInFlight || isExplicitlyBlocked}
+                      onClick={() => setRecoveringOpId(isExpanded ? null : op.operationInstanceId)}
+                    >
+                      <span>{t('security.winget.recoverAction')}</span>
+                    </button>
+                  </div>
+
+                  {isExpanded && !isRunning && (
+                    <div
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 'var(--radius-sm)',
+                        border: '1px solid var(--accent-primary)',
+                        backgroundColor: 'rgba(88, 166, 255, 0.05)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px'
+                      }}
+                    >
+                      <div style={{ fontSize: '12.5px', fontWeight: 600 }}>
+                        {t('security.winget.recoverDisclosureTitle')}
+                      </div>
+                      <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                        <li>{t('security.winget.recoverDisclosure1')}</li>
+                        <li>{t('security.winget.recoverDisclosure2')}</li>
+                        <li>{t('security.winget.recoverDisclosure3')}</li>
+                        <li>{t('security.winget.recoverDisclosure4')}</li>
+                        <li>{t('security.winget.recoverDisclosure5')}</li>
+                        <li>{t('security.winget.recoverDisclosure6')}</li>
+                      </ul>
+                      <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
+                        {t('security.winget.recoverNativeNote')}
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="vergil-btn vergil-btn-secondary"
+                          style={{ height: '28px', fontSize: '12px' }}
+                          disabled={recoveryInFlight}
+                          onClick={() => setRecoveringOpId(null)}
+                        >
+                          {t('common.cancel')}
+                        </button>
+                        <button
+                          type="button"
+                          className="vergil-btn vergil-btn-primary"
+                          style={{ height: '28px', fontSize: '12px' }}
+                          disabled={!hostAvailable || isRunning || busyAction || recoveryInFlight}
+                          onClick={() => void handleRecoverInterruptedUpdate(op.operationInstanceId)}
+                        >
+                          <span>
+                            {recoveryInFlight
+                              ? t('security.winget.recoverProcessing')
+                              : t('security.winget.recoverConfirmNativeButton')}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: 'var(--text-secondary)' }}>
           <Globe size={13} color="#58A6FF" />
           <span>{t('security.winget.standardUserDisclosure')}</span>
         </div>
+
+        {winGetCap?.trustVerificationSummary && (
+          <div style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
+            {localizeRuntimeText(language, winGetCap.trustVerificationSummary)}
+          </div>
+        )}
 
         {discovery && (
           <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
@@ -857,12 +1137,13 @@ export function SecurityPage({
           <table className="vergil-table">
             <thead>
               <tr>
-                <th style={{ width: '36px' }}>{t('security.winget.colSelect')}</th>
+                {!winGetDirectWithheld && <th style={{ width: '36px' }}>{t('security.winget.colSelect')}</th>}
                 <th>{t('security.winget.colName')}</th>
                 <th>{t('security.winget.colId')}</th>
                 <th>{t('security.winget.colInstalled')}</th>
                 <th>{t('security.winget.colAvailable')}</th>
                 <th>{t('security.winget.colSource')}</th>
+                {winGetDirectWithheld && <th>{t('security.winget.colManualCommand')}</th>}
               </tr>
             </thead>
             <tbody>
@@ -885,20 +1166,25 @@ export function SecurityPage({
               ) : (
                 updates.map((u) => {
                   const checked = selectedPkgIds.includes(u.packageId);
+                  const manualCmd = !u.isAmbiguous
+                    ? `winget upgrade --id ${u.packageId} --exact --source ${u.source} --version ${u.availableVersion}`
+                    : '';
                   return (
                     <tr
                       key={`${u.packageId}-${u.source}`}
                       style={{ opacity: u.isAmbiguous ? 0.65 : 1 }}
                     >
-                      <td>
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={isRunning || u.isAmbiguous}
-                          title={u.ambiguityReason ? localizeRuntimeText(language, u.ambiguityReason) : `${t('security.winget.colSelect')} ${u.packageId}`}
-                          onChange={() => togglePackage(u.packageId)}
-                        />
-                      </td>
+                      {!winGetDirectWithheld && (
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={isRunning || u.isAmbiguous}
+                            title={u.ambiguityReason ? localizeRuntimeText(language, u.ambiguityReason) : `${t('security.winget.colSelect')} ${u.packageId}`}
+                            onChange={() => togglePackage(u.packageId)}
+                          />
+                        </td>
+                      )}
                       <td>
                         <div style={{ fontWeight: 500 }}>{u.name}</div>
                         {u.isAmbiguous && u.ambiguityReason && (
@@ -918,6 +1204,11 @@ export function SecurityPage({
                           tone={u.isAmbiguous ? 'warning' : 'neutral'}
                         />
                       </td>
+                      {winGetDirectWithheld && (
+                        <td className="vergil-mono" style={{ fontSize: '11px', color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
+                          {manualCmd || t('common.unavailable')}
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -979,7 +1270,14 @@ export function SecurityPage({
                         </div>
                       </td>
                       <td>
-                        <StatusBadge label={localizeOpStatus(res.status)} tone={opStatusTone(res.status)} />
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
+                          <StatusBadge label={localizeOpStatus(res.status)} tone={opStatusTone(res.status)} />
+                          {res.reconciliationState === 'UserAcknowledgedLockCleared' && (
+                            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                              {t('security.winget.recoverStateLabel')}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td style={{ maxWidth: '380px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
                         {localizeRuntimeText(language, res.summary)}

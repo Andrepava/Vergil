@@ -60,6 +60,66 @@ public sealed class NativeDesktopMutationAuthorizer : IPrivilegedMutationAuthori
               $"Impact: {consequences}\n\n" +
               $"A dedicated Windows UAC prompt scoped strictly to this single operation will follow.";
 
+        return InvokePromptOnUiThread(title, message);
+    }
+
+    public bool ConfirmInterruptedUpdateRecovery(
+        string operationInstanceId,
+        string packageId,
+        string packageName,
+        string targetVersion,
+        bool rebootEvidenceRequired,
+        bool rebootEvidenceEstablished,
+        string? bootSessionDetail = null)
+    {
+        if (_shutdownToken.IsCancellationRequested
+            || _ownerWindow.Dispatcher.HasShutdownStarted
+            || _ownerWindow.Dispatcher.HasShutdownFinished)
+        {
+            return false;
+        }
+
+        bool isItalian = string.Equals(_settingsStore.GetCurrent().Language, "it", StringComparison.OrdinalIgnoreCase);
+
+        string title = isItalian
+            ? "VERGIL — Conferma e rimozione del blocco aggiornamento interrotto"
+            : "VERGIL — Acknowledge and Clear Interrupted Update Lock";
+
+        string rebootLine = rebootEvidenceRequired
+            ? (isItalian
+                ? $"\nEvidenza riavvio Windows: richiesta e verificata ({bootSessionDetail ?? "nuova sessione di avvio di Windows"})."
+                : $"\nWindows reboot evidence: required and verified ({bootSessionDetail ?? "subsequent Windows boot session confirmed"}).")
+            : string.Empty;
+
+        string message = isItalian
+            ? $"Confermi di voler riconoscere l'aggiornamento interrotto e rimuovere il blocco degli aggiornamenti?\n\n" +
+              $"Pacchetto: {packageName} ({packageId})\n" +
+              $"Versione richiesta: {targetVersion}\n" +
+              $"ID operazione: {operationInstanceId}{rebootLine}\n\n" +
+              $"Informazioni importanti:\n" +
+              $"• L'aggiornamento precedente è stato interrotto o il suo esito non può essere stabilito.\n" +
+              $"• Il pacchetto potrebbe essere stato aggiornato completamente, parzialmente o lasciato invariato.\n" +
+              $"• La rimozione del blocco non ripara, completa, annulla né riprova l'aggiornamento precedente.\n" +
+              $"• Verifica che il programma di installazione precedente non sia più in esecuzione.\n" +
+              $"• Windows potrebbe comunque richiedere un riavvio o un intervento manuale sull'installer.\n" +
+              $"• Il ripristino consente di avviare successivi aggiornamenti esplicitamente autorizzati dall'utente."
+            : $"Confirm that you want to acknowledge this interrupted update and clear the update lock?\n\n" +
+              $"Package: {packageName} ({packageId})\n" +
+              $"Requested version: {targetVersion}\n" +
+              $"Operation ID: {operationInstanceId}{rebootLine}\n\n" +
+              $"Important disclosures:\n" +
+              $"• The previous update was interrupted or its outcome could not be established.\n" +
+              $"• The package may have been fully updated, partially updated, or left unchanged.\n" +
+              $"• Clearing the lock does not repair, complete, roll back, or retry the previous update.\n" +
+              $"• You must verify that the previous installer is no longer running.\n" +
+              $"• Windows may still require a restart or manual installer follow-up.\n" +
+              $"• Recovery permits subsequent user-authorized update operations.";
+
+        return InvokePromptOnUiThread(title, message);
+    }
+
+    private bool InvokePromptOnUiThread(string title, string message)
+    {
         bool ShowPrompt()
         {
             if (_shutdownToken.IsCancellationRequested)

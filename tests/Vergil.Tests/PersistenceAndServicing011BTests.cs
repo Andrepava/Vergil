@@ -479,10 +479,10 @@ public sealed class PersistenceAndServicing011BTests : IDisposable
             ins.ExecuteNonQuery();
         }
 
-        // Open with SqlitePersistenceStore -> migrates cleanly to v6 without losing v5 rows.
+        // Open with SqlitePersistenceStore -> migrates cleanly to current schema without losing v5 rows.
         using var migrated = new SqlitePersistenceStore(dbPath);
         Assert.True(migrated.IsHealthy, migrated.LastError);
-        Assert.Equal(6, migrated.GetStorageStatistics().SchemaVersion);
+        Assert.Equal(SqlitePersistenceStore.CurrentSchemaVersion, migrated.GetStorageStatistics().SchemaVersion);
 
         ActivityLogPageResult events = migrated.QueryActivityEvents(new ActivityLogQuery(Keyword: "Legacy V5 Event", Range: "24h"));
         Assert.Equal(1, events.TotalCount);

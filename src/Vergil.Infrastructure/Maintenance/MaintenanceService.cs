@@ -192,8 +192,8 @@ public sealed class MaintenanceService : IMaintenanceService
                 }
 
                 string msg = preview.EligibleFileCount > 0
-                    ? $"Preview ready: {preview.EligibleFileCount:N0} eligible file(s) ({FormatBytes(preview.EstimatedRecoverableBytes)} estimated recoverable)."
-                    : "Preview complete: no eligible temporary files found for removal.";
+                    ? $"Preview ready: {preview.EligibleFileCount:N0} candidate temporary file(s) ({FormatBytes(preview.EstimatedRecoverableBytes)} estimated). Select the specific files you want permanently removed before confirming."
+                    : "Preview complete: no candidate temporary files found for removal.";
 
                 return new MaintenancePreviewResponse(true, operationId, msg, TempPreview: preview);
             }
@@ -214,16 +214,29 @@ public sealed class MaintenanceService : IMaintenanceService
                 }
 
                 string msg = !preview.IsAvailable
-                    ? preview.UnavailableReason ?? "Unable to query Recycle Bin."
+                    ? preview.UnavailableReason ?? "Unable to query Recycle Bin statistics."
                     : preview.ItemCount > 0
-                        ? $"Recycle Bin preview: {preview.ItemCount:N0} item(s) ({FormatBytes(preview.EstimatedRecoverableBytes)}). Emptying is irreversible."
-                        : "Recycle Bin is currently empty (0 items).";
+                        ? $"Estimated Recycle Bin snapshot: {preview.ItemCount:N0} item(s) ({FormatBytes(preview.EstimatedRecoverableBytes)}) at preview time. Direct purge is withheld; confirming opens the native Windows Recycle Bin."
+                        : "Estimated Recycle Bin snapshot: currently empty (0 items) at preview time. Contents may change; direct purge is withheld and confirming opens the native Windows Recycle Bin.";
 
                 return new MaintenancePreviewResponse(preview.IsAvailable, operationId, msg, RecycleBinPreview: preview);
             }
             catch (Exception ex)
             {
-                return new MaintenancePreviewResponse(false, operationId, $"Unable to preview Recycle Bin: {ex.Message}");
+                lock (_stateLock)
+                {
+                    _latestRecycleBinPreview = new RecycleBinPreview(
+                        PreviewId: Guid.NewGuid().ToString("N")[..12],
+                        CreatedAtUtc: DateTimeOffset.UtcNow,
+                        ItemCount: 0,
+                        EstimatedRecoverableBytes: 0,
+                        IsAvailable: false,
+                        UnavailableReason: $"Unable to query Recycle Bin statistics: {ex.Message}",
+                        IsSnapshotEstimate: true,
+                        DirectPurgeWithheld: true,
+                        SnapshotDisclaimer: WindowsRecycleBinProvider.DefaultSnapshotDisclaimer);
+                }
+                return new MaintenancePreviewResponse(false, operationId, $"Unable to preview Recycle Bin: {ex.Message}", RecycleBinPreview: _latestRecycleBinPreview);
             }
         }
 
@@ -437,7 +450,45 @@ public sealed class MaintenanceService : IMaintenanceService
                         return new MaintenanceExecuteResponse(false, request.OperationId, "Generate and review a fresh temporary files preview before confirming deletion.");
                     }
 
-                    tempCandidatesSnapshot = _approvedTempCandidates;
+                    if (request.SelectedCandidateIds is null || request.SelectedCandidateIds.Count == 0)
+                    {
+                        return new MaintenanceExecuteResponse(false, request.OperationId, "Select at least one previewed temporary-file candidate before confirming deletion.");
+                    }
+
+                    if (request.SelectedCandidateIds.Count > SafeTempCleanupEngine.MaxReviewableCandidatesPerRun)
+                    {
+                        return new MaintenanceExecuteResponse(false, request.OperationId, $"Selected candidate count exceeds the maximum of {SafeTempCleanupEngine.MaxReviewableCandidatesPerRun} files per run.");
+                    }
+
+                    var approvedById = _approvedTempCandidates.ToDictionary(c => c.CandidateId, StringComparer.OrdinalIgnoreCase);
+                    var selectedList = new List<TempFileCandidate>(request.SelectedCandidateIds.Count);
+                    var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (string rawId in request.SelectedCandidateIds)
+                    {
+                        if (!SafeTempCleanupEngine.IsValidCandidateId(rawId))
+                        {
+                            return new MaintenanceExecuteResponse(
+                                false,
+                                request.OperationId,
+                                "Temporary-file cleanup rejected: invalid candidate identifier (arbitrary paths and malformed identifiers are never accepted).");
+                        }
+
+                        if (!approvedById.TryGetValue(rawId, out TempFileCandidate? approvedCand))
+                        {
+                            return new MaintenanceExecuteResponse(
+                                false,
+                                request.OperationId,
+                                $"Temporary-file cleanup rejected: candidate '{rawId}' does not match the current reviewed preview.");
+                        }
+
+                        if (seenIds.Add(approvedCand.CandidateId))
+                        {
+                            selectedList.Add(approvedCand);
+                        }
+                    }
+
+                    tempCandidatesSnapshot = selectedList;
                     tempRootsSnapshot = _approvedTempRoots;
                     // Consume preview so a stale preview cannot be replayed twice.
                     _latestTempPreview = null;
@@ -451,7 +502,7 @@ public sealed class MaintenanceService : IMaintenanceService
                         || string.IsNullOrWhiteSpace(request.PreviewId)
                         || !string.Equals(_latestRecycleBinPreview.PreviewId, request.PreviewId, StringComparison.Ordinal))
                     {
-                        return new MaintenanceExecuteResponse(false, request.OperationId, "Preview the Recycle Bin first before confirming permanent emptying.");
+                        return new MaintenanceExecuteResponse(false, request.OperationId, "Review a fresh Recycle Bin snapshot preview before opening the native Windows Recycle Bin.");
                     }
 
                     rbPreviewSnapshot = _latestRecycleBinPreview;
@@ -585,14 +636,14 @@ public sealed class MaintenanceService : IMaintenanceService
                 usedElevation: false, exitCode: 0, deletedFiles: 0, deletedBytes: 0, skipped: 0, failed: 0,
                 restartRecommended: false,
                 dataSource: "Standard-User Handle-Validated Cleanup",
-                summary: "No eligible temporary files were queued for deletion.",
+                summary: "No selected temporary files were queued for deletion.",
                 details: ["0 files deleted."]);
         }
 
         TempCleanupDeletionOutcome outcome = _tempCleanupEngine.DeleteApprovedCandidates(
             approvedCandidates,
             canonicalRoots,
-            pct => UpdateProgress(pct, $"Validating and deleting approved temporary files ({pct}%)..."));
+            pct => UpdateProgress(pct, $"Revalidating and deleting selected temporary files ({pct}%)..."));
 
         sw.Stop();
 
@@ -604,12 +655,13 @@ public sealed class MaintenanceService : IMaintenanceService
             _ => MaintenanceOperationStatus.Skipped
         };
 
-        string summary = $"Deleted {outcome.DeletedFileCount:N0} file(s) ({FormatBytes(outcome.DeletedBytes)}), skipped {outcome.SkippedCount:N0}, failed {outcome.FailedCount:N0}.";
+        string summary = $"Deleted {outcome.DeletedFileCount:N0} selected file(s) ({FormatBytes(outcome.DeletedBytes)}), skipped {outcome.SkippedCount:N0}, failed {outcome.FailedCount:N0}.";
 
         var details = new List<string>
         {
-            $"Allowlisted roots: {string.Join(", ", canonicalRoots)}",
-            $"Actual freed space: {FormatBytes(outcome.DeletedBytes)} across {outcome.DeletedFileCount:N0} individually validated file(s)."
+            $"Verified temporary root: {string.Join(", ", canonicalRoots)}",
+            $"Explicitly selected candidates: {approvedCandidates.Count:N0}.",
+            $"Actual verified removal: {FormatBytes(outcome.DeletedBytes)} across {outcome.DeletedFileCount:N0} handle-revalidated file(s)."
         };
         details.AddRange(outcome.Details);
 
@@ -633,46 +685,71 @@ public sealed class MaintenanceService : IMaintenanceService
         DateTimeOffset started = DateTimeOffset.UtcNow;
         var sw = Stopwatch.StartNew();
 
-        UpdateProgress(null, "Emptying Windows Recycle Bin via Shell API...");
+        UpdateProgress(null, "Opening native Windows Recycle Bin interface (direct purge withheld)...");
 
-        var (ok, wasAlreadyEmpty, hr, msg) = _recycleBinProvider.EmptyRecycleBin();
+        RecycleBinNativeOpenResult openResult;
+        try
+        {
+            openResult = _recycleBinProvider.OpenNativeRecycleBin();
+        }
+        catch (Exception ex)
+        {
+            openResult = new RecycleBinNativeOpenResult(
+                Opened: false,
+                Message: $"Failed to open native Windows Recycle Bin interface ({ex.Message}). No items were deleted.",
+                FollowUpInstructions: "Open the Recycle Bin directly from Windows to review and empty items manually.");
+        }
+
         sw.Stop();
 
-        if (!ok)
+        string snapshotDetail =
+            $"Preview snapshot estimate at {preview.CreatedAtUtc:O} (NOT verified deletion): {preview.ItemCount:N0} item(s), {FormatBytes(preview.EstimatedRecoverableBytes)}.";
+
+        if (!openResult.Opened)
         {
+            var failDetails = new List<string>
+            {
+                "Direct Recycle Bin emptying from VERGIL is withheld for safety.",
+                snapshotDetail
+            };
+            if (!string.IsNullOrWhiteSpace(openResult.FollowUpInstructions))
+            {
+                failDetails.Add(openResult.FollowUpInstructions);
+            }
+
             return CreateResult(
                 def, MaintenanceOperationStatus.Failed, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
-                usedElevation: false, exitCode: hr,
+                usedElevation: false, exitCode: -1,
                 deletedFiles: 0, deletedBytes: 0, skipped: 0, failed: 1,
                 restartRecommended: false,
-                dataSource: "Windows Shell API (SHEmptyRecycleBinW)",
-                summary: msg,
-                details: [$"HRESULT: 0x{hr:X8}"]);
+                dataSource: "Native Windows Recycle Bin (explorer.exe shell:RecycleBinFolder)",
+                summary: openResult.Message,
+                details: failDetails);
         }
 
-        if (wasAlreadyEmpty || preview.ItemCount == 0)
+        // V-07: Never report preview counts/bytes as verified deletion results and never report Completed deletion.
+        // Report truthfully that the native Windows Recycle Bin interface was opened with 0 files deleted by VERGIL.
+        var details = new List<string>
         {
-            return CreateResult(
-                def, MaintenanceOperationStatus.Skipped, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
-                usedElevation: false, exitCode: 0,
-                deletedFiles: 0, deletedBytes: 0, skipped: 0, failed: 0,
-                restartRecommended: false,
-                dataSource: "Windows Shell API (SHEmptyRecycleBinW)",
-                summary: "Recycle Bin was already empty.",
-                details: ["No items were present to remove."]);
+            "Direct aggregate Recycle Bin emptying from VERGIL is intentionally withheld.",
+            snapshotDetail,
+            "Live Recycle Bin contents may differ from the preview snapshot even when aggregate item counts and byte totals appear equal.",
+            "VERGIL deleted 0 files and cannot verify whether you choose to empty items in Windows afterward."
+        };
+        if (!string.IsNullOrWhiteSpace(openResult.FollowUpInstructions))
+        {
+            details.Add(openResult.FollowUpInstructions);
         }
 
-        int itemsDeleted = preview.ItemCount > int.MaxValue ? int.MaxValue : (int)preview.ItemCount;
         return CreateResult(
-            def, MaintenanceOperationStatus.Completed, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
+            def, MaintenanceOperationStatus.DelegatedToNativeInterface, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
             usedElevation: false, exitCode: 0,
-            deletedFiles: itemsDeleted,
-            deletedBytes: preview.EstimatedRecoverableBytes,
+            deletedFiles: 0, deletedBytes: 0,
             skipped: 0, failed: 0,
             restartRecommended: false,
-            dataSource: "Windows Shell API (SHEmptyRecycleBinW)",
-            summary: $"Permanently emptied Recycle Bin (~{preview.ItemCount:N0} item(s), {FormatBytes(preview.EstimatedRecoverableBytes)}).",
-            details: ["Emptied under current standard-user identity via SHEmptyRecycleBinW."]);
+            dataSource: "Native Windows Recycle Bin (explorer.exe shell:RecycleBinFolder)",
+            summary: openResult.Message,
+            details: details);
     }
 
     private async Task<MaintenanceExecutionResult> ExecuteElevatedServicingAsync(

@@ -20,8 +20,132 @@ public enum SecurityOperationStatus
     Skipped,
     Failed,
     Unavailable,
-    Inconclusive
+    Inconclusive,
+    /// <summary>
+    /// A WinGet update timed out, lost process acknowledgement, left active installer descendants,
+    /// or failed durable terminal persistence. Never reported as Completed or automatically retried (V-10).
+    /// </summary>
+    PendingReconciliation
 }
+
+/// <summary>
+/// Explicit durable execution and reconciliation state machine for WinGet software updates (V-10).
+/// Kept strictly separate from privileged Windows servicing operations.
+/// </summary>
+public enum SoftwareUpdateReconciliationState
+{
+    /// <summary>Update intent durably persisted in SQLite strictly before process dispatch.</summary>
+    IntentPersisted,
+
+    /// <summary>Dispatch boundary entered; WinGet process launch is in progress.</summary>
+    Dispatching,
+
+    /// <summary>WinGet process started with recorded identity (PID + creation time).</summary>
+    Running,
+
+    /// <summary>Wait window expired while WinGet or its installer descendants may still be active; never force-killed.</summary>
+    TimedOutPendingReconciliation,
+
+    /// <summary>Lost process acknowledgement or communication/observation failure after entering dispatch.</summary>
+    CommunicationOrObservationFailed,
+
+    /// <summary>Process disappeared without trustworthy terminal evidence, installer descendant remained active, or terminal commit failed.</summary>
+    IndeterminatePendingReconciliation,
+
+    /// <summary>Confirmed launch failure strictly before any WinGet process started.</summary>
+    ConfirmedLaunchFailure,
+
+    /// <summary>Confirmed terminal completion with trustworthy exit and fresh package-version verification.</summary>
+    Completed,
+
+    /// <summary>Confirmed terminal completion requiring a manual Windows restart.</summary>
+    RestartRequired,
+
+    /// <summary>Confirmed terminal skip (already up to date, pinned, or cancelled by user/installer).</summary>
+    Skipped,
+
+    /// <summary>Confirmed terminal failure with verified process exit.</summary>
+    Failed,
+
+    /// <summary>Process exited cleanly with no active descendants, but fresh version evidence was unavailable or differed from target.</summary>
+    Inconclusive,
+
+    /// <summary>
+    /// User explicitly acknowledged an interrupted WinGet operation and cleared the update lock
+    /// after fresh backend eligibility verification and native desktop confirmation (011C-R3).
+    /// Distinct from Completed: installer outcome remains unverified.
+    /// </summary>
+    UserAcknowledgedLockCleared
+}
+
+public static class SoftwareUpdateReconciliationStateExtensions
+{
+    public static bool IsUnresolved(this SoftwareUpdateReconciliationState state) => state is
+        SoftwareUpdateReconciliationState.IntentPersisted
+        or SoftwareUpdateReconciliationState.Dispatching
+        or SoftwareUpdateReconciliationState.Running
+        or SoftwareUpdateReconciliationState.TimedOutPendingReconciliation
+        or SoftwareUpdateReconciliationState.CommunicationOrObservationFailed
+        or SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation;
+}
+
+public sealed record TrackedUpdateProcessIdentity(
+    int ProcessId,
+    long CreationTime100ns,
+    string? ExecutableName = null,
+    string? ImagePath = null);
+
+/// <summary>
+/// Durable SQLite record for WinGet software update intent, process/descendant identity,
+/// and restart reconciliation (V-10). Unknown/unobserved fields remain null rather than fabricated.
+/// </summary>
+public sealed record DurableSoftwareUpdateOperationRecord(
+    string OperationInstanceId,
+    string BatchId,
+    string PackageId,
+    string PackageName,
+    string Source,
+    string? InstalledVersionBefore,
+    string TargetVersion,
+    string? ObservedInstalledVersionAfter,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset? DispatchedAtUtc,
+    DateTimeOffset UpdatedAtUtc,
+    int? ProcessId,
+    long? ProcessCreationTime100ns,
+    DateTimeOffset? ProcessCreationTimeUtc,
+    string? ExpectedExecutablePath,
+    IReadOnlyList<TrackedUpdateProcessIdentity> DescendantProcesses,
+    SoftwareUpdateReconciliationState ReconciliationState,
+    bool IsResolved,
+    SecurityOperationStatus? TerminalStatus,
+    int? ExitCode,
+    bool RestartRequired,
+    string? TerminalEvidence,
+    string? Reason,
+    bool DescendantEvidenceCorrupted = false,
+    bool ProcessTreeObservationIncomplete = false,
+    int? BootId = null,
+    DateTimeOffset? RecoveryTimestampUtc = null,
+    bool RebootEvidenceRequired = false,
+    bool RebootEvidenceEstablished = false,
+    bool RecoveryEligible = false,
+    string? RecoveryBlockedReason = null);
+
+public sealed record SoftwareUpdateReconcileResponse(
+    bool Attempted,
+    int RemainingUnresolvedCount,
+    int ResolvedCount,
+    string Message);
+
+public sealed record InterruptedUpdateRecoveryResponse(
+    bool Cleared,
+    bool CancelledByUser,
+    string OperationInstanceId,
+    string? PackageId,
+    bool RebootEvidenceRequired,
+    bool RebootEvidenceEstablished,
+    string Message);
 
 public static class SecurityActionIds
 {
@@ -46,7 +170,12 @@ public sealed record WinGetCapabilityInfo(
     string? Version,
     string? ExecutablePath,
     IReadOnlyList<string> ConfiguredSources,
-    string? UnavailableReason = null);
+    string? UnavailableReason = null,
+    string? PackageFullName = null,
+    string? TrustVerificationSummary = null,
+    bool RevocationCheckedOnline = false,
+    bool DirectExecutionWithheld = false,
+    string? DirectExecutionWithheldReason = null);
 
 public sealed record WinGetAvailableUpdate(
     string Name,
@@ -100,7 +229,8 @@ public sealed record SecurityOperationResult(
     string DataSource,
     string Summary,
     IReadOnlyList<string> Details,
-    string? RawOutputExcerpt = null);
+    string? RawOutputExcerpt = null,
+    SoftwareUpdateReconciliationState? ReconciliationState = null);
 
 public sealed record DefenderActionAvailability(
     bool CanUpdateSignatures,
@@ -115,7 +245,8 @@ public sealed record SecurityAndUpdatesStateSnapshot(
     WinGetCapabilityInfo WinGetCapability,
     WinGetDiscoveryResult? LatestWinGetDiscovery,
     SecurityOperationProgress Progress,
-    IReadOnlyList<SecurityOperationResult> RecentResults);
+    IReadOnlyList<SecurityOperationResult> RecentResults,
+    IReadOnlyList<DurableSoftwareUpdateOperationRecord>? UnresolvedWinGetOperations = null);
 
 public sealed record SecurityActionStartResponse(
     bool Started,
@@ -139,12 +270,39 @@ public static partial class SecurityUpdateValidator
                 ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
         }
 
-        return status.ProtectionState switch
+        if (status.ProtectionState == DefenderProtectionState.Active)
         {
-            DefenderProtectionState.Active => new DefenderActionAvailability(
+            bool hasContradictoryProduct = status.RegisteredProducts.Any(p =>
+            {
+                SecurityProductProtectionStatus prot = DefenderStatus.ResolveEffectiveProtectionStatus(p);
+                return prot == SecurityProductProtectionStatus.Unknown
+                    || (prot == SecurityProductProtectionStatus.Enabled
+                        && DefenderStatus.ResolveEffectiveIdentity(p) != SecurityProductIdentityKind.MicrosoftDefender);
+            });
+            bool prerequisitesEstablished = status.DefenderProviderQuerySucceeded
+                && status.SecurityCenterQuerySucceeded
+                && status.ServiceEnabled == true
+                && status.AntivirusEnabled == true
+                && status.RealTimeProtectionEnabled == true
+                && !hasContradictoryProduct;
+
+            if (!prerequisitesEstablished)
+            {
+                return new DefenderActionAvailability(
+                    false, false,
+                    "Disabled: Microsoft Defender prerequisites could not be positively verified. Use native Windows Security directly for manual scans or definition updates.",
+                    ElevatedFallbackAvailable: false,
+                    ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
+            }
+
+            return new DefenderActionAvailability(
                 true, true, null,
                 ElevatedFallbackAvailable: false,
-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
+                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
+        }
+
+        return status.ProtectionState switch
+        {
             DefenderProtectionState.ReplacedByThirdParty => new DefenderActionAvailability(
                 false, false,
                 "Disabled: a third-party antivirus product is actively managing system protection. VERGIL never enables Microsoft Defender or modifies third-party antivirus settings.",
@@ -157,12 +315,17 @@ public static partial class SecurityUpdateValidator
                 ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
             DefenderProtectionState.Disabled => new DefenderActionAvailability(
                 false, false,
-                "Disabled: Microsoft Defender real-time protection is currently turned off. VERGIL never enables Defender automatically.",
+                "Disabled: Microsoft Defender real-time protection is currently turned off. VERGIL never enables Defender automatically; open native Windows Security if you want to inspect settings.",
+                ElevatedFallbackAvailable: false,
+                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
+            DefenderProtectionState.UnknownOrContradictory => new DefenderActionAvailability(
+                false, false,
+                "Disabled: antivirus status is uncertain or contradictory between Windows providers. Open native Windows Security directly to verify protection status and run actions manually.",
                 ElevatedFallbackAvailable: false,
                 ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
             _ => new DefenderActionAvailability(
                 false, false,
-                status.UnavailableReason ?? "Disabled: Microsoft Defender status is currently unavailable.",
+                status.UnavailableReason ?? "Disabled: Microsoft Defender status is currently unavailable. Open native Windows Security directly if needed.",
                 ElevatedFallbackAvailable: false,
                 ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason)
         };
@@ -236,4 +399,22 @@ public interface ISecurityUpdateService : IDisposable
     WinGetDiscoveryResult DiscoverWinGetUpdates();
     SecurityActionStartResponse StartDefenderAction(string actionId, bool confirmed);
     SecurityActionStartResponse StartWinGetUpdates(IReadOnlyList<WinGetSelectedPackageRequest> packages, bool confirmed);
+
+    /// <summary>
+    /// Explicit, strictly read-only reconciliation for unresolved WinGet update operations (V-10).
+    /// Inspects tracked process/descendant identities and probes fresh installed package versions;
+    /// never automatically retries updates or forcibly terminates processes.
+    /// </summary>
+    SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates() =>
+        new(false, 0, 0, "Software update reconciliation is not supported by this service.");
+
+    /// <summary>
+    /// Controlled, user-confirmed recovery path for clearing an interrupted WinGet update lock (011C-R3).
+    /// Requires fresh backend reconciliation, strict eligibility verification (including subsequent Windows
+    /// reboot evidence when process identity is missing or corrupted), native desktop confirmation, and
+    /// durable SQLite commitment before releasing protection. Never retries, terminates, or reboots.
+    /// </summary>
+    InterruptedUpdateRecoveryResponse AcknowledgeAndClearInterruptedUpdateLock(string operationInstanceId, bool confirmed) =>
+        new(false, false, operationInstanceId ?? string.Empty, null, false, false,
+            "Interrupted update recovery is not supported by this service.");
 }

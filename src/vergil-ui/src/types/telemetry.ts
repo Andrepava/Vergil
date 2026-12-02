@@ -400,13 +400,26 @@ export type DefenderProtectionState =
   | 'Passive'
   | 'ReplacedByThirdParty'
   | 'Disabled'
-  | 'Unavailable';
+  | 'Unavailable'
+  | 'UnknownOrContradictory';
+
+export type SecurityProductIdentityKind = 'MicrosoftDefender' | 'ThirdPartyAntivirus' | 'Unknown';
+export type SecurityProductProtectionStatus = 'Enabled' | 'Disabled' | 'Unknown';
+export type SecurityProductDefinitionStatus = 'UpToDate' | 'OutOfDate' | 'Unknown';
 
 export interface RegisteredAntivirusProduct {
   displayName: string;
-  isEnabled: boolean;
-  isUpToDate: boolean;
+  isEnabled: boolean | null;
+  isUpToDate: boolean | null;
   isWindowsDefender: boolean;
+  identityKind?: SecurityProductIdentityKind | null;
+  instanceGuid?: string | null;
+  signedProductExePath?: string | null;
+  signedReportingExePath?: string | null;
+  protectionStatus?: SecurityProductProtectionStatus | null;
+  definitionStatus?: SecurityProductDefinitionStatus | null;
+  rawProductState?: number | null;
+  productStateParseError?: string | null;
 }
 
 export interface DefenderStatus {
@@ -427,6 +440,8 @@ export interface DefenderStatus {
   dataSource: string;
   usedElevatedAccess: boolean;
   unavailableReason?: string | null;
+  securityCenterQuerySucceeded?: boolean;
+  defenderProviderQuerySucceeded?: boolean;
 }
 
 export type ActivityCategory =
@@ -618,7 +633,8 @@ export type MaintenanceOperationStatus =
   | 'Unavailable'
   | 'Inconclusive'
   | 'PendingReconciliation'
-  | 'ConfirmedNotStarted';
+  | 'ConfirmedNotStarted'
+  | 'DelegatedToNativeInterface';
 
 export interface MaintenanceOperationDefinition {
   operationId: string;
@@ -634,6 +650,9 @@ export interface MaintenanceOperationDefinition {
   usesWindowsUpdate: boolean;
   mayRequireRestart: boolean;
   exactCommandOrScope: string;
+  delegatesToNativeInterface?: boolean;
+  directExecutionWithheld?: boolean;
+  nativeToolTarget?: string | null;
 }
 
 export interface TempFileCandidate {
@@ -645,6 +664,8 @@ export interface TempFileCandidate {
   lastWriteUtc: string;
   volumeSerial: number;
   fileIndex: number;
+  eligibilityClass?: string;
+  defaultSelected?: boolean;
 }
 
 export interface TempCleanupPreview {
@@ -659,6 +680,13 @@ export interface TempCleanupPreview {
   excludedProtectedCount: number;
   sampleCandidates: TempFileCandidate[];
   notes: string[];
+  excludedUnclassifiedOrPersonalCount?: number;
+  isTruncated?: boolean;
+  previewCandidateLimit?: number;
+  omittedEligibleCount?: number;
+  directDeletionWithheld?: boolean;
+  observedFileCount?: number;
+  observedTotalBytes?: number;
 }
 
 export interface RecycleBinPreview {
@@ -668,6 +696,9 @@ export interface RecycleBinPreview {
   estimatedRecoverableBytes: number;
   isAvailable: boolean;
   unavailableReason?: string | null;
+  isSnapshotEstimate?: boolean;
+  directPurgeWithheld?: boolean;
+  snapshotDisclaimer?: string | null;
 }
 
 export interface MaintenanceRecommendation {
@@ -769,7 +800,8 @@ export type SecurityOperationStatus =
   | 'Skipped'
   | 'Failed'
   | 'Unavailable'
-  | 'Inconclusive';
+  | 'Inconclusive'
+  | 'PendingReconciliation';
 
 export interface WinGetCapabilityInfo {
   isAvailable: boolean;
@@ -777,6 +809,11 @@ export interface WinGetCapabilityInfo {
   executablePath?: string | null;
   configuredSources: string[];
   unavailableReason?: string | null;
+  packageFullName?: string | null;
+  trustVerificationSummary?: string | null;
+  revocationCheckedOnline?: boolean;
+  directExecutionWithheld?: boolean;
+  directExecutionWithheldReason?: string | null;
 }
 
 export interface WinGetAvailableUpdate {
@@ -836,12 +873,56 @@ export interface SecurityOperationResult {
   summary: string;
   details: string[];
   rawOutputExcerpt?: string | null;
+  reconciliationState?: string | null;
+}
+
+export interface DurableSoftwareUpdateOperationRecord {
+  operationInstanceId: string;
+  batchId: string;
+  packageId: string;
+  packageName: string;
+  source: string;
+  installedVersionBefore?: string | null;
+  targetVersion: string;
+  observedInstalledVersionAfter?: string | null;
+  createdAtUtc: string;
+  dispatchedAtUtc?: string | null;
+  updatedAtUtc: string;
+  processId?: number | null;
+  reconciliationState: string;
+  isResolved: boolean;
+  reason?: string | null;
+  bootId?: number | null;
+  recoveryTimestampUtc?: string | null;
+  rebootEvidenceRequired?: boolean;
+  rebootEvidenceEstablished?: boolean;
+  recoveryEligible?: boolean;
+  recoveryBlockedReason?: string | null;
+}
+
+export interface SoftwareUpdateReconcileResponse {
+  attempted: boolean;
+  remainingUnresolvedCount: number;
+  resolvedCount: number;
+  message: string;
+}
+
+export interface InterruptedUpdateRecoveryResponse {
+  cleared: boolean;
+  cancelledByUser: boolean;
+  operationInstanceId: string;
+  packageId?: string | null;
+  rebootEvidenceRequired: boolean;
+  rebootEvidenceEstablished: boolean;
+  message: string;
 }
 
 export interface DefenderActionAvailability {
   canUpdateSignatures: boolean;
   canRunQuickScan: boolean;
   disabledReason?: string | null;
+  elevatedFallbackAvailable?: boolean;
+  elevatedFallbackUnavailableReason?: string | null;
 }
 
 export interface SecurityAndUpdatesStateSnapshot {
@@ -851,6 +932,7 @@ export interface SecurityAndUpdatesStateSnapshot {
   latestWinGetDiscovery?: WinGetDiscoveryResult | null;
   progress: SecurityOperationProgress;
   recentResults: SecurityOperationResult[];
+  unresolvedWinGetOperations?: DurableSoftwareUpdateOperationRecord[];
 }
 
 export interface SecurityActionStartResponse {
@@ -952,7 +1034,11 @@ export type NativeWindowsToolTarget =
   | 'volumeProperties'
   | 'eventViewer'
   | 'taskManagerStartup'
-  | 'windowsUpdate';
+  | 'windowsUpdate'
+  | 'recycleBin'
+  | 'windowsSecurity'
+  | 'storageSettings'
+  | 'microsoftStoreUpdates';
 
 export interface NativeWindowsToolOpenResult {
   opened: boolean;

@@ -255,6 +255,22 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
     IReadOnlyList<Vergil.Core.Maintenance.DurableServicingOperationRecord> QueryUnresolvedServicingOperations();
     IReadOnlyList<Vergil.Core.Maintenance.DurableServicingOperationRecord> QueryRecentServicingOperations(int maxRows = 50);
 
+    Task<PersistenceWriteResult> SaveSoftwareUpdateOperationDurableAsync(
+        Vergil.Core.Security.DurableSoftwareUpdateOperationRecord record,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(new PersistenceWriteResult(false, "Durable software update persistence is not implemented by this store."));
+
+    PersistenceWriteResult SaveSoftwareUpdateOperationDurable(
+        Vergil.Core.Security.DurableSoftwareUpdateOperationRecord record,
+        CancellationToken cancellationToken = default) =>
+        new(false, "Durable software update persistence is not implemented by this store.");
+
+    IReadOnlyList<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord> QueryUnresolvedSoftwareUpdateOperations() =>
+        Array.Empty<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord>();
+
+    IReadOnlyList<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord> QueryRecentSoftwareUpdateOperations(int maxRows = 50) =>
+        Array.Empty<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord>();
+
     long RecordNotification(Vergil.Core.Notifications.AppNotification notification);
     IReadOnlyList<Vergil.Core.Notifications.AppNotification> QueryActiveNotifications(int maxRows = 100);
     void MarkNotificationsRead(long? notificationId = null);

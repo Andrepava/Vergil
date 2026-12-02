@@ -28,6 +28,8 @@ import type {
   SecurityActionStartResponse,
   SecurityAndUpdatesStateSnapshot,
   SettingsStatePayload,
+  SoftwareUpdateReconcileResponse,
+  InterruptedUpdateRecoveryResponse,
   StorageStatistics,
   TelemetryHistoryResponse,
   TelemetrySnapshotEnvelope,
@@ -421,7 +423,8 @@ export async function previewMaintenanceOperation(operationId: string): Promise<
 export async function executeMaintenanceOperation(
   operationId: string,
   confirmed: boolean,
-  previewId?: string
+  previewId?: string,
+  selectedCandidateIds?: string[]
 ): Promise<MaintenanceExecuteResponse> {
   const payload: Record<string, string | number | boolean | string[]> = {
     action: 'maintenance:execute',
@@ -430,6 +433,9 @@ export async function executeMaintenanceOperation(
   };
   if (previewId) {
     payload.previewId = previewId;
+  }
+  if (selectedCandidateIds && selectedCandidateIds.length > 0) {
+    payload.selectedCandidateIds = selectedCandidateIds;
   }
   const resp = await sendHostRequest<MaintenanceExecuteResponse>(payload, 8000);
   if (resp?.payload) {
@@ -513,6 +519,48 @@ export async function startWinGetUpdates(
   return {
     started: false,
     message: resp?.error ?? 'Unable to start WinGet package updates.'
+  };
+}
+
+export async function reconcileSoftwareUpdates(): Promise<SoftwareUpdateReconcileResponse> {
+  const resp = await sendHostRequest<SoftwareUpdateReconcileResponse>(
+    { action: 'updates:reconcile' },
+    45000
+  );
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    attempted: false,
+    remainingUnresolvedCount: 0,
+    resolvedCount: 0,
+    message: resp?.error ?? 'Unable to reconcile unresolved WinGet updates.'
+  };
+}
+
+export async function recoverInterruptedSoftwareUpdate(
+  operationInstanceId: string,
+  confirmed: boolean
+): Promise<InterruptedUpdateRecoveryResponse> {
+  const resp = await sendHostRequest<InterruptedUpdateRecoveryResponse>(
+    {
+      action: 'updates:recoverInterrupted',
+      operationInstanceId,
+      confirmed
+    },
+    120000
+  );
+  if (resp?.payload) {
+    return resp.payload;
+  }
+  return {
+    cleared: false,
+    cancelledByUser: false,
+    operationInstanceId,
+    packageId: null,
+    rebootEvidenceRequired: false,
+    rebootEvidenceEstablished: false,
+    message: resp?.error ?? 'Unable to clear interrupted WinGet update lock.'
   };
 }
 

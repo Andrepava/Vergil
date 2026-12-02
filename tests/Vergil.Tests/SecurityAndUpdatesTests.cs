@@ -28,6 +28,7 @@ public sealed class SecurityAndUpdatesTests
     [InlineData(DefenderProtectionState.ReplacedByThirdParty, false)]
     [InlineData(DefenderProtectionState.Disabled, false)]
     [InlineData(DefenderProtectionState.Unavailable, false)]
+    [InlineData(DefenderProtectionState.UnknownOrContradictory, false)]
     public void DefenderAvailability_AllowsActionsOnlyWhenActive_AndExplainsRestrictions(
         DefenderProtectionState state, bool expectedAllowed)
     {
@@ -241,7 +242,7 @@ public sealed class SecurityAndUpdatesTests
         Assert.Equal(0, fakeElevated.StartCalls);
 
         // Verify exact WinGet CLI arguments (ZERO forbidden flags!)
-        var upgradeCalls = fakeRunner.Invocations.Where(c => c.Args.Contains("--id")).ToList();
+        var upgradeCalls = fakeRunner.Invocations.Where(c => c.Args.Length >= 2 && c.Args[0] == "upgrade" && c.Args.Contains("--id")).ToList();
         Assert.Equal(2, upgradeCalls.Count);
         Assert.Equal(["upgrade", "--id", "GitHub.GitHubDesktop", "--exact", "--source", "winget", "--version", "3.7.1"], upgradeCalls[0].Args);
         Assert.Equal(["upgrade", "--id", "Obsidian.Obsidian", "--exact", "--source", "winget", "--version", "1.15.1"], upgradeCalls[1].Args);
@@ -584,6 +585,7 @@ public sealed class SecurityAndUpdatesTests
         public string WinGetUpgradeListOutput { get; set; } = "No applicable upgrade found.";
         public CommandExecutionOutput NextPowerShellOutput { get; set; } = new(true, 0, string.Empty, string.Empty);
         public Dictionary<string, CommandExecutionOutput> InstallResultsByPackageId { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> InstalledVersionByPackageId { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public string? ResolveWinGetExecutable() => WinGetPath;
 
@@ -614,12 +616,33 @@ public sealed class SecurityAndUpdatesTests
                 return new CommandExecutionOutput(true, 0, WinGetUpgradeListOutput, string.Empty);
             }
 
+            if (arr.Length >= 3 && arr[0] == "list" && arr[1] == "--id")
+            {
+                string pkgId = arr[2];
+                string ver = InstalledVersionByPackageId.TryGetValue(pkgId, out string? v) ? v : "1.0.0";
+                string listTable =
+                    "Name             Id                    Version  Source\n" +
+                    "------------------------------------------------------\n" +
+                    $"FixtureApp       {pkgId,-20}  {ver,-7}  winget\n";
+                return new CommandExecutionOutput(true, 0, listTable, string.Empty);
+            }
+
             if (arr.Length >= 3 && arr[0] == "upgrade" && arr[1] == "--id")
             {
                 string pkgId = arr[2];
+                int verIdx = Array.IndexOf(arr, "--version");
+                string? targetVer = verIdx >= 0 && verIdx + 1 < arr.Length ? arr[verIdx + 1] : null;
                 if (InstallResultsByPackageId.TryGetValue(pkgId, out var res))
                 {
+                    if (res.Started && (res.ExitCode == 0 || res.ExitCode == WinGetOutputParser.ExitMsiRebootRequired) && targetVer is not null)
+                    {
+                        InstalledVersionByPackageId[pkgId] = targetVer;
+                    }
                     return res;
+                }
+                if (targetVer is not null)
+                {
+                    InstalledVersionByPackageId[pkgId] = targetVer;
                 }
                 return new CommandExecutionOutput(true, 0, "Successfully installed", string.Empty);
             }

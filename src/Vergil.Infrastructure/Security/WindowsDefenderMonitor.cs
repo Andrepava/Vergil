@@ -5,25 +5,160 @@ using Vergil.Core.Security;
 
 namespace Vergil.Infrastructure.Security;
 
+public sealed record DefenderWmiComputerStatusSnapshot(
+    bool? ServiceEnabled,
+    bool? AntivirusEnabled,
+    bool? RealTimeProtectionEnabled,
+    bool? BehaviorMonitorEnabled,
+    bool? TamperProtected,
+    string? RunningMode,
+    string? SignatureVersion,
+    DateTimeOffset? SignatureLastUpdatedUtc,
+    DateTimeOffset? LastQuickScanUtc,
+    DateTimeOffset? LastFullScanUtc);
+
+public sealed record DefenderWmiQueryOutcome(
+    bool Succeeded,
+    bool AccessDenied,
+    DefenderWmiComputerStatusSnapshot? Snapshot,
+    string? ErrorMessage = null);
+
+public sealed record SecurityCenterQueryOutcome(
+    bool Succeeded,
+    IReadOnlyList<RegisteredAntivirusProduct> Products,
+    string? ErrorMessage = null);
+
+public interface IDefenderWmiDataSource
+{
+    SecurityCenterQueryOutcome QuerySecurityCenterProducts();
+    DefenderWmiQueryOutcome QueryDefenderComputerStatus();
+}
+
+internal sealed class WindowsDefenderWmiDataSource : IDefenderWmiDataSource
+{
+    public SecurityCenterQueryOutcome QuerySecurityCenterProducts()
+    {
+        var list = new List<RegisteredAntivirusProduct>();
+        try
+        {
+            var scope = new ManagementScope(@"\\.\root\SecurityCenter2");
+            scope.Connect();
+            using var searcher = new ManagementObjectSearcher(
+                scope,
+                new ObjectQuery("SELECT displayName, instanceGuid, pathToSignedProductExe, pathToSignedReportingExe, productState FROM AntiVirusProduct"));
+            foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
+            {
+                using (obj)
+                {
+                    string? name = obj["displayName"]?.ToString();
+                    string? instanceGuid = obj["instanceGuid"]?.ToString();
+                    string? signedProductExe = obj["pathToSignedProductExe"]?.ToString();
+                    string? signedReportingExe = obj["pathToSignedReportingExe"]?.ToString();
+                    object? rawProductState = obj["productState"];
+
+                    list.Add(DefenderStatus.CreateRegisteredProductFromSecurityCenter(
+                        name,
+                        instanceGuid,
+                        signedProductExe,
+                        signedReportingExe,
+                        rawProductState));
+                }
+            }
+
+            return new SecurityCenterQueryOutcome(true, list);
+        }
+        catch (Exception ex)
+        {
+            return new SecurityCenterQueryOutcome(false, Array.Empty<RegisteredAntivirusProduct>(), ex.Message);
+        }
+    }
+
+    public DefenderWmiQueryOutcome QueryDefenderComputerStatus()
+    {
+        try
+        {
+            var scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Defender");
+            scope.Connect();
+
+            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(
+                "SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, " +
+                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
+                "FROM MSFT_MpComputerStatus"));
+
+            foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
+            {
+                using (obj)
+                {
+                    var snapshot = new DefenderWmiComputerStatusSnapshot(
+                        ServiceEnabled: obj["AMServiceEnabled"] as bool?,
+                        AntivirusEnabled: obj["AntivirusEnabled"] as bool?,
+                        RealTimeProtectionEnabled: obj["RealTimeProtectionEnabled"] as bool?,
+                        BehaviorMonitorEnabled: obj["BehaviorMonitorEnabled"] as bool?,
+                        TamperProtected: obj["IsTamperProtected"] as bool?,
+                        RunningMode: obj["AMRunningMode"]?.ToString()?.Trim(),
+                        SignatureVersion: obj["AntivirusSignatureVersion"]?.ToString()?.Trim(),
+                        SignatureLastUpdatedUtc: ParseCimDate(obj["AntivirusSignatureLastUpdated"]?.ToString()),
+                        LastQuickScanUtc: ParseCimDate(obj["QuickScanEndTime"]?.ToString()),
+                        LastFullScanUtc: ParseCimDate(obj["FullScanEndTime"]?.ToString()));
+                    return new DefenderWmiQueryOutcome(true, false, snapshot);
+                }
+            }
+
+            return new DefenderWmiQueryOutcome(false, false, null, "No Microsoft Defender status record was returned.");
+        }
+        catch (ManagementException mex) when (mex.ErrorCode == ManagementStatus.AccessDenied)
+        {
+            return new DefenderWmiQueryOutcome(false, true, null, "Microsoft Defender WMI access was denied under standard user privileges.");
+        }
+        catch (Exception ex)
+        {
+            return new DefenderWmiQueryOutcome(false, false, null, $"Microsoft Defender WMI unavailable: {ex.Message}");
+        }
+    }
+
+    private static DateTimeOffset? ParseCimDate(string? cim)
+    {
+        if (string.IsNullOrWhiteSpace(cim))
+        {
+            return null;
+        }
+
+        try
+        {
+            DateTime dt = ManagementDateTimeConverter.ToDateTime(cim);
+            return dt.Year >= 2000 ? new DateTimeOffset(dt.ToUniversalTime(), TimeSpan.Zero) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}
+
 /// <summary>
-/// Strictly read-only Microsoft Defender & Windows Security Center status monitor.
+/// Strictly read-only Microsoft Defender & Windows Security Center status monitor (V-18).
 /// Queries documented Windows WMI interfaces under standard user privileges first,
-/// falling back to the isolated Vergil.Elevated helper only when access is denied.
+/// falling back to the isolated Vergil.Elevated helper only for read-only queries when access is denied.
+/// Uses supported SecurityCenter2 product identity fields (instanceGuid, signed paths) rather than
+/// product display-name substrings, and classifies contradictory or incomplete status conservatively.
 /// Never initiates scans, updates signatures, or alters antivirus configuration.
 /// </summary>
 public sealed class WindowsDefenderMonitor : IDefenderStatusProvider
 {
     private readonly IMonitoringModeController? _modeController;
     private readonly IActivityEventSink? _activitySink;
+    private readonly IDefenderWmiDataSource _dataSource;
     private readonly object _stateSync = new();
     private (DefenderProtectionState State, bool? RealTimeEnabled, bool UsedElevated)? _lastLoggedState;
 
     public WindowsDefenderMonitor(
         IMonitoringModeController? modeController = null,
-        IActivityEventSink? activitySink = null)
+        IActivityEventSink? activitySink = null,
+        IDefenderWmiDataSource? dataSource = null)
     {
         _modeController = modeController;
         _activitySink = activitySink;
+        _dataSource = dataSource ?? new WindowsDefenderWmiDataSource();
     }
 
     public DefenderStatus GetDefenderStatus()
@@ -53,14 +188,13 @@ public sealed class WindowsDefenderMonitor : IDefenderStatusProvider
         ActivitySeverity severity = status.ProtectionState switch
         {
             DefenderProtectionState.Disabled => ActivitySeverity.Critical,
-            DefenderProtectionState.Unavailable => ActivitySeverity.Warning,
+            DefenderProtectionState.Unavailable or DefenderProtectionState.UnknownOrContradictory => ActivitySeverity.Warning,
             _ => ActivitySeverity.Info
         };
 
         ActivityResult result = status.ProtectionState switch
         {
             DefenderProtectionState.Active or DefenderProtectionState.Passive or DefenderProtectionState.ReplacedByThirdParty => ActivityResult.Success,
-            DefenderProtectionState.Unavailable => ActivityResult.Warning,
             _ => ActivityResult.Warning
         };
 
@@ -84,152 +218,122 @@ public sealed class WindowsDefenderMonitor : IDefenderStatusProvider
     private DefenderStatus QueryStatusInternal()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        IReadOnlyList<RegisteredAntivirusProduct> registered = QuerySecurityCenterProducts();
 
+        SecurityCenterQueryOutcome scOutcome;
         try
         {
-            var scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Defender");
-            scope.Connect();
-
-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(
-                "SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, " +
-                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
-                "FROM MSFT_MpComputerStatus"));
-
-            foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
-            {
-                using (obj)
-                {
-                    bool? serviceEnabled = obj["AMServiceEnabled"] as bool?;
-                    bool? avEnabled = obj["AntivirusEnabled"] as bool?;
-                    bool? rtEnabled = obj["RealTimeProtectionEnabled"] as bool?;
-                    bool? behaviorEnabled = obj["BehaviorMonitorEnabled"] as bool?;
-                    bool? tamper = obj["IsTamperProtected"] as bool?;
-                    string? mode = obj["AMRunningMode"]?.ToString()?.Trim();
-                    string? sigVer = obj["AntivirusSignatureVersion"]?.ToString()?.Trim();
-                    DateTimeOffset? sigUpdated = ParseCimDate(obj["AntivirusSignatureLastUpdated"]?.ToString());
-                    DateTimeOffset? lastQuick = ParseCimDate(obj["QuickScanEndTime"]?.ToString());
-                    DateTimeOffset? lastFull = ParseCimDate(obj["FullScanEndTime"]?.ToString());
-
-                    var (state, summary) = DefenderStatus.ClassifyState(
-                        serviceEnabled,
-                        avEnabled,
-                        rtEnabled,
-                        mode,
-                        registered);
-
-                    return new DefenderStatus(
-                        CapturedAtUtc: now,
-                        ProtectionState: state,
-                        Summary: summary,
-                        RunningMode: string.IsNullOrWhiteSpace(mode) ? null : mode,
-                        ServiceEnabled: serviceEnabled,
-                        AntivirusEnabled: avEnabled,
-                        RealTimeProtectionEnabled: rtEnabled,
-                        BehaviorMonitorEnabled: behaviorEnabled,
-                        TamperProtected: tamper,
-                        SignatureVersion: string.IsNullOrWhiteSpace(sigVer) ? null : sigVer,
-                        SignatureLastUpdatedUtc: sigUpdated,
-                        LastQuickScanUtc: lastQuick,
-                        LastFullScanUtc: lastFull,
-                        RegisteredProducts: registered,
-                        DataSource: "Windows Defender WMI (Standard User)",
-                        UsedElevatedAccess: false,
-                        UnavailableReason: null);
-                }
-            }
-        }
-        catch (ManagementException mex) when (mex.ErrorCode == ManagementStatus.AccessDenied)
-        {
-            // Fall back to Vergil.Elevated only when standard-user WMI access is denied and Advanced Mode is connected.
-            DefenderStatus? elevated = _modeController?.TryQueryElevatedDefenderStatus();
-            if (elevated is not null)
-            {
-                return elevated;
-            }
-
-            var (state, summary) = DefenderStatus.ClassifyState(null, null, null, null, registered);
-            return new DefenderStatus(
-                now,
-                state,
-                summary,
-                null, null, null, null, null, null, null, null, null, null,
-                registered,
-                "Windows Security Center (Standard User)",
-                UsedElevatedAccess: false,
-                UnavailableReason: "Microsoft Defender WMI access was denied under standard user privileges.");
+            scOutcome = _dataSource.QuerySecurityCenterProducts();
         }
         catch (Exception ex)
         {
-            var (state, summary) = DefenderStatus.ClassifyState(null, null, null, null, registered);
-            return new DefenderStatus(
-                now,
-                state,
-                summary,
-                null, null, null, null, null, null, null, null, null, null,
-                registered,
-                "Windows Security Center (Standard User)",
-                UsedElevatedAccess: false,
-                UnavailableReason: $"Microsoft Defender WMI unavailable: {ex.Message}");
+            scOutcome = new SecurityCenterQueryOutcome(false, Array.Empty<RegisteredAntivirusProduct>(), ex.Message);
         }
 
-        var (fallbackState, fallbackSummary) = DefenderStatus.ClassifyState(null, null, null, null, registered);
-        return new DefenderStatus(
-            now,
-            fallbackState,
-            fallbackSummary,
-            null, null, null, null, null, null, null, null, null, null,
-            registered,
-            "Windows Defender WMI (Standard User)",
-            UsedElevatedAccess: false,
-            UnavailableReason: "No Microsoft Defender status record was returned.");
-    }
+        IReadOnlyList<RegisteredAntivirusProduct> registered = scOutcome.Products ?? Array.Empty<RegisteredAntivirusProduct>();
 
-    private static IReadOnlyList<RegisteredAntivirusProduct> QuerySecurityCenterProducts()
-    {
-        var list = new List<RegisteredAntivirusProduct>();
+        DefenderWmiQueryOutcome defOutcome;
         try
         {
-            var scope = new ManagementScope(@"\\.\root\SecurityCenter2");
-            scope.Connect();
-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT displayName, productState FROM AntiVirusProduct"));
-            foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
+            defOutcome = _dataSource.QueryDefenderComputerStatus();
+        }
+        catch (Exception ex)
+        {
+            defOutcome = new DefenderWmiQueryOutcome(false, false, null, $"Microsoft Defender provider threw an exception: {ex.Message}");
+        }
+
+        if (defOutcome.Succeeded && defOutcome.Snapshot is not null)
+        {
+            DefenderWmiComputerStatusSnapshot snap = defOutcome.Snapshot;
+            var (state, summary) = DefenderStatus.ClassifyState(
+                snap.ServiceEnabled,
+                snap.AntivirusEnabled,
+                snap.RealTimeProtectionEnabled,
+                snap.RunningMode,
+                registered,
+                securityCenterQuerySucceeded: scOutcome.Succeeded,
+                defenderProviderQuerySucceeded: true);
+
+            string? note = !scOutcome.Succeeded
+                ? $"Windows Security Center query failed ({scOutcome.ErrorMessage ?? "unavailable"}); third-party antivirus presence could not be ruled out."
+                : null;
+
+            return new DefenderStatus(
+                CapturedAtUtc: now,
+                ProtectionState: state,
+                Summary: summary,
+                RunningMode: string.IsNullOrWhiteSpace(snap.RunningMode) ? null : snap.RunningMode,
+                ServiceEnabled: snap.ServiceEnabled,
+                AntivirusEnabled: snap.AntivirusEnabled,
+                RealTimeProtectionEnabled: snap.RealTimeProtectionEnabled,
+                BehaviorMonitorEnabled: snap.BehaviorMonitorEnabled,
+                TamperProtected: snap.TamperProtected,
+                SignatureVersion: string.IsNullOrWhiteSpace(snap.SignatureVersion) ? null : snap.SignatureVersion,
+                SignatureLastUpdatedUtc: snap.SignatureLastUpdatedUtc,
+                LastQuickScanUtc: snap.LastQuickScanUtc,
+                LastFullScanUtc: snap.LastFullScanUtc,
+                RegisteredProducts: registered,
+                DataSource: scOutcome.Succeeded
+                    ? "Windows Defender WMI + SecurityCenter2 (Standard User)"
+                    : "Windows Defender WMI (Standard User; SecurityCenter2 unavailable)",
+                UsedElevatedAccess: false,
+                UnavailableReason: note,
+                SecurityCenterQuerySucceeded: scOutcome.Succeeded,
+                DefenderProviderQuerySucceeded: true);
+        }
+
+        if (defOutcome.AccessDenied)
+        {
+            // Fall back to Vergil.Elevated strictly for read-only status when standard-user WMI access is denied and Advanced Mode is connected.
+            try
             {
-                using (obj)
+                DefenderStatus? elevated = _modeController?.TryQueryElevatedDefenderStatus();
+                if (elevated is not null)
                 {
-                    string name = obj["displayName"]?.ToString()?.Trim() ?? "Unknown Antivirus";
-                    uint rawState = obj["productState"] is uint u
-                        ? u
-                        : (obj["productState"] is int i ? unchecked((uint)i) : 0u);
-                    var (isEnabled, isUpToDate) = DefenderStatus.DecodeSecurityCenterProductState(rawState);
-                    bool isDefender = name.Contains("Defender", StringComparison.OrdinalIgnoreCase);
-                    list.Add(new RegisteredAntivirusProduct(name, isEnabled, isUpToDate, isDefender));
+                    return elevated;
                 }
             }
-        }
-        catch
-        {
-            // SecurityCenter2 may be absent on Windows Server or restricted environments.
-        }
-
-        return list;
-    }
-
-    private static DateTimeOffset? ParseCimDate(string? cim)
-    {
-        if (string.IsNullOrWhiteSpace(cim))
-        {
-            return null;
+            catch
+            {
+                // Preserve conservative fallback below if elevated read-only query throws.
+            }
         }
 
-        try
+        var (fallbackState, fallbackSummary) = DefenderStatus.ClassifyState(
+            null,
+            null,
+            null,
+            null,
+            registered,
+            securityCenterQuerySucceeded: scOutcome.Succeeded,
+            defenderProviderQuerySucceeded: false);
+
+        string unavailableReason = defOutcome.ErrorMessage ?? "Microsoft Defender WMI status is unavailable.";
+        if (!scOutcome.Succeeded && !string.IsNullOrWhiteSpace(scOutcome.ErrorMessage))
         {
-            DateTime dt = ManagementDateTimeConverter.ToDateTime(cim);
-            return dt.Year >= 2000 ? new DateTimeOffset(dt.ToUniversalTime(), TimeSpan.Zero) : null;
+            unavailableReason += $" SecurityCenter2 query also failed: {scOutcome.ErrorMessage}.";
         }
-        catch
-        {
-            return null;
-        }
+
+        return new DefenderStatus(
+            CapturedAtUtc: now,
+            ProtectionState: fallbackState,
+            Summary: fallbackSummary,
+            RunningMode: null,
+            ServiceEnabled: null,
+            AntivirusEnabled: null,
+            RealTimeProtectionEnabled: null,
+            BehaviorMonitorEnabled: null,
+            TamperProtected: null,
+            SignatureVersion: null,
+            SignatureLastUpdatedUtc: null,
+            LastQuickScanUtc: null,
+            LastFullScanUtc: null,
+            RegisteredProducts: registered,
+            DataSource: scOutcome.Succeeded
+                ? "Windows Security Center (Standard User; Defender WMI unavailable)"
+                : "Windows Security Providers Unavailable (Standard User)",
+            UsedElevatedAccess: false,
+            UnavailableReason: unavailableReason,
+            SecurityCenterQuerySucceeded: scOutcome.Succeeded,
+            DefenderProviderQuerySucceeded: false);
     }
 }

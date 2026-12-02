@@ -177,6 +177,8 @@ public sealed class WebViewBridgeDispatcher : IDisposable
         or HostBridgeActionKind.ReconcileMaintenanceServicing
         or HostBridgeActionKind.RunDefenderAction
         or HostBridgeActionKind.ExecuteWinGetUpdates
+        or HostBridgeActionKind.ReconcileSoftwareUpdates
+        or HostBridgeActionKind.RecoverInterruptedSoftwareUpdate
         or HostBridgeActionKind.UpdateSettings
         or HostBridgeActionKind.MarkNotificationsRead
         or HostBridgeActionKind.DismissNotification
@@ -197,6 +199,8 @@ public sealed class WebViewBridgeDispatcher : IDisposable
         HostBridgeActionKind.ReconcileMaintenanceServicing => HostBridgeActions.ReconcileMaintenanceServicing,
         HostBridgeActionKind.RunDefenderAction => HostBridgeActions.RunDefenderAction,
         HostBridgeActionKind.ExecuteWinGetUpdates => HostBridgeActions.ExecuteWinGetUpdates,
+        HostBridgeActionKind.ReconcileSoftwareUpdates => HostBridgeActions.ReconcileSoftwareUpdates,
+        HostBridgeActionKind.RecoverInterruptedSoftwareUpdate => HostBridgeActions.RecoverInterruptedSoftwareUpdate,
         HostBridgeActionKind.OpenNativeWindowsTool => HostBridgeActions.OpenNativeWindowsTool,
         _ => null
     };

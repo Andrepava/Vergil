@@ -569,6 +569,7 @@ public sealed class AcceptanceFixesTests
         private readonly string _upgradeStdOut;
         private readonly string _upgradeStdErr;
         private readonly string? _launchError;
+        private string _installedVersion = "2.3.0";
 
         public IReadOnlyList<string>? LastUpgradeArgs { get; private set; }
 
@@ -601,6 +602,15 @@ public sealed class AcceptanceFixesTests
                 return new CommandExecutionOutput(true, 0, table, string.Empty);
             }
 
+            if (arguments.Count >= 3 && arguments[0] == "list" && arguments[1] == "--id")
+            {
+                string table =
+                    "Name             Id              Version  Source\n" +
+                    "------------------------------------------------\n" +
+                    $"Contoso Editor   {arguments[2],-14}  {_installedVersion,-7}  winget\n";
+                return new CommandExecutionOutput(true, 0, table, string.Empty);
+            }
+
             if (arguments.Count >= 2 && arguments[0] == "upgrade" && arguments[1] == "--id")
             {
                 LastUpgradeArgs = arguments.ToList();
@@ -608,6 +618,10 @@ public sealed class AcceptanceFixesTests
                 if (!string.IsNullOrWhiteSpace(_launchError))
                 {
                     return new CommandExecutionOutput(false, -1, string.Empty, _upgradeStdErr, _launchError);
+                }
+                if (_upgradeExitCode == 0)
+                {
+                    _installedVersion = "2.4.1";
                 }
                 return new CommandExecutionOutput(true, _upgradeExitCode, _upgradeStdOut, _upgradeStdErr);
             }

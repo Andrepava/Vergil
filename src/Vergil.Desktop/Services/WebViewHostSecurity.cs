@@ -310,7 +310,7 @@ public sealed class WebViewHostSecurity
 
             HostBridgeActionKind.PreviewMaintenanceOperation => HandlePreviewMaintenanceOperation(request.OperationId, requestId),
 
-            HostBridgeActionKind.ExecuteMaintenanceOperation => HandleExecuteMaintenanceOperation(request.OperationId, request.Confirmed, request.PreviewId, requestId),
+            HostBridgeActionKind.ExecuteMaintenanceOperation => HandleExecuteMaintenanceOperation(request.OperationId, request.Confirmed, request.PreviewId, request.SelectedCandidateIds, requestId),
 
             HostBridgeActionKind.ReconcileMaintenanceServicing => HandleReconcileMaintenanceServicing(requestId),
 
@@ -321,6 +321,10 @@ public sealed class WebViewHostSecurity
             HostBridgeActionKind.DiscoverWinGetUpdates => HandleDiscoverWinGetUpdates(requestId),
 
             HostBridgeActionKind.ExecuteWinGetUpdates => HandleExecuteWinGetUpdates(request.Packages, request.Confirmed, requestId),
+
+            HostBridgeActionKind.ReconcileSoftwareUpdates => HandleReconcileSoftwareUpdates(requestId),
+
+            HostBridgeActionKind.RecoverInterruptedSoftwareUpdate => HandleRecoverInterruptedSoftwareUpdate(request.OperationInstanceId, request.Confirmed, requestId),
 
             HostBridgeActionKind.GetSettings => HandleGetSettings(requestId),
 
@@ -1135,7 +1139,12 @@ public sealed class WebViewHostSecurity
             RequestId: requestId));
     }
 
-    private string HandleExecuteMaintenanceOperation(string? operationId, bool? confirmed, string? previewId, string? requestId)
+    private string HandleExecuteMaintenanceOperation(
+        string? operationId,
+        bool? confirmed,
+        string? previewId,
+        IReadOnlyList<string>? selectedCandidateIds,
+        string? requestId)
     {
         if (_maintenanceService is null)
         {
@@ -1173,8 +1182,46 @@ public sealed class WebViewHostSecurity
                 RequestId: requestId));
         }
 
+        if (operationId == MaintenanceOperationIds.TempFilesCleanup)
+        {
+            if (selectedCandidateIds is null || selectedCandidateIds.Count == 0)
+            {
+                return SerializeResponse(new HostBridgeResponse(
+                    Action: HostBridgeActions.ExecuteMaintenanceOperation,
+                    Ok: false,
+                    Error: "Maintenance rejected: select at least one previewed temporary-file candidate before confirming deletion.",
+                    RequestId: requestId));
+            }
+
+            if (selectedCandidateIds.Count > 500)
+            {
+                return SerializeResponse(new HostBridgeResponse(
+                    Action: HostBridgeActions.ExecuteMaintenanceOperation,
+                    Ok: false,
+                    Error: "Maintenance rejected: selected candidate count exceeds the maximum of 500 files per run.",
+                    RequestId: requestId));
+            }
+
+            foreach (string id in selectedCandidateIds)
+            {
+                if (string.IsNullOrWhiteSpace(id)
+                    || id.Length > 32
+                    || id.Contains('\\')
+                    || id.Contains('/')
+                    || id.Contains(':')
+                    || id.Contains("..", StringComparison.Ordinal))
+                {
+                    return SerializeResponse(new HostBridgeResponse(
+                        Action: HostBridgeActions.ExecuteMaintenanceOperation,
+                        Ok: false,
+                        Error: "Maintenance rejected: invalid candidate identifier (arbitrary file paths are prohibited).",
+                        RequestId: requestId));
+                }
+            }
+        }
+
         MaintenanceExecuteResponse resp = _maintenanceService.ExecuteOperation(
-            new MaintenanceExecuteRequest(operationId, Confirmed: true, PreviewId: previewId));
+            new MaintenanceExecuteRequest(operationId, Confirmed: true, PreviewId: previewId, SelectedCandidateIds: selectedCandidateIds));
 
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.ExecuteMaintenanceOperation,
@@ -1311,6 +1358,70 @@ public sealed class WebViewHostSecurity
             Ok: resp.Started,
             Payload: resp,
             Error: resp.Started ? null : resp.Message,
+            RequestId: requestId));
+    }
+
+    private string HandleReconcileSoftwareUpdates(string? requestId)
+    {
+        if (_securityUpdateService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.ReconcileSoftwareUpdates,
+                Ok: false,
+                Error: "Security & Updates service is not initialized.",
+                RequestId: requestId));
+        }
+
+        SoftwareUpdateReconcileResponse result = _securityUpdateService.ReconcileSoftwareUpdates();
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.ReconcileSoftwareUpdates,
+            Ok: result.Attempted,
+            Payload: result,
+            Error: result.Attempted ? null : result.Message,
+            RequestId: requestId));
+    }
+
+    private string HandleRecoverInterruptedSoftwareUpdate(string? operationInstanceId, bool? confirmed, string? requestId)
+    {
+        if (_securityUpdateService is null)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.RecoverInterruptedSoftwareUpdate,
+                Ok: false,
+                Error: "Security & Updates service is not initialized.",
+                RequestId: requestId));
+        }
+
+        if (confirmed != true)
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.RecoverInterruptedSoftwareUpdate,
+                Ok: false,
+                Error: "Recovery rejected: explicit user confirmation is required.",
+                RequestId: requestId));
+        }
+
+        string trimmedId = (operationInstanceId ?? string.Empty).Trim();
+        if (trimmedId.Length < 4
+            || trimmedId.Length > 64
+            || !trimmedId.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' or '.'))
+        {
+            return SerializeResponse(new HostBridgeResponse(
+                Action: HostBridgeActions.RecoverInterruptedSoftwareUpdate,
+                Ok: false,
+                Error: "Recovery rejected: invalid operationInstanceId format.",
+                RequestId: requestId));
+        }
+
+        InterruptedUpdateRecoveryResponse result = _securityUpdateService.AcknowledgeAndClearInterruptedUpdateLock(
+            trimmedId,
+            confirmed: true);
+
+        return SerializeResponse(new HostBridgeResponse(
+            Action: HostBridgeActions.RecoverInterruptedSoftwareUpdate,
+            Ok: result.Cleared,
+            Payload: result,
+            Error: result.Cleared ? null : result.Message,
             RequestId: requestId));
     }
 

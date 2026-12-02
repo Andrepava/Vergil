@@ -87,15 +87,15 @@ const IT_MAINTENANCE_OPS: Record<
 > = {
   'cleanup:tempFiles': {
     displayName: 'Pulizia File Temporanei Utente',
-    purpose: 'Individua e rimuove in sicurezza file temporanei inattivi solo dalle directory temporanee utente consentite.',
-    exactCommandOrScope: 'Solo directory temporanee utente consentite (%TEMP% / %LOCALAPPDATA%\\Temp), con esclusione di file aperti, recenti, protetti, link simbolici, junction e hard link.',
-    consequences: 'Elimina definitivamente solo i singoli file temporanei idonei convalidati nell\'anteprima. Nessuna cartella di sistema, file personale o profilo browser viene toccato.'
+    purpose: 'Individua candidati temporanei in %LOCALAPPDATA%\\Temp verificato per la revisione e selezione esplicita dell\'utente, rimuovendo definitivamente solo i file selezionati dopo riconvalida su handle.',
+    exactCommandOrScope: 'Solo %LOCALAPPDATA%\\Temp verificato (candidati esplicitamente selezionati dall\'utente dall\'anteprima, convalidati individualmente su handle esclusivo, max 500 per anteprima).',
+    consequences: 'ELIMINAZIONE IRREVERSIBILE: le cartelle temporanee possono contenere dati utili; gli indicatori contestuali non dimostrano che un file sia privo di valore personale. Esamina e seleziona esplicitamente solo i file da eliminare. Documenti, foto, archivi, eseguibili, file di ripristino, file recenti (<15 min), bloccati, reparse point e hard link restano esclusi automaticamente.'
   },
   'cleanup:recycleBin': {
-    displayName: 'Svuota Cestino Windows',
-    purpose: 'Rimuove definitivamente gli elementi attualmente presenti nel Cestino di Windows dopo la verifica dell\'anteprima.',
-    exactCommandOrScope: 'API Shell di Windows (SHEmptyRecycleBin) per l\'account utente corrente senza privilegi elevati.',
-    consequences: 'Gli elementi eliminati dal Cestino non possono essere ripristinati con i normali strumenti Windows. Verifica l\'anteprima prima di confermare.'
+    displayName: 'Cestino di Windows (Apri in Windows)',
+    purpose: 'Mostra una stima in sola lettura del Cestino e apre l\'interfaccia nativa del Cestino di Windows per rivedere gli elementi attuali e svuotarli direttamente in Windows.',
+    exactCommandOrScope: 'Stima in sola lettura (SHQueryRecycleBinW) + apertura Cestino nativo di Windows (%SystemRoot%\\explorer.exe shell:RecycleBinFolder); svuotamento diretto sospeso.',
+    consequences: 'SVUOTAMENTO DIRETTO SOSPESO: VERGIL non esegue svuotamenti aggregati diretti perché le stime di anteprima non possono garantire che il contenuto attuale non sia cambiato. Confermando viene aperto il Cestino nativo di Windows; VERGIL elimina 0 file.'
   },
   'maint:dismComponentCleanup': {
     displayName: 'Pulizia Archivio Componenti Windows (DISM)',

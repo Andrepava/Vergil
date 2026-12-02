@@ -29,6 +29,7 @@ import type {
 } from '../types/telemetry';
 import {
   executeMaintenanceOperation,
+  openNativeWindowsTool,
   previewMaintenanceOperation,
   reconcileMaintenanceServicing,
   requestMaintenanceState
@@ -55,6 +56,7 @@ function statusTone(status: MaintenanceOperationStatus): BadgeTone {
       return 'normal';
     case 'Running':
     case 'PreviewReady':
+    case 'DelegatedToNativeInterface':
       return 'accent';
     case 'PartiallyCompleted':
     case 'Failed':
@@ -89,6 +91,7 @@ export function MaintenancePage({
   const [viewTab, setViewTab] = useState<MaintenanceViewTab>('operations');
   const [state, setState] = useState<MaintenanceStateSnapshot | null>(null);
   const [selectedOpId, setSelectedOpId] = useState<string | null>(null);
+  const [selectedTempCandidateIds, setSelectedTempCandidateIds] = useState<string[]>([]);
   const [confirmed, setConfirmed] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [banner, setBanner] = useState<{ text: string; tone: BadgeTone } | null>(null);
@@ -144,6 +147,29 @@ export function MaintenancePage({
   const progress = state?.progress;
   const tempPreview = state?.latestTempPreview ?? null;
   const recyclePreview = state?.latestRecycleBinPreview ?? null;
+
+  // Reset explicit temp candidate selection whenever a fresh preview arrives (never silently auto-selecting uncertain candidates).
+  useEffect(() => {
+    setSelectedTempCandidateIds([]);
+  }, [tempPreview?.previewId]);
+
+  const toggleTempCandidate = (candidateId: string) => {
+    setConfirmed(false);
+    setSelectedTempCandidateIds((prev) =>
+      prev.includes(candidateId) ? prev.filter((id) => id !== candidateId) : [...prev, candidateId]
+    );
+  };
+
+  const handleOpenStorageSettings = async () => {
+    if (!hostAvailable || busyAction) return;
+    setBusyAction(true);
+    try {
+      const resp = await openNativeWindowsTool('storageSettings');
+      setBanner({ text: localizeRuntimeText(language, resp.message), tone: resp.opened ? 'accent' : 'warning' });
+    } finally {
+      setBusyAction(false);
+    }
+  };
 
   const selectedOp: MaintenanceOperationDefinition | null = useMemo(
     () => catalog.find((c) => c.operationId === selectedOpId) ?? null,
@@ -219,7 +245,8 @@ export function MaintenancePage({
       !isRunning &&
       !busyAction &&
       confirmed &&
-      (!selectedOp.supportsPreview || Boolean(activePreviewId))
+      (!selectedOp.supportsPreview || Boolean(activePreviewId)) &&
+      (selectedOp.operationId !== 'cleanup:tempFiles' || selectedTempCandidateIds.length > 0)
   );
 
   const handleExecute = async () => {
@@ -227,10 +254,16 @@ export function MaintenancePage({
     setBusyAction(true);
     setBanner(null);
     try {
-      const resp = await executeMaintenanceOperation(selectedOp.operationId, true, activePreviewId);
+      const resp = await executeMaintenanceOperation(
+        selectedOp.operationId,
+        true,
+        activePreviewId,
+        selectedOp.operationId === 'cleanup:tempFiles' ? selectedTempCandidateIds : undefined
+      );
       if (resp.started) {
         wasRunningRef.current = true;
         setConfirmed(false);
+        setSelectedTempCandidateIds([]);
         setBanner({ text: localizeRuntimeText(language, resp.message), tone: 'accent' });
         await refreshState();
       } else {
@@ -524,56 +557,166 @@ export function MaintenancePage({
 
               {/* Cleanup Preview Metrics */}
               {selectedOp.operationId === 'cleanup:tempFiles' && tempPreview && (
-                <div className="vergil-grid-4">
-                  <div className="vergil-subpanel">
-                    <div className="vergil-metric-label">{t('maintenance.reviewEstimatedSpace')}</div>
-                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
-                      {formatBytesCompact(tempPreview.estimatedRecoverableBytes, unitSystem, locale)}
+                <>
+                  <div className="vergil-grid-4">
+                    <div className="vergil-subpanel">
+                      <div className="vergil-metric-label">{t('maintenance.reviewEstimatedSpace')}</div>
+                      <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                        {formatBytesCompact(tempPreview.estimatedRecoverableBytes, unitSystem, locale)}
+                      </div>
+                    </div>
+                    <div className="vergil-subpanel">
+                      <div className="vergil-metric-label">{t('maintenance.reviewEligibleFiles')}</div>
+                      <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                        {formatNumberLocale(tempPreview.eligibleFileCount, 0, locale)}
+                      </div>
+                    </div>
+                    <div className="vergil-subpanel">
+                      <div className="vergil-metric-label">{t('maintenance.reviewSkippedFiles')}</div>
+                      <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                        {formatNumberLocale(
+                          tempPreview.excludedActiveOrRecentCount +
+                            tempPreview.excludedLockedCount +
+                            tempPreview.excludedReparseOrHardLinkCount +
+                            tempPreview.excludedProtectedCount,
+                          0,
+                          locale
+                        )}
+                      </div>
+                    </div>
+                    <div className="vergil-subpanel">
+                      <div className="vergil-metric-label">{t('activity.colTime')}</div>
+                      <div className="font-mono" style={{ fontSize: '12px', marginTop: '6px' }}>
+                        {formatTimestampDateTime(tempPreview.createdAtUtc, locale)}
+                      </div>
                     </div>
                   </div>
-                  <div className="vergil-subpanel">
-                    <div className="vergil-metric-label">{t('maintenance.reviewEligibleFiles')}</div>
-                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
-                      {formatNumberLocale(tempPreview.eligibleFileCount, 0, locale)}
-                    </div>
+
+                  <div className="vergil-notice warning" style={{ fontSize: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                    <span>{t('maintenance.temp.cautionBanner')}</span>
+                    <button
+                      type="button"
+                      className="vergil-btn vergil-btn-secondary"
+                      style={{ height: '26px', fontSize: '11.5px' }}
+                      disabled={!hostAvailable || busyAction}
+                      onClick={() => void handleOpenStorageSettings()}
+                    >
+                      {t('maintenance.temp.openStorageOptional')}
+                    </button>
                   </div>
-                  <div className="vergil-subpanel">
-                    <div className="vergil-metric-label">{t('maintenance.reviewSkippedFiles')}</div>
-                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
-                      {formatNumberLocale(
-                        tempPreview.excludedActiveOrRecentCount +
-                          tempPreview.excludedLockedCount +
-                          tempPreview.excludedReparseOrHardLinkCount +
-                          tempPreview.excludedProtectedCount,
-                        0,
-                        locale
-                      )}
+
+                  {tempPreview.isTruncated && (
+                    <div className="vergil-notice warning" style={{ fontSize: '12px' }}>
+                      <span>
+                        {t('maintenance.temp.truncatedNote', {
+                          limit: tempPreview.previewCandidateLimit ?? 500,
+                          omitted: tempPreview.omittedEligibleCount ?? 0
+                        })}
+                      </span>
                     </div>
-                  </div>
-                  <div className="vergil-subpanel">
-                    <div className="vergil-metric-label">{t('activity.colTime')}</div>
-                    <div className="font-mono" style={{ fontSize: '12px', marginTop: '6px' }}>
-                      {formatTimestampDateTime(tempPreview.createdAtUtc, locale)}
+                  )}
+
+                  {tempPreview.sampleCandidates.length > 0 && (
+                    <div className="vergil-subpanel" style={{ padding: '10px 12px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                        <div style={{ fontSize: '12px', fontWeight: 600 }}>
+                          {t('maintenance.temp.candidatesTitle', { count: tempPreview.sampleCandidates.length })}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <button
+                            type="button"
+                            className="vergil-btn vergil-btn-secondary"
+                            style={{ height: '24px', fontSize: '11.5px' }}
+                            disabled={isRunning || busyAction}
+                            onClick={() => {
+                              setConfirmed(false);
+                              setSelectedTempCandidateIds(tempPreview.sampleCandidates.map((c) => c.candidateId));
+                            }}
+                          >
+                            {t('maintenance.temp.selectAll', { count: tempPreview.sampleCandidates.length })}
+                          </button>
+                          <button
+                            type="button"
+                            className="vergil-btn vergil-btn-secondary"
+                            style={{ height: '24px', fontSize: '11.5px' }}
+                            disabled={isRunning || busyAction || selectedTempCandidateIds.length === 0}
+                            onClick={() => {
+                              setConfirmed(false);
+                              setSelectedTempCandidateIds([]);
+                            }}
+                          >
+                            {t('maintenance.temp.clearSelection', { count: selectedTempCandidateIds.length })}
+                          </button>
+                        </div>
+                      </div>
+                      <div style={{ maxHeight: '220px', overflow: 'auto', border: '1px solid var(--border-muted)', borderRadius: 'var(--radius-sm)' }}>
+                        <table className="vergil-table">
+                          <thead>
+                            <tr>
+                              <th style={{ width: '36px' }}>{t('maintenance.temp.colSelect')}</th>
+                              <th>{t('maintenance.temp.colFile')}</th>
+                              <th>{t('maintenance.temp.colClass')}</th>
+                              <th>{t('maintenance.temp.colModified')}</th>
+                              <th>{t('maintenance.temp.colSize')}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {tempPreview.sampleCandidates.map((cand) => {
+                              const isChecked = selectedTempCandidateIds.includes(cand.candidateId);
+                              return (
+                                <tr key={cand.candidateId}>
+                                  <td>
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      disabled={isRunning || busyAction}
+                                      aria-label={`${t('maintenance.temp.colSelect')} ${cand.relativeName}`}
+                                      onChange={() => toggleTempCandidate(cand.candidateId)}
+                                    />
+                                  </td>
+                                  <td className="font-mono" style={{ fontSize: '11.5px', wordBreak: 'break-all' }}>
+                                    {cand.relativeName}
+                                  </td>
+                                  <td style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
+                                    {cand.eligibilityClass ?? 'VerifiedTemporaryArtifact'}
+                                  </td>
+                                  <td className="font-mono" style={{ fontSize: '11px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                                    {formatTimestampDateTime(cand.lastWriteUtc, locale)}
+                                  </td>
+                                  <td className="font-mono" style={{ fontSize: '11.5px', whiteSpace: 'nowrap' }}>
+                                    {formatBytesCompact(cand.sizeBytes, unitSystem, locale)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
-                  </div>
-                </div>
+                  )}
+                </>
               )}
 
               {selectedOp.operationId === 'cleanup:recycleBin' && recyclePreview && (
-                <div className="vergil-grid-2">
-                  <div className="vergil-subpanel">
-                    <div className="vergil-metric-label">{t('maintenance.reviewEstimatedSpace')}</div>
-                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
-                      {formatBytesCompact(recyclePreview.estimatedRecoverableBytes, unitSystem, locale)}
+                <>
+                  <div className="vergil-grid-2">
+                    <div className="vergil-subpanel">
+                      <div className="vergil-metric-label">{t('maintenance.recycleBin.snapshotSpaceLabel')}</div>
+                      <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                        {formatBytesCompact(recyclePreview.estimatedRecoverableBytes, unitSystem, locale)}
+                      </div>
+                    </div>
+                    <div className="vergil-subpanel">
+                      <div className="vergil-metric-label">{t('maintenance.recycleBin.snapshotItemsLabel')}</div>
+                      <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+                        {formatNumberLocale(recyclePreview.itemCount, 0, locale)}
+                      </div>
                     </div>
                   </div>
-                  <div className="vergil-subpanel">
-                    <div className="vergil-metric-label">{t('maintenance.reviewEligibleFiles')}</div>
-                    <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
-                      {formatNumberLocale(recyclePreview.itemCount, 0, locale)}
-                    </div>
+                  <div className="vergil-notice" style={{ fontSize: '12px' }}>
+                    <span>{t('maintenance.recycleBin.directPurgeWithheldNotice')}</span>
                   </div>
-                </div>
+                </>
               )}
 
               <div className="vergil-grid-2">
@@ -625,12 +768,30 @@ export function MaintenancePage({
 
                 <button
                   type="button"
-                  className={selectedOp.category === 'Cleanup' ? 'vergil-btn vergil-btn-danger' : 'vergil-btn vergil-btn-primary'}
+                  className={
+                    selectedOp.delegatesToNativeInterface
+                      ? 'vergil-btn vergil-btn-primary'
+                      : selectedOp.category === 'Cleanup'
+                        ? 'vergil-btn vergil-btn-danger'
+                        : 'vergil-btn vergil-btn-primary'
+                  }
                   disabled={!canExecuteSelected}
                   onClick={() => void handleExecute()}
                 >
-                  {selectedOp.category === 'Cleanup' ? <Trash2 size={13} /> : <Play size={13} />}
-                  <span>{t('maintenance.action.execute')}</span>
+                  {selectedOp.delegatesToNativeInterface ? (
+                    <Play size={13} />
+                  ) : selectedOp.category === 'Cleanup' ? (
+                    <Trash2 size={13} />
+                  ) : (
+                    <Play size={13} />
+                  )}
+                  <span>
+                    {selectedOp.delegatesToNativeInterface
+                      ? t('maintenance.recycleBin.openNativeButton')
+                      : selectedOp.operationId === 'cleanup:tempFiles'
+                        ? t('maintenance.temp.deleteSelectedButton', { count: selectedTempCandidateIds.length })
+                        : t('maintenance.action.execute')}
+                  </span>
                 </button>
               </div>
             </section>

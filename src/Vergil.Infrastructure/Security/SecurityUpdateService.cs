@@ -2,9 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
-using Microsoft.Win32;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Notifications;
@@ -19,13 +17,59 @@ public sealed record CommandExecutionOutput(
     int ExitCode,
     string StdOut,
     string StdErr,
-    string? LaunchError = null);
+    string? LaunchError = null,
+    bool TimedOut = false,
+    bool CommunicationFailed = false,
+    int? ProcessId = null,
+    long? ProcessCreationTime100ns = null,
+    DateTimeOffset? ProcessCreationTimeUtc = null,
+    IReadOnlyList<TrackedUpdateProcessIdentity>? ActiveDescendants = null,
+    string? ExecutedImagePath = null,
+    bool LaunchUncertain = false,
+    bool HasUnverifiableDescendant = false,
+    bool ProcessTreeObservationIncomplete = false,
+    bool OutputObservationFailed = false,
+    string? ObservationFailureDetail = null);
 
 public interface ISecurityCommandRunner
 {
     string? ResolveWinGetExecutable();
     string? TryReadInstalledWinGetPackageVersion() => null;
+
+    WinGetTrustedIdentityResult ResolveTrustedWinGetIdentity()
+    {
+        string? exe = ResolveWinGetExecutable();
+        string? ver = exe is not null ? TryReadInstalledWinGetPackageVersion() : null;
+        return !string.IsNullOrWhiteSpace(exe)
+            ? new WinGetTrustedIdentityResult(
+                IsTrusted: true,
+                VerifiedExecutablePath: exe,
+                PackageFullName: null,
+                PackageFamilyName: WinGetIdentityResolver.ExpectedPackageFamilyName,
+                PackageVersion: ver,
+                SignatureStatus: WinGetSignatureValidationStatus.ValidOfflineOnly,
+                RevocationCheckedOnline: false,
+                TrustSummary: "Injected WinGet command runner.")
+            : new WinGetTrustedIdentityResult(
+                IsTrusted: false,
+                VerifiedExecutablePath: null,
+                PackageFullName: null,
+                PackageFamilyName: null,
+                PackageVersion: null,
+                SignatureStatus: WinGetSignatureValidationStatus.InvalidOrUntrusted,
+                RevocationCheckedOnline: false,
+                TrustSummary: "WinGet unavailable.",
+                RejectionReason: "Verified Microsoft Windows Package Manager (winget.exe) was not detected on this system.");
+    }
+
     CommandExecutionOutput RunProcess(string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout);
+
+    CommandExecutionOutput RunProcessWithTracking(
+        string executablePath,
+        IReadOnlyList<string> arguments,
+        TimeSpan timeout,
+        Action<int, long, DateTimeOffset>? onProcessStarted = null) =>
+        RunProcess(executablePath, arguments, timeout);
 }
 
 internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
@@ -40,7 +84,19 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
     private const uint FileFlagBackupSemantics = 0x02000000u;
     private const string ExpectedAppInstallerFamily = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe";
     private const string ExpectedWinGetAumid = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget";
-    private static readonly Guid WinTrustActionGenericVerifyV2 = new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+    private static readonly TimeSpan PostExitStreamDrainWindow = TimeSpan.FromSeconds(3);
+
+    private readonly IWinGetIdentityResolver _identityResolver;
+    private readonly IUpdateProcessInspector _processInspector;
+    private readonly bool _allowInertTestExecutable;
+    private readonly TimeSpan _postExitStreamDrainWindow;
+
+    // Narrowly scoped internal failure-injection hooks for R-011C-01 / R-011C-02 tests only (always null in production).
+    private readonly Action? _beforeDispatchHook;
+    private readonly Func<ProcessStartInfo, Process?>? _startProcessOverride;
+    private readonly Action<Process>? _afterProcessCreatedBeforeIdentityHook;
+    private readonly Func<IntPtr, (bool Succeeded, long Creation100ns, DateTimeOffset CreationUtc)>? _readCreationTimeOverride;
+    private readonly Func<StreamReader, int, Task<string>>? _readStreamOverride;
 
     internal sealed record AppExecLinkInfo(
         uint ReparseTag,
@@ -49,18 +105,45 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
         string AppUserModelId,
         string TargetExecutablePath);
 
+    public WindowsSecurityCommandRunner(
+        IWinGetIdentityResolver? identityResolver = null,
+        IUpdateProcessInspector? processInspector = null,
+        bool allowInertTestExecutable = false,
+        Action? beforeDispatchHook = null,
+        Func<ProcessStartInfo, Process?>? startProcessOverride = null,
+        Action<Process>? afterProcessCreatedBeforeIdentityHook = null,
+        Func<IntPtr, (bool Succeeded, long Creation100ns, DateTimeOffset CreationUtc)>? readCreationTimeOverride = null,
+        Func<StreamReader, int, Task<string>>? readStreamOverride = null,
+        TimeSpan? postExitStreamDrainWindow = null)
+    {
+        _identityResolver = identityResolver ?? new WinGetIdentityResolver();
+        _processInspector = processInspector ?? new WindowsUpdateProcessInspector();
+        _allowInertTestExecutable = allowInertTestExecutable;
+        _beforeDispatchHook = beforeDispatchHook;
+        _startProcessOverride = startProcessOverride;
+        _afterProcessCreatedBeforeIdentityHook = afterProcessCreatedBeforeIdentityHook;
+        _readCreationTimeOverride = readCreationTimeOverride;
+        _readStreamOverride = readStreamOverride;
+        _postExitStreamDrainWindow = postExitStreamDrainWindow.HasValue && postExitStreamDrainWindow.Value > TimeSpan.Zero
+            ? postExitStreamDrainWindow.Value
+            : PostExitStreamDrainWindow;
+    }
+
     /// <summary>
-    /// Resolves WinGet strictly from %LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe and cryptographically
-    /// binds the actual App Execution Alias reparse point (IO_REPARSE_TAG_APPEXECLINK) to the
-    /// Microsoft-signed Microsoft.DesktopAppInstaller package binary under %ProgramFiles%\WindowsApps.
-    /// Never sweeps user-writable PATH directories or accepts symlinks/junctions/dropped regular binaries.
+    /// Resolves and verifies WinGet via OS-registered MSIX package identity
+    /// (Microsoft.DesktopAppInstaller_8wekyb3d8bbwe), Authenticode signature, structured
+    /// Microsoft publisher RDN identity, and App Execution Alias consistency (V-17).
+    /// Returns the EXACT verified %ProgramFiles%\WindowsApps\...\winget.exe path for execution.
     /// </summary>
+    public WinGetTrustedIdentityResult ResolveTrustedWinGetIdentity() =>
+        _identityResolver.ResolveAndVerify();
+
     public string? ResolveWinGetExecutable()
     {
         try
         {
-            string localApps = GetExpectedWinGetAliasPath();
-            return TryVerifyWinGetAppExecLinkBinding(localApps, out _, out _) ? localApps : null;
+            WinGetTrustedIdentityResult identity = _identityResolver.ResolveAndVerify();
+            return identity.IsTrusted ? identity.VerifiedExecutablePath : null;
         }
         catch
         {
@@ -72,8 +155,8 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
     {
         try
         {
-            string localApps = GetExpectedWinGetAliasPath();
-            return TryVerifyWinGetAppExecLinkBinding(localApps, out _, out string? version) ? version : null;
+            WinGetTrustedIdentityResult identity = _identityResolver.ResolveAndVerify();
+            return identity.IsTrusted ? identity.PackageVersion : null;
         }
         catch
         {
@@ -81,18 +164,12 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
         }
     }
 
-    private static string GetExpectedWinGetAliasPath() =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Microsoft",
-            "WindowsApps",
-            "winget.exe");
-
     /// <summary>
     /// Verifies that <paramref name="aliasPath"/> is a genuine 0-byte Windows App Execution Alias
     /// (IO_REPARSE_TAG_APPEXECLINK) whose reparse payload binds directly to
     /// Microsoft.DesktopAppInstaller_8wekyb3d8bbwe!winget under %ProgramFiles%\WindowsApps,
-    /// and that the exact bound target winget.exe passes WinVerifyTrust signed by Microsoft Corporation.
+    /// and that the exact bound target winget.exe passes Authenticode + structured Microsoft
+    /// Corporation X.500 RDN publisher verification (V-17).
     /// </summary>
     internal static bool TryVerifyWinGetAppExecLinkBinding(
         string aliasPath,
@@ -140,7 +217,10 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
                 return false;
             }
 
-            if (!VerifyMicrosoftAuthenticodeSignature(verifiedTarget))
+            var verifier = new WindowsAuthenticodeSignatureVerifier();
+            WinGetSignatureInspectionResult sig = verifier.VerifyExecutableSignature(verifiedTarget);
+            if (sig.Status is not (WinGetSignatureValidationStatus.ValidOfflineOnly or WinGetSignatureValidationStatus.ValidWithCachedRevocation)
+                || !sig.IsMicrosoftPublisherVerified)
             {
                 return false;
             }
@@ -216,42 +296,14 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
             return false;
         }
 
-        string expectedWindowsAppsPrefix = Path.GetFullPath(Path.Combine(programFilesDir, "WindowsApps"))
-            .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        string fullTarget = Path.GetFullPath(link.TargetExecutablePath);
-
-        if (!fullTarget.StartsWith(expectedWindowsAppsPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        string relative = fullTarget[expectedWindowsAppsPrefix.Length..];
-        string[] segments = relative.Split(Path.DirectorySeparatorChar);
-        if (segments.Length != 2)
-        {
-            return false;
-        }
-
-        string packageFolder = segments[0];
-        string exeName = segments[1];
-        if (!exeName.Equals("winget.exe", StringComparison.OrdinalIgnoreCase)
-            || !packageFolder.StartsWith("Microsoft.DesktopAppInstaller_", StringComparison.OrdinalIgnoreCase)
-            || !packageFolder.EndsWith("__8wekyb3d8bbwe", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        string[] pkgParts = packageFolder.Split('_');
-        if (pkgParts.Length >= 2 && !string.IsNullOrWhiteSpace(pkgParts[1]))
-        {
-            packageVersion = "v" + pkgParts[1];
-        }
-
-        canonicalTargetExe = fullTarget;
-        return true;
+        return WinGetIdentityResolver.TryValidateProtectedWindowsAppsExecutablePath(
+            link.TargetExecutablePath,
+            programFilesDir,
+            out canonicalTargetExe,
+            out packageVersion);
     }
 
-    private static bool TryReadAppExecLinkReparseData(string aliasPath, out AppExecLinkInfo? info)
+    internal static bool TryReadAppExecLinkReparseData(string aliasPath, out AppExecLinkInfo? info)
     {
         info = null;
         IntPtr handle = CreateFileW(
@@ -305,92 +357,477 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
         }
     }
 
-    private static bool VerifyMicrosoftAuthenticodeSignature(string filePath)
+    public CommandExecutionOutput RunProcess(string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout) =>
+        RunProcessWithTracking(executablePath, arguments, timeout, onProcessStarted: null);
+
+    public CommandExecutionOutput RunProcessWithTracking(
+        string executablePath,
+        IReadOnlyList<string> arguments,
+        TimeSpan timeout,
+        Action<int, long, DateTimeOffset>? onProcessStarted = null)
     {
-        IntPtr filePathPtr = IntPtr.Zero;
-        IntPtr fileInfoPtr = IntPtr.Zero;
+        // Stage A: Strictly pre-dispatch validation & trust verification.
+        // Any failure or exception here occurs BEFORE Process.Start and is a confirmed pre-dispatch launch failure.
+        string fullExe;
+        ProcessStartInfo psi;
         try
         {
-            filePathPtr = Marshal.StringToCoTaskMemUni(filePath);
-            var fileInfo = new WinTrustFileInfo
+            if (string.IsNullOrWhiteSpace(executablePath))
             {
-                cbStruct = (uint)Marshal.SizeOf<WinTrustFileInfo>(),
-                pcwszFilePath = filePathPtr,
-                hFile = IntPtr.Zero,
-                pgKnownSubject = IntPtr.Zero
-            };
-            fileInfoPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WinTrustFileInfo>());
-            Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
-
-            var trustData = new WinTrustData
-            {
-                cbStruct = (uint)Marshal.SizeOf<WinTrustData>(),
-                dwUIChoice = 2, // WTD_UI_NONE
-                fdwRevocationChecks = 0, // WTD_REVOKE_NONE (offline-safe local trust validation)
-                dwUnionChoice = 1, // WTD_CHOICE_FILE
-                pFile = fileInfoPtr,
-                dwStateAction = 1, // WTD_STATEACTION_VERIFY
-                dwProvFlags = 0x00001000 // WTD_CACHE_ONLY_URL_RETRIEVAL
-            };
-
-            uint status = WinVerifyTrust(IntPtr.Zero, WinTrustActionGenericVerifyV2, ref trustData);
-
-            // Release WinTrust state handle cleanly.
-            trustData.dwStateAction = 2; // WTD_STATEACTION_CLOSE
-            _ = WinVerifyTrust(IntPtr.Zero, WinTrustActionGenericVerifyV2, ref trustData);
-
-            if (status != 0)
-            {
-                return false;
+                return new CommandExecutionOutput(false, -1, string.Empty, string.Empty, "Executable path cannot be empty.");
             }
 
-#pragma warning disable SYSLIB0057 // X509CertificateLoader does not parse PE Authenticode signatures; WinVerifyTrust validated trust above.
-            using X509Certificate cert = X509Certificate.CreateFromSignedFile(filePath);
-#pragma warning restore SYSLIB0057
-            string subject = cert.Subject ?? string.Empty;
-            return subject.Contains("CN=Microsoft Corporation", StringComparison.OrdinalIgnoreCase);
+            string expectedPowerShell = Path.GetFullPath(
+                Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"));
+            fullExe = Path.GetFullPath(executablePath);
+
+            // V-17: Re-verify trusted executable provenance right before launch and execute the
+            // EXACT verified protected target binary (never the mutable user-writable alias or PATH).
+            if (!_allowInertTestExecutable && !fullExe.Equals(expectedPowerShell, StringComparison.OrdinalIgnoreCase))
+            {
+                WinGetTrustedIdentityResult identity = _identityResolver.ResolveAndVerify();
+                if (!identity.IsTrusted
+                    || string.IsNullOrWhiteSpace(identity.VerifiedExecutablePath)
+                    || !fullExe.Equals(Path.GetFullPath(identity.VerifiedExecutablePath), StringComparison.OrdinalIgnoreCase))
+                {
+                    return new CommandExecutionOutput(
+                        false,
+                        -1,
+                        string.Empty,
+                        string.Empty,
+                        $"WinGet execution blocked: {identity.RejectionReason ?? "target executable does not match the verified Microsoft App Installer identity."}");
+                }
+            }
+
+            psi = new ProcessStartInfo
+            {
+                FileName = fullExe,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            };
+
+            foreach (string arg in arguments)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            _beforeDispatchHook?.Invoke();
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            return new CommandExecutionOutput(
+                Started: false,
+                ExitCode: -1,
+                StdOut: string.Empty,
+                StdErr: string.Empty,
+                LaunchError: $"Pre-dispatch validation failed before process launch: {ex.Message}",
+                LaunchUncertain: false);
         }
-        finally
+
+        // Stage B: Dispatch boundary (Process.Start).
+        // Only a null Process or Win32Exception from CreateProcessW establishes confirmed launch failure.
+        // Any other unexpected exception at this boundary is treated conservatively as LaunchUncertain.
+        Process? proc;
+        try
         {
-            if (fileInfoPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(fileInfoPtr);
-            if (filePathPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(filePathPtr);
+            proc = _startProcessOverride is not null
+                ? _startProcessOverride(psi)
+                : Process.Start(psi);
+        }
+        catch (System.ComponentModel.Win32Exception wex)
+        {
+            return new CommandExecutionOutput(
+                Started: false,
+                ExitCode: -1,
+                StdOut: string.Empty,
+                StdErr: string.Empty,
+                LaunchError: $"Failed to launch {Path.GetFileName(fullExe)} (Win32 error {wex.NativeErrorCode}): {wex.Message}",
+                LaunchUncertain: false);
+        }
+        catch (Exception ex)
+        {
+            return new CommandExecutionOutput(
+                Started: false,
+                ExitCode: -1,
+                StdOut: string.Empty,
+                StdErr: string.Empty,
+                LaunchError: $"Uncertain exception at process dispatch boundary for {Path.GetFileName(fullExe)}: {ex.Message}",
+                CommunicationFailed: true,
+                ExecutedImagePath: fullExe,
+                LaunchUncertain: true,
+                ProcessTreeObservationIncomplete: true,
+                ObservationFailureDetail: ex.Message);
+        }
+
+        if (proc is null)
+        {
+            return new CommandExecutionOutput(
+                Started: false,
+                ExitCode: -1,
+                StdOut: string.Empty,
+                StdErr: string.Empty,
+                LaunchError: $"Failed to start {Path.GetFileName(fullExe)}.",
+                LaunchUncertain: false);
+        }
+
+        // Stage C: Post-dispatch execution tracking.
+        // The OS process HAS BEEN CREATED (Started = true).
+        // R-011C-01: NO exception below this line may ever return Started = false or classify as ConfirmedLaunchFailure,
+        // and we NEVER forcibly terminate the process or its descendants.
+        int? pid = null;
+        long? creation100ns = null;
+        DateTimeOffset? creationUtc = null;
+        var observedDescendants = new Dictionary<(int Pid, long CreationTime100ns), TrackedUpdateProcessIdentity>();
+        bool hasUnverifiableDescendant = false;
+        bool processTreeObservationIncomplete = false;
+        bool outputObservationFailed = false;
+        var observationIssues = new List<string>();
+
+        using (proc)
+        {
+            try
+            {
+                _afterProcessCreatedBeforeIdentityHook?.Invoke(proc);
+
+                pid = proc.Id;
+                try
+                {
+                    bool readOk;
+                    long c100;
+                    DateTimeOffset cUtc;
+                    if (_readCreationTimeOverride is not null)
+                    {
+                        (readOk, c100, cUtc) = _readCreationTimeOverride(proc.Handle);
+                    }
+                    else
+                    {
+                        readOk = WindowsUpdateProcessInspector.TryReadProcessCreationTime(proc.Handle, out c100, out cUtc);
+                    }
+
+                    if (readOk && c100 > 0)
+                    {
+                        creation100ns = c100;
+                        creationUtc = cUtc;
+                    }
+                    else
+                    {
+                        processTreeObservationIncomplete = true;
+                        observationIssues.Add($"Unable to capture 100ns creation time for PID {pid.Value}; process-tree observation is incomplete.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    processTreeObservationIncomplete = true;
+                    observationIssues.Add($"Exception capturing process creation time for PID {pid.Value}: {ex.Message}");
+                }
+
+                if (creation100ns.HasValue && creationUtc.HasValue && onProcessStarted is not null)
+                {
+                    try
+                    {
+                        onProcessStarted.Invoke(pid.Value, creation100ns.Value, creationUtc.Value);
+                    }
+                    catch (Exception cbEx)
+                    {
+                        // R-011C-01: Propagate process-start callback failure explicitly without killing the process!
+                        SampleDescendantsInto(
+                            pid.Value,
+                            creation100ns.Value,
+                            observedDescendants,
+                            ref hasUnverifiableDescendant,
+                            ref processTreeObservationIncomplete,
+                            observationIssues);
+                        observationIssues.Add($"Process-start callback failed after PID {pid.Value} started: {cbEx.Message}");
+                        return new CommandExecutionOutput(
+                            Started: true,
+                            ExitCode: -1,
+                            StdOut: string.Empty,
+                            StdErr: string.Empty,
+                            LaunchError: $"Post-dispatch process-start callback failed after PID {pid.Value} started: {cbEx.Message}",
+                            TimedOut: false,
+                            CommunicationFailed: true,
+                            ProcessId: pid,
+                            ProcessCreationTime100ns: creation100ns,
+                            ProcessCreationTimeUtc: creationUtc,
+                            ActiveDescendants: observedDescendants.Values.ToList(),
+                            ExecutedImagePath: fullExe,
+                            LaunchUncertain: false,
+                            HasUnverifiableDescendant: hasUnverifiableDescendant,
+                            ProcessTreeObservationIncomplete: true,
+                            OutputObservationFailed: true,
+                            ObservationFailureDetail: string.Join(" ", observationIssues));
+                    }
+                }
+
+                Func<StreamReader, int, Task<string>> streamReaderFunc = _readStreamOverride ?? ReadBoundedAsync;
+                Task<string> outTask = streamReaderFunc(proc.StandardOutput, MaxCapturedChars);
+                Task<string> errTask = streamReaderFunc(proc.StandardError, MaxCapturedChars);
+
+                var waitStopwatch = Stopwatch.StartNew();
+                int totalWaitMs = (int)Math.Min(int.MaxValue, Math.Max(1, timeout.TotalMilliseconds));
+                bool exited = false;
+
+                while (true)
+                {
+                    int remainingMs = totalWaitMs - (int)Math.Min(int.MaxValue, waitStopwatch.ElapsedMilliseconds);
+                    if (remainingMs <= 0)
+                    {
+                        exited = proc.HasExited;
+                        break;
+                    }
+
+                    int sliceMs = Math.Min(remainingMs, 250);
+                    if (proc.WaitForExit(sliceMs))
+                    {
+                        exited = true;
+                        break;
+                    }
+
+                    if (pid.HasValue && creation100ns.HasValue)
+                    {
+                        SampleDescendantsInto(
+                            pid.Value,
+                            creation100ns.Value,
+                            observedDescendants,
+                            ref hasUnverifiableDescendant,
+                            ref processTreeObservationIncomplete,
+                            observationIssues);
+                    }
+                }
+
+                if (!exited)
+                {
+                    // Mandatory safety guardrail (V-10): NEVER forcibly terminate WinGet or its installer descendants!
+                    if (pid.HasValue && creation100ns.HasValue)
+                    {
+                        SampleDescendantsInto(
+                            pid.Value,
+                            creation100ns.Value,
+                            observedDescendants,
+                            ref hasUnverifiableDescendant,
+                            ref processTreeObservationIncomplete,
+                            observationIssues);
+                    }
+                    else
+                    {
+                        processTreeObservationIncomplete = true;
+                    }
+
+                    return new CommandExecutionOutput(
+                        Started: true,
+                        ExitCode: -1,
+                        StdOut: string.Empty,
+                        StdErr: string.Empty,
+                        LaunchError: $"Process '{Path.GetFileName(fullExe)}' (PID {pid}) exceeded the wait window and was NOT forcibly terminated; operation remains PendingReconciliation.",
+                        TimedOut: true,
+                        CommunicationFailed: false,
+                        ProcessId: pid,
+                        ProcessCreationTime100ns: creation100ns,
+                        ProcessCreationTimeUtc: creationUtc,
+                        ActiveDescendants: observedDescendants.Values.ToList(),
+                        ExecutedImagePath: fullExe,
+                        LaunchUncertain: false,
+                        HasUnverifiableDescendant: hasUnverifiableDescendant,
+                        ProcessTreeObservationIncomplete: processTreeObservationIncomplete,
+                        OutputObservationFailed: false,
+                        ObservationFailureDetail: observationIssues.Count > 0 ? string.Join(" ", observationIssues) : null);
+                }
+
+                // Re-check any previously observed or newly spawned descendants right after the launcher exits.
+                var stillActiveDescendants = new Dictionary<(int Pid, long CreationTime100ns), TrackedUpdateProcessIdentity>();
+                if (pid.HasValue && creation100ns.HasValue)
+                {
+                    UpdateProcessInspectionResult postExitTree = _processInspector.InspectProcessTree(
+                        pid.Value,
+                        creation100ns.Value,
+                        Path.GetFileName(fullExe),
+                        observedDescendants.Values.ToList());
+
+                    if (postExitTree.ActiveDescendants is { Count: > 0 })
+                    {
+                        foreach (TrackedUpdateProcessIdentity child in postExitTree.ActiveDescendants)
+                        {
+                            stillActiveDescendants[(child.ProcessId, child.CreationTime100ns)] = child;
+                        }
+                    }
+
+                    // R-011C-02: Consistently propagate HasUnverifiableDescendant AND ProcessTreeObservationIncomplete!
+                    if (postExitTree.HasUnverifiableDescendant)
+                    {
+                        hasUnverifiableDescendant = true;
+                        observationIssues.Add(postExitTree.Detail ?? "Unverifiable descendant detected after launcher exit.");
+                    }
+
+                    if (postExitTree.ProcessTreeObservationIncomplete)
+                    {
+                        processTreeObservationIncomplete = true;
+                        observationIssues.Add(postExitTree.Detail ?? "Post-exit process-tree inspection was incomplete.");
+                    }
+                }
+                else
+                {
+                    processTreeObservationIncomplete = true;
+                    observationIssues.Add("Post-exit descendant inspection could not run because root process creation time was not captured.");
+                }
+
+                // R-011C-02: Bounded stream drain preserving any timeout or read failure explicitly!
+                var (stdout, stdoutFailed, stdoutErr) = WaitStreamBounded(outTask, _postExitStreamDrainWindow, "stdout");
+                var (stderr, stderrFailed, stderrErr) = WaitStreamBounded(errTask, _postExitStreamDrainWindow, "stderr");
+
+                if (stdoutFailed)
+                {
+                    outputObservationFailed = true;
+                    observationIssues.Add(stdoutErr ?? "stdout collection failed or timed out.");
+                }
+
+                if (stderrFailed)
+                {
+                    outputObservationFailed = true;
+                    observationIssues.Add(stderrErr ?? "stderr collection failed or timed out.");
+                }
+
+                return new CommandExecutionOutput(
+                    Started: true,
+                    ExitCode: proc.ExitCode,
+                    StdOut: stdout,
+                    StdErr: stderr,
+                    LaunchError: outputObservationFailed
+                        ? $"Redirected output observation failed after {Path.GetFileName(fullExe)} exited: {string.Join(" ", observationIssues)}"
+                        : null,
+                    TimedOut: false,
+                    CommunicationFailed: false,
+                    ProcessId: pid,
+                    ProcessCreationTime100ns: creation100ns,
+                    ProcessCreationTimeUtc: creationUtc,
+                    ActiveDescendants: stillActiveDescendants.Values.ToList(),
+                    ExecutedImagePath: fullExe,
+                    LaunchUncertain: false,
+                    HasUnverifiableDescendant: hasUnverifiableDescendant,
+                    ProcessTreeObservationIncomplete: processTreeObservationIncomplete,
+                    OutputObservationFailed: outputObservationFailed,
+                    ObservationFailureDetail: observationIssues.Count > 0 ? string.Join(" ", observationIssues) : null);
+            }
+            catch (Exception ex)
+            {
+                // R-011C-01: Post-dispatch exception MUST preserve Started = true, CommunicationFailed = true,
+                // all captured PID/creationTime/descendant evidence, and NEVER terminate the process!
+                if (pid.HasValue && creation100ns.HasValue)
+                {
+                    try
+                    {
+                        SampleDescendantsInto(
+                            pid.Value,
+                            creation100ns.Value,
+                            observedDescendants,
+                            ref hasUnverifiableDescendant,
+                            ref processTreeObservationIncomplete,
+                            observationIssues);
+                    }
+                    catch
+                    {
+                        processTreeObservationIncomplete = true;
+                    }
+                }
+                else
+                {
+                    processTreeObservationIncomplete = true;
+                }
+
+                observationIssues.Add($"Post-dispatch runner exception: {ex.Message}");
+                return new CommandExecutionOutput(
+                    Started: true,
+                    ExitCode: -1,
+                    StdOut: string.Empty,
+                    StdErr: string.Empty,
+                    LaunchError: $"Post-dispatch tracking/observation failure for '{Path.GetFileName(fullExe)}': {ex.Message}",
+                    TimedOut: false,
+                    CommunicationFailed: true,
+                    ProcessId: pid,
+                    ProcessCreationTime100ns: creation100ns,
+                    ProcessCreationTimeUtc: creationUtc,
+                    ActiveDescendants: observedDescendants.Values.ToList(),
+                    ExecutedImagePath: fullExe,
+                    LaunchUncertain: false,
+                    HasUnverifiableDescendant: hasUnverifiableDescendant,
+                    ProcessTreeObservationIncomplete: true,
+                    OutputObservationFailed: true,
+                    ObservationFailureDetail: string.Join(" ", observationIssues));
+            }
         }
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct WinTrustFileInfo
+    private void SampleDescendantsInto(
+        int rootPid,
+        long rootCreation100ns,
+        Dictionary<(int Pid, long CreationTime100ns), TrackedUpdateProcessIdentity> observedDescendants,
+        ref bool hasUnverifiableDescendant,
+        ref bool processTreeObservationIncomplete,
+        List<string> observationIssues)
     {
-        public uint cbStruct;
-        public IntPtr pcwszFilePath;
-        public IntPtr hFile;
-        public IntPtr pgKnownSubject;
+        DescendantDiscoveryResult discovered = _processInspector.DiscoverActiveDescendants(rootPid, rootCreation100ns);
+        foreach (TrackedUpdateProcessIdentity child in discovered.ActiveDescendants)
+        {
+            observedDescendants[(child.ProcessId, child.CreationTime100ns)] = child;
+        }
+        if (discovered.HasUnverifiableDescendant)
+        {
+            hasUnverifiableDescendant = true;
+        }
+        if (discovered.ObservationIncomplete)
+        {
+            processTreeObservationIncomplete = true;
+        }
+        if (!string.IsNullOrWhiteSpace(discovered.Detail) && !observationIssues.Contains(discovered.Detail))
+        {
+            observationIssues.Add(discovered.Detail);
+        }
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct WinTrustData
+    private static (string Content, bool Failed, string? Error) WaitStreamBounded(
+        Task<string> streamTask,
+        TimeSpan waitWindow,
+        string streamName)
     {
-        public uint cbStruct;
-        public IntPtr pPolicyCallbackData;
-        public IntPtr pSIPClientData;
-        public uint dwUIChoice;
-        public uint fdwRevocationChecks;
-        public uint dwUnionChoice;
-        public IntPtr pFile;
-        public uint dwStateAction;
-        public IntPtr hWVTStateData;
-        public IntPtr pwszURLReference;
-        public uint dwProvFlags;
-        public uint dwUIContext;
-        public IntPtr pSignatureSettings;
+        try
+        {
+            if (streamTask.Wait(waitWindow))
+            {
+                return (streamTask.GetAwaiter().GetResult(), false, null);
+            }
+
+            return (string.Empty, true, $"Timed out draining {streamName} within {waitWindow.TotalMilliseconds:F0} ms (an outliving child process may still hold the inherited pipe handle).");
+        }
+        catch (AggregateException aex)
+        {
+            Exception inner = aex.Flatten().InnerExceptions.FirstOrDefault() ?? aex;
+            return (string.Empty, true, $"Failed reading {streamName}: {inner.Message}");
+        }
+        catch (Exception ex)
+        {
+            return (string.Empty, true, $"Failed reading {streamName}: {ex.Message}");
+        }
     }
 
-    [DllImport("wintrust.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern uint WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid pgActionID, ref WinTrustData pWVTData);
+    private static async Task<string> ReadBoundedAsync(StreamReader reader, int maxChars)
+    {
+        var sb = new StringBuilder();
+        char[] buf = new char[2048];
+        while (true)
+        {
+            int n = await reader.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
+            if (n <= 0) break;
+            if (sb.Length < maxChars)
+            {
+                sb.Append(buf, 0, Math.Min(n, maxChars - sb.Length));
+            }
+        }
+        return sb.ToString();
+    }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -420,103 +857,19 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr hObject);
-
-    public CommandExecutionOutput RunProcess(string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout)
-    {
-        try
-        {
-            // Re-verify executable provenance right before execution to eliminate TOCTOU alias/path swaps.
-            string expectedPowerShell = Path.GetFullPath(
-                Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"));
-            string fullExe = Path.GetFullPath(executablePath);
-
-            if (!fullExe.Equals(expectedPowerShell, StringComparison.OrdinalIgnoreCase))
-            {
-                string expectedAlias = Path.GetFullPath(GetExpectedWinGetAliasPath());
-                if (!fullExe.Equals(expectedAlias, StringComparison.OrdinalIgnoreCase)
-                    || !TryVerifyWinGetAppExecLinkBinding(fullExe, out _, out _))
-                {
-                    return new CommandExecutionOutput(
-                        false,
-                        -1,
-                        string.Empty,
-                        string.Empty,
-                        "WinGet execution blocked: App Execution Alias is no longer bound to a verified Microsoft-signed App Installer package.");
-                }
-            }
-            var psi = new ProcessStartInfo
-            {
-                FileName = executablePath,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8,
-                WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-            };
-
-            foreach (string arg in arguments)
-            {
-                psi.ArgumentList.Add(arg);
-            }
-
-            using var proc = Process.Start(psi);
-            if (proc is null)
-            {
-                return new CommandExecutionOutput(false, -1, string.Empty, string.Empty, $"Failed to start {Path.GetFileName(executablePath)}.");
-            }
-
-            Task<string> outTask = ReadBoundedAsync(proc.StandardOutput, MaxCapturedChars);
-            Task<string> errTask = ReadBoundedAsync(proc.StandardError, MaxCapturedChars);
-
-            bool exited = proc.WaitForExit((int)Math.Min(int.MaxValue, timeout.TotalMilliseconds));
-            if (!exited)
-            {
-                // Mandatory safety guardrail: NEVER forcibly terminate an active installer or Defender process!
-                return new CommandExecutionOutput(
-                    true,
-                    -1,
-                    string.Empty,
-                    string.Empty,
-                    $"Process '{Path.GetFileName(executablePath)}' exceeded the {timeout.TotalMinutes:F0}-minute wait window and was NOT forcibly terminated; check Windows directly for completion.");
-            }
-
-            string stdout = outTask.GetAwaiter().GetResult();
-            string stderr = errTask.GetAwaiter().GetResult();
-            return new CommandExecutionOutput(true, proc.ExitCode, stdout, stderr);
-        }
-        catch (Exception ex)
-        {
-            return new CommandExecutionOutput(false, -1, string.Empty, string.Empty, ex.Message);
-        }
-    }
-
-    private static async Task<string> ReadBoundedAsync(StreamReader reader, int maxChars)
-    {
-        var sb = new StringBuilder();
-        char[] buf = new char[2048];
-        while (true)
-        {
-            int n = await reader.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
-            if (n <= 0) break;
-            if (sb.Length < maxChars)
-            {
-                sb.Append(buf, 0, Math.Min(n, maxChars - sb.Length));
-            }
-        }
-        return sb.ToString();
-    }
 }
 
 /// <summary>
 /// Coordinates controlled Microsoft Defender actions (Update-MpSignature, Start-MpScan -ScanType QuickScan)
-/// and strictly standard-user WinGet software update discovery & sequential installation.
+/// and strictly standard-user WinGet software update discovery, sequential execution, trusted identity
+/// verification (V-17), conservative Defender classification (V-18), and durable timeout/restart
+/// reconciliation (V-10).
 /// </summary>
 public sealed class SecurityUpdateService : ISecurityUpdateService
 {
     private const int MaxStoredRecentResults = 50;
     private const int MaxRawOutputExcerptChars = 12_000;
+    public static readonly TimeSpan DefaultWinGetOperationTimeout = TimeSpan.FromMinutes(15);
 
     private readonly IDefenderStatusProvider _defenderProvider;
     private readonly IElevatedDiagnosticsClient _elevatedClient;
@@ -524,12 +877,24 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
     private readonly IActivityEventSink? _activitySink;
     private readonly INotificationService? _notificationService;
     private readonly ISecurityCommandRunner _runner;
+    private readonly IUpdateProcessInspector _processInspector;
+    private readonly IWinGetPackageVersionProvider _packageVersionProvider;
+    private readonly ISoftwareUpdateCoordinator _updateCoordinator;
+    private readonly IPrivilegedMutationAuthorizer? _mutationAuthorizer;
+    private readonly IWindowsBootSessionProvider _bootSessionProvider;
+    private readonly TimeSpan _winGetOperationTimeout;
+    private readonly bool _requireDurableUpdatePersistence;
 
     private readonly object _stateLock = new();
+    private readonly object _reconciliationSync = new();
     private readonly List<SecurityOperationResult> _recentResults = new();
+    private readonly List<DurableSoftwareUpdateOperationRecord> _unresolvedUpdateOperations = new();
+    private readonly HashSet<string> _activeUpdateInstanceIds = new(StringComparer.Ordinal);
 
     private DefenderStatus? _latestDefenderStatus;
-    private WinGetCapabilityInfo _winGetCapability = new(false, null, null, Array.Empty<string>(), "Not probed yet.");
+    private WinGetCapabilityInfo _winGetCapability = new(
+        false, null, null, Array.Empty<string>(), "Not probed yet.",
+        DirectExecutionWithheld: false);
     private WinGetDiscoveryResult? _latestWinGetDiscovery;
     private SecurityOperationProgress _progress = IdleProgress();
     private bool _disposed;
@@ -540,36 +905,104 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         IPersistenceStore? persistenceStore = null,
         IActivityEventSink? activitySink = null,
         ISecurityCommandRunner? commandRunner = null,
-        INotificationService? notificationService = null)
+        INotificationService? notificationService = null,
+        IUpdateProcessInspector? processInspector = null,
+        IWinGetPackageVersionProvider? packageVersionProvider = null,
+        ISoftwareUpdateCoordinator? updateCoordinator = null,
+        TimeSpan? winGetOperationTimeout = null,
+        bool requireDurableUpdatePersistence = false,
+        IPrivilegedMutationAuthorizer? mutationAuthorizer = null,
+        IWindowsBootSessionProvider? bootSessionProvider = null)
     {
         _defenderProvider = defenderProvider ?? throw new ArgumentNullException(nameof(defenderProvider));
         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
         _persistenceStore = persistenceStore;
         _activitySink = activitySink;
         _notificationService = notificationService;
-        _runner = commandRunner ?? new WindowsSecurityCommandRunner();
+        _processInspector = processInspector ?? new WindowsUpdateProcessInspector();
+        _runner = commandRunner ?? new WindowsSecurityCommandRunner(processInspector: _processInspector);
+        _packageVersionProvider = packageVersionProvider ?? new WinGetCommandPackageVersionProvider(_runner);
+        _updateCoordinator = updateCoordinator ?? new SoftwareUpdateCoordinator(persistenceStore);
+        _mutationAuthorizer = mutationAuthorizer;
+        _bootSessionProvider = bootSessionProvider ?? new WindowsBootSessionProvider();
+        _winGetOperationTimeout = winGetOperationTimeout.HasValue && winGetOperationTimeout.Value > TimeSpan.Zero
+            ? winGetOperationTimeout.Value
+            : DefaultWinGetOperationTimeout;
+        _requireDurableUpdatePersistence = requireDurableUpdatePersistence || persistenceStore is not null;
+
+        _updateCoordinator.RegisterInMemoryUnresolvedCheck(GetUnresolvedSoftwareUpdateOperations);
 
         HydrateFromPersistence();
         ProbeWinGetCapabilityLight();
+        // Startup reconciliation is strictly passive (process inspection only; never launches WinGet or retries).
+        ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
+    }
+
+    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> GetUnresolvedSoftwareUpdateOperations()
+    {
+        lock (_stateLock)
+        {
+            return _unresolvedUpdateOperations.ToList();
+        }
     }
 
     public SecurityAndUpdatesStateSnapshot GetStateSnapshot()
     {
         lock (_stateLock)
         {
+            bool batchActive = _progress.IsRunning || _activeUpdateInstanceIds.Count > 0;
+            IReadOnlyList<DurableSoftwareUpdateOperationRecord> unresolved = batchActive
+                ? _unresolvedUpdateOperations
+                    .Select(r => r with
+                    {
+                        RecoveryEligible = false,
+                        RecoveryBlockedReason = "Interrupted update lock recovery is unavailable while a WinGet update batch is actively executing."
+                    })
+                    .ToList()
+                : _unresolvedUpdateOperations.ToList();
+
             return new SecurityAndUpdatesStateSnapshot(
                 DefenderStatus: _latestDefenderStatus,
                 DefenderAvailability: SecurityUpdateValidator.EvaluateDefenderAvailability(_latestDefenderStatus),
                 WinGetCapability: _winGetCapability,
                 LatestWinGetDiscovery: _latestWinGetDiscovery,
                 Progress: _progress,
-                RecentResults: _recentResults.ToList());
+                RecentResults: _recentResults.ToList(),
+                UnresolvedWinGetOperations: unresolved);
         }
     }
 
     public DefenderStatus RefreshDefenderStatus()
     {
-        DefenderStatus status = _defenderProvider.GetDefenderStatus();
+        DefenderStatus status;
+        try
+        {
+            status = _defenderProvider.GetDefenderStatus();
+        }
+        catch (Exception ex)
+        {
+            status = new DefenderStatus(
+                CapturedAtUtc: DateTimeOffset.UtcNow,
+                ProtectionState: DefenderProtectionState.Unavailable,
+                Summary: "Microsoft Defender status could not be retrieved because the provider threw an exception.",
+                RunningMode: null,
+                ServiceEnabled: null,
+                AntivirusEnabled: null,
+                RealTimeProtectionEnabled: null,
+                BehaviorMonitorEnabled: null,
+                TamperProtected: null,
+                SignatureVersion: null,
+                SignatureLastUpdatedUtc: null,
+                LastQuickScanUtc: null,
+                LastFullScanUtc: null,
+                RegisteredProducts: Array.Empty<RegisteredAntivirusProduct>(),
+                DataSource: "Defender Provider Error",
+                UsedElevatedAccess: false,
+                UnavailableReason: $"Defender status provider failed: {ex.Message}",
+                SecurityCenterQuerySucceeded: false,
+                DefenderProviderQuerySucceeded: false);
+        }
+
         lock (_stateLock)
         {
             _latestDefenderStatus = status;
@@ -591,7 +1024,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 Updates: Array.Empty<WinGetAvailableUpdate>(),
                 UnknownVersionCount: 0,
                 PinnedOrFilteredCount: 0,
-                Summary: cap.UnavailableReason ?? "Windows Package Manager (winget.exe) is not installed or unavailable.",
+                Summary: cap.UnavailableReason ?? "Verified Microsoft Windows Package Manager (winget.exe) is unavailable.",
                 ErrorMessage: cap.UnavailableReason);
 
             lock (_stateLock)
@@ -608,7 +1041,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             ["upgrade", "--disable-interactivity"],
             TimeSpan.FromSeconds(45));
 
-        if (!output.Started || !string.IsNullOrWhiteSpace(output.LaunchError))
+        if (!output.Started || output.TimedOut || output.CommunicationFailed || !string.IsNullOrWhiteSpace(output.LaunchError))
         {
             var fail = new WinGetDiscoveryResult(
                 now, false, cap, Array.Empty<WinGetAvailableUpdate>(), 0, 0,
@@ -686,7 +1119,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             return new SecurityActionStartResponse(false, "Explicit user confirmation is required before running Microsoft Defender actions.");
         }
 
-        // Mandatory safety check: revalidate live Defender availability and protection state before execution!
+        // Mandatory safety check (V-18): revalidate live Defender availability and protection state before execution!
         DefenderStatus liveStatus = RefreshDefenderStatus();
         DefenderActionAvailability availability = SecurityUpdateValidator.EvaluateDefenderAvailability(liveStatus);
         bool allowed = actionId == SecurityActionIds.DefenderUpdateSignatures
@@ -697,7 +1130,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         {
             return new SecurityActionStartResponse(
                 false,
-                availability.DisabledReason ?? "Microsoft Defender is not active; VERGIL will not invoke Defender actions.");
+                availability.DisabledReason ?? "Microsoft Defender prerequisites are not positively established; VERGIL will not invoke Defender actions.");
         }
 
         string label = actionId == SecurityActionIds.DefenderUpdateSignatures
@@ -744,8 +1177,28 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             return new SecurityActionStartResponse(false, $"Select between 1 and {SecurityUpdateValidator.MaxPackagesPerBatch} packages to update.");
         }
 
+        // V-10: Block incompatible WinGet updates whenever an earlier operation remains unresolved.
+        if (_updateCoordinator.HasBlockingCondition(out string? preBlockReason))
+        {
+            return new SecurityActionStartResponse(
+                false,
+                preBlockReason ?? "Another WinGet update operation is currently active or unresolved (PendingReconciliation).");
+        }
+
+        // V-17: Re-verify trusted WinGet identity before starting any update batch.
+        WinGetTrustedIdentityResult trustedIdentity = _runner.ResolveTrustedWinGetIdentity();
+        if (!trustedIdentity.IsTrusted || string.IsNullOrWhiteSpace(trustedIdentity.VerifiedExecutablePath))
+        {
+            lock (_stateLock)
+            {
+                _winGetCapability = BuildCapabilityFromIdentity(trustedIdentity);
+            }
+            return new SecurityActionStartResponse(
+                false,
+                trustedIdentity.RejectionReason ?? "Verified Microsoft Windows Package Manager (winget.exe) is unavailable.");
+        }
+
         WinGetDiscoveryResult? latestDiscovery;
-        WinGetCapabilityInfo cap;
         lock (_stateLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -754,12 +1207,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 return new SecurityActionStartResponse(false, "Another security or software update operation is currently running.");
             }
             latestDiscovery = _latestWinGetDiscovery;
-            cap = _winGetCapability;
-        }
-
-        if (!cap.IsAvailable || string.IsNullOrWhiteSpace(cap.ExecutablePath))
-        {
-            return new SecurityActionStartResponse(false, "Windows Package Manager (winget.exe) is unavailable.");
+            _winGetCapability = BuildCapabilityFromIdentity(trustedIdentity);
         }
 
         if (latestDiscovery is null || !latestDiscovery.Succeeded)
@@ -811,10 +1259,21 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             return new SecurityActionStartResponse(false, "No valid packages were selected.");
         }
 
+        string batchId = Guid.NewGuid().ToString("N")[..12];
+
+        // V-10: Atomic concurrency reservation to prevent overlapping incompatible update batches.
+        if (!_updateCoordinator.TryReserveUpdate(batchId, out IDisposable? updateLease, out string? reserveBlockReason))
+        {
+            return new SecurityActionStartResponse(
+                false,
+                reserveBlockReason ?? "Another WinGet update operation is already active or pending reconciliation.");
+        }
+
         lock (_stateLock)
         {
-            if (_progress.IsRunning)
+            if (_disposed || _progress.IsRunning)
             {
+                updateLease?.Dispose();
                 return new SecurityActionStartResponse(false, "Another security or software update operation is currently running.");
             }
 
@@ -829,8 +1288,892 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 StartedAtUtc: DateTimeOffset.UtcNow);
         }
 
-        _ = Task.Run(() => ExecuteWinGetBatchAsync(cap.ExecutablePath!, validatedBatch));
+        string verifiedExe = trustedIdentity.VerifiedExecutablePath!;
+        _ = Task.Run(() => ExecuteWinGetBatchAsync(verifiedExe, validatedBatch, batchId, updateLease!));
         return new SecurityActionStartResponse(true, $"Started sequential WinGet update for {validatedBatch.Count} package(s).");
+    }
+
+    /// <summary>
+    /// Explicit, strictly read-only reconciliation path for unresolved WinGet update operations (V-10).
+    /// Inspects tracked process/descendant identities and probes fresh installed package versions;
+    /// never automatically retries updates or forcibly terminates processes.
+    /// </summary>
+    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates()
+    {
+        int beforeCount = GetUnresolvedSoftwareUpdateOperations().Count;
+        ReconcileSoftwareUpdatesInternal(allowPackageProbe: true);
+        int afterCount = GetUnresolvedSoftwareUpdateOperations().Count;
+        int resolved = Math.Max(0, beforeCount - afterCount);
+
+        string message = afterCount == 0
+            ? (resolved > 0
+                ? $"Reconciled and verified {resolved} previously unresolved WinGet update operation(s). Software updates are now available."
+                : "No unresolved WinGet update operations remain.")
+            : $"{afterCount} WinGet update operation(s) remain unresolved (PendingReconciliation or active installer detected). Additional WinGet updates remain blocked until trustworthy terminal evidence is verified.";
+
+        return new SoftwareUpdateReconcileResponse(
+            Attempted: true,
+            RemainingUnresolvedCount: afterCount,
+            ResolvedCount: resolved,
+            Message: message);
+    }
+
+    private sealed record RecoveryEligibilityAssessment(
+        bool Eligible,
+        bool RebootEvidenceRequired,
+        bool RebootEvidenceEstablished,
+        string? BlockedReason,
+        string? BootSessionDetail,
+        IReadOnlyList<TrackedUpdateProcessIdentity> UpdatedDescendants);
+
+    /// <summary>
+    /// Controlled, owner-approved recovery path for unresolved interrupted WinGet operations (Task 011C-R3).
+    /// Always performs fresh backend reconciliation, enforces process-absence and Windows reboot evidence rules
+    /// independent of frontend state, requires trusted native desktop confirmation outside WebView2, durably
+    /// commits UserAcknowledgedLockCleared (never Completed) before releasing operation protection, records a
+    /// truthful activity-log event, and never automatically retries, terminates installers, or reboots Windows.
+    /// </summary>
+    public InterruptedUpdateRecoveryResponse AcknowledgeAndClearInterruptedUpdateLock(
+        string operationInstanceId,
+        bool confirmed)
+    {
+        string trimmedId = (operationInstanceId ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(trimmedId))
+        {
+            return new InterruptedUpdateRecoveryResponse(
+                Cleared: false,
+                CancelledByUser: false,
+                OperationInstanceId: string.Empty,
+                PackageId: null,
+                RebootEvidenceRequired: false,
+                RebootEvidenceEstablished: false,
+                Message: "Recovery rejected: a valid unresolved operation identifier is required.");
+        }
+
+        if (!confirmed)
+        {
+            return new InterruptedUpdateRecoveryResponse(
+                Cleared: false,
+                CancelledByUser: false,
+                OperationInstanceId: trimmedId,
+                PackageId: null,
+                RebootEvidenceRequired: false,
+                RebootEvidenceEstablished: false,
+                Message: "Recovery rejected: explicit user confirmation is required.");
+        }
+
+        lock (_stateLock)
+        {
+            if (_disposed)
+            {
+                return new InterruptedUpdateRecoveryResponse(
+                    Cleared: false,
+                    CancelledByUser: false,
+                    OperationInstanceId: trimmedId,
+                    PackageId: null,
+                    RebootEvidenceRequired: false,
+                    RebootEvidenceEstablished: false,
+                    Message: "Recovery rejected: Security & Updates service is shutting down.");
+            }
+
+            if (_progress.IsRunning || _activeUpdateInstanceIds.Count > 0)
+            {
+                return new InterruptedUpdateRecoveryResponse(
+                    Cleared: false,
+                    CancelledByUser: false,
+                    OperationInstanceId: trimmedId,
+                    PackageId: null,
+                    RebootEvidenceRequired: false,
+                    RebootEvidenceEstablished: false,
+                    Message: "Recovery rejected: interrupted update lock recovery is unavailable while a WinGet update batch is actively executing.");
+            }
+        }
+
+        if (!_updateCoordinator.TryReserveRecovery(trimmedId, out IDisposable? recoveryLease, out string? reserveBlockReason)
+            || recoveryLease is null)
+        {
+            return new InterruptedUpdateRecoveryResponse(
+                Cleared: false,
+                CancelledByUser: false,
+                OperationInstanceId: trimmedId,
+                PackageId: null,
+                RebootEvidenceRequired: false,
+                RebootEvidenceEstablished: false,
+                Message: reserveBlockReason ?? "Recovery rejected: another software update or recovery operation is currently active.");
+        }
+
+        using (recoveryLease)
+        {
+            // Step 1: Fresh backend reconciliation strictly before eligibility evaluation and user authorization.
+            ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
+
+            DurableSoftwareUpdateOperationRecord? targetRecord;
+            lock (_stateLock)
+            {
+                if (_disposed || _progress.IsRunning || _activeUpdateInstanceIds.Count > 0)
+                {
+                    return new InterruptedUpdateRecoveryResponse(
+                        Cleared: false,
+                        CancelledByUser: false,
+                        OperationInstanceId: trimmedId,
+                        PackageId: null,
+                        RebootEvidenceRequired: false,
+                        RebootEvidenceEstablished: false,
+                        Message: "Recovery rejected: a software update operation became active.");
+                }
+
+                targetRecord = _unresolvedUpdateOperations.FirstOrDefault(r =>
+                    string.Equals(r.OperationInstanceId, trimmedId, StringComparison.Ordinal));
+            }
+
+            if (targetRecord is null)
+            {
+                return new InterruptedUpdateRecoveryResponse(
+                    Cleared: false,
+                    CancelledByUser: false,
+                    OperationInstanceId: trimmedId,
+                    PackageId: null,
+                    RebootEvidenceRequired: false,
+                    RebootEvidenceEstablished: false,
+                    Message: $"Recovery rejected: no unresolved WinGet update operation matches identifier '{trimmedId}'.");
+            }
+
+            WindowsBootSessionInfo bootSession = ReadCurrentBootSessionSafe();
+            RecoveryEligibilityAssessment preCheck = EvaluateRecoveryEligibility(targetRecord, bootSession);
+            if (!preCheck.Eligible)
+            {
+                return new InterruptedUpdateRecoveryResponse(
+                    Cleared: false,
+                    CancelledByUser: false,
+                    OperationInstanceId: targetRecord.OperationInstanceId,
+                    PackageId: targetRecord.PackageId,
+                    RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
+                    RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
+                    Message: preCheck.BlockedReason ?? "Recovery is not currently eligible for this interrupted WinGet operation.");
+            }
+
+            // Step 2: Trusted native desktop confirmation outside WebView2 (fail-closed if unavailable or cancelled).
+            if (_mutationAuthorizer is null)
+            {
+                return new InterruptedUpdateRecoveryResponse(
+                    Cleared: false,
+                    CancelledByUser: false,
+                    OperationInstanceId: targetRecord.OperationInstanceId,
+                    PackageId: targetRecord.PackageId,
+                    RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
+                    RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
+                    Message: "Recovery rejected: trusted native desktop confirmation is unavailable in this host.");
+            }
+
+            bool nativeConfirmed;
+            try
+            {
+                nativeConfirmed = _mutationAuthorizer.ConfirmInterruptedUpdateRecovery(
+                    targetRecord.OperationInstanceId,
+                    targetRecord.PackageId,
+                    targetRecord.PackageName,
+                    targetRecord.TargetVersion,
+                    preCheck.RebootEvidenceRequired,
+                    preCheck.RebootEvidenceEstablished,
+                    preCheck.BootSessionDetail);
+            }
+            catch (Exception ex)
+            {
+                return new InterruptedUpdateRecoveryResponse(
+                    Cleared: false,
+                    CancelledByUser: false,
+                    OperationInstanceId: targetRecord.OperationInstanceId,
+                    PackageId: targetRecord.PackageId,
+                    RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
+                    RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
+                    Message: $"Recovery rejected: native desktop confirmation failed ({ex.Message}).");
+            }
+
+            if (!nativeConfirmed)
+            {
+                return new InterruptedUpdateRecoveryResponse(
+                    Cleared: false,
+                    CancelledByUser: true,
+                    OperationInstanceId: targetRecord.OperationInstanceId,
+                    PackageId: targetRecord.PackageId,
+                    RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
+                    RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
+                    Message: "Recovery cancelled by user. The interrupted update lock remains active.");
+            }
+
+            // Step 3: Serialize against reconciliation, re-verify live state immediately before committing, and durably persist first.
+            DurableSoftwareUpdateOperationRecord recoveredRecord;
+            DurableSoftwareUpdateOperationRecord committedBaseRecord;
+            RecoveryEligibilityAssessment finalCheck;
+            DateTimeOffset recoveryUtc;
+
+            lock (_reconciliationSync)
+            {
+                ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
+
+                DurableSoftwareUpdateOperationRecord? latestRecord;
+                lock (_stateLock)
+                {
+                    if (_disposed || _progress.IsRunning || _activeUpdateInstanceIds.Count > 0)
+                    {
+                        return new InterruptedUpdateRecoveryResponse(
+                            Cleared: false,
+                            CancelledByUser: false,
+                            OperationInstanceId: trimmedId,
+                            PackageId: targetRecord.PackageId,
+                            RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
+                            RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
+                            Message: "Recovery aborted: a software update operation became active before commit.");
+                    }
+
+                    latestRecord = _unresolvedUpdateOperations.FirstOrDefault(r =>
+                        string.Equals(r.OperationInstanceId, trimmedId, StringComparison.Ordinal));
+                }
+
+                if (latestRecord is null)
+                {
+                    return new InterruptedUpdateRecoveryResponse(
+                        Cleared: false,
+                        CancelledByUser: false,
+                        OperationInstanceId: trimmedId,
+                        PackageId: targetRecord.PackageId,
+                        RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
+                        RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
+                        Message: $"Recovery aborted: operation '{trimmedId}' is no longer unresolved.");
+                }
+
+                WindowsBootSessionInfo finalBootSession = ReadCurrentBootSessionSafe();
+                finalCheck = EvaluateRecoveryEligibility(latestRecord, finalBootSession);
+                if (!finalCheck.Eligible)
+                {
+                    return new InterruptedUpdateRecoveryResponse(
+                        Cleared: false,
+                        CancelledByUser: false,
+                        OperationInstanceId: latestRecord.OperationInstanceId,
+                        PackageId: latestRecord.PackageId,
+                        RebootEvidenceRequired: finalCheck.RebootEvidenceRequired,
+                        RebootEvidenceEstablished: finalCheck.RebootEvidenceEstablished,
+                        Message: finalCheck.BlockedReason ?? "Recovery aborted because process or reboot eligibility changed before commit.");
+                }
+
+                recoveryUtc = DateTimeOffset.UtcNow;
+                committedBaseRecord = latestRecord;
+
+                string rebootEvidenceSummary = finalCheck.RebootEvidenceRequired
+                    ? $"Windows reboot evidence required and established ({finalCheck.BootSessionDetail ?? "subsequent OS boot session verified"})."
+                    : "Tracked root and descendant processes confirmed inactive (Windows reboot not required).";
+
+                string recoveryReason =
+                    $"User explicitly acknowledged interrupted WinGet operation '{latestRecord.OperationInstanceId}' for {latestRecord.PackageId} " +
+                    $"and cleared the update lock at {recoveryUtc:O}. Previous installer outcome remains unknown/inconclusive (never classified as Completed; " +
+                    $"no repair, rollback, retry, termination, or reboot was performed). {rebootEvidenceSummary}";
+
+                string terminalEvidence =
+                    $"UserAcknowledgedLockCleared at {recoveryUtc:O}; PreviousState={latestRecord.ReconciliationState}; " +
+                    $"RebootEvidenceRequired={finalCheck.RebootEvidenceRequired}; RebootEvidenceEstablished={finalCheck.RebootEvidenceEstablished}" +
+                    (string.IsNullOrWhiteSpace(finalCheck.BootSessionDetail) ? string.Empty : $"; BootEvidence={finalCheck.BootSessionDetail}");
+
+                // Never fabricate ExitCode or ObservedInstalledVersionAfter; preserve original interruption evidence.
+                recoveredRecord = latestRecord with
+                {
+                    UpdatedAtUtc = recoveryUtc,
+                    DescendantProcesses = finalCheck.UpdatedDescendants,
+                    ReconciliationState = SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared,
+                    IsResolved = true,
+                    TerminalStatus = SecurityOperationStatus.Inconclusive,
+                    TerminalEvidence = terminalEvidence,
+                    Reason = recoveryReason,
+                    RecoveryTimestampUtc = recoveryUtc,
+                    RebootEvidenceRequired = finalCheck.RebootEvidenceRequired,
+                    RebootEvidenceEstablished = finalCheck.RebootEvidenceEstablished,
+                    RecoveryEligible = false,
+                    RecoveryBlockedReason = null
+                };
+
+                // Authoritative durability gate: commit to SQLite BEFORE releasing in-memory unresolved lock.
+                PersistenceWriteResult commit = TryCommitDurableUpdateTransition(recoveredRecord);
+                if (!commit.Succeeded)
+                {
+                    string err = commit.Error ?? "Failed to durably persist UserAcknowledgedLockCleared state.";
+                    return new InterruptedUpdateRecoveryResponse(
+                        Cleared: false,
+                        CancelledByUser: false,
+                        OperationInstanceId: latestRecord.OperationInstanceId,
+                        PackageId: latestRecord.PackageId,
+                        RebootEvidenceRequired: finalCheck.RebootEvidenceRequired,
+                        RebootEvidenceEstablished: finalCheck.RebootEvidenceEstablished,
+                        Message: $"Recovery failed: unable to durably commit lock removal ({err}). The interrupted update lock remains active.");
+                }
+
+                lock (_stateLock)
+                {
+                    _unresolvedUpdateOperations.RemoveAll(r =>
+                        string.Equals(r.OperationInstanceId, latestRecord.OperationInstanceId, StringComparison.Ordinal));
+                }
+            }
+
+            // Step 4: Record truthful operation history and activity-log event (with observable persistence failure reporting).
+            var details = new List<string>
+            {
+                $"Operation ID: {recoveredRecord.OperationInstanceId}",
+                $"Previous unresolved state: {committedBaseRecord.ReconciliationState}",
+                $"Original interruption evidence: {committedBaseRecord.Reason ?? "Interrupted before trustworthy terminal evidence was observed."}",
+                $"Recovery timestamp (UTC): {recoveryUtc:O}",
+                $"Windows reboot evidence required: {finalCheck.RebootEvidenceRequired}; established: {finalCheck.RebootEvidenceEstablished}",
+                "Installer outcome remains unknown/inconclusive; clearing the lock does not repair, complete, roll back, or retry the interrupted update."
+            };
+            if (!string.IsNullOrWhiteSpace(finalCheck.BootSessionDetail))
+            {
+                details.Add($"Windows boot session evidence: {finalCheck.BootSessionDetail}");
+            }
+
+            string summary =
+                $"Interrupted update lock cleared by user acknowledgement for {recoveredRecord.PackageId} ({recoveredRecord.OperationInstanceId}). " +
+                "The previous installer outcome remains unknown/inconclusive; subsequent explicitly authorized updates are now permitted.";
+
+            var recoveryResult = CreateResult(
+                kind: SecurityOperationKind.WinGetPackageUpdate,
+                targetId: recoveredRecord.PackageId,
+                displayName: $"{recoveredRecord.PackageName} ({recoveredRecord.PackageId})",
+                status: SecurityOperationStatus.Inconclusive,
+                started: committedBaseRecord.DispatchedAtUtc ?? committedBaseRecord.CreatedAtUtc,
+                completed: recoveryUtc,
+                durationMs: Math.Max(0, (long)(recoveryUtc - (committedBaseRecord.DispatchedAtUtc ?? committedBaseRecord.CreatedAtUtc)).TotalMilliseconds),
+                usedElevation: false,
+                exitCode: recoveredRecord.ExitCode,
+                verBefore: recoveredRecord.InstalledVersionBefore,
+                verTarget: recoveredRecord.TargetVersion,
+                verAfter: recoveredRecord.ObservedInstalledVersionAfter,
+                restartRequired: recoveredRecord.RestartRequired,
+                dataSource: "VERGIL Interrupted Update Recovery",
+                summary: summary,
+                details: details,
+                rawOutput: null,
+                reconciliationState: SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared);
+
+            PersistenceWriteResult activityWrite = RecordResultWithActivityStatus(
+                recoveryResult,
+                overrideEventType: "winget:interruptedUpdateLockCleared",
+                overrideActivityTitle: $"{recoveredRecord.PackageName} ({recoveredRecord.PackageId}): Interrupted Update Lock Cleared",
+                overrideActivityDetails:
+                    $"OperationInstanceId={recoveredRecord.OperationInstanceId}; PackageId={recoveredRecord.PackageId}; " +
+                    $"TargetVersion={recoveredRecord.TargetVersion}; PreviousState={committedBaseRecord.ReconciliationState}; " +
+                    $"RecoveryState={SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared}; TerminalStatus={SecurityOperationStatus.Inconclusive}; " +
+                    $"ExitCode={recoveredRecord.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}; " +
+                    $"ObservedAfter={recoveredRecord.ObservedInstalledVersionAfter ?? "unobserved"}; " +
+                    $"RebootEvidenceRequired={finalCheck.RebootEvidenceRequired}; RebootEvidenceEstablished={finalCheck.RebootEvidenceEstablished}; " +
+                    $"RecoveryTimestampUtc={recoveryUtc:O}");
+
+            string responseMessage = activityWrite.Succeeded
+                ? summary
+                : $"{summary} Warning: recording the activity-log audit event failed ({activityWrite.Error ?? "persistence write failure"}) and was reported to persistence health.";
+
+            return new InterruptedUpdateRecoveryResponse(
+                Cleared: true,
+                CancelledByUser: false,
+                OperationInstanceId: recoveredRecord.OperationInstanceId,
+                PackageId: recoveredRecord.PackageId,
+                RebootEvidenceRequired: finalCheck.RebootEvidenceRequired,
+                RebootEvidenceEstablished: finalCheck.RebootEvidenceEstablished,
+                Message: responseMessage);
+        }
+    }
+
+    private WindowsBootSessionInfo ReadCurrentBootSessionSafe()
+    {
+        try
+        {
+            return _bootSessionProvider.GetCurrentBootSession();
+        }
+        catch (Exception ex)
+        {
+            return new WindowsBootSessionInfo(
+                IsAvailable: false,
+                BootTimeUtc: null,
+                BootId: null,
+                Source: "WindowsBootSessionProviderError",
+                Error: $"Windows boot-session provider failed: {ex.Message}");
+        }
+    }
+
+    private RecoveryEligibilityAssessment EvaluateRecoveryEligibility(
+        DurableSoftwareUpdateOperationRecord record,
+        WindowsBootSessionInfo currentBoot)
+    {
+        IReadOnlyList<TrackedUpdateProcessIdentity> updatedDescendants = record.DescendantProcesses ?? Array.Empty<TrackedUpdateProcessIdentity>();
+        bool activeProcessConfirmed = false;
+        bool liveProcessUnverifiable = false;
+        var liveIssues = new List<string>();
+
+        if (record.ProcessId.HasValue && record.ProcessCreationTime100ns.HasValue)
+        {
+            string? expectedExeName = string.IsNullOrWhiteSpace(record.ExpectedExecutablePath)
+                ? "winget.exe"
+                : Path.GetFileName(record.ExpectedExecutablePath);
+
+            UpdateProcessInspectionResult tree = _processInspector.InspectProcessTree(
+                record.ProcessId.Value,
+                record.ProcessCreationTime100ns.Value,
+                expectedExeName,
+                updatedDescendants);
+
+            if (tree.ActiveDescendants is { Count: > 0 })
+            {
+                updatedDescendants = MergeDescendants(updatedDescendants, tree.ActiveDescendants);
+            }
+
+            if (tree.RootStatus == UpdateProcessInspectionStatus.RunningMatchingProcess)
+            {
+                activeProcessConfirmed = true;
+                liveIssues.Add($"Original WinGet process (PID {record.ProcessId.Value}) is still running.");
+            }
+
+            if (tree.ActiveDescendants is { Count: > 0 })
+            {
+                activeProcessConfirmed = true;
+                string descNames = string.Join(", ", tree.ActiveDescendants.Select(d => $"{d.ExecutableName ?? "installer"} (PID {d.ProcessId})"));
+                liveIssues.Add($"Tracked installer descendant process(es) are still active: {descNames}.");
+            }
+
+            if (tree.RootStatus == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable)
+            {
+                liveProcessUnverifiable = true;
+                liveIssues.Add(tree.Detail ?? $"Original WinGet process (PID {record.ProcessId.Value}) is live but inaccessible or unverifiable.");
+            }
+
+            if (tree.HasUnverifiableDescendant || tree.ProcessTreeObservationIncomplete)
+            {
+                liveProcessUnverifiable = true;
+                liveIssues.Add(tree.Detail ?? "Correlated installer process-tree inspection was incomplete or encountered an inaccessible live process.");
+            }
+        }
+        else if (updatedDescendants.Count > 0)
+        {
+            foreach (TrackedUpdateProcessIdentity desc in updatedDescendants)
+            {
+                UpdateProcessInspectionResult dTree = _processInspector.InspectProcessTree(
+                    desc.ProcessId,
+                    desc.CreationTime100ns,
+                    desc.ExecutableName,
+                    null);
+
+                if (dTree.ActiveDescendants is { Count: > 0 })
+                {
+                    updatedDescendants = MergeDescendants(updatedDescendants, dTree.ActiveDescendants);
+                }
+
+                if (dTree.RootStatus == UpdateProcessInspectionStatus.RunningMatchingProcess
+                    || dTree.ActiveDescendants is { Count: > 0 })
+                {
+                    activeProcessConfirmed = true;
+                    liveIssues.Add($"Known installer descendant {desc.ExecutableName ?? "process"} (PID {desc.ProcessId}) or its child process is still running.");
+                }
+
+                if (dTree.RootStatus == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable
+                    || dTree.HasUnverifiableDescendant
+                    || dTree.ProcessTreeObservationIncomplete)
+                {
+                    liveProcessUnverifiable = true;
+                    liveIssues.Add(dTree.Detail ?? $"Known installer descendant PID {desc.ProcessId} is inaccessible or unverifiable.");
+                }
+            }
+        }
+
+        bool missingOrCorruptedEvidence =
+            !record.ProcessId.HasValue
+            || !record.ProcessCreationTime100ns.HasValue
+            || record.DescendantEvidenceCorrupted
+            || record.ProcessTreeObservationIncomplete;
+
+        if (activeProcessConfirmed)
+        {
+            return new RecoveryEligibilityAssessment(
+                Eligible: false,
+                RebootEvidenceRequired: missingOrCorruptedEvidence,
+                RebootEvidenceEstablished: false,
+                BlockedReason: $"Recovery blocked: {string.Join(" ", liveIssues)} Wait for the installer to finish before clearing the lock.",
+                BootSessionDetail: null,
+                UpdatedDescendants: updatedDescendants);
+        }
+
+        if (liveProcessUnverifiable)
+        {
+            return new RecoveryEligibilityAssessment(
+                Eligible: false,
+                RebootEvidenceRequired: missingOrCorruptedEvidence,
+                RebootEvidenceEstablished: false,
+                BlockedReason: $"Recovery blocked: {string.Join(" ", liveIssues)} Correlated live process state could not be verified.",
+                BootSessionDetail: null,
+                UpdatedDescendants: updatedDescendants);
+        }
+
+        if (!missingOrCorruptedEvidence)
+        {
+            return new RecoveryEligibilityAssessment(
+                Eligible: true,
+                RebootEvidenceRequired: false,
+                RebootEvidenceEstablished: false,
+                BlockedReason: null,
+                BootSessionDetail: null,
+                UpdatedDescendants: updatedDescendants);
+        }
+
+        // Missing process identity, corrupted persisted descendant evidence, or incomplete historical observation:
+        // NEVER treat as confirmed process absence; require positively verified subsequent Windows reboot.
+        bool rebootConfirmed = WindowsBootSessionProvider.IsConfirmedSubsequentReboot(record, currentBoot, out string bootDetail);
+        if (rebootConfirmed)
+        {
+            return new RecoveryEligibilityAssessment(
+                Eligible: true,
+                RebootEvidenceRequired: true,
+                RebootEvidenceEstablished: true,
+                BlockedReason: null,
+                BootSessionDetail: bootDetail,
+                UpdatedDescendants: updatedDescendants);
+        }
+
+        var missingReasons = new List<string>();
+        if (!record.ProcessId.HasValue || !record.ProcessCreationTime100ns.HasValue)
+        {
+            missingReasons.Add("original WinGet process identity was not recorded");
+        }
+        if (record.DescendantEvidenceCorrupted)
+        {
+            missingReasons.Add("persisted descendant process evidence was corrupted");
+        }
+        if (record.ProcessTreeObservationIncomplete)
+        {
+            missingReasons.Add("historical process-tree observation was incomplete");
+        }
+
+        return new RecoveryEligibilityAssessment(
+            Eligible: false,
+            RebootEvidenceRequired: true,
+            RebootEvidenceEstablished: false,
+            BlockedReason:
+                $"Recovery blocked: {string.Join("; ", missingReasons)}. Because missing or corrupted process history cannot prove installer absence, " +
+                $"a positively verified Windows reboot after the interrupted operation is required (an application restart alone is insufficient). {bootDetail}",
+            BootSessionDetail: bootDetail,
+            UpdatedDescendants: updatedDescendants);
+    }
+
+    private void ReconcileSoftwareUpdatesInternal(bool allowPackageProbe)
+    {
+        lock (_reconciliationSync)
+        {
+            var byInstanceId = new Dictionary<string, DurableSoftwareUpdateOperationRecord>(StringComparer.Ordinal);
+            var orderedIds = new List<string>();
+
+            if (_persistenceStore is not null)
+            {
+                try
+                {
+                    foreach (DurableSoftwareUpdateOperationRecord rec in _persistenceStore.QueryUnresolvedSoftwareUpdateOperations())
+                    {
+                        if (!byInstanceId.ContainsKey(rec.OperationInstanceId))
+                        {
+                            orderedIds.Add(rec.OperationInstanceId);
+                            byInstanceId[rec.OperationInstanceId] = rec;
+                        }
+                        else
+                        {
+                            byInstanceId[rec.OperationInstanceId] = MergeUnresolvedOperationRecords(
+                                byInstanceId[rec.OperationInstanceId],
+                                rec);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Trace.TraceWarning($"[VERGIL] Failed to query unresolved software update records: {ex.Message}");
+                }
+            }
+
+            // 011C-R4: Conservatively merge matching unresolved durable and in-memory records instead of
+            // letting an older durable SQLite row shadow newer in-memory process identities or uncertainty flags.
+            lock (_stateLock)
+            {
+                foreach (DurableSoftwareUpdateOperationRecord rec in _unresolvedUpdateOperations)
+                {
+                    if (!byInstanceId.TryGetValue(rec.OperationInstanceId, out DurableSoftwareUpdateOperationRecord? existing))
+                    {
+                        orderedIds.Add(rec.OperationInstanceId);
+                        byInstanceId[rec.OperationInstanceId] = rec;
+                    }
+                    else
+                    {
+                        byInstanceId[rec.OperationInstanceId] = MergeUnresolvedOperationRecords(existing, rec);
+                    }
+                }
+            }
+
+            List<DurableSoftwareUpdateOperationRecord> toInspect = orderedIds
+                .Select(id => byInstanceId[id])
+                .ToList();
+
+            if (toInspect.Count == 0)
+            {
+                return;
+            }
+
+            string? verifiedWinGetExe = null;
+            if (allowPackageProbe)
+            {
+                WinGetTrustedIdentityResult id = _runner.ResolveTrustedWinGetIdentity();
+                if (id.IsTrusted && !string.IsNullOrWhiteSpace(id.VerifiedExecutablePath))
+                {
+                    verifiedWinGetExe = id.VerifiedExecutablePath;
+                }
+            }
+
+            var stillUnresolved = new List<DurableSoftwareUpdateOperationRecord>();
+
+            foreach (DurableSoftwareUpdateOperationRecord record in toInspect)
+            {
+                lock (_stateLock)
+                {
+                    if (_activeUpdateInstanceIds.Contains(record.OperationInstanceId))
+                    {
+                        stillUnresolved.Add(record);
+                        continue;
+                    }
+                }
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+
+                // Case 1: Crashed strictly before entering dispatch (IntentPersisted with null DispatchedAtUtc and no corrupted/incomplete evidence).
+                if (record.ReconciliationState == SoftwareUpdateReconciliationState.IntentPersisted
+                    && !record.DispatchedAtUtc.HasValue
+                    && !record.ProcessId.HasValue
+                    && !record.DescendantEvidenceCorrupted
+                    && !record.ProcessTreeObservationIncomplete
+                    && (record.DescendantProcesses is null || record.DescendantProcesses.Count == 0))
+                {
+                    DurableSoftwareUpdateOperationRecord notStarted = record with
+                    {
+                        UpdatedAtUtc = now,
+                        ReconciliationState = SoftwareUpdateReconciliationState.ConfirmedLaunchFailure,
+                        IsResolved = true,
+                        TerminalStatus = SecurityOperationStatus.Failed,
+                        TerminalEvidence = "ConfirmedNotDispatched (application exited before dispatch boundary)",
+                        Reason = "Update intent was persisted, but dispatch never began before restart."
+                    };
+
+                    if (TryCommitDurableUpdateTransition(notStarted).Succeeded)
+                    {
+                        continue;
+                    }
+
+                    stillUnresolved.Add(record with
+                    {
+                        UpdatedAtUtc = now,
+                        Reason = "Unable to durably commit pre-dispatch cancellation; retaining update protection."
+                    });
+                    continue;
+                }
+
+                // Case 2: Inspect recorded WinGet process identity (PID + creation time + image) AND preserve all known descendants.
+                IReadOnlyList<TrackedUpdateProcessIdentity> updatedDescendants = record.DescendantProcesses ?? Array.Empty<TrackedUpdateProcessIdentity>();
+                bool activeProcessConfirmed = false;
+                bool processStateUnverifiable = record.DescendantEvidenceCorrupted || record.ProcessTreeObservationIncomplete;
+                bool liveSnapshotIncomplete = record.ProcessTreeObservationIncomplete;
+                var inspectionNotes = new List<string>();
+
+                if (record.DescendantEvidenceCorrupted)
+                {
+                    inspectionNotes.Add("Persisted descendant process evidence was unreadable or corrupted and cannot be treated as empty.");
+                }
+                if (record.ProcessTreeObservationIncomplete)
+                {
+                    inspectionNotes.Add("Previous process-tree observation was incomplete; detached or inaccessible installer descendants cannot be excluded.");
+                }
+
+                if (record.ProcessId.HasValue && record.ProcessCreationTime100ns.HasValue)
+                {
+                    string? expectedExeName = string.IsNullOrWhiteSpace(record.ExpectedExecutablePath)
+                        ? "winget.exe"
+                        : Path.GetFileName(record.ExpectedExecutablePath);
+
+                    UpdateProcessInspectionResult tree = _processInspector.InspectProcessTree(
+                        record.ProcessId.Value,
+                        record.ProcessCreationTime100ns.Value,
+                        expectedExeName,
+                        updatedDescendants);
+
+                    inspectionNotes.Add(tree.Detail ?? $"Process inspection returned {tree.RootStatus}.");
+                    if (tree.ActiveDescendants is { Count: > 0 })
+                    {
+                        updatedDescendants = MergeDescendants(updatedDescendants, tree.ActiveDescendants);
+                    }
+
+                    if (tree.RootStatus == UpdateProcessInspectionStatus.RunningMatchingProcess
+                        || (tree.ActiveDescendants is { Count: > 0 }))
+                    {
+                        activeProcessConfirmed = true;
+                    }
+
+                    if (tree.RootStatus == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable
+                        || tree.HasUnverifiableDescendant
+                        || tree.ProcessTreeObservationIncomplete)
+                    {
+                        processStateUnverifiable = true;
+                    }
+
+                    if (tree.ProcessTreeObservationIncomplete || tree.HasUnverifiableDescendant)
+                    {
+                        liveSnapshotIncomplete = true;
+                    }
+                }
+                else
+                {
+                    // R-011C-02: Missing original root process identity MUST preserve uncertainty — NEVER reconcile on version alone!
+                    processStateUnverifiable = true;
+                    inspectionNotes.Add("Original WinGet process identity (PID and creation time) was not recorded before interruption; active or detached installer execution cannot be excluded.");
+
+                    if (updatedDescendants.Count > 0)
+                    {
+                        foreach (TrackedUpdateProcessIdentity desc in updatedDescendants)
+                        {
+                            UpdateProcessInspectionResult dTree = _processInspector.InspectProcessTree(
+                                desc.ProcessId,
+                                desc.CreationTime100ns,
+                                desc.ExecutableName,
+                                null);
+                            if (dTree.ActiveDescendants is { Count: > 0 })
+                            {
+                                updatedDescendants = MergeDescendants(updatedDescendants, dTree.ActiveDescendants);
+                            }
+                            if (dTree.RootStatus == UpdateProcessInspectionStatus.RunningMatchingProcess
+                                || (dTree.ActiveDescendants is { Count: > 0 }))
+                            {
+                                activeProcessConfirmed = true;
+                            }
+                            if (dTree.RootStatus == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable
+                                || dTree.HasUnverifiableDescendant
+                                || dTree.ProcessTreeObservationIncomplete)
+                            {
+                                processStateUnverifiable = true;
+                            }
+                            if (dTree.ProcessTreeObservationIncomplete || dTree.HasUnverifiableDescendant)
+                            {
+                                liveSnapshotIncomplete = true;
+                            }
+                        }
+                    }
+                }
+
+                string inspectionNote = string.Join(" ", inspectionNotes.Where(s => !string.IsNullOrWhiteSpace(s)));
+                WindowsBootSessionInfo currentBoot = ReadCurrentBootSessionSafe();
+
+                if (activeProcessConfirmed)
+                {
+                    DurableSoftwareUpdateOperationRecord stillRunning = record with
+                    {
+                        UpdatedAtUtc = now,
+                        DescendantProcesses = updatedDescendants,
+                        ProcessTreeObservationIncomplete = liveSnapshotIncomplete,
+                        ReconciliationState = record.ReconciliationState == SoftwareUpdateReconciliationState.TimedOutPendingReconciliation
+                            ? SoftwareUpdateReconciliationState.TimedOutPendingReconciliation
+                            : SoftwareUpdateReconciliationState.Running,
+                        IsResolved = false,
+                        Reason = $"Active WinGet or installer descendant process still running; updates remain blocked. {inspectionNote}",
+                        RecoveryEligible = false,
+                        RecoveryBlockedReason = $"Recovery blocked: active WinGet or installer descendant process is still running. {inspectionNote}"
+                    };
+                    _ = TryCommitDurableUpdateTransition(stillRunning);
+                    stillUnresolved.Add(stillRunning);
+                    continue;
+                }
+
+                if (processStateUnverifiable)
+                {
+                    DurableSoftwareUpdateOperationRecord unverifiableBase = record with
+                    {
+                        UpdatedAtUtc = now,
+                        DescendantProcesses = updatedDescendants,
+                        ProcessTreeObservationIncomplete = liveSnapshotIncomplete,
+                        ReconciliationState = SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation,
+                        IsResolved = false,
+                        Reason = $"Unable to establish complete installer process-tree evidence ({inspectionNote}); retaining PendingReconciliation protection."
+                    };
+                    RecoveryEligibilityAssessment elig = EvaluateRecoveryEligibility(unverifiableBase, currentBoot);
+                    DurableSoftwareUpdateOperationRecord unverifiable = unverifiableBase with
+                    {
+                        RebootEvidenceRequired = elig.RebootEvidenceRequired,
+                        RebootEvidenceEstablished = elig.RebootEvidenceEstablished,
+                        RecoveryEligible = elig.Eligible,
+                        RecoveryBlockedReason = elig.BlockedReason
+                    };
+                    _ = TryCommitDurableUpdateTransition(unverifiable);
+                    stillUnresolved.Add(unverifiable);
+                    continue;
+                }
+
+                // Case 3: Original WinGet PID and directly observed descendants are no longer running (or PID was reused).
+                // R-011C-02: Neither PID disappearance NOR a matching installed package version from `winget list` alone
+                // establishes that out-of-tree Windows installer work (services, COM servers, detached/elevated children)
+                // has completed after timeout, interruption, or restart.
+                // Read-only reconciliation records fresh observed version evidence when requested, while conservatively
+                // preserving unresolved protection (never inventing a terminal completion or releasing protection on incomplete evidence).
+                string? observedAfter = record.ObservedInstalledVersionAfter;
+                string versionDiagnostic;
+
+                if (!allowPackageProbe)
+                {
+                    versionDiagnostic = "Passive startup check did not probe package versions; run read-only verification to inspect current installed version.";
+                }
+                else if (string.IsNullOrWhiteSpace(verifiedWinGetExe))
+                {
+                    versionDiagnostic = "Fresh installed-version probe skipped because verified WinGet is unavailable.";
+                }
+                else
+                {
+                    InstalledPackageVersionObservation obs;
+                    try
+                    {
+                        obs = _packageVersionProvider.QueryInstalledVersion(verifiedWinGetExe, record.PackageId, record.Source);
+                    }
+                    catch (Exception ex)
+                    {
+                        obs = new InstalledPackageVersionObservation(false, false, null, ex.Message);
+                    }
+
+                    if (!obs.QuerySucceeded || !obs.PackageFound || string.IsNullOrWhiteSpace(obs.ObservedVersion))
+                    {
+                        versionDiagnostic = $"Fresh read-only WinGet version discovery failed ({obs.ErrorMessage ?? "package version unobserved"}).";
+                    }
+                    else
+                    {
+                        observedAfter = obs.ObservedVersion;
+                        versionDiagnostic = string.Equals(obs.ObservedVersion, record.TargetVersion, StringComparison.OrdinalIgnoreCase)
+                            ? $"Fresh read-only WinGet observation reported installed version '{obs.ObservedVersion}' (matches requested target '{record.TargetVersion}'), but matching package version alone cannot prove that out-of-tree or detached Windows installer tasks finished after interruption."
+                            : $"Fresh read-only WinGet observation reported installed version '{obs.ObservedVersion}', which differs from requested target '{record.TargetVersion}'.";
+                    }
+                }
+
+                DurableSoftwareUpdateOperationRecord preservedUncertainty = record with
+                {
+                    UpdatedAtUtc = now,
+                    ObservedInstalledVersionAfter = observedAfter,
+                    DescendantProcesses = updatedDescendants,
+                    ReconciliationState = SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation,
+                    IsResolved = false,
+                    Reason = $"Tracked WinGet process is not active ({inspectionNote}). {versionDiagnostic} Retaining PendingReconciliation protection.",
+                    RebootEvidenceRequired = false,
+                    RebootEvidenceEstablished = false,
+                    RecoveryEligible = true,
+                    RecoveryBlockedReason = null
+                };
+                _ = TryCommitDurableUpdateTransition(preservedUncertainty);
+                stillUnresolved.Add(preservedUncertainty);
+            }
+
+            lock (_stateLock)
+            {
+                _unresolvedUpdateOperations.Clear();
+                _unresolvedUpdateOperations.AddRange(stillUnresolved);
+            }
+        }
     }
 
     private async Task ExecuteDefenderActionAsync(string actionId, SecurityOperationKind kind, string label)
@@ -933,12 +2276,17 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         }
     }
 
-    private void ExecuteWinGetBatchAsync(string winGetExe, IReadOnlyList<WinGetAvailableUpdate> batch)
+    private void ExecuteWinGetBatchAsync(
+        string winGetExe,
+        IReadOnlyList<WinGetAvailableUpdate> batch,
+        string batchId,
+        IDisposable updateLease)
     {
         int total = batch.Count;
         int completed = 0;
         var batchResults = new List<SecurityOperationResult>(total);
         string finalSummary = string.Empty;
+        bool batchHaltedIndeterminate = false;
 
         try
         {
@@ -952,87 +2300,563 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     pct,
                     $"Updating {pkg.Name} ({pkg.PackageId} -> {pkg.AvailableVersion}) [{i + 1}/{total}]...");
 
-                DateTimeOffset started = DateTimeOffset.UtcNow;
-                var sw = Stopwatch.StartNew();
+                DateTimeOffset intentUtc = DateTimeOffset.UtcNow;
+                string instanceId = Guid.NewGuid().ToString("N");
+                WindowsBootSessionInfo launchBootSession = ReadCurrentBootSessionSafe();
+                var currentRecord = new DurableSoftwareUpdateOperationRecord(
+                    OperationInstanceId: instanceId,
+                    BatchId: batchId,
+                    PackageId: pkg.PackageId,
+                    PackageName: pkg.Name,
+                    Source: pkg.Source,
+                    InstalledVersionBefore: pkg.InstalledVersion,
+                    TargetVersion: pkg.AvailableVersion,
+                    ObservedInstalledVersionAfter: null,
+                    CreatedAtUtc: intentUtc,
+                    DispatchedAtUtc: null,
+                    UpdatedAtUtc: intentUtc,
+                    ProcessId: null,
+                    ProcessCreationTime100ns: null,
+                    ProcessCreationTimeUtc: null,
+                    ExpectedExecutablePath: winGetExe,
+                    DescendantProcesses: Array.Empty<TrackedUpdateProcessIdentity>(),
+                    ReconciliationState: SoftwareUpdateReconciliationState.IntentPersisted,
+                    IsResolved: false,
+                    TerminalStatus: null,
+                    ExitCode: null,
+                    RestartRequired: false,
+                    TerminalEvidence: null,
+                    Reason: "Software update intent durably persisted before WinGet dispatch.",
+                    BootId: launchBootSession.BootId);
 
-                // Strictly allowlisted exact-target WinGet arguments under standard user identity.
-                // ZERO --all, --force, --silent, -h, --ignore-security-hash, --accept-*-agreements, --manifest, --uninstall-previous, or reboot flags!
-                string[] args =
-                [
-                    "upgrade",
-                    "--id", pkg.PackageId,
-                    "--exact",
-                    "--source", pkg.Source,
-                    "--version", pkg.AvailableVersion
-                ];
+                lock (_stateLock)
+                {
+                    _activeUpdateInstanceIds.Add(instanceId);
+                }
 
-                CommandExecutionOutput output = _runner.RunProcess(winGetExe, args, TimeSpan.FromMinutes(15));
-                sw.Stop();
-                DateTimeOffset finished = DateTimeOffset.UtcNow;
+                try
+                {
+                    // V-10 Step 1: Durably persist update intent strictly BEFORE process dispatch.
+                    if (_requireDurableUpdatePersistence)
+                    {
+                        PersistenceWriteResult intentPersist = TryCommitDurableUpdateTransition(currentRecord);
+                        if (!intentPersist.Succeeded)
+                        {
+                            string err = intentPersist.Error ?? "Failed to persist durable software update intent.";
+                            var blockedRes = CreateResult(
+                                kind: SecurityOperationKind.WinGetPackageUpdate,
+                                targetId: pkg.PackageId,
+                                displayName: $"{pkg.Name} ({pkg.PackageId})",
+                                status: SecurityOperationStatus.Failed,
+                                started: intentUtc,
+                                completed: DateTimeOffset.UtcNow,
+                                durationMs: 0,
+                                usedElevation: false,
+                                exitCode: null,
+                                verBefore: pkg.InstalledVersion,
+                                verTarget: pkg.AvailableVersion,
+                                verAfter: null,
+                                restartRequired: false,
+                                dataSource: "VERGIL Durable Update Guard",
+                                summary: $"Blocked before dispatch for {pkg.PackageId}: failed to durably persist update intent ({err}).",
+                                details: [err, "WinGet was NOT launched because durable intent persistence failed."],
+                                rawOutput: null,
+                                reconciliationState: SoftwareUpdateReconciliationState.ConfirmedLaunchFailure);
+                            RecordResult(blockedRes);
+                            batchResults.Add(blockedRes);
+                            batchHaltedIndeterminate = true;
+                            finalSummary = $"WinGet update batch stopped before dispatching {pkg.PackageId}: durable intent persistence failed ({err}).";
+                            break;
+                        }
+                    }
 
-                ClassifiedWinGetInstallOutcome classified = !output.Started || !string.IsNullOrWhiteSpace(output.LaunchError)
-                    ? new ClassifiedWinGetInstallOutcome(
-                        SecurityOperationStatus.Failed,
-                        false,
-                        $"Failed to run WinGet for {pkg.PackageId}: {output.LaunchError ?? "unable to launch winget.exe"}.",
-                        [output.LaunchError ?? "Unable to launch winget.exe."])
-                    : WinGetOutputParser.ClassifyWinGetUpgradeResult(
-                        pkg.PackageId,
-                        pkg.AvailableVersion,
-                        output.ExitCode,
-                        output.StdOut,
-                        output.StdErr);
+                    // V-10 Step 2: Durably record Dispatching boundary immediately before launch.
+                    DateTimeOffset started = DateTimeOffset.UtcNow;
+                    currentRecord = currentRecord with
+                    {
+                        DispatchedAtUtc = started,
+                        UpdatedAtUtc = started,
+                        ReconciliationState = SoftwareUpdateReconciliationState.Dispatching,
+                        Reason = "Dispatching standard-user WinGet upgrade process."
+                    };
+                    if (_requireDurableUpdatePersistence)
+                    {
+                        PersistenceWriteResult dispatchPersist = TryCommitDurableUpdateTransition(currentRecord);
+                        if (!dispatchPersist.Succeeded)
+                        {
+                            string err = dispatchPersist.Error ?? "Failed to record dispatch boundary.";
+                            _ = TryCommitDurableUpdateTransition(currentRecord with
+                            {
+                                UpdatedAtUtc = DateTimeOffset.UtcNow,
+                                ReconciliationState = SoftwareUpdateReconciliationState.ConfirmedLaunchFailure,
+                                IsResolved = true,
+                                TerminalStatus = SecurityOperationStatus.Failed,
+                                TerminalEvidence = "ConfirmedLaunchFailure (aborted before process launch)",
+                                Reason = err
+                            });
+                            var blockedRes = CreateResult(
+                                SecurityOperationKind.WinGetPackageUpdate,
+                                pkg.PackageId,
+                                $"{pkg.Name} ({pkg.PackageId})",
+                                SecurityOperationStatus.Failed,
+                                started,
+                                DateTimeOffset.UtcNow,
+                                0,
+                                false,
+                                null,
+                                pkg.InstalledVersion,
+                                pkg.AvailableVersion,
+                                null,
+                                false,
+                                "VERGIL Durable Update Guard",
+                                $"Blocked before dispatch for {pkg.PackageId}: unable to persist dispatch boundary ({err}).",
+                                [err],
+                                null,
+                                SoftwareUpdateReconciliationState.ConfirmedLaunchFailure);
+                            RecordResult(blockedRes);
+                            batchResults.Add(blockedRes);
+                            batchHaltedIndeterminate = true;
+                            finalSummary = $"WinGet update batch stopped before launching {pkg.PackageId}: {err}";
+                            break;
+                        }
+                    }
 
-                var res = CreateResult(
-                    kind: SecurityOperationKind.WinGetPackageUpdate,
-                    targetId: pkg.PackageId,
-                    displayName: $"{pkg.Name} ({pkg.PackageId})",
-                    status: classified.Status,
-                    started: started,
-                    completed: finished,
-                    durationMs: sw.ElapsedMilliseconds,
-                    usedElevation: false, // WinGet ALWAYS runs under standard user; trusted installers request UAC themselves.
-                    exitCode: output.Started ? output.ExitCode : null,
-                    verBefore: pkg.InstalledVersion,
-                    verTarget: pkg.AvailableVersion,
-                    verAfter: classified.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired
-                        ? pkg.AvailableVersion
-                        : pkg.InstalledVersion,
-                    restartRequired: classified.RestartRequired,
-                    dataSource: $"Windows Package Manager (winget upgrade --id {pkg.PackageId} --exact --source {pkg.Source} --version {pkg.AvailableVersion})",
-                    summary: classified.Summary,
-                    details: classified.Details,
-                    rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)));
+                    var sw = Stopwatch.StartNew();
 
-                RecordResult(res);
-                batchResults.Add(res);
-                completed++;
+                    // Strictly allowlisted exact-target WinGet arguments under standard user identity.
+                    // ZERO --all, --force, --silent, -h, --ignore-security-hash, --accept-*-agreements, --manifest, --uninstall-previous, or reboot flags!
+                    string[] args =
+                    [
+                        "upgrade",
+                        "--id", pkg.PackageId,
+                        "--exact",
+                        "--source", pkg.Source,
+                        "--version", pkg.AvailableVersion
+                    ];
+
+                    CommandExecutionOutput output;
+                    bool runningPersistFailed = false;
+                    string? runningPersistError = null;
+                    try
+                    {
+                        output = _runner.RunProcessWithTracking(
+                            winGetExe,
+                            args,
+                            _winGetOperationTimeout,
+                            onProcessStarted: (pid, creation100ns, creationUtc) =>
+                            {
+                                currentRecord = currentRecord with
+                                {
+                                    UpdatedAtUtc = DateTimeOffset.UtcNow,
+                                    ProcessId = pid,
+                                    ProcessCreationTime100ns = creation100ns,
+                                    ProcessCreationTimeUtc = creationUtc,
+                                    ReconciliationState = SoftwareUpdateReconciliationState.Running,
+                                    Reason = $"WinGet process PID {pid} started."
+                                };
+                                PersistenceWriteResult runPersist = TryCommitDurableUpdateTransition(currentRecord);
+                                if (_requireDurableUpdatePersistence && !runPersist.Succeeded)
+                                {
+                                    runningPersistFailed = true;
+                                    runningPersistError = runPersist.Error ?? "Failed to persist durable Running state after WinGet process start.";
+                                }
+                            });
+                    }
+                    catch (Exception ex)
+                    {
+                        output = new CommandExecutionOutput(
+                            Started: true,
+                            ExitCode: -1,
+                            StdOut: string.Empty,
+                            StdErr: string.Empty,
+                            LaunchError: $"Lost process acknowledgement / runner exception after dispatch: {ex.Message}",
+                            TimedOut: false,
+                            CommunicationFailed: true,
+                            ProcessId: currentRecord.ProcessId,
+                            ProcessCreationTime100ns: currentRecord.ProcessCreationTime100ns,
+                            ProcessCreationTimeUtc: currentRecord.ProcessCreationTimeUtc,
+                            ProcessTreeObservationIncomplete: true,
+                            OutputObservationFailed: true,
+                            ObservationFailureDetail: ex.Message);
+                    }
+
+                    sw.Stop();
+                    DateTimeOffset finished = DateTimeOffset.UtcNow;
+
+                    // Merge any process identity and descendant observation state returned by the runner into currentRecord.
+                    currentRecord = currentRecord with
+                    {
+                        UpdatedAtUtc = finished,
+                        ProcessId = output.ProcessId ?? currentRecord.ProcessId,
+                        ProcessCreationTime100ns = output.ProcessCreationTime100ns ?? currentRecord.ProcessCreationTime100ns,
+                        ProcessCreationTimeUtc = output.ProcessCreationTimeUtc ?? currentRecord.ProcessCreationTimeUtc,
+                        ExpectedExecutablePath = output.ExecutedImagePath ?? currentRecord.ExpectedExecutablePath,
+                        DescendantProcesses = output.ActiveDescendants is { Count: > 0 }
+                            ? MergeDescendants(currentRecord.DescendantProcesses, output.ActiveDescendants)
+                            : currentRecord.DescendantProcesses,
+                        ProcessTreeObservationIncomplete = currentRecord.ProcessTreeObservationIncomplete
+                            || output.ProcessTreeObservationIncomplete
+                            || output.HasUnverifiableDescendant
+                    };
+
+                    // Branch 1: Confirmed pre-dispatch launch failure ONLY (strictly no process created, no uncertain dispatch,
+                    // no communication/observation failure, no PID/descendant evidence).
+                    if (!output.Started
+                        && !output.LaunchUncertain
+                        && !output.TimedOut
+                        && !output.CommunicationFailed
+                        && !output.OutputObservationFailed
+                        && !output.HasUnverifiableDescendant
+                        && !output.ProcessTreeObservationIncomplete
+                        && !runningPersistFailed
+                        && !currentRecord.ProcessId.HasValue
+                        && (currentRecord.DescendantProcesses is null || currentRecord.DescendantProcesses.Count == 0))
+                    {
+                        string launchErr = output.LaunchError ?? "Unable to launch verified winget.exe.";
+                        DurableSoftwareUpdateOperationRecord launchFailRecord = currentRecord with
+                        {
+                            ReconciliationState = SoftwareUpdateReconciliationState.ConfirmedLaunchFailure,
+                            IsResolved = true,
+                            TerminalStatus = SecurityOperationStatus.Failed,
+                            TerminalEvidence = $"ConfirmedLaunchFailure: {launchErr}",
+                            Reason = launchErr
+                        };
+
+                        PersistenceWriteResult commit = TryCommitDurableUpdateTransition(launchFailRecord);
+                        if (!commit.Succeeded)
+                        {
+                            batchHaltedIndeterminate = true;
+                            HandleTerminalPersistenceFailure(pkg, currentRecord, started, finished, sw.ElapsedMilliseconds, commit.Error, batchResults);
+                            finalSummary = $"Stopped WinGet batch after durable persistence failure for {pkg.PackageId}; incompatible-operation protection retained.";
+                            break;
+                        }
+
+                        var failRes = CreateResult(
+                            SecurityOperationKind.WinGetPackageUpdate,
+                            pkg.PackageId,
+                            $"{pkg.Name} ({pkg.PackageId})",
+                            SecurityOperationStatus.Failed,
+                            started,
+                            finished,
+                            sw.ElapsedMilliseconds,
+                            usedElevation: false,
+                            exitCode: null,
+                            verBefore: pkg.InstalledVersion,
+                            verTarget: pkg.AvailableVersion,
+                            verAfter: null,
+                            restartRequired: false,
+                            dataSource: FormatWinGetDataSource(pkg),
+                            summary: $"Failed to launch WinGet for {pkg.PackageId}: {launchErr}",
+                            details: [launchErr],
+                            rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)),
+                            reconciliationState: SoftwareUpdateReconciliationState.ConfirmedLaunchFailure);
+                        RecordResult(failRes);
+                        batchResults.Add(failRes);
+                        completed++;
+                        continue;
+                    }
+
+                    // Branch 2: Timeout while process/descendants may still be active -> STOP BATCH IMMEDIATELY!
+                    if (output.TimedOut)
+                    {
+                        string reason = output.LaunchError
+                            ?? $"WinGet update for {pkg.PackageId} exceeded the wait window and was NOT forcibly terminated; execution may still be active.";
+                        DurableSoftwareUpdateOperationRecord timedOutRecord = currentRecord with
+                        {
+                            ReconciliationState = SoftwareUpdateReconciliationState.TimedOutPendingReconciliation,
+                            IsResolved = false,
+                            Reason = reason
+                        };
+                        _ = TryCommitDurableUpdateTransition(timedOutRecord);
+                        UpsertInMemoryUnresolved(timedOutRecord);
+
+                        var pendingRes = CreateResult(
+                            SecurityOperationKind.WinGetPackageUpdate,
+                            pkg.PackageId,
+                            $"{pkg.Name} ({pkg.PackageId})",
+                            SecurityOperationStatus.PendingReconciliation,
+                            started,
+                            finished,
+                            sw.ElapsedMilliseconds,
+                            usedElevation: false,
+                            exitCode: null,
+                            verBefore: pkg.InstalledVersion,
+                            verTarget: pkg.AvailableVersion,
+                            verAfter: null,
+                            restartRequired: false,
+                            dataSource: FormatWinGetDataSource(pkg),
+                            summary: $"Update for {pkg.PackageId} timed out and remains PendingReconciliation (process was NOT terminated). Remaining packages were not started.",
+                            details:
+                            [
+                                reason,
+                                $"Remaining {Math.Max(0, total - i - 1)} package(s) in this batch were withheld to prevent overlapping installations.",
+                                "Run 'Verify Update Status' later for read-only reconciliation once the installer finishes."
+                            ],
+                            rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)),
+                            reconciliationState: SoftwareUpdateReconciliationState.TimedOutPendingReconciliation);
+                        RecordResult(pendingRes);
+                        batchResults.Add(pendingRes);
+                        batchHaltedIndeterminate = true;
+                        finalSummary = $"Stopped WinGet batch at {pkg.PackageId} (TimedOutPendingReconciliation); {Math.Max(0, total - i - 1)} subsequent package(s) were not started.";
+                        break;
+                    }
+
+                    // Branch 3: Uncertain dispatch, communication/observation failure, output drain failure, or durable Running persistence failure -> STOP BATCH IMMEDIATELY!
+                    if (output.LaunchUncertain || output.CommunicationFailed || output.OutputObservationFailed || runningPersistFailed)
+                    {
+                        string reason = output.LaunchError
+                            ?? output.ObservationFailureDetail
+                            ?? runningPersistError
+                            ?? $"Lost process acknowledgement or observation failure for {pkg.PackageId} after dispatch.";
+                        DurableSoftwareUpdateOperationRecord commFailRecord = currentRecord with
+                        {
+                            ReconciliationState = SoftwareUpdateReconciliationState.CommunicationOrObservationFailed,
+                            IsResolved = false,
+                            Reason = reason
+                        };
+                        _ = TryCommitDurableUpdateTransition(commFailRecord);
+                        UpsertInMemoryUnresolved(commFailRecord);
+
+                        var pendingRes = CreateResult(
+                            SecurityOperationKind.WinGetPackageUpdate,
+                            pkg.PackageId,
+                            $"{pkg.Name} ({pkg.PackageId})",
+                            SecurityOperationStatus.PendingReconciliation,
+                            started,
+                            finished,
+                            sw.ElapsedMilliseconds,
+                            usedElevation: false,
+                            exitCode: null,
+                            verBefore: pkg.InstalledVersion,
+                            verTarget: pkg.AvailableVersion,
+                            verAfter: null,
+                            restartRequired: false,
+                            dataSource: FormatWinGetDataSource(pkg),
+                            summary: $"Update for {pkg.PackageId} encountered a post-dispatch communication or observation failure and remains PendingReconciliation. Remaining packages were not started.",
+                            details:
+                            [
+                                reason,
+                                "VERGIL does not automatically retry indeterminate updates or terminate active installers."
+                            ],
+                            rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)),
+                            reconciliationState: SoftwareUpdateReconciliationState.CommunicationOrObservationFailed);
+                        RecordResult(pendingRes);
+                        batchResults.Add(pendingRes);
+                        batchHaltedIndeterminate = true;
+                        finalSummary = $"Stopped WinGet batch at {pkg.PackageId} (CommunicationOrObservationFailed); subsequent packages were not started.";
+                        break;
+                    }
+
+                    // Branch 4: Active installer descendant(s), unverifiable descendant(s), or incomplete process-tree observation -> STOP BATCH IMMEDIATELY!
+                    if ((output.ActiveDescendants is { Count: > 0 })
+                        || output.HasUnverifiableDescendant
+                        || output.ProcessTreeObservationIncomplete)
+                    {
+                        string descSummary = output.ActiveDescendants is { Count: > 0 }
+                            ? string.Join(", ", output.ActiveDescendants.Select(d => $"{d.ExecutableName ?? "installer"} (PID {d.ProcessId})"))
+                            : (output.ObservationFailureDetail ?? "unverifiable or incomplete installer process-tree observation");
+                        string reason = (output.ActiveDescendants is { Count: > 0 })
+                            ? $"WinGet exited for {pkg.PackageId}, but installer descendant process(es) remain active: {descSummary}."
+                            : $"WinGet exited for {pkg.PackageId}, but installer descendant completion could not be verified ({descSummary}).";
+                        DurableSoftwareUpdateOperationRecord descActiveRecord = currentRecord with
+                        {
+                            ReconciliationState = SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation,
+                            IsResolved = false,
+                            ExitCode = output.ExitCode,
+                            ProcessTreeObservationIncomplete = currentRecord.ProcessTreeObservationIncomplete
+                                || output.ProcessTreeObservationIncomplete
+                                || output.HasUnverifiableDescendant,
+                            Reason = reason
+                        };
+                        _ = TryCommitDurableUpdateTransition(descActiveRecord);
+                        UpsertInMemoryUnresolved(descActiveRecord);
+
+                        var pendingRes = CreateResult(
+                            SecurityOperationKind.WinGetPackageUpdate,
+                            pkg.PackageId,
+                            $"{pkg.Name} ({pkg.PackageId})",
+                            SecurityOperationStatus.PendingReconciliation,
+                            started,
+                            finished,
+                            sw.ElapsedMilliseconds,
+                            usedElevation: false,
+                            exitCode: output.ExitCode,
+                            verBefore: pkg.InstalledVersion,
+                            verTarget: pkg.AvailableVersion,
+                            verAfter: null,
+                            restartRequired: false,
+                            dataSource: FormatWinGetDataSource(pkg),
+                            summary: $"Update for {pkg.PackageId} remains PendingReconciliation because installer descendant completion is active or unverifiable ({descSummary}).",
+                            details:
+                            [
+                                reason,
+                                "VERGIL will not start subsequent updates or infer completion while installer descendants are active or unverifiable."
+                            ],
+                            rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)),
+                            reconciliationState: SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation);
+                        RecordResult(pendingRes);
+                        batchResults.Add(pendingRes);
+                        batchHaltedIndeterminate = true;
+                        finalSummary = $"Stopped WinGet batch at {pkg.PackageId}: installer descendant completion is active or unverifiable.";
+                        break;
+                    }
+
+                    // Branch 5: Confirmed terminal WinGet process exit with no active descendants.
+                    // Obtain fresh package-version observation BEFORE reporting an installed version!
+                    ClassifiedWinGetInstallOutcome classified = !string.IsNullOrWhiteSpace(output.LaunchError)
+                        ? new ClassifiedWinGetInstallOutcome(
+                            SecurityOperationStatus.Failed,
+                            false,
+                            $"Failed to run WinGet for {pkg.PackageId}: {output.LaunchError}",
+                            [output.LaunchError])
+                        : WinGetOutputParser.ClassifyWinGetUpgradeResult(
+                            pkg.PackageId,
+                            pkg.AvailableVersion,
+                            output.ExitCode,
+                            output.StdOut,
+                            output.StdErr);
+
+                    InstalledPackageVersionObservation versionObs;
+                    try
+                    {
+                        versionObs = _packageVersionProvider.QueryInstalledVersion(winGetExe, pkg.PackageId, pkg.Source);
+                    }
+                    catch (Exception ex)
+                    {
+                        versionObs = new InstalledPackageVersionObservation(false, false, null, ex.Message);
+                    }
+
+                    string? observedAfter = versionObs.QuerySucceeded && versionObs.PackageFound
+                        ? versionObs.ObservedVersion
+                        : null;
+
+                    SecurityOperationStatus finalStatus = classified.Status;
+                    string finalPkgSummary = classified.Summary;
+                    var finalDetails = classified.Details.ToList();
+
+                    if (classified.Status == SecurityOperationStatus.Completed)
+                    {
+                        if (!versionObs.QuerySucceeded || string.IsNullOrWhiteSpace(observedAfter))
+                        {
+                            // V-10: Never substitute TargetVersion for an unobserved installed version!
+                            finalStatus = SecurityOperationStatus.Inconclusive;
+                            observedAfter = null;
+                            finalPkgSummary = $"{pkg.PackageId} exited cleanly, but fresh installed-version observation failed ({versionObs.ErrorMessage ?? "version unobserved"}).";
+                            finalDetails.Add($"Version observation failed: {versionObs.ErrorMessage ?? "unable to confirm installed version"}. VERGIL did not substitute requested target '{pkg.AvailableVersion}'.");
+                        }
+                        else if (!string.Equals(observedAfter, pkg.AvailableVersion, StringComparison.OrdinalIgnoreCase))
+                        {
+                            // V-10: Observed installed version differs from requested target!
+                            finalStatus = SecurityOperationStatus.Inconclusive;
+                            finalPkgSummary = $"{pkg.PackageId} exited cleanly, but fresh inspection observed installed version {observedAfter} instead of requested target {pkg.AvailableVersion}.";
+                            finalDetails.Add($"Observed installed version '{observedAfter}' differs from requested target '{pkg.AvailableVersion}'.");
+                        }
+                        else
+                        {
+                            finalDetails.Add($"WinGet reported installation success and fresh WinGet inspection observed installed version '{observedAfter}' (supporting evidence; VERGIL does not claim verification of every possible third-party installer side effect).");
+                        }
+                    }
+                    else if (versionObs.QuerySucceeded && !string.IsNullOrWhiteSpace(observedAfter))
+                    {
+                        finalDetails.Add($"Fresh WinGet inspection observed installed version: {observedAfter}.");
+                    }
+                    else if (!versionObs.QuerySucceeded && !string.IsNullOrWhiteSpace(versionObs.ErrorMessage))
+                    {
+                        finalDetails.Add($"Fresh installed-version observation unavailable ({versionObs.ErrorMessage}).");
+                    }
+
+                    SoftwareUpdateReconciliationState terminalState = finalStatus switch
+                    {
+                        SecurityOperationStatus.Completed => SoftwareUpdateReconciliationState.Completed,
+                        SecurityOperationStatus.RestartRequired => SoftwareUpdateReconciliationState.RestartRequired,
+                        SecurityOperationStatus.Skipped => SoftwareUpdateReconciliationState.Skipped,
+                        SecurityOperationStatus.Failed => SoftwareUpdateReconciliationState.Failed,
+                        _ => SoftwareUpdateReconciliationState.Inconclusive
+                    };
+
+                    DurableSoftwareUpdateOperationRecord terminalRecord = currentRecord with
+                    {
+                        UpdatedAtUtc = DateTimeOffset.UtcNow,
+                        ObservedInstalledVersionAfter = observedAfter,
+                        ReconciliationState = terminalState,
+                        IsResolved = true,
+                        TerminalStatus = finalStatus,
+                        ExitCode = output.ExitCode,
+                        RestartRequired = classified.RestartRequired,
+                        TerminalEvidence = $"Process exited with code {output.ExitCode}; fresh version observation: {observedAfter ?? "unobserved"}.",
+                        Reason = finalPkgSummary
+                    };
+
+                    // V-10: Require durable terminal-state commitment BEFORE releasing incompatible-operation protection!
+                    PersistenceWriteResult terminalCommit = TryCommitDurableUpdateTransition(terminalRecord);
+                    if (!terminalCommit.Succeeded)
+                    {
+                        batchHaltedIndeterminate = true;
+                        HandleTerminalPersistenceFailure(pkg, currentRecord with { ObservedInstalledVersionAfter = observedAfter, ExitCode = output.ExitCode }, started, finished, sw.ElapsedMilliseconds, terminalCommit.Error, batchResults);
+                        finalSummary = $"Stopped WinGet batch at {pkg.PackageId}: durable terminal persistence failed; incompatible-operation protection retained.";
+                        break;
+                    }
+
+                    var res = CreateResult(
+                        kind: SecurityOperationKind.WinGetPackageUpdate,
+                        targetId: pkg.PackageId,
+                        displayName: $"{pkg.Name} ({pkg.PackageId})",
+                        status: finalStatus,
+                        started: started,
+                        completed: finished,
+                        durationMs: sw.ElapsedMilliseconds,
+                        usedElevation: false, // WinGet ALWAYS runs under standard user; trusted installers request UAC themselves.
+                        exitCode: output.ExitCode,
+                        verBefore: pkg.InstalledVersion,
+                        verTarget: pkg.AvailableVersion,
+                        verAfter: observedAfter,
+                        restartRequired: classified.RestartRequired,
+                        dataSource: FormatWinGetDataSource(pkg),
+                        summary: finalPkgSummary,
+                        details: finalDetails,
+                        rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)),
+                        reconciliationState: terminalState);
+
+                    RecordResult(res);
+                    batchResults.Add(res);
+                    completed++;
+                }
+                finally
+                {
+                    lock (_stateLock)
+                    {
+                        _activeUpdateInstanceIds.Remove(instanceId);
+                    }
+                }
             }
 
-            // Refresh installed/available versions via WinGet discovery after sequential completion.
-            UpdateProgress(completed, total, 95, "Refreshing available WinGet updates after installation...");
-            try
+            if (!batchHaltedIndeterminate)
             {
-                _ = DiscoverWinGetUpdates();
-            }
-            catch
-            {
-                // Preserve completed batch results even if post-update refresh fails transiently.
-            }
+                // Refresh installed/available versions via WinGet discovery only when batch finished cleanly without unresolved operations.
+                UpdateProgress(completed, total, 95, "Refreshing available WinGet updates after installation...");
+                try
+                {
+                    _ = DiscoverWinGetUpdates();
+                }
+                catch
+                {
+                    // Preserve completed batch results even if post-update refresh fails transiently.
+                }
 
-            int okCount = batchResults.Count(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired);
-            int restartCount = batchResults.Count(r => r.RestartRequired);
-            int failCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Failed);
-            int skipCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Skipped);
-            int inconclusiveCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Inconclusive);
+                int okCount = batchResults.Count(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired);
+                int restartCount = batchResults.Count(r => r.RestartRequired);
+                int failCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Failed);
+                int skipCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Skipped);
+                int inconclusiveCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Inconclusive);
 
-            finalSummary =
-                $"Finished {total} package update(s): {okCount} succeeded"
-                + (restartCount > 0 ? $" ({restartCount} require manual restart)" : string.Empty)
-                + (skipCount > 0 ? $", {skipCount} skipped" : string.Empty)
-                + (inconclusiveCount > 0 ? $", {inconclusiveCount} inconclusive" : string.Empty)
-                + (failCount > 0 ? $", {failCount} failed" : string.Empty)
-                + ".";
+                finalSummary =
+                    $"Finished {total} package update(s): {okCount} succeeded"
+                    + (restartCount > 0 ? $" ({restartCount} require manual restart)" : string.Empty)
+                    + (skipCount > 0 ? $", {skipCount} skipped" : string.Empty)
+                    + (inconclusiveCount > 0 ? $", {inconclusiveCount} inconclusive" : string.Empty)
+                    + (failCount > 0 ? $", {failCount} failed" : string.Empty)
+                    + ".";
+            }
         }
         catch (Exception ex)
         {
@@ -1040,6 +2864,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         }
         finally
         {
+            updateLease.Dispose();
             lock (_stateLock)
             {
                 _progress = new SecurityOperationProgress(
@@ -1048,56 +2873,251 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     ActiveLabel: null,
                     CompletedCount: completed,
                     TotalCount: total,
-                    ProgressPercent: batchResults.Count > 0 && batchResults.All(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired) ? 100 : null,
+                    ProgressPercent: !batchHaltedIndeterminate && batchResults.Count > 0 && batchResults.All(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired) ? 100 : null,
                     StatusMessage: string.IsNullOrWhiteSpace(finalSummary) ? "WinGet update batch finished." : finalSummary,
                     StartedAtUtc: _progress.StartedAtUtc);
             }
         }
     }
 
-    private void ProbeWinGetCapabilityLight()
+    private void HandleTerminalPersistenceFailure(
+        WinGetAvailableUpdate pkg,
+        DurableSoftwareUpdateOperationRecord currentRecord,
+        DateTimeOffset started,
+        DateTimeOffset finished,
+        long durationMs,
+        string? persistError,
+        List<SecurityOperationResult> batchResults)
     {
-        string? exe = _runner.ResolveWinGetExecutable();
-        string? pkgVer = exe is not null ? _runner.TryReadInstalledWinGetPackageVersion() : null;
+        string err = persistError ?? "Failed to durably commit terminal software update state.";
+        DurableSoftwareUpdateOperationRecord unresolved = currentRecord with
+        {
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            ReconciliationState = SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation,
+            IsResolved = false,
+            Reason = $"Terminal update state could not be durably persisted ({err}); retaining incompatible-operation protection until reconciled."
+        };
+        UpsertInMemoryUnresolved(unresolved);
+
+        var pendingRes = CreateResult(
+            SecurityOperationKind.WinGetPackageUpdate,
+            pkg.PackageId,
+            $"{pkg.Name} ({pkg.PackageId})",
+            SecurityOperationStatus.PendingReconciliation,
+            started,
+            finished,
+            durationMs,
+            usedElevation: false,
+            exitCode: currentRecord.ExitCode,
+            verBefore: pkg.InstalledVersion,
+            verTarget: pkg.AvailableVersion,
+            verAfter: currentRecord.ObservedInstalledVersionAfter,
+            restartRequired: false,
+            dataSource: FormatWinGetDataSource(pkg),
+            summary: $"Update for {pkg.PackageId} could not durably commit terminal state ({err}); incompatible-operation protection remains active.",
+            details: [err, "Run 'Verify Update Status' once local SQLite storage is healthy."],
+            rawOutput: null,
+            reconciliationState: SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation);
+        RecordResult(pendingRes);
+        batchResults.Add(pendingRes);
+    }
+
+    private PersistenceWriteResult TryCommitDurableUpdateTransition(DurableSoftwareUpdateOperationRecord record)
+    {
+        if (_persistenceStore is null)
+        {
+            return _requireDurableUpdatePersistence
+                ? new PersistenceWriteResult(false, "Durable persistence store is unavailable.")
+                : new PersistenceWriteResult(true);
+        }
+
+        try
+        {
+            return _persistenceStore.SaveSoftwareUpdateOperationDurable(record);
+        }
+        catch (Exception ex)
+        {
+            return new PersistenceWriteResult(false, $"Durable software update persistence failed: {ex.Message}");
+        }
+    }
+
+    private void UpsertInMemoryUnresolved(DurableSoftwareUpdateOperationRecord record)
+    {
         lock (_stateLock)
         {
-            _winGetCapability = exe is not null
-                ? new WinGetCapabilityInfo(true, pkgVer, exe, ["winget", "msstore"])
-                : new WinGetCapabilityInfo(false, null, null, Array.Empty<string>(), "Verified Microsoft Windows Package Manager (winget.exe) was not detected on this system.");
+            int idx = _unresolvedUpdateOperations.FindIndex(r =>
+                string.Equals(r.OperationInstanceId, record.OperationInstanceId, StringComparison.Ordinal));
+            if (idx >= 0)
+            {
+                _unresolvedUpdateOperations[idx] = MergeUnresolvedOperationRecords(_unresolvedUpdateOperations[idx], record);
+            }
+            else
+            {
+                _unresolvedUpdateOperations.Add(record);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Conservatively merges two unresolved representations of the same operation (e.g., an older durable SQLite
+    /// row and a newer in-memory observation after a failed durable write), preserving all known process
+    /// identities, descendants, and monotonic historical uncertainty flags (011C-R4).
+    /// </summary>
+    internal static DurableSoftwareUpdateOperationRecord MergeUnresolvedOperationRecords(
+        DurableSoftwareUpdateOperationRecord durable,
+        DurableSoftwareUpdateOperationRecord inMemory)
+    {
+        bool inMemoryNewer = inMemory.UpdatedAtUtc >= durable.UpdatedAtUtc;
+        int durableRank = GetUnresolvedStateProgressionRank(durable.ReconciliationState);
+        int inMemoryRank = GetUnresolvedStateProgressionRank(inMemory.ReconciliationState);
+
+        SoftwareUpdateReconciliationState mergedState =
+            inMemoryRank > durableRank
+                ? inMemory.ReconciliationState
+                : durableRank > inMemoryRank
+                    ? durable.ReconciliationState
+                    : (inMemoryNewer ? inMemory.ReconciliationState : durable.ReconciliationState);
+
+        DateTimeOffset mergedUpdatedUtc = inMemoryNewer ? inMemory.UpdatedAtUtc : durable.UpdatedAtUtc;
+        DateTimeOffset? mergedDispatchedUtc = durable.DispatchedAtUtc ?? inMemory.DispatchedAtUtc;
+        if (durable.DispatchedAtUtc.HasValue && inMemory.DispatchedAtUtc.HasValue && inMemory.DispatchedAtUtc.Value < durable.DispatchedAtUtc.Value)
+        {
+            mergedDispatchedUtc = inMemory.DispatchedAtUtc;
+        }
+
+        string? mergedReason = inMemoryNewer
+            ? (string.IsNullOrWhiteSpace(inMemory.Reason) ? durable.Reason : inMemory.Reason)
+            : (string.IsNullOrWhiteSpace(durable.Reason) ? inMemory.Reason : durable.Reason);
+
+        return (inMemoryNewer ? inMemory : durable) with
+        {
+            CreatedAtUtc = durable.CreatedAtUtc <= inMemory.CreatedAtUtc ? durable.CreatedAtUtc : inMemory.CreatedAtUtc,
+            DispatchedAtUtc = mergedDispatchedUtc,
+            UpdatedAtUtc = mergedUpdatedUtc,
+            ProcessId = durable.ProcessId ?? inMemory.ProcessId,
+            ProcessCreationTime100ns = durable.ProcessCreationTime100ns ?? inMemory.ProcessCreationTime100ns,
+            ProcessCreationTimeUtc = durable.ProcessCreationTimeUtc ?? inMemory.ProcessCreationTimeUtc,
+            ExpectedExecutablePath = !string.IsNullOrWhiteSpace(durable.ExpectedExecutablePath)
+                ? durable.ExpectedExecutablePath
+                : inMemory.ExpectedExecutablePath,
+            ObservedInstalledVersionAfter = inMemoryNewer
+                ? (inMemory.ObservedInstalledVersionAfter ?? durable.ObservedInstalledVersionAfter)
+                : (durable.ObservedInstalledVersionAfter ?? inMemory.ObservedInstalledVersionAfter),
+            DescendantProcesses = MergeDescendants(durable.DescendantProcesses, inMemory.DescendantProcesses),
+            ReconciliationState = mergedState,
+            IsResolved = false,
+            ExitCode = inMemoryNewer ? (inMemory.ExitCode ?? durable.ExitCode) : (durable.ExitCode ?? inMemory.ExitCode),
+            RestartRequired = durable.RestartRequired || inMemory.RestartRequired,
+            Reason = mergedReason,
+            DescendantEvidenceCorrupted = durable.DescendantEvidenceCorrupted || inMemory.DescendantEvidenceCorrupted,
+            ProcessTreeObservationIncomplete = durable.ProcessTreeObservationIncomplete || inMemory.ProcessTreeObservationIncomplete,
+            BootId = durable.BootId ?? inMemory.BootId,
+            RebootEvidenceRequired = durable.RebootEvidenceRequired || inMemory.RebootEvidenceRequired,
+            RebootEvidenceEstablished = durable.RebootEvidenceEstablished && inMemory.RebootEvidenceEstablished
+        };
+    }
+
+    private static int GetUnresolvedStateProgressionRank(SoftwareUpdateReconciliationState state) => state switch
+    {
+        SoftwareUpdateReconciliationState.IntentPersisted => 0,
+        SoftwareUpdateReconciliationState.Dispatching => 1,
+        SoftwareUpdateReconciliationState.Running => 2,
+        SoftwareUpdateReconciliationState.TimedOutPendingReconciliation => 3,
+        SoftwareUpdateReconciliationState.CommunicationOrObservationFailed => 3,
+        SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation => 3,
+        _ => 3
+    };
+
+    private static IReadOnlyList<TrackedUpdateProcessIdentity> MergeDescendants(
+        IReadOnlyList<TrackedUpdateProcessIdentity>? existing,
+        IReadOnlyList<TrackedUpdateProcessIdentity>? discovered)
+    {
+        var map = new Dictionary<(int Pid, long CreationTime100ns), TrackedUpdateProcessIdentity>();
+        if (existing is not null)
+        {
+            foreach (var d in existing) map[(d.ProcessId, d.CreationTime100ns)] = d;
+        }
+        if (discovered is not null)
+        {
+            foreach (var d in discovered) map[(d.ProcessId, d.CreationTime100ns)] = d;
+        }
+        return map.Values.ToList();
+    }
+
+    private static string FormatWinGetDataSource(WinGetAvailableUpdate pkg) =>
+        $"Windows Package Manager (winget upgrade --id {pkg.PackageId} --exact --source {pkg.Source} --version {pkg.AvailableVersion})";
+
+    private static WinGetCapabilityInfo BuildCapabilityFromIdentity(WinGetTrustedIdentityResult identity) =>
+        identity.IsTrusted
+            ? new WinGetCapabilityInfo(
+                IsAvailable: true,
+                Version: identity.PackageVersion,
+                ExecutablePath: identity.VerifiedExecutablePath,
+                ConfiguredSources: ["winget", "msstore"],
+                UnavailableReason: null,
+                PackageFullName: identity.PackageFullName,
+                TrustVerificationSummary: identity.TrustSummary,
+                RevocationCheckedOnline: identity.RevocationCheckedOnline,
+                DirectExecutionWithheld: false)
+            : new WinGetCapabilityInfo(
+                IsAvailable: false,
+                Version: null,
+                ExecutablePath: null,
+                ConfiguredSources: Array.Empty<string>(),
+                UnavailableReason: identity.RejectionReason ?? "Verified Microsoft Windows Package Manager (winget.exe) was not detected on this system.",
+                PackageFullName: null,
+                TrustVerificationSummary: identity.TrustSummary,
+                RevocationCheckedOnline: false,
+                DirectExecutionWithheld: false);
+
+    private void ProbeWinGetCapabilityLight()
+    {
+        WinGetTrustedIdentityResult identity = _runner.ResolveTrustedWinGetIdentity();
+        lock (_stateLock)
+        {
+            _winGetCapability = BuildCapabilityFromIdentity(identity);
         }
     }
 
     private WinGetCapabilityInfo ProbeWinGetCapabilityDetailed()
     {
-        lock (_stateLock)
+        WinGetTrustedIdentityResult identity = _runner.ResolveTrustedWinGetIdentity();
+        if (!identity.IsTrusted || string.IsNullOrWhiteSpace(identity.VerifiedExecutablePath))
         {
-            if (_winGetCapability.IsAvailable
-                && !string.IsNullOrWhiteSpace(_winGetCapability.ExecutablePath)
-                && !string.IsNullOrWhiteSpace(_winGetCapability.Version))
-            {
-                return _winGetCapability;
-            }
+            return BuildCapabilityFromIdentity(identity);
         }
 
-        string? exe = _runner.ResolveWinGetExecutable();
-        if (string.IsNullOrWhiteSpace(exe))
-        {
-            return new WinGetCapabilityInfo(false, null, null, Array.Empty<string>(), "Verified Microsoft Windows Package Manager (winget.exe) was not detected on this system.");
-        }
-
-        // Prefer Appx package metadata to avoid spawning redundant --version / source list child processes.
-        string? version = _runner.TryReadInstalledWinGetPackageVersion();
+        string exe = identity.VerifiedExecutablePath;
+        string? version = identity.PackageVersion;
         if (string.IsNullOrWhiteSpace(version))
         {
             CommandExecutionOutput verOut = _runner.RunProcess(exe, ["--version"], TimeSpan.FromSeconds(10));
-            if (!verOut.Started || verOut.ExitCode != 0)
+            if (!verOut.Started || verOut.TimedOut || verOut.ExitCode != 0)
             {
-                return new WinGetCapabilityInfo(false, null, exe, Array.Empty<string>(), $"Unable to query WinGet version: {verOut.LaunchError ?? verOut.StdErr}");
+                return new WinGetCapabilityInfo(
+                    IsAvailable: false,
+                    Version: null,
+                    ExecutablePath: exe,
+                    ConfiguredSources: Array.Empty<string>(),
+                    UnavailableReason: $"Unable to query WinGet version: {verOut.LaunchError ?? verOut.StdErr}",
+                    PackageFullName: identity.PackageFullName,
+                    TrustVerificationSummary: identity.TrustSummary,
+                    RevocationCheckedOnline: identity.RevocationCheckedOnline,
+                    DirectExecutionWithheld: false);
             }
             version = WinGetOutputParser.CleanTerminalOutput(verOut.StdOut).Split('\n').FirstOrDefault()?.Trim() ?? "Unknown";
         }
 
-        return new WinGetCapabilityInfo(true, version, exe, ["winget", "msstore"]);
+        return new WinGetCapabilityInfo(
+            IsAvailable: true,
+            Version: version,
+            ExecutablePath: exe,
+            ConfiguredSources: ["winget", "msstore"],
+            UnavailableReason: null,
+            PackageFullName: identity.PackageFullName,
+            TrustVerificationSummary: identity.TrustSummary,
+            RevocationCheckedOnline: identity.RevocationCheckedOnline,
+            DirectExecutionWithheld: false);
     }
 
     private void UpdateProgress(int completedCount, int totalCount, int? pct, string message)
@@ -1115,6 +3135,15 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
     }
 
     private void RecordResult(SecurityOperationResult result)
+    {
+        _ = RecordResultWithActivityStatus(result);
+    }
+
+    private PersistenceWriteResult RecordResultWithActivityStatus(
+        SecurityOperationResult result,
+        string? overrideEventType = null,
+        string? overrideActivityTitle = null,
+        string? overrideActivityDetails = null)
     {
         lock (_stateLock)
         {
@@ -1144,7 +3173,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         NotificationSeverity notifSeverity = result.Status switch
         {
             SecurityOperationStatus.Failed => NotificationSeverity.Critical,
-            SecurityOperationStatus.RestartRequired or SecurityOperationStatus.Inconclusive or SecurityOperationStatus.PartiallyCompleted => NotificationSeverity.Warning,
+            SecurityOperationStatus.RestartRequired
+            or SecurityOperationStatus.Inconclusive
+            or SecurityOperationStatus.PartiallyCompleted
+            or SecurityOperationStatus.PendingReconciliation => NotificationSeverity.Warning,
             _ => NotificationSeverity.Info
         };
         _notificationService?.NotifyOperationCompleted(
@@ -1164,37 +3196,58 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         ActivitySeverity severity = result.Status switch
         {
             SecurityOperationStatus.Failed => ActivitySeverity.Critical,
-            SecurityOperationStatus.RestartRequired or SecurityOperationStatus.Inconclusive or SecurityOperationStatus.PartiallyCompleted => ActivitySeverity.Warning,
+            SecurityOperationStatus.RestartRequired
+            or SecurityOperationStatus.Inconclusive
+            or SecurityOperationStatus.PartiallyCompleted
+            or SecurityOperationStatus.PendingReconciliation => ActivitySeverity.Warning,
             _ => ActivitySeverity.Info
         };
 
         ActivityResult actResult = result.Status switch
         {
             SecurityOperationStatus.Completed => ActivityResult.Success,
-            SecurityOperationStatus.RestartRequired or SecurityOperationStatus.Inconclusive or SecurityOperationStatus.PartiallyCompleted => ActivityResult.Warning,
+            SecurityOperationStatus.RestartRequired
+            or SecurityOperationStatus.Inconclusive
+            or SecurityOperationStatus.PartiallyCompleted
+            or SecurityOperationStatus.PendingReconciliation => ActivityResult.Warning,
             SecurityOperationStatus.Failed => ActivityResult.Failed,
             _ => ActivityResult.Info
         };
 
-        string eventType = result.OperationKind switch
+        string eventType = overrideEventType ?? result.OperationKind switch
         {
             SecurityOperationKind.DefenderSignatureUpdate => "defender:signatureUpdate",
             SecurityOperationKind.DefenderQuickScan => "defender:quickScan",
             _ => "winget:packageUpdate"
         };
 
+        IActivityEventSink? sink = _activitySink ?? _persistenceStore;
+        if (sink is null)
+        {
+            return new PersistenceWriteResult(true);
+        }
+
         try
         {
-            _activitySink?.RecordEvent(new ActivityEventCreateRequest(
+            PersistenceWriteResult actWrite = sink.TryRecordEvent(new ActivityEventCreateRequest(
                 ActivityCategory.Security,
                 severity,
                 eventType,
-                $"{result.DisplayName}: {result.Status}",
+                overrideActivityTitle ?? $"{result.DisplayName}: {result.Status}",
                 result.Summary,
                 actResult,
-                $"Target={result.TargetId}; ExitCode={result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}; RestartRequired={result.RestartRequired}"));
+                overrideActivityDetails ?? $"Target={result.TargetId}; ExitCode={result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}; RestartRequired={result.RestartRequired}; ObservedAfter={result.InstalledVersionAfter ?? "unobserved"}"));
+            if (!actWrite.Succeeded)
+            {
+                Trace.TraceWarning($"[VERGIL] Activity event persistence failed for '{eventType}' ({result.TargetId}): {actWrite.Error}");
+            }
+            return actWrite;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"[VERGIL] Activity event persistence threw for '{eventType}' ({result.TargetId}): {ex.Message}");
+            return new PersistenceWriteResult(false, ex.Message);
+        }
     }
 
     private void HydrateFromPersistence()
@@ -1229,7 +3282,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         string dataSource,
         string summary,
         IReadOnlyList<string> details,
-        string? rawOutput)
+        string? rawOutput,
+        SoftwareUpdateReconciliationState? reconciliationState = null)
     {
         string? excerpt = null;
         if (!string.IsNullOrWhiteSpace(rawOutput))
@@ -1258,7 +3312,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             DataSource: dataSource,
             Summary: summary,
             Details: details,
-            RawOutputExcerpt: excerpt);
+            RawOutputExcerpt: excerpt,
+            ReconciliationState: reconciliationState);
     }
 
     private static string CombineOutput(string? a, string? b)

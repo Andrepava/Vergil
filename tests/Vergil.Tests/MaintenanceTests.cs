@@ -41,13 +41,15 @@ public sealed class MaintenanceTests
 
         try
         {
-            // Eligible old files
+            // Eligible old files matching V-27 positive temporary artifact classes
             string eligible1 = Path.Combine(tempRoot, "old-cache-1.tmp");
-            string eligibleChanged = Path.Combine(tempRoot, "changed-after-preview.log");
+            string eligibleChanged = Path.Combine(tempRoot, "MSI0a1b2.log");
             string eligibleLockedLater = Path.Combine(tempRoot, "locked-after-preview.tmp");
             File.WriteAllText(eligible1, new string('A', 2048));
             File.WriteAllText(eligibleChanged, new string('B', 1024));
             File.WriteAllText(eligibleLockedLater, new string('C', 512));
+            File.SetAttributes(eligible1, FileAttributes.Temporary);
+            File.SetAttributes(eligibleLockedLater, FileAttributes.Temporary);
             File.SetLastWriteTimeUtc(eligible1, oldUtc);
             File.SetLastWriteTimeUtc(eligibleChanged, oldUtc);
             File.SetLastWriteTimeUtc(eligibleLockedLater, oldUtc);
@@ -89,7 +91,7 @@ public sealed class MaintenanceTests
             var protectedRoots = protectedEngine.ResolveValidatedAllowlistedRoots(out _);
             Assert.Empty(protectedRoots);
 
-            // Run preview on isolated TempRoot while lockedAtPreview is exclusively held open
+            // Run preview on isolated TempRoot while lockedAtPreview is exclusively held open (production SafeTempCleanupEngine — no bypass!)
             var engine = new SafeTempCleanupEngine(explicitTestRoots: [tempRoot], minFileAge: TimeSpan.FromMinutes(15));
             TempCleanupPreview preview;
             IReadOnlyList<TempFileCandidate> approved;
@@ -187,9 +189,11 @@ public sealed class MaintenanceTests
         Assert.True(rbExec.Started);
         await WaitForMaintenanceIdleAsync(service);
 
-        Assert.Equal(1, fakeRecycle.EmptyCalls);
-        Assert.Equal(MaintenanceOperationStatus.Completed,
-            service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty].Status);
+        Assert.Equal(1, fakeRecycle.OpenCalls);
+        MaintenanceExecutionResult rbRes = service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+        Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface, rbRes.Status);
+        Assert.Equal(0, rbRes.DeletedFileCount);
+        Assert.Equal(0, rbRes.DeletedBytes);
 
         // Stale preview replay must be rejected!
         MaintenanceExecuteResponse replay = service.ExecuteOperation(
@@ -603,13 +607,13 @@ public sealed class MaintenanceTests
 
     private sealed class FakeRecycleBinProvider(long itemCount, long bytes) : IRecycleBinProvider
     {
-        public int EmptyCalls { get; private set; }
+        public int OpenCalls { get; private set; }
         public RecycleBinPreview QueryPreview() =>
             new(Guid.NewGuid().ToString("N")[..12], DateTimeOffset.UtcNow, itemCount, bytes, true);
-        public (bool Ok, bool WasAlreadyEmpty, int HResult, string Message) EmptyRecycleBin()
+        public RecycleBinNativeOpenResult OpenNativeRecycleBin()
         {
-            EmptyCalls++;
-            return (true, itemCount == 0, 0, "Emptied (fixture).");
+            OpenCalls++;
+            return new RecycleBinNativeOpenResult(true, "Opened native Windows Recycle Bin (fixture). VERGIL did not delete any files.");
         }
     }
 

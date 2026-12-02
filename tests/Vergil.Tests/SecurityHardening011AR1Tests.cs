@@ -443,8 +443,8 @@ public sealed class SecurityHardening011AR1Tests
         Assert.True(exec.Started);
         await WaitForMaintenanceIdleAsync(service);
 
-        Assert.Equal(1, fakeRecycle.EmptyCalls);
-        Assert.Equal(MaintenanceOperationStatus.Completed,
+        Assert.Equal(1, fakeRecycle.OpenCalls);
+        Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface,
             service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty].Status);
         Assert.Equal(0, elevated.ScopedStartCalls);
     }
@@ -784,7 +784,7 @@ public sealed class SecurityHardening011AR1Tests
             new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: rbPrev.RecycleBinPreview!.PreviewId));
         Assert.True(rbExec.Started);
         await WaitForMaintenanceIdleAsync(service);
-        Assert.Equal(1, fakeRecycle.EmptyCalls);
+        Assert.Equal(1, fakeRecycle.OpenCalls);
 
         // 4. Verify UI EN/IT translation strings explicitly communicate PendingReconciliation ("may still be running").
         string translationsPath = Path.Combine(FindRepoRoot(), "src", "vergil-ui", "src", "i18n", "translations.ts");
@@ -1202,12 +1202,12 @@ public sealed class SecurityHardening011AR1Tests
 
     private sealed class SimpleRecycleBinProvider(long items, long bytes) : IRecycleBinProvider
     {
-        public int EmptyCalls { get; private set; }
+        public int OpenCalls { get; private set; }
         public RecycleBinPreview QueryPreview() => new(Guid.NewGuid().ToString("N")[..12], DateTimeOffset.UtcNow, items, bytes, true);
-        public (bool Ok, bool WasAlreadyEmpty, int HResult, string Message) EmptyRecycleBin()
+        public RecycleBinNativeOpenResult OpenNativeRecycleBin()
         {
-            EmptyCalls++;
-            return (true, false, 0, "Emptied (fixture).");
+            OpenCalls++;
+            return new RecycleBinNativeOpenResult(true, "Opened native Windows Recycle Bin (fixture).");
         }
     }
 

@@ -107,12 +107,14 @@ public partial class MainWindow : Window
             notificationService: _notificationService,
             servicingCoordinator: _servicingCoordinator);
 
+        var mutationAuthorizer = new NativeDesktopMutationAuthorizer(this, _settingsStore, _windowShutdownCts.Token);
+
         _maintenanceService = DesktopHostComposition.CreateProductionMaintenanceService(
             elevatedClient: _modeController,
             diagnosticsService: _diagnosticsService,
             persistenceStore: _persistenceStore,
             notificationService: _notificationService,
-            mutationAuthorizer: new NativeDesktopMutationAuthorizer(this, _settingsStore, _windowShutdownCts.Token),
+            mutationAuthorizer: mutationAuthorizer,
             servicingCoordinator: _servicingCoordinator);
 
         _securityUpdateService = new SecurityUpdateService(
@@ -120,7 +122,8 @@ public partial class MainWindow : Window
             _modeController,
             _persistenceStore,
             _persistenceStore,
-            notificationService: _notificationService);
+            notificationService: _notificationService,
+            mutationAuthorizer: mutationAuthorizer);
 
         _trayController = new SystemTrayController(initialSettings.Language);
         _trayController.UpdateMonitoringMode(MonitoringMode.Standard);

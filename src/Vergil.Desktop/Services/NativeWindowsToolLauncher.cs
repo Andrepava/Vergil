@@ -61,6 +61,30 @@ public sealed class WindowsNativeToolLauncher : INativeWindowsToolLauncher
                 ["ms-settings:windowsupdate"],
                 "Opened Windows Update Settings.",
                 "Review pending Windows updates or restart prompts directly in Windows Settings."),
+            NativeWindowsToolTargets.RecycleBin => LaunchFixedTool(
+                NativeWindowsToolTargets.RecycleBin,
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                ["shell:RecycleBinFolder"],
+                "Opened the native Windows Recycle Bin interface. VERGIL did not delete or empty any items.",
+                "Review the live Recycle Bin contents directly in Windows File Explorer and empty them manually if desired."),
+            NativeWindowsToolTargets.WindowsSecurity => LaunchFixedTool(
+                NativeWindowsToolTargets.WindowsSecurity,
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                ["windowsdefender:"],
+                "Opened the native Windows Security interface.",
+                "Review antivirus status, run manual scans, or update protection definitions directly in Windows Security."),
+            NativeWindowsToolTargets.StorageSettings => LaunchFixedTool(
+                NativeWindowsToolTargets.StorageSettings,
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                ["ms-settings:storagesense"],
+                "Opened Windows Storage Settings. VERGIL did not delete any temporary files.",
+                "Use Windows Storage -> Temporary files directly in Windows Settings to review and remove temporary files safely."),
+            NativeWindowsToolTargets.MicrosoftStoreUpdates => LaunchFixedTool(
+                NativeWindowsToolTargets.MicrosoftStoreUpdates,
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                ["ms-windows-store://downloadsandupdates"],
+                "Opened Microsoft Store Downloads and Updates. VERGIL did not start any package updates.",
+                "Update applications manually in Microsoft Store or run the exact winget upgrade command shown in VERGIL from your own terminal."),
             _ => new NativeWindowsToolOpenResult(
                 Opened: false,
                 ToolTarget: toolTarget,

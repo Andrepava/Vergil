@@ -651,9 +651,10 @@ public sealed class PrivilegeAndDefenderTests
             [new RegisteredAntivirusProduct("Windows Defender", false, true, true)]);
         Assert.Equal(DefenderProtectionState.Disabled, sDisabled);
 
-        // Verify SecurityCenter2 bitmask decoding (0x060100 = disabled+uptodate; 0x041000 = enabled+uptodate)
-        Assert.Equal((false, true), DefenderStatus.DecodeSecurityCenterProductState(393472u));
-        Assert.Equal((true, true), DefenderStatus.DecodeSecurityCenterProductState(266240u));
+        // Verify SecurityCenter2 bitmask decoding (0x060100 = disabled+uptodate; 0x041000 = enabled+uptodate; 0u = unknown)
+        Assert.Equal(((bool?)false, (bool?)true), DefenderStatus.DecodeSecurityCenterProductState(393472u));
+        Assert.Equal(((bool?)true, (bool?)true), DefenderStatus.DecodeSecurityCenterProductState(266240u));
+        Assert.Equal(((bool?)null, (bool?)null), DefenderStatus.DecodeSecurityCenterProductState(0u));
     }
 
     [Fact]

@@ -1,0 +1,1097 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using Vergil.Core.Persistence;
+using Vergil.Core.Security;
+
+namespace Vergil.Infrastructure.Security;
+
+public enum UpdateProcessInspectionStatus
+{
+    RunningMatchingProcess,
+    ConfirmedProcessExited,
+    PidReusedByDifferentProcess,
+    ProcessNotFound,
+    AccessDeniedOrUnverifiable
+}
+
+public sealed record DescendantDiscoveryResult(
+    IReadOnlyList<TrackedUpdateProcessIdentity> ActiveDescendants,
+    bool ObservationIncomplete = false,
+    bool HasUnverifiableDescendant = false,
+    string? Detail = null);
+
+public sealed record UpdateProcessInspectionResult(
+    UpdateProcessInspectionStatus RootStatus,
+    int ProcessId,
+    long? ObservedCreationTime100ns = null,
+    string? ObservedImagePath = null,
+    IReadOnlyList<TrackedUpdateProcessIdentity>? ActiveDescendants = null,
+    bool HasUnverifiableDescendant = false,
+    string? Detail = null,
+    bool ProcessTreeObservationIncomplete = false)
+{
+    public bool HasAnyActiveOrUnverifiableProcess =>
+        RootStatus is UpdateProcessInspectionStatus.RunningMatchingProcess or UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable
+        || (ActiveDescendants is { Count: > 0 })
+        || HasUnverifiableDescendant
+        || ProcessTreeObservationIncomplete;
+}
+
+public interface IUpdateProcessInspector
+{
+    UpdateProcessInspectionResult InspectProcessTree(
+        int processId,
+        long expectedCreationTime100ns,
+        string? expectedExecutableName,
+        IReadOnlyList<TrackedUpdateProcessIdentity>? knownDescendants = null);
+
+    DescendantDiscoveryResult DiscoverActiveDescendants(
+        int rootProcessId,
+        long rootCreationTime100ns);
+}
+
+/// <summary>
+/// Read-only Windows process and installer-descendant identity verifier for WinGet operations (V-10 / R-011C-02).
+/// - Uses OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION), GetProcessTimes (64-bit 100ns FILETIME),
+///   QueryFullProcessImageNameW, GetExitCodeProcess, and CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS).
+/// - Explicitly distinguishes confirmed absence, confirmed exit, active process, PID reuse,
+///   unverifiable process, and incomplete process-tree observation.
+/// - Propagates process snapshot failures and inaccessible descendants as uncertainty (never omitted).
+/// - Never relies on PID alone and NEVER terminates any process.
+/// </summary>
+public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+{
+    private const uint ProcessQueryLimitedInformation = 0x1000u;
+    private const uint StillActive = 259u;
+    private const uint Th32csSnapProcess = 0x00000002u;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorInvalidParameter = 87;
+
+    // Narrowly scoped internal delegates used solely by R-011C-02 failure-injection tests.
+    private readonly Func<ProcessSnapshotReadResult>? _snapshotReaderOverride;
+    private readonly Func<int, ChildProcessProbeResult>? _childProbeOverride;
+    private readonly Func<int, long, string?, SingleProcessInspectionOutcome>? _singleProcessOverride;
+
+    internal sealed record SnapshotProcessEntry(int Pid, int ParentPid, string ExeName);
+    internal sealed record ProcessSnapshotReadResult(bool Succeeded, IReadOnlyList<SnapshotProcessEntry> Entries, string? Error = null);
+    internal sealed record ChildProcessProbeResult(
+        bool Exists,
+        bool Accessible,
+        bool IsStillActive,
+        long? CreationTime100ns,
+        string? ImagePath,
+        string? Error = null);
+    internal sealed record SingleProcessInspectionOutcome(
+        UpdateProcessInspectionStatus Status,
+        long? ObservedCreationTime100ns,
+        string? ObservedImagePath,
+        string Detail);
+
+    public WindowsUpdateProcessInspector()
+        : this(null, null, null)
+    {
+    }
+
+    internal WindowsUpdateProcessInspector(
+        Func<ProcessSnapshotReadResult>? snapshotReaderOverride = null,
+        Func<int, ChildProcessProbeResult>? childProbeOverride = null,
+        Func<int, long, string?, SingleProcessInspectionOutcome>? singleProcessOverride = null)
+    {
+        _snapshotReaderOverride = snapshotReaderOverride;
+        _childProbeOverride = childProbeOverride;
+        _singleProcessOverride = singleProcessOverride;
+    }
+
+    public UpdateProcessInspectionResult InspectProcessTree(
+        int processId,
+        long expectedCreationTime100ns,
+        string? expectedExecutableName,
+        IReadOnlyList<TrackedUpdateProcessIdentity>? knownDescendants = null)
+    {
+        SingleProcessInspectionOutcome rootOutcome = InspectSingleProcess(
+            processId,
+            expectedCreationTime100ns,
+            expectedExecutableName);
+
+        var activeDescendants = new Dictionary<(int Pid, long CreationTime100ns), TrackedUpdateProcessIdentity>();
+        bool hasUnverifiableDescendant = false;
+        bool observationIncomplete = false;
+        var detailParts = new List<string> { rootOutcome.Detail };
+
+        // 1. Re-verify all previously recorded installer descendants (even if the original WinGet PID exited!).
+        if (knownDescendants is not null)
+        {
+            foreach (TrackedUpdateProcessIdentity desc in knownDescendants)
+            {
+                if (desc is null || desc.ProcessId <= 0 || desc.CreationTime100ns <= 0)
+                {
+                    hasUnverifiableDescendant = true;
+                    observationIncomplete = true;
+                    detailParts.Add("A previously recorded descendant entry has incomplete identity and cannot be verified.");
+                    continue;
+                }
+
+                SingleProcessInspectionOutcome descOutcome = InspectSingleProcess(
+                    desc.ProcessId,
+                    desc.CreationTime100ns,
+                    desc.ExecutableName);
+
+                if (descOutcome.Status == UpdateProcessInspectionStatus.RunningMatchingProcess)
+                {
+                    activeDescendants[(desc.ProcessId, desc.CreationTime100ns)] = desc with
+                    {
+                        ImagePath = descOutcome.ObservedImagePath ?? desc.ImagePath
+                    };
+                }
+                else if (descOutcome.Status == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable)
+                {
+                    hasUnverifiableDescendant = true;
+                    detailParts.Add($"Previously tracked descendant PID {desc.ProcessId} ({desc.ExecutableName ?? "installer"}) could not be verified: {descOutcome.Detail}");
+                }
+            }
+        }
+
+        // 2. Discover newly spawned descendants from the root (even after root exit, because Windows retains
+        //    exited parent PIDs in th32ParentProcessID while creation-time bounds guard PID reuse)
+        //    and from any still-active descendants.
+        //    When PID reuse is detected, any child created at or after ObservedCreationTime100ns belongs
+        //    to the NEW unrelated process, not the original process.
+        var rootsToWalk = new List<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)>();
+        if (processId > 0 && expectedCreationTime100ns > 0)
+        {
+            long? upperBound = rootOutcome.Status == UpdateProcessInspectionStatus.PidReusedByDifferentProcess
+                ? rootOutcome.ObservedCreationTime100ns
+                : null;
+            rootsToWalk.Add((processId, expectedCreationTime100ns, upperBound));
+        }
+        else
+        {
+            observationIncomplete = true;
+            detailParts.Add("Root process identity is missing or incomplete; descendant process-tree inspection cannot be completed.");
+        }
+
+        foreach (var kvp in activeDescendants.Keys)
+        {
+            rootsToWalk.Add((kvp.Pid, kvp.CreationTime100ns, null));
+        }
+
+        if (rootsToWalk.Count > 0)
+        {
+            DescendantDiscoveryResult discovered = DiscoverDescendantsFromRoots(rootsToWalk);
+            foreach (TrackedUpdateProcessIdentity child in discovered.ActiveDescendants)
+            {
+                activeDescendants.TryAdd((child.ProcessId, child.CreationTime100ns), child);
+            }
+
+            if (discovered.HasUnverifiableDescendant)
+            {
+                hasUnverifiableDescendant = true;
+            }
+            if (discovered.ObservationIncomplete)
+            {
+                observationIncomplete = true;
+            }
+            if (!string.IsNullOrWhiteSpace(discovered.Detail))
+            {
+                detailParts.Add(discovered.Detail);
+            }
+        }
+
+        if (activeDescendants.Count > 0)
+        {
+            string names = string.Join(", ", activeDescendants.Values.Select(d => $"{d.ExecutableName ?? "installer"} (PID {d.ProcessId})"));
+            detailParts.Add($"Active installer descendant(s) detected: {names}.");
+        }
+
+        return new UpdateProcessInspectionResult(
+            RootStatus: rootOutcome.Status,
+            ProcessId: processId,
+            ObservedCreationTime100ns: rootOutcome.ObservedCreationTime100ns,
+            ObservedImagePath: rootOutcome.ObservedImagePath,
+            ActiveDescendants: activeDescendants.Values.ToList(),
+            HasUnverifiableDescendant: hasUnverifiableDescendant,
+            Detail: string.Join(" ", detailParts.Where(s => !string.IsNullOrWhiteSpace(s))),
+            ProcessTreeObservationIncomplete: observationIncomplete);
+    }
+
+    public DescendantDiscoveryResult DiscoverActiveDescendants(
+        int rootProcessId,
+        long rootCreationTime100ns)
+    {
+        if (rootProcessId <= 0 || rootCreationTime100ns <= 0)
+        {
+            return new DescendantDiscoveryResult(
+                Array.Empty<TrackedUpdateProcessIdentity>(),
+                ObservationIncomplete: true,
+                HasUnverifiableDescendant: false,
+                Detail: "Cannot enumerate descendants without valid root PID and creation time.");
+        }
+
+        return DiscoverDescendantsFromRoots([(rootProcessId, rootCreationTime100ns, null)]);
+    }
+
+    internal static bool TryReadProcessCreationTime(IntPtr processHandle, out long creationTime100ns, out DateTimeOffset creationTimeUtc)
+    {
+        creationTime100ns = 0;
+        creationTimeUtc = default;
+        if (processHandle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (!GetProcessTimes(processHandle, out System.Runtime.InteropServices.ComTypes.FILETIME creation, out _, out _, out _))
+        {
+            return false;
+        }
+
+        creationTime100ns = (((long)creation.dwHighDateTime) << 32) | unchecked((uint)creation.dwLowDateTime);
+        if (creationTime100ns <= 0)
+        {
+            return false;
+        }
+
+        creationTimeUtc = DateTimeOffset.FromFileTime(creationTime100ns).ToUniversalTime();
+        return true;
+    }
+
+    internal static bool TryReadProcessCreationTimeByPid(int processId, out long creationTime100ns, out DateTimeOffset creationTimeUtc)
+    {
+        creationTime100ns = 0;
+        creationTimeUtc = default;
+        if (processId <= 0)
+        {
+            return false;
+        }
+
+        IntPtr hProc = OpenProcess(ProcessQueryLimitedInformation, false, unchecked((uint)processId));
+        if (hProc == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryReadProcessCreationTime(hProc, out creationTime100ns, out creationTimeUtc);
+        }
+        finally
+        {
+            CloseHandle(hProc);
+        }
+    }
+
+    private SingleProcessInspectionOutcome InspectSingleProcess(
+        int processId,
+        long expectedCreationTime100ns,
+        string? expectedExecutableName)
+    {
+        if (_singleProcessOverride is not null)
+        {
+            return _singleProcessOverride(processId, expectedCreationTime100ns, expectedExecutableName);
+        }
+
+        if (processId <= 0 || expectedCreationTime100ns <= 0)
+        {
+            return new SingleProcessInspectionOutcome(
+                UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+                null,
+                null,
+                "Persisted process identity is incomplete (missing PID or creation time).");
+        }
+
+        IntPtr hProc = OpenProcess(ProcessQueryLimitedInformation, false, unchecked((uint)processId));
+        if (hProc == IntPtr.Zero)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ErrorInvalidParameter)
+            {
+                return new SingleProcessInspectionOutcome(
+                    UpdateProcessInspectionStatus.ProcessNotFound,
+                    null,
+                    null,
+                    $"Process PID {processId} does not currently exist (confirmed absent).");
+            }
+
+            if (err == ErrorAccessDenied)
+            {
+                return new SingleProcessInspectionOutcome(
+                    UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+                    null,
+                    null,
+                    $"Access denied inspecting PID {processId}; active execution cannot be excluded.");
+            }
+
+            return new SingleProcessInspectionOutcome(
+                UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+                null,
+                null,
+                $"OpenProcess failed for PID {processId} (Win32 error {err}).");
+        }
+
+        try
+        {
+            if (!GetProcessTimes(hProc, out System.Runtime.InteropServices.ComTypes.FILETIME creation, out _, out _, out _))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return new SingleProcessInspectionOutcome(
+                    UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+                    null,
+                    null,
+                    $"GetProcessTimes failed for PID {processId} (Win32 error {err}).");
+            }
+
+            long actualCreationTime100ns = (((long)creation.dwHighDateTime) << 32) | unchecked((uint)creation.dwLowDateTime);
+            if (actualCreationTime100ns != expectedCreationTime100ns)
+            {
+                return new SingleProcessInspectionOutcome(
+                    UpdateProcessInspectionStatus.PidReusedByDifferentProcess,
+                    actualCreationTime100ns,
+                    null,
+                    $"PID {processId} creation time mismatch (expected {expectedCreationTime100ns}, observed {actualCreationTime100ns}); PID was reused by a different process.");
+            }
+
+            if (!GetExitCodeProcess(hProc, out uint exitCode))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return new SingleProcessInspectionOutcome(
+                    UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+                    actualCreationTime100ns,
+                    null,
+                    $"GetExitCodeProcess failed for PID {processId} (Win32 error {err}).");
+            }
+
+            if (exitCode != StillActive)
+            {
+                return new SingleProcessInspectionOutcome(
+                    UpdateProcessInspectionStatus.ConfirmedProcessExited,
+                    actualCreationTime100ns,
+                    null,
+                    $"Process PID {processId} confirmed exited (exit code {unchecked((int)exitCode)}).");
+            }
+
+            string? observedImage = TryQueryFullProcessImageName(hProc);
+            if (!string.IsNullOrWhiteSpace(expectedExecutableName))
+            {
+                if (string.IsNullOrWhiteSpace(observedImage))
+                {
+                    return new SingleProcessInspectionOutcome(
+                        UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+                        actualCreationTime100ns,
+                        null,
+                        $"Unable to verify executable image path for PID {processId}.");
+                }
+
+                string actualFileName = Path.GetFileName(observedImage);
+                if (!actualFileName.Equals(expectedExecutableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new SingleProcessInspectionOutcome(
+                        UpdateProcessInspectionStatus.PidReusedByDifferentProcess,
+                        actualCreationTime100ns,
+                        observedImage,
+                        $"PID {processId} image mismatch (expected '{expectedExecutableName}', observed '{actualFileName}').");
+                }
+            }
+
+            return new SingleProcessInspectionOutcome(
+                UpdateProcessInspectionStatus.RunningMatchingProcess,
+                actualCreationTime100ns,
+                observedImage,
+                $"Confirmed active matching process PID {processId} ({observedImage ?? expectedExecutableName ?? "verified"}).");
+        }
+        finally
+        {
+            CloseHandle(hProc);
+        }
+    }
+
+    private DescendantDiscoveryResult DiscoverDescendantsFromRoots(
+        IReadOnlyList<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)> roots)
+    {
+        var results = new List<TrackedUpdateProcessIdentity>();
+        var issues = new List<string>();
+        bool observationIncomplete = false;
+        bool hasUnverifiableDescendant = false;
+
+        ProcessSnapshotReadResult snapshot = _snapshotReaderOverride is not null
+            ? _snapshotReaderOverride()
+            : ReadProcessSnapshotFromWindows();
+
+        if (!snapshot.Succeeded)
+        {
+            return new DescendantDiscoveryResult(
+                ActiveDescendants: results,
+                ObservationIncomplete: true,
+                HasUnverifiableDescendant: false,
+                Detail: snapshot.Error ?? "Process snapshot enumeration failed; installer descendants could not be observed.");
+        }
+
+        var childrenByParent = new Dictionary<int, List<(int Pid, string ExeName)>>();
+        foreach (SnapshotProcessEntry entry in snapshot.Entries)
+        {
+            if (entry.Pid > 0 && entry.ParentPid > 0 && entry.Pid != entry.ParentPid)
+            {
+                if (!childrenByParent.TryGetValue(entry.ParentPid, out var list))
+                {
+                    list = new List<(int, string)>();
+                    childrenByParent[entry.ParentPid] = list;
+                }
+                list.Add((entry.Pid, entry.ExeName));
+            }
+        }
+
+        var queue = new Queue<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)>();
+        var visitedPids = new HashSet<int>();
+        foreach (var r in roots)
+        {
+            if (r.Pid > 0 && r.MinCreationTime100ns > 0 && visitedPids.Add(r.Pid))
+            {
+                queue.Enqueue(r);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            var (parentPid, parentMinCreation100ns, parentMaxCreation100ns) = queue.Dequeue();
+            if (!childrenByParent.TryGetValue(parentPid, out var children))
+            {
+                continue;
+            }
+
+            foreach (var (childPid, exeName) in children)
+            {
+                if (!visitedPids.Add(childPid))
+                {
+                    continue;
+                }
+
+                ChildProcessProbeResult probe = _childProbeOverride is not null
+                    ? _childProbeOverride(childPid)
+                    : ProbeChildProcessOnWindows(childPid);
+
+                if (!probe.Exists)
+                {
+                    // Child already disappeared before OpenProcess -> no longer running.
+                    continue;
+                }
+
+                if (!probe.Accessible || !probe.CreationTime100ns.HasValue)
+                {
+                    // R-011C-02: NEVER silently omit an inaccessible/unverifiable descendant (e.g. elevated child)!
+                    hasUnverifiableDescendant = true;
+                    observationIncomplete = true;
+                    issues.Add($"Inaccessible candidate descendant PID {childPid} ({exeName}): {probe.Error ?? "access denied or creation time unreadable"}.");
+                    continue;
+                }
+
+                long childCreation100ns = probe.CreationTime100ns.Value;
+
+                // Crucial PID-reuse guards:
+                // 1) A genuine descendant cannot have been created BEFORE its parent.
+                // 2) If parent PID was reused at parentMaxCreation100ns, any child created at/after that time belongs to the new unrelated process.
+                if (childCreation100ns < parentMinCreation100ns
+                    || (parentMaxCreation100ns.HasValue && childCreation100ns >= parentMaxCreation100ns.Value))
+                {
+                    continue;
+                }
+
+                if (!probe.IsStillActive)
+                {
+                    // Confirmed exited child: still walk its children in case a grandchild outlived it!
+                    queue.Enqueue((childPid, childCreation100ns, null));
+                    continue;
+                }
+
+                string effectiveName = !string.IsNullOrWhiteSpace(probe.ImagePath)
+                    ? Path.GetFileName(probe.ImagePath)
+                    : exeName;
+
+                results.Add(new TrackedUpdateProcessIdentity(
+                    ProcessId: childPid,
+                    CreationTime100ns: childCreation100ns,
+                    ExecutableName: effectiveName,
+                    ImagePath: probe.ImagePath));
+
+                queue.Enqueue((childPid, childCreation100ns, null));
+            }
+        }
+
+        return new DescendantDiscoveryResult(
+            ActiveDescendants: results,
+            ObservationIncomplete: observationIncomplete,
+            HasUnverifiableDescendant: hasUnverifiableDescendant,
+            Detail: issues.Count > 0 ? string.Join(" ", issues) : null);
+    }
+
+    private static ProcessSnapshotReadResult ReadProcessSnapshotFromWindows()
+    {
+        IntPtr snapshot = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
+        if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1))
+        {
+            int err = Marshal.GetLastWin32Error();
+            return new ProcessSnapshotReadResult(
+                false,
+                Array.Empty<SnapshotProcessEntry>(),
+                $"CreateToolhelp32Snapshot failed (Win32 error {err}); process-tree observation is incomplete.");
+        }
+
+        try
+        {
+            var entries = new List<SnapshotProcessEntry>();
+            var entry = new ProcessEntry32W { dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>() };
+            if (!Process32FirstW(snapshot, ref entry))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return new ProcessSnapshotReadResult(
+                    false,
+                    Array.Empty<SnapshotProcessEntry>(),
+                    $"Process32FirstW failed (Win32 error {err}); process-tree observation is incomplete.");
+            }
+
+            do
+            {
+                entries.Add(new SnapshotProcessEntry(
+                    unchecked((int)entry.th32ProcessID),
+                    unchecked((int)entry.th32ParentProcessID),
+                    entry.szExeFile ?? string.Empty));
+                entry.dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>();
+            } while (Process32NextW(snapshot, ref entry));
+
+            return new ProcessSnapshotReadResult(true, entries);
+        }
+        finally
+        {
+            CloseHandle(snapshot);
+        }
+    }
+
+    private static ChildProcessProbeResult ProbeChildProcessOnWindows(int childPid)
+    {
+        IntPtr hChild = OpenProcess(ProcessQueryLimitedInformation, false, unchecked((uint)childPid));
+        if (hChild == IntPtr.Zero)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ErrorInvalidParameter)
+            {
+                return new ChildProcessProbeResult(Exists: false, Accessible: true, IsStillActive: false, CreationTime100ns: null, ImagePath: null);
+            }
+
+            return new ChildProcessProbeResult(
+                Exists: true,
+                Accessible: false,
+                IsStillActive: true,
+                CreationTime100ns: null,
+                ImagePath: null,
+                Error: err == ErrorAccessDenied ? "Access denied (e.g. elevated installer child)" : $"OpenProcess failed (Win32 error {err})");
+        }
+
+        try
+        {
+            if (!TryReadProcessCreationTime(hChild, out long childCreation100ns, out _))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return new ChildProcessProbeResult(
+                    Exists: true,
+                    Accessible: false,
+                    IsStillActive: true,
+                    CreationTime100ns: null,
+                    ImagePath: null,
+                    Error: $"GetProcessTimes failed (Win32 error {err})");
+            }
+
+            if (!GetExitCodeProcess(hChild, out uint exitCode))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return new ChildProcessProbeResult(
+                    Exists: true,
+                    Accessible: false,
+                    IsStillActive: true,
+                    CreationTime100ns: childCreation100ns,
+                    ImagePath: null,
+                    Error: $"GetExitCodeProcess failed (Win32 error {err})");
+            }
+
+            string? imagePath = TryQueryFullProcessImageName(hChild);
+            return new ChildProcessProbeResult(
+                Exists: true,
+                Accessible: true,
+                IsStillActive: exitCode == StillActive,
+                CreationTime100ns: childCreation100ns,
+                ImagePath: imagePath);
+        }
+        finally
+        {
+            CloseHandle(hChild);
+        }
+    }
+
+    private static string? TryQueryFullProcessImageName(IntPtr hProc)
+    {
+        char[] buf = new char[1024];
+        uint len = (uint)buf.Length;
+        if (!QueryFullProcessImageNameW(hProc, 0, buf, ref len) || len == 0)
+        {
+            return null;
+        }
+        return new string(buf, 0, (int)len);
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(
+        IntPtr hProcess,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpCreationTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpExitTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpKernelTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpUserTime);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, [Out] char[] lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32FirstW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32NextW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+}
+
+public sealed record InstalledPackageVersionObservation(
+    bool QuerySucceeded,
+    bool PackageFound,
+    string? ObservedVersion,
+    string? ErrorMessage = null);
+
+public interface IWinGetPackageVersionProvider
+{
+    InstalledPackageVersionObservation QueryInstalledVersion(
+        string winGetExecutablePath,
+        string packageId,
+        string source);
+}
+
+internal sealed class WinGetCommandPackageVersionProvider : IWinGetPackageVersionProvider
+{
+    private readonly ISecurityCommandRunner _runner;
+
+    public WinGetCommandPackageVersionProvider(ISecurityCommandRunner runner)
+    {
+        _runner = runner ?? throw new ArgumentNullException(nameof(runner));
+    }
+
+    public InstalledPackageVersionObservation QueryInstalledVersion(
+        string winGetExecutablePath,
+        string packageId,
+        string source)
+    {
+        if (string.IsNullOrWhiteSpace(winGetExecutablePath)
+            || !SecurityUpdateValidator.IsValidPackageId(packageId)
+            || !SecurityUpdateValidator.IsApprovedSource(source))
+        {
+            return new InstalledPackageVersionObservation(false, false, null, "Invalid WinGet executable or package parameters for version observation.");
+        }
+
+        // Strictly read-only WinGet query for exact installed version evidence.
+        CommandExecutionOutput output = _runner.RunProcess(
+            winGetExecutablePath,
+            ["list", "--id", packageId.Trim(), "--exact", "--source", source.Trim(), "--disable-interactivity"],
+            TimeSpan.FromSeconds(30));
+
+        if (!output.Started || output.TimedOut || output.CommunicationFailed || !string.IsNullOrWhiteSpace(output.LaunchError))
+        {
+            return new InstalledPackageVersionObservation(
+                false,
+                false,
+                null,
+                output.LaunchError ?? "WinGet version query did not complete cleanly.");
+        }
+
+        string combined = string.IsNullOrWhiteSpace(output.StdErr)
+            ? output.StdOut
+            : output.StdOut + "\n" + output.StdErr;
+
+        ParsedInstalledPackageQuery parsed = WinGetOutputParser.ParseInstalledPackageList(combined, packageId, source);
+        if (!parsed.HeaderRecognized)
+        {
+            return new InstalledPackageVersionObservation(
+                false,
+                false,
+                null,
+                parsed.AmbiguityReason ?? $"Unable to parse WinGet list output (exit code 0x{unchecked((uint)output.ExitCode):X8}).");
+        }
+
+        if (!parsed.PackageFound)
+        {
+            return new InstalledPackageVersionObservation(true, false, null, parsed.AmbiguityReason);
+        }
+
+        if (parsed.IsAmbiguous || string.IsNullOrWhiteSpace(parsed.ObservedVersion))
+        {
+            return new InstalledPackageVersionObservation(
+                false,
+                true,
+                null,
+                parsed.AmbiguityReason ?? "Observed package version was ambiguous or unknown.");
+        }
+
+        return new InstalledPackageVersionObservation(true, true, parsed.ObservedVersion);
+    }
+}
+
+/// <summary>
+/// Supported Windows OS boot-session evidence for verifying whether a real Windows reboot
+/// occurred strictly after an interrupted WinGet operation (011C-R3).
+/// Uses read-only kernel SystemTimeOfDayInformation.BootTime and optional PrefetchParameters\BootId.
+/// Never relies solely on application restart or wall-clock elapsed time, and never initiates a reboot.
+/// </summary>
+public sealed record WindowsBootSessionInfo(
+    bool IsAvailable,
+    DateTimeOffset? BootTimeUtc,
+    int? BootId,
+    string Source,
+    string? Error = null);
+
+public interface IWindowsBootSessionProvider
+{
+    WindowsBootSessionInfo GetCurrentBootSession();
+}
+
+public sealed class WindowsBootSessionProvider : IWindowsBootSessionProvider
+{
+    private const int SystemTimeOfDayInformationClass = 3;
+    private static readonly TimeSpan BootClockSkewMargin = TimeSpan.FromSeconds(5);
+
+    public WindowsBootSessionInfo GetCurrentBootSession()
+    {
+        try
+        {
+            var info = new SystemTimeOfDayInformation();
+            int size = Marshal.SizeOf<SystemTimeOfDayInformation>();
+            int ntStatus = NtQuerySystemInformation(SystemTimeOfDayInformationClass, ref info, size, out _);
+            if (ntStatus != 0 || info.BootTime <= 0)
+            {
+                return new WindowsBootSessionInfo(
+                    IsAvailable: false,
+                    BootTimeUtc: null,
+                    BootId: null,
+                    Source: "ntdll!NtQuerySystemInformation(SystemTimeOfDayInformation)",
+                    Error: $"Unable to query Windows kernel boot time (NTSTATUS 0x{unchecked((uint)ntStatus):X8}).");
+            }
+
+            DateTimeOffset bootUtc = DateTimeOffset.FromFileTime(info.BootTime).ToUniversalTime();
+            int? bootId = TryReadWindowsBootId();
+            string src = bootId.HasValue
+                ? $"Windows Kernel BootTime + BootId #{bootId.Value}"
+                : "Windows Kernel BootTime (SystemTimeOfDayInformation)";
+
+            return new WindowsBootSessionInfo(
+                IsAvailable: true,
+                BootTimeUtc: bootUtc,
+                BootId: bootId,
+                Source: src);
+        }
+        catch (Exception ex)
+        {
+            return new WindowsBootSessionInfo(
+                IsAvailable: false,
+                BootTimeUtc: null,
+                BootId: null,
+                Source: "Windows Kernel BootTime",
+                Error: $"Failed reading Windows boot-session evidence: {ex.Message}");
+        }
+    }
+
+    public static bool IsConfirmedSubsequentReboot(
+        DurableSoftwareUpdateOperationRecord record,
+        WindowsBootSessionInfo currentBoot,
+        out string detail)
+    {
+        if (!currentBoot.IsAvailable || !currentBoot.BootTimeUtc.HasValue)
+        {
+            detail = currentBoot.Error ?? "Reliable Windows boot-session evidence is currently unavailable.";
+            return false;
+        }
+
+        DateTimeOffset anchorUtc = record.CreatedAtUtc;
+        if (record.DispatchedAtUtc.HasValue && record.DispatchedAtUtc.Value > anchorUtc)
+        {
+            anchorUtc = record.DispatchedAtUtc.Value;
+        }
+        if (record.ProcessCreationTimeUtc.HasValue && record.ProcessCreationTimeUtc.Value > anchorUtc)
+        {
+            anchorUtc = record.ProcessCreationTimeUtc.Value;
+        }
+
+        if (record.BootId.HasValue && currentBoot.BootId.HasValue)
+        {
+            if (currentBoot.BootId.Value <= record.BootId.Value)
+            {
+                detail = $"Current Windows boot session (BootId #{currentBoot.BootId.Value}, booted {currentBoot.BootTimeUtc.Value:O}) matches or precedes the interrupted operation's boot session (BootId #{record.BootId.Value}); application restart alone does not establish a Windows reboot.";
+                return false;
+            }
+
+            if (currentBoot.BootTimeUtc.Value <= anchorUtc)
+            {
+                detail = $"Windows kernel boot timestamp ({currentBoot.BootTimeUtc.Value:O}) is not subsequent to the interrupted operation timestamp ({anchorUtc:O}).";
+                return false;
+            }
+
+            detail = $"Confirmed subsequent Windows reboot via {currentBoot.Source} (BootId #{record.BootId.Value} -> #{currentBoot.BootId.Value}, booted {currentBoot.BootTimeUtc.Value:O} after interruption at {anchorUtc:O}).";
+            return true;
+        }
+
+        if (currentBoot.BootTimeUtc.Value > anchorUtc + BootClockSkewMargin)
+        {
+            detail = $"Confirmed subsequent Windows reboot via {currentBoot.Source} (booted {currentBoot.BootTimeUtc.Value:O} strictly after interruption at {anchorUtc:O}).";
+            return true;
+        }
+
+        detail = $"Windows last booted at {currentBoot.BootTimeUtc.Value:O}, which is not subsequent to the interrupted operation at {anchorUtc:O}; a manual Windows reboot is required before clearing this lock.";
+        return false;
+    }
+
+    private static int? TryReadWindowsBootId()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
+                writable: false);
+            object? val = key?.GetValue("BootId");
+            return val is int i && i > 0 ? i : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemTimeOfDayInformation
+    {
+        public long BootTime;
+        public long CurrentTime;
+        public long TimeZoneBias;
+        public uint TimeZoneId;
+        public uint Reserved;
+        public ulong BootTimeBias;
+        public ulong SleepTimeBias;
+    }
+
+    [DllImport("ntdll.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int NtQuerySystemInformation(
+        int systemInformationClass,
+        ref SystemTimeOfDayInformation systemInformation,
+        int systemInformationLength,
+        out int returnLength);
+}
+
+/// <summary>
+/// Concurrency-safe coordinator for WinGet software updates and interrupted-update recovery (V-10 / 011C-R3).
+/// Kept strictly separate from privileged Windows servicing (ServicingOperationCoordinator).
+/// Enforces single-flight update/recovery execution and fail-closed blocking whenever any durable or
+/// in-memory WinGet operation remains unresolved.
+/// </summary>
+public interface ISoftwareUpdateCoordinator
+{
+    bool HasBlockingCondition(out string? blockingReason);
+    bool TryReserveUpdate(string batchId, out IDisposable? lease, out string? blockingReason);
+    bool TryReserveRecovery(string operationInstanceId, out IDisposable? lease, out string? blockingReason)
+    {
+        lease = null;
+        blockingReason = "Recovery reservation is not supported by this coordinator.";
+        return false;
+    }
+    void RegisterInMemoryUnresolvedCheck(Func<IReadOnlyList<DurableSoftwareUpdateOperationRecord>> unresolvedProvider);
+}
+
+public sealed class SoftwareUpdateCoordinator : ISoftwareUpdateCoordinator
+{
+    private readonly object _gate = new();
+    private readonly IPersistenceStore? _persistenceStore;
+    private Func<IReadOnlyList<DurableSoftwareUpdateOperationRecord>>? _inMemoryUnresolvedProvider;
+    private ActiveUpdateLease? _activeLease;
+
+    public SoftwareUpdateCoordinator(IPersistenceStore? persistenceStore = null)
+    {
+        _persistenceStore = persistenceStore;
+    }
+
+    public void RegisterInMemoryUnresolvedCheck(Func<IReadOnlyList<DurableSoftwareUpdateOperationRecord>> unresolvedProvider)
+    {
+        lock (_gate)
+        {
+            _inMemoryUnresolvedProvider = unresolvedProvider;
+        }
+    }
+
+    public bool HasBlockingCondition(out string? blockingReason)
+    {
+        lock (_gate)
+        {
+            return IsBlockedLocked(out blockingReason);
+        }
+    }
+
+    public bool TryReserveUpdate(string batchId, out IDisposable? lease, out string? blockingReason)
+    {
+        lease = null;
+        lock (_gate)
+        {
+            if (IsBlockedLocked(out blockingReason))
+            {
+                return false;
+            }
+
+            var created = new ActiveUpdateLease(this, batchId, isRecovery: false);
+            _activeLease = created;
+            lease = created;
+            blockingReason = null;
+            return true;
+        }
+    }
+
+    public bool TryReserveRecovery(string operationInstanceId, out IDisposable? lease, out string? blockingReason)
+    {
+        lease = null;
+        lock (_gate)
+        {
+            if (_activeLease is not null)
+            {
+                blockingReason = _activeLease.IsRecovery
+                    ? "Another interrupted-update recovery request is already in progress."
+                    : $"Cannot clear an interrupted update lock while WinGet update batch ('{_activeLease.BatchId}') is actively executing.";
+                return false;
+            }
+
+            var created = new ActiveUpdateLease(this, $"recovery:{operationInstanceId}", isRecovery: true);
+            _activeLease = created;
+            lease = created;
+            blockingReason = null;
+            return true;
+        }
+    }
+
+    private bool IsBlockedLocked(out string? blockingReason)
+    {
+        if (_activeLease is not null)
+        {
+            blockingReason = _activeLease.IsRecovery
+                ? "An interrupted-update lock recovery is currently in progress. Wait for recovery to complete before starting another update."
+                : $"Another WinGet software update batch ('{_activeLease.BatchId}') is already running. Wait for it to finish before starting another update.";
+            return true;
+        }
+
+        if (_inMemoryUnresolvedProvider is not null)
+        {
+            try
+            {
+                IReadOnlyList<DurableSoftwareUpdateOperationRecord> inMem = _inMemoryUnresolvedProvider();
+                if (inMem.Count > 0)
+                {
+                    DurableSoftwareUpdateOperationRecord latest = inMem[^1];
+                    blockingReason = FormatUnresolvedBlockingMessage(latest);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                blockingReason = $"Unable to verify unresolved WinGet update state ({ex.Message}); blocking new updates conservatively.";
+                return true;
+            }
+        }
+
+        if (_persistenceStore is not null)
+        {
+            try
+            {
+                IReadOnlyList<DurableSoftwareUpdateOperationRecord> durable = _persistenceStore.QueryUnresolvedSoftwareUpdateOperations();
+                if (durable.Count > 0)
+                {
+                    DurableSoftwareUpdateOperationRecord latest = durable[^1];
+                    blockingReason = FormatUnresolvedBlockingMessage(latest);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                blockingReason = $"Unable to read durable WinGet update safety records ({ex.Message}); blocking new updates until local storage is accessible.";
+                return true;
+            }
+        }
+
+        blockingReason = null;
+        return false;
+    }
+
+    private static string FormatUnresolvedBlockingMessage(DurableSoftwareUpdateOperationRecord record)
+    {
+        string pidPart = record.ProcessId.HasValue ? $" (PID {record.ProcessId.Value})" : string.Empty;
+        return $"A previous WinGet update for '{record.PackageId}' -> {record.TargetVersion}{pidPart} is unresolved in state {record.ReconciliationState}. Additional WinGet updates are blocked until read-only reconciliation confirms completion or you explicitly acknowledge and clear the interrupted lock.";
+    }
+
+    private void ReleaseLease(ActiveUpdateLease lease)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_activeLease, lease))
+            {
+                _activeLease = null;
+            }
+        }
+    }
+
+    private sealed class ActiveUpdateLease(SoftwareUpdateCoordinator owner, string batchId, bool isRecovery) : IDisposable
+    {
+        private int _released;
+        public string BatchId { get; } = batchId;
+        public bool IsRecovery { get; } = isRecovery;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+            {
+                owner.ReleaseLease(this);
+            }
+        }
+    }
+}

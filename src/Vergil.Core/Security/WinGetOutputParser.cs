@@ -11,6 +11,14 @@ public sealed record ParsedWinGetUpgradeTable(
     int UnknownVersionCount,
     int PinnedCount);
 
+public sealed record ParsedInstalledPackageQuery(
+    bool HeaderRecognized,
+    bool PackageFound,
+    string? ObservedVersion,
+    string? ObservedSource,
+    bool IsAmbiguous,
+    string? AmbiguityReason = null);
+
 public sealed record ClassifiedWinGetInstallOutcome(
     SecurityOperationStatus Status,
     bool RestartRequired,
@@ -189,6 +197,132 @@ public static partial class WinGetOutputParser
         }
 
         return new ParsedWinGetUpgradeTable(true, explicitNoUpdates, updates, unknownCount, pinnedCount);
+    }
+
+    /// <summary>
+    /// Parses read-only `winget list --id &lt;packageId&gt; --exact --source &lt;source&gt; --disable-interactivity`
+    /// output to obtain fresh observed installed-version evidence (V-10).
+    /// Supports both 4-column (Name, Id, Version, Source) and 5-column (Name, Id, Version, Available, Source)
+    /// WinGet tables across Windows locales, and rejects truncated or unknown versions conservatively.
+    /// </summary>
+    public static ParsedInstalledPackageQuery ParseInstalledPackageList(
+        string? rawOutput,
+        string expectedPackageId,
+        string? expectedSource = null)
+    {
+        if (string.IsNullOrWhiteSpace(expectedPackageId))
+        {
+            return new ParsedInstalledPackageQuery(false, false, null, null, true, "Expected package ID was empty.");
+        }
+
+        string cleaned = CleanTerminalOutput(rawOutput);
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            return new ParsedInstalledPackageQuery(false, false, null, null, false, "WinGet list output was empty.");
+        }
+
+        string lower = cleaned.ToLowerInvariant();
+        if (lower.Contains("no installed package found matching input criteria", StringComparison.Ordinal)
+            || lower.Contains("nessun pacchetto installato trovato", StringComparison.Ordinal)
+            || lower.Contains("kein installiertes paket gefunden", StringComparison.Ordinal)
+            || lower.Contains("aucun package installé", StringComparison.Ordinal)
+            || lower.Contains("no se encontró ningún paquete instalado", StringComparison.Ordinal))
+        {
+            return new ParsedInstalledPackageQuery(true, false, null, null, false, "Package not currently reported as installed.");
+        }
+
+        string[] lines = cleaned.Split('\n');
+        int sepIdx = Array.FindIndex(lines, IsSeparatorRuleLine);
+        if (sepIdx < 1)
+        {
+            return new ParsedInstalledPackageQuery(false, false, null, null, false, "Unable to recognize WinGet list table header.");
+        }
+
+        string header = lines[sepIdx - 1];
+        MatchCollection headerTokens = ColumnHeaderTokenRegex().Matches(header);
+        if (headerTokens.Count < 3)
+        {
+            return new ParsedInstalledPackageQuery(false, false, null, null, false, "WinGet list header has fewer than 3 columns.");
+        }
+
+        int colCount = Math.Min(headerTokens.Count, 5);
+        int[] starts = new int[colCount];
+        for (int c = 0; c < colCount; c++)
+        {
+            starts[c] = headerTokens[c].Index;
+        }
+
+        var matches = new List<(string Version, string Source)>();
+        for (int i = sepIdx + 1; i < lines.Length; i++)
+        {
+            string row = lines[i];
+            if (string.IsNullOrWhiteSpace(row) || StartsWithFooterCount(row) || row.Length <= starts[2])
+            {
+                break;
+            }
+
+            string id = SliceColumn(row, starts[1], starts[2]);
+            if (!id.Equals(expectedPackageId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string version = colCount >= 4
+                ? SliceColumn(row, starts[2], starts[3])
+                : SliceColumn(row, starts[2], row.Length);
+
+            string source = colCount switch
+            {
+                >= 5 => SliceColumn(row, starts[4], row.Length),
+                4 => SliceColumn(row, starts[3], row.Length),
+                _ => string.Empty
+            };
+
+            if (!string.IsNullOrWhiteSpace(expectedSource)
+                && !string.IsNullOrWhiteSpace(source)
+                && !source.Equals(expectedSource.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            matches.Add((version, source));
+        }
+
+        if (matches.Count == 0)
+        {
+            return new ParsedInstalledPackageQuery(true, false, null, null, false, $"Package '{expectedPackageId}' was not found in WinGet list output.");
+        }
+
+        if (matches.Count > 1)
+        {
+            return new ParsedInstalledPackageQuery(true, true, null, null, true, $"Multiple rows matched '{expectedPackageId}' in WinGet list output.");
+        }
+
+        string observed = matches[0].Version.Trim();
+        string observedSource = matches[0].Source.Trim();
+
+        if (string.IsNullOrWhiteSpace(observed)
+            || observed.Equals("Unknown", StringComparison.OrdinalIgnoreCase)
+            || observed.Contains('\u2026')
+            || observed.StartsWith('<')
+            || observed.StartsWith('>'))
+        {
+            return new ParsedInstalledPackageQuery(
+                true,
+                true,
+                null,
+                string.IsNullOrWhiteSpace(observedSource) ? null : observedSource,
+                true,
+                $"Observed installed version '{observed}' for '{expectedPackageId}' is unknown or truncated.");
+        }
+
+        return new ParsedInstalledPackageQuery(
+            true,
+            true,
+            observed,
+            string.IsNullOrWhiteSpace(observedSource) ? null : observedSource,
+            false,
+            null);
     }
 
     public static ClassifiedWinGetInstallOutcome ClassifyWinGetUpgradeResult(

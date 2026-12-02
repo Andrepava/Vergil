@@ -22,7 +22,7 @@ namespace Vergil.Infrastructure.Persistence;
 /// </summary>
 public sealed class SqlitePersistenceStore : IPersistenceStore
 {
-    public const int CurrentSchemaVersion = 6;
+    public const int CurrentSchemaVersion = 7;
     public const int DefaultTelemetryRetentionDays = 7;
     public const int DefaultActivityRetentionDays = 90;
     public const int DefaultTelemetryQueueCapacity = 256;
@@ -37,6 +37,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         ClearTelemetry,
         ClearActivity,
         DurableServicingWrite,
+        DurableSoftwareUpdateWrite,
         Retention,
         Shutdown
     }
@@ -61,6 +62,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         public TaskCompletionSource<int>? RetentionTcs { get; init; }
         public TaskCompletionSource<bool>? ShutdownTcs { get; init; }
         public DurableServicingOperationRecord? ServicingRecord { get; init; }
+        public DurableSoftwareUpdateOperationRecord? SoftwareUpdateRecord { get; init; }
         public DateTimeOffset RetentionNowUtc { get; init; }
         public ClearOperationState ClearState { get; set; } = ClearOperationState.Queued;
         public ClearDataResult? CompletedClearResult { get; set; }
@@ -628,9 +630,117 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             currentVersion = 6;
         }
 
+        if (currentVersion < 7)
+        {
+            using SqliteTransaction tx = conn.BeginTransaction();
+            using var mig7 = conn.CreateCommand();
+            mig7.Transaction = tx;
+            mig7.CommandText = """
+                CREATE TABLE IF NOT EXISTS software_update_operations (
+                    operation_instance_id TEXT PRIMARY KEY,
+                    batch_id TEXT NOT NULL,
+                    package_id TEXT NOT NULL,
+                    package_name TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    installed_version_before TEXT NULL,
+                    target_version TEXT NOT NULL,
+                    observed_installed_version_after TEXT NULL,
+                    created_at_utc TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    dispatched_at_utc TEXT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    process_id INTEGER NULL,
+                    process_creation_time_100ns INTEGER NULL,
+                    process_creation_time_utc TEXT NULL,
+                    expected_executable_path TEXT NULL,
+                    descendant_processes_json TEXT NOT NULL DEFAULT '[]',
+                    reconciliation_state TEXT NOT NULL,
+                    is_resolved INTEGER NOT NULL,
+                    terminal_status TEXT NULL,
+                    exit_code INTEGER NULL,
+                    restart_required INTEGER NOT NULL DEFAULT 0,
+                    terminal_evidence TEXT NULL,
+                    reason TEXT NULL,
+                    boot_id INTEGER NULL,
+                    recovery_timestamp_utc TEXT NULL,
+                    reboot_evidence_required INTEGER NOT NULL DEFAULT 0,
+                    reboot_evidence_established INTEGER NOT NULL DEFAULT 0,
+                    descendant_evidence_corrupted INTEGER NOT NULL DEFAULT 0,
+                    process_tree_observation_incomplete INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sw_update_ops_unresolved
+                    ON software_update_operations (is_resolved, updated_at_ms DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_sw_update_ops_package
+                    ON software_update_operations (package_id, updated_at_ms DESC);
+                """;
+            mig7.ExecuteNonQuery();
+
+            using var recordMig7 = conn.CreateCommand();
+            recordMig7.Transaction = tx;
+            recordMig7.CommandText = """
+                INSERT INTO schema_migrations (version, applied_at_utc, description)
+                VALUES (@ver, @ts, @desc);
+                """;
+            recordMig7.Parameters.AddWithValue("@ver", 7);
+            recordMig7.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToString("O"));
+            recordMig7.Parameters.AddWithValue("@desc", "Add durable software_update_operations table for WinGet timeout and restart reconciliation (V-10 / 011C-R3)");
+            recordMig7.ExecuteNonQuery();
+
+            tx.Commit();
+            currentVersion = 7;
+        }
+
+        // Non-destructive column guard for any pre-R3 local v7 database created during 011C development.
+        EnsureSoftwareUpdateRecoveryColumns(conn);
+
         lock (_statusSync)
         {
             _schemaVersion = currentVersion;
+        }
+    }
+
+    private static void EnsureSoftwareUpdateRecoveryColumns(SqliteConnection conn)
+    {
+        var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var pragma = conn.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA table_info(software_update_operations);";
+            using var reader = pragma.ExecuteReader();
+            while (reader.Read())
+            {
+                if (!reader.IsDBNull(1))
+                {
+                    existingCols.Add(reader.GetString(1));
+                }
+            }
+        }
+
+        if (existingCols.Count == 0)
+        {
+            return;
+        }
+
+        (string Col, string AlterSql)[] required =
+        [
+            ("boot_id", "ALTER TABLE software_update_operations ADD COLUMN boot_id INTEGER NULL;"),
+            ("recovery_timestamp_utc", "ALTER TABLE software_update_operations ADD COLUMN recovery_timestamp_utc TEXT NULL;"),
+            ("reboot_evidence_required", "ALTER TABLE software_update_operations ADD COLUMN reboot_evidence_required INTEGER NOT NULL DEFAULT 0;"),
+            ("reboot_evidence_established", "ALTER TABLE software_update_operations ADD COLUMN reboot_evidence_established INTEGER NOT NULL DEFAULT 0;"),
+            ("descendant_evidence_corrupted", "ALTER TABLE software_update_operations ADD COLUMN descendant_evidence_corrupted INTEGER NOT NULL DEFAULT 0;"),
+            ("process_tree_observation_incomplete", "ALTER TABLE software_update_operations ADD COLUMN process_tree_observation_incomplete INTEGER NOT NULL DEFAULT 0;")
+        ];
+
+        foreach (var (col, sql) in required)
+        {
+            if (!existingCols.Contains(col))
+            {
+                using var alter = conn.CreateCommand();
+                alter.CommandText = sql;
+                alter.ExecuteNonQuery();
+            }
         }
     }
 
@@ -914,6 +1024,87 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         }
     }
 
+    public Task<PersistenceWriteResult> SaveSoftwareUpdateOperationDurableAsync(
+        DurableSoftwareUpdateOperationRecord record,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return Task.FromResult(new PersistenceWriteResult(false, "Persistence store has been disposed."));
+        }
+
+        TaskCompletionSource<PersistenceWriteResult> tcs;
+        PersistenceFailureNotice? rejectionNotice = null;
+        lock (_queueSync)
+        {
+            if (!_acceptingWrites || _writerExited)
+            {
+                return Task.FromResult(new PersistenceWriteResult(false, "Persistence store is shutting down and cannot persist software update state."));
+            }
+
+            if (_pendingBoundedControlCount >= _controlQueueCapacity)
+            {
+                string msg = $"Persistence control queue is saturated ({_controlQueueCapacity} pending items); critical software update record could not be accepted.";
+                rejectionNotice = RecordWriteFailureLocked("write:softwareUpdate", msg, isReliableFailure: true, wasQueueRejection: true);
+                RecordFailureMessageOnly(msg);
+                tcs = null!;
+            }
+            else
+            {
+                tcs = new TaskCompletionSource<PersistenceWriteResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                long seq = ++_nextSeq;
+                EnqueueControlItemLocked(new ControlWorkItem
+                {
+                    Seq = seq,
+                    Kind = ControlWorkKind.DurableSoftwareUpdateWrite,
+                    SoftwareUpdateRecord = record,
+                    DurableWriteTcs = tcs,
+                    CountedInBoundedControl = true
+                });
+                _pendingBoundedControlCount++;
+            }
+        }
+
+        if (rejectionNotice is not null)
+        {
+            NotifyPersistenceFailureNonRecursive(rejectionNotice);
+            return Task.FromResult(new PersistenceWriteResult(false, rejectionNotice.Message, QueueFull: true));
+        }
+
+        if (!cancellationToken.CanBeCanceled)
+        {
+            return tcs.Task;
+        }
+
+        return WaitWithCancellationAsync(tcs.Task, cancellationToken);
+    }
+
+    public PersistenceWriteResult SaveSoftwareUpdateOperationDurable(
+        DurableSoftwareUpdateOperationRecord record,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _writerAbortCts.Token);
+            timeoutCts.CancelAfter(DefaultSyncControlTimeout);
+            return SaveSoftwareUpdateOperationDurableAsync(record, timeoutCts.Token).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new PersistenceWriteResult(false, "Durable software update persistence was cancelled.");
+        }
+        catch (OperationCanceledException)
+        {
+            return new PersistenceWriteResult(false, "Timed out waiting for durable software update persistence acknowledgement.");
+        }
+        catch (Exception ex)
+        {
+            return new PersistenceWriteResult(false, $"Durable software update persistence failed: {ex.Message}");
+        }
+    }
+
     private static async Task<PersistenceWriteResult> WaitWithCancellationAsync(
         Task<PersistenceWriteResult> task,
         CancellationToken cancellationToken)
@@ -1034,7 +1225,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     switch (ctrlHead.Kind)
                     {
                         case ControlWorkKind.DurableServicingWrite:
-                            // Critical servicing safety writes never wait behind lossy telemetry bursts.
+                        case ControlWorkKind.DurableSoftwareUpdateWrite:
+                            // Critical servicing/update safety writes never wait behind lossy telemetry bursts.
                             return (DequeueControlLocked(), null);
 
                         case ControlWorkKind.ClearTelemetry:
@@ -1210,6 +1402,22 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     lock (_queueSync)
                     {
                         failNotice = RecordWriteFailureLocked("write:servicing", writeRes.Error ?? "Durable servicing write failed.", isReliableFailure: true, wasQueueRejection: false);
+                    }
+                    NotifyPersistenceFailureNonRecursive(failNotice);
+                }
+                control.DurableWriteTcs?.TrySetResult(writeRes);
+                return false;
+            }
+
+            case ControlWorkKind.DurableSoftwareUpdateWrite:
+            {
+                PersistenceWriteResult writeRes = ExecuteUpsertSoftwareUpdateOperationSync(control.SoftwareUpdateRecord!);
+                PersistenceFailureNotice? failNotice = null;
+                if (!writeRes.Succeeded)
+                {
+                    lock (_queueSync)
+                    {
+                        failNotice = RecordWriteFailureLocked("write:softwareUpdate", writeRes.Error ?? "Durable software update write failed.", isReliableFailure: true, wasQueueRejection: false);
                     }
                     NotifyPersistenceFailureNonRecursive(failNotice);
                 }
@@ -2587,6 +2795,408 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             Reason: reason);
     }
 
+    private PersistenceWriteResult ExecuteUpsertSoftwareUpdateOperationSync(DurableSoftwareUpdateOperationRecord record)
+    {
+        try
+        {
+            _beforeOperationHook?.Invoke("write:softwareUpdate");
+            using SqliteConnection conn = OpenConfiguredConnection();
+
+            using (var syncCmd = conn.CreateCommand())
+            {
+                syncCmd.CommandText = "PRAGMA synchronous = FULL;";
+                syncCmd.ExecuteNonQuery();
+            }
+
+            using SqliteTransaction tx = conn.BeginTransaction();
+
+            // Enforce monotonic durable state transitions and monotonic preservation of historical uncertainty
+            // flags and valid descendant identities so resolved rows cannot be overwritten and prior uncertainty
+            // evidence (corrupted descendant history or incomplete process-tree observation) can never be cleared.
+            IReadOnlyList<TrackedUpdateProcessIdentity> existingValidDescendants = Array.Empty<TrackedUpdateProcessIdentity>();
+            bool existingDescendantCorrupted = false;
+            bool existingObservationIncomplete = false;
+
+            using (var checkCmd = conn.CreateCommand())
+            {
+                checkCmd.Transaction = tx;
+                checkCmd.CommandText = """
+                    SELECT reconciliation_state, is_resolved, dispatched_at_utc,
+                           descendant_processes_json, descendant_evidence_corrupted, process_tree_observation_incomplete
+                    FROM software_update_operations
+                    WHERE operation_instance_id = @instanceId;
+                    """;
+                checkCmd.Parameters.AddWithValue("@instanceId", record.OperationInstanceId);
+                using var existingReader = checkCmd.ExecuteReader();
+                if (existingReader.Read())
+                {
+                    string existingStateStr = existingReader.GetString(0);
+                    bool existingResolved = existingReader.GetInt64(1) != 0;
+                    bool existingHasDispatch = !existingReader.IsDBNull(2);
+
+                    if (existingResolved)
+                    {
+                        tx.Rollback();
+                        string staleMsg = $"Rejected stale software update state write for '{record.OperationInstanceId}': row is already resolved in state '{existingStateStr}' and cannot transition to '{record.ReconciliationState}'.";
+                        return new PersistenceWriteResult(false, staleMsg);
+                    }
+
+                    if (Enum.TryParse<SoftwareUpdateReconciliationState>(existingStateStr, true, out SoftwareUpdateReconciliationState existingState))
+                    {
+                        bool illegalRegression =
+                            ((existingHasDispatch || existingState != SoftwareUpdateReconciliationState.IntentPersisted)
+                                && record.ReconciliationState == SoftwareUpdateReconciliationState.IntentPersisted)
+                            || (existingState is SoftwareUpdateReconciliationState.Running
+                                    or SoftwareUpdateReconciliationState.TimedOutPendingReconciliation
+                                    or SoftwareUpdateReconciliationState.CommunicationOrObservationFailed
+                                    or SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation
+                                && record.ReconciliationState is SoftwareUpdateReconciliationState.Dispatching
+                                    or SoftwareUpdateReconciliationState.ConfirmedLaunchFailure);
+
+                        if (illegalRegression)
+                        {
+                            tx.Rollback();
+                            string regressMsg = $"Rejected stale software update state regression for '{record.OperationInstanceId}': '{existingState}' -> '{record.ReconciliationState}'.";
+                            return new PersistenceWriteResult(false, regressMsg);
+                        }
+                    }
+
+                    string? existingRawDescJson = existingReader.IsDBNull(3) ? null : existingReader.GetString(3);
+                    (existingValidDescendants, bool existingJsonCorrupted) = ParsePersistedDescendants(existingRawDescJson);
+                    bool existingCorruptedCol = !existingReader.IsDBNull(4) && existingReader.GetInt64(4) != 0;
+                    bool existingIncompleteCol = !existingReader.IsDBNull(5) && existingReader.GetInt64(5) != 0;
+
+                    existingDescendantCorrupted = existingCorruptedCol || existingJsonCorrupted;
+                    existingObservationIncomplete = existingIncompleteCol;
+                }
+            }
+
+            (IReadOnlyList<TrackedUpdateProcessIdentity> incomingValidDescendants, bool incomingHasInvalidEntries) =
+                SanitizeDescendants(record.DescendantProcesses);
+            IReadOnlyList<TrackedUpdateProcessIdentity> mergedValidDescendants =
+                MergeValidDescendants(existingValidDescendants, incomingValidDescendants);
+
+            bool mergedDescendantCorrupted =
+                record.DescendantEvidenceCorrupted || existingDescendantCorrupted || incomingHasInvalidEntries;
+            bool mergedObservationIncomplete =
+                record.ProcessTreeObservationIncomplete || existingObservationIncomplete;
+
+            string descendantsJson = JsonSerializer.Serialize(mergedValidDescendants);
+
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO software_update_operations (
+                    operation_instance_id, batch_id, package_id, package_name, source,
+                    installed_version_before, target_version, observed_installed_version_after,
+                    created_at_utc, created_at_ms, dispatched_at_utc, updated_at_utc, updated_at_ms,
+                    process_id, process_creation_time_100ns, process_creation_time_utc,
+                    expected_executable_path, descendant_processes_json,
+                    reconciliation_state, is_resolved, terminal_status, exit_code, restart_required,
+                    terminal_evidence, reason,
+                    boot_id, recovery_timestamp_utc, reboot_evidence_required, reboot_evidence_established,
+                    descendant_evidence_corrupted, process_tree_observation_incomplete)
+                VALUES (
+                    @instanceId, @batchId, @pkgId, @pkgName, @source,
+                    @verBefore, @targetVer, @observedAfter,
+                    @createdUtc, @createdMs, @dispatchedUtc, @updatedUtc, @updatedMs,
+                    @pid, @procCtime100ns, @procCtimeUtc,
+                    @expectedExe, @descendantsJson,
+                    @state, @isResolved, @terminalStatus, @exitCode, @restartRequired,
+                    @terminalEvidence, @reason,
+                    @bootId, @recoveryTsUtc, @rebootReq, @rebootEst,
+                    @descCorrupted, @obsIncomplete)
+                ON CONFLICT(operation_instance_id) DO UPDATE SET
+                    observed_installed_version_after = COALESCE(excluded.observed_installed_version_after, software_update_operations.observed_installed_version_after),
+                    dispatched_at_utc = COALESCE(excluded.dispatched_at_utc, software_update_operations.dispatched_at_utc),
+                    updated_at_utc = excluded.updated_at_utc,
+                    updated_at_ms = excluded.updated_at_ms,
+                    process_id = COALESCE(excluded.process_id, software_update_operations.process_id),
+                    process_creation_time_100ns = COALESCE(excluded.process_creation_time_100ns, software_update_operations.process_creation_time_100ns),
+                    process_creation_time_utc = COALESCE(excluded.process_creation_time_utc, software_update_operations.process_creation_time_utc),
+                    expected_executable_path = COALESCE(excluded.expected_executable_path, software_update_operations.expected_executable_path),
+                    descendant_processes_json = excluded.descendant_processes_json,
+                    reconciliation_state = excluded.reconciliation_state,
+                    is_resolved = excluded.is_resolved,
+                    terminal_status = COALESCE(excluded.terminal_status, software_update_operations.terminal_status),
+                    exit_code = COALESCE(excluded.exit_code, software_update_operations.exit_code),
+                    restart_required = CASE WHEN excluded.restart_required <> 0 THEN 1 ELSE software_update_operations.restart_required END,
+                    terminal_evidence = COALESCE(excluded.terminal_evidence, software_update_operations.terminal_evidence),
+                    reason = excluded.reason,
+                    boot_id = COALESCE(software_update_operations.boot_id, excluded.boot_id),
+                    recovery_timestamp_utc = COALESCE(excluded.recovery_timestamp_utc, software_update_operations.recovery_timestamp_utc),
+                    reboot_evidence_required = CASE WHEN excluded.reboot_evidence_required <> 0 THEN 1 ELSE software_update_operations.reboot_evidence_required END,
+                    reboot_evidence_established = CASE WHEN excluded.reboot_evidence_established <> 0 THEN 1 ELSE software_update_operations.reboot_evidence_established END,
+                    descendant_evidence_corrupted = CASE WHEN excluded.descendant_evidence_corrupted <> 0 THEN 1 ELSE software_update_operations.descendant_evidence_corrupted END,
+                    process_tree_observation_incomplete = CASE WHEN excluded.process_tree_observation_incomplete <> 0 THEN 1 ELSE software_update_operations.process_tree_observation_incomplete END;
+                """;
+            cmd.Parameters.AddWithValue("@instanceId", record.OperationInstanceId);
+            cmd.Parameters.AddWithValue("@batchId", record.BatchId);
+            cmd.Parameters.AddWithValue("@pkgId", record.PackageId);
+            cmd.Parameters.AddWithValue("@pkgName", record.PackageName);
+            cmd.Parameters.AddWithValue("@source", record.Source);
+            cmd.Parameters.AddWithValue("@verBefore", (object?)record.InstalledVersionBefore ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@targetVer", record.TargetVersion);
+            cmd.Parameters.AddWithValue("@observedAfter", (object?)record.ObservedInstalledVersionAfter ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@createdUtc", record.CreatedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@createdMs", record.CreatedAtUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@dispatchedUtc", record.DispatchedAtUtc.HasValue ? record.DispatchedAtUtc.Value.ToString("O") : DBNull.Value);
+            cmd.Parameters.AddWithValue("@updatedUtc", record.UpdatedAtUtc.ToString("O"));
+            cmd.Parameters.AddWithValue("@updatedMs", record.UpdatedAtUtc.ToUnixTimeMilliseconds());
+            cmd.Parameters.AddWithValue("@pid", record.ProcessId.HasValue ? record.ProcessId.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@procCtime100ns", record.ProcessCreationTime100ns.HasValue ? record.ProcessCreationTime100ns.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@procCtimeUtc", record.ProcessCreationTimeUtc.HasValue ? record.ProcessCreationTimeUtc.Value.ToString("O") : DBNull.Value);
+            cmd.Parameters.AddWithValue("@expectedExe", (object?)record.ExpectedExecutablePath ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@descendantsJson", descendantsJson);
+            cmd.Parameters.AddWithValue("@state", record.ReconciliationState.ToString());
+            cmd.Parameters.AddWithValue("@isResolved", record.IsResolved ? 1 : 0);
+            cmd.Parameters.AddWithValue("@terminalStatus", record.TerminalStatus.HasValue ? record.TerminalStatus.Value.ToString() : DBNull.Value);
+            cmd.Parameters.AddWithValue("@exitCode", record.ExitCode.HasValue ? record.ExitCode.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@restartRequired", record.RestartRequired ? 1 : 0);
+            cmd.Parameters.AddWithValue("@terminalEvidence", (object?)record.TerminalEvidence ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@reason", (object?)record.Reason ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@bootId", record.BootId.HasValue ? record.BootId.Value : DBNull.Value);
+            cmd.Parameters.AddWithValue("@recoveryTsUtc", record.RecoveryTimestampUtc.HasValue ? record.RecoveryTimestampUtc.Value.ToString("O") : DBNull.Value);
+            cmd.Parameters.AddWithValue("@rebootReq", record.RebootEvidenceRequired ? 1 : 0);
+            cmd.Parameters.AddWithValue("@rebootEst", record.RebootEvidenceEstablished ? 1 : 0);
+            cmd.Parameters.AddWithValue("@descCorrupted", mergedDescendantCorrupted ? 1 : 0);
+            cmd.Parameters.AddWithValue("@obsIncomplete", mergedObservationIncomplete ? 1 : 0);
+            cmd.ExecuteNonQuery();
+
+            tx.Commit();
+            MarkHealthy();
+            return new PersistenceWriteResult(true);
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Durable software update operation write failed", ex, attemptEventLog: false);
+            return new PersistenceWriteResult(false, $"Durable software update operation write failed: {ex.Message}");
+        }
+    }
+
+    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> QueryUnresolvedSoftwareUpdateOperations()
+    {
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            var list = new List<DurableSoftwareUpdateOperationRecord>();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT operation_instance_id, batch_id, package_id, package_name, source,
+                       installed_version_before, target_version, observed_installed_version_after,
+                       created_at_utc, dispatched_at_utc, updated_at_utc,
+                       process_id, process_creation_time_100ns, process_creation_time_utc,
+                       expected_executable_path, descendant_processes_json,
+                       reconciliation_state, is_resolved, terminal_status, exit_code, restart_required,
+                       terminal_evidence, reason,
+                       boot_id, recovery_timestamp_utc, reboot_evidence_required, reboot_evidence_established,
+                       descendant_evidence_corrupted, process_tree_observation_incomplete
+                FROM software_update_operations
+                WHERE is_resolved = 0
+                ORDER BY created_at_ms ASC, operation_instance_id ASC;
+                """;
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadSoftwareUpdateOperationRecord(reader));
+            }
+            return list;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Unresolved software update operations query failed", ex, attemptEventLog: false);
+            throw new PersistenceOperationException($"Failed to query unresolved software update operations: {ex.Message}", ex);
+        }
+    }
+
+    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> QueryRecentSoftwareUpdateOperations(int maxRows = 50)
+    {
+        int capped = Math.Clamp(maxRows, 1, 500);
+        try
+        {
+            using SqliteConnection conn = OpenConfiguredConnection();
+            var list = new List<DurableSoftwareUpdateOperationRecord>();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT operation_instance_id, batch_id, package_id, package_name, source,
+                       installed_version_before, target_version, observed_installed_version_after,
+                       created_at_utc, dispatched_at_utc, updated_at_utc,
+                       process_id, process_creation_time_100ns, process_creation_time_utc,
+                       expected_executable_path, descendant_processes_json,
+                       reconciliation_state, is_resolved, terminal_status, exit_code, restart_required,
+                       terminal_evidence, reason,
+                       boot_id, recovery_timestamp_utc, reboot_evidence_required, reboot_evidence_established,
+                       descendant_evidence_corrupted, process_tree_observation_incomplete
+                FROM software_update_operations
+                ORDER BY updated_at_ms DESC, operation_instance_id DESC
+                LIMIT @limit;
+                """;
+            cmd.Parameters.AddWithValue("@limit", capped);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(ReadSoftwareUpdateOperationRecord(reader));
+            }
+            return list;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure("Recent software update operations query failed", ex, attemptEventLog: false);
+            return Array.Empty<DurableSoftwareUpdateOperationRecord>();
+        }
+    }
+
+    private static DurableSoftwareUpdateOperationRecord ReadSoftwareUpdateOperationRecord(SqliteDataReader reader)
+    {
+        string instanceId = reader.GetString(0);
+        string batchId = reader.GetString(1);
+        string pkgId = reader.GetString(2);
+        string pkgName = reader.GetString(3);
+        string source = reader.GetString(4);
+        string? verBefore = reader.IsDBNull(5) ? null : reader.GetString(5);
+        string targetVer = reader.GetString(6);
+        string? observedAfter = reader.IsDBNull(7) ? null : reader.GetString(7);
+        DateTimeOffset createdUtc = DateTimeOffset.TryParse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var cDt)
+            ? cDt
+            : DateTimeOffset.UtcNow;
+        DateTimeOffset? dispatchedUtc = reader.IsDBNull(9)
+            ? null
+            : (DateTimeOffset.TryParse(reader.GetString(9), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dDt) ? dDt : null);
+        DateTimeOffset updatedUtc = DateTimeOffset.TryParse(reader.GetString(10), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var uDt)
+            ? uDt
+            : createdUtc;
+        int? pid = reader.IsDBNull(11) ? null : reader.GetInt32(11);
+        long? procCtime100ns = reader.IsDBNull(12) ? null : reader.GetInt64(12);
+        DateTimeOffset? procCtimeUtc = reader.IsDBNull(13)
+            ? null
+            : (DateTimeOffset.TryParse(reader.GetString(13), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var pDt) ? pDt : null);
+        string? expectedExe = reader.IsDBNull(14) ? null : reader.GetString(14);
+        string? rawDescJson = reader.IsDBNull(15) ? null : reader.GetString(15);
+        (IReadOnlyList<TrackedUpdateProcessIdentity> descendants, bool jsonDescendantCorrupted) =
+            ParsePersistedDescendants(rawDescJson);
+
+        SoftwareUpdateReconciliationState state = Enum.TryParse<SoftwareUpdateReconciliationState>(reader.GetString(16), ignoreCase: true, out var parsedState)
+            ? parsedState
+            : SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation;
+        bool isResolved = reader.GetInt64(17) != 0;
+        SecurityOperationStatus? terminalStatus = reader.IsDBNull(18)
+            ? null
+            : (Enum.TryParse<SecurityOperationStatus>(reader.GetString(18), ignoreCase: true, out var parsedTerm) ? parsedTerm : null);
+        int? exitCode = reader.IsDBNull(19) ? null : reader.GetInt32(19);
+        bool restartRequired = reader.GetInt64(20) != 0;
+        string? terminalEvidence = reader.IsDBNull(21) ? null : reader.GetString(21);
+        string? reason = reader.IsDBNull(22) ? null : reader.GetString(22);
+        int? bootId = reader.FieldCount > 23 && !reader.IsDBNull(23) ? reader.GetInt32(23) : null;
+        DateTimeOffset? recoveryTsUtc = reader.FieldCount > 24 && !reader.IsDBNull(24)
+            ? (DateTimeOffset.TryParse(reader.GetString(24), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var rDt) ? rDt : null)
+            : null;
+        bool rebootReq = reader.FieldCount > 25 && !reader.IsDBNull(25) && reader.GetInt64(25) != 0;
+        bool rebootEst = reader.FieldCount > 26 && !reader.IsDBNull(26) && reader.GetInt64(26) != 0;
+        bool colDescendantCorrupted = reader.FieldCount > 27 && !reader.IsDBNull(27) && reader.GetInt64(27) != 0;
+        bool processTreeObservationIncomplete = reader.FieldCount > 28 && !reader.IsDBNull(28) && reader.GetInt64(28) != 0;
+        bool descendantEvidenceCorrupted = jsonDescendantCorrupted || colDescendantCorrupted;
+
+        return new DurableSoftwareUpdateOperationRecord(
+            OperationInstanceId: instanceId,
+            BatchId: batchId,
+            PackageId: pkgId,
+            PackageName: pkgName,
+            Source: source,
+            InstalledVersionBefore: verBefore,
+            TargetVersion: targetVer,
+            ObservedInstalledVersionAfter: observedAfter,
+            CreatedAtUtc: createdUtc,
+            DispatchedAtUtc: dispatchedUtc,
+            UpdatedAtUtc: updatedUtc,
+            ProcessId: pid,
+            ProcessCreationTime100ns: procCtime100ns,
+            ProcessCreationTimeUtc: procCtimeUtc,
+            ExpectedExecutablePath: expectedExe,
+            DescendantProcesses: descendants,
+            ReconciliationState: state,
+            IsResolved: isResolved,
+            TerminalStatus: terminalStatus,
+            ExitCode: exitCode,
+            RestartRequired: restartRequired,
+            TerminalEvidence: terminalEvidence,
+            Reason: reason,
+            DescendantEvidenceCorrupted: descendantEvidenceCorrupted,
+            ProcessTreeObservationIncomplete: processTreeObservationIncomplete,
+            BootId: bootId,
+            RecoveryTimestampUtc: recoveryTsUtc,
+            RebootEvidenceRequired: rebootReq,
+            RebootEvidenceEstablished: rebootEst);
+    }
+
+    private static (IReadOnlyList<TrackedUpdateProcessIdentity> Valid, bool Corrupted) ParsePersistedDescendants(string? rawDescJson)
+    {
+        if (rawDescJson is null)
+        {
+            return (Array.Empty<TrackedUpdateProcessIdentity>(), false);
+        }
+
+        try
+        {
+            List<TrackedUpdateProcessIdentity>? parsed = JsonSerializer.Deserialize<List<TrackedUpdateProcessIdentity>>(rawDescJson);
+            if (parsed is null)
+            {
+                return (Array.Empty<TrackedUpdateProcessIdentity>(), true);
+            }
+
+            return SanitizeDescendants(parsed);
+        }
+        catch
+        {
+            // R-011C-02 / 011C-R4: NEVER silently convert unreadable persisted descendant evidence into a trustworthy empty list!
+            return (Array.Empty<TrackedUpdateProcessIdentity>(), true);
+        }
+    }
+
+    private static (IReadOnlyList<TrackedUpdateProcessIdentity> Valid, bool HasInvalidEntries) SanitizeDescendants(
+        IReadOnlyList<TrackedUpdateProcessIdentity>? items)
+    {
+        if (items is null || items.Count == 0)
+        {
+            return (Array.Empty<TrackedUpdateProcessIdentity>(), false);
+        }
+
+        var valid = new List<TrackedUpdateProcessIdentity>(items.Count);
+        bool hasInvalid = false;
+        foreach (TrackedUpdateProcessIdentity item in items)
+        {
+            if (item is null || item.ProcessId <= 0 || item.CreationTime100ns <= 0)
+            {
+                hasInvalid = true;
+            }
+            else
+            {
+                valid.Add(item);
+            }
+        }
+
+        return (valid, hasInvalid);
+    }
+
+    private static IReadOnlyList<TrackedUpdateProcessIdentity> MergeValidDescendants(
+        IReadOnlyList<TrackedUpdateProcessIdentity> existing,
+        IReadOnlyList<TrackedUpdateProcessIdentity> incoming)
+    {
+        if (existing.Count == 0) return incoming;
+        if (incoming.Count == 0) return existing;
+
+        var merged = new Dictionary<(int Pid, long CreationTime100ns), TrackedUpdateProcessIdentity>();
+        foreach (TrackedUpdateProcessIdentity d in existing)
+        {
+            merged[(d.ProcessId, d.CreationTime100ns)] = d;
+        }
+        foreach (TrackedUpdateProcessIdentity d in incoming)
+        {
+            merged[(d.ProcessId, d.CreationTime100ns)] = d;
+        }
+
+        return merged.Values.ToList();
+    }
+
     public StorageStatistics GetStorageStatistics()
     {
         long fileSize = ComputeTotalDatabaseBytes(_databasePath);
@@ -3001,6 +3611,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             delServicing.CommandText = "DELETE FROM servicing_operations WHERE is_resolved = 1 AND updated_at_ms < @cutoff;";
             delServicing.Parameters.AddWithValue("@cutoff", activityCutoffMs);
             removed += delServicing.ExecuteNonQuery();
+        }
+
+        // V-10: NEVER remove unresolved software update safety records (is_resolved = 0) during retention cleanup!
+        using (var delSwUpdate = conn.CreateCommand())
+        {
+            delSwUpdate.Transaction = tx;
+            delSwUpdate.CommandText = "DELETE FROM software_update_operations WHERE is_resolved = 1 AND updated_at_ms < @cutoff;";
+            delSwUpdate.Parameters.AddWithValue("@cutoff", activityCutoffMs);
+            removed += delSwUpdate.ExecuteNonQuery();
         }
 
         tx.Commit();
@@ -3429,7 +4048,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         {
             failedWrites = _shutdownFailedWriteCount;
             unflushedReliable = _reliableQueue.Count
-                + _controlQueue.Count(c => c.Kind is ControlWorkKind.DurableServicingWrite or ControlWorkKind.ClearActivity or ControlWorkKind.ClearTelemetry);
+                + _controlQueue.Count(c => c.Kind is ControlWorkKind.DurableServicingWrite or ControlWorkKind.DurableSoftwareUpdateWrite or ControlWorkKind.ClearActivity or ControlWorkKind.ClearTelemetry);
             err = _shutdownLastError ?? _lastFailureSinceLastFlush;
         }
 
