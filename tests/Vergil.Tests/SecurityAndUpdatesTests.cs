@@ -70,13 +70,13 @@ public sealed class SecurityAndUpdatesTests
     }
 
     [Fact]
-    public async Task DefenderExecution_RequiresConfirmation_FallsBackToElevatedOnlyOnAccessDenied_AndRefreshesStatus()
+    public async Task DefenderExecution_RequiresConfirmation_WithholdsElevatedFallbackOnAccessDenied_AndRefreshesStatus()
     {
         var defenderProvider = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active, sigVersion: "1.421.1.0"));
         var fakeElevated = new FakeSecurityElevatedClient();
         var fakeRunner = new FakeSecurityCommandRunner
         {
-            // Simulate standard-user Access Denied (0x80041003) -> must fall back cleanly to Vergil.Elevated
+            // Simulate standard-user Access Denied (0x80041003) -> V-06: MUST NOT fall back to elevated PowerShell!
             NextPowerShellOutput = new CommandExecutionOutput(true, 1, string.Empty, "Access denied (0x80041003)")
         };
 
@@ -85,19 +85,19 @@ public sealed class SecurityAndUpdatesTests
         // Unconfirmed rejected
         Assert.False(service.StartDefenderAction(SecurityActionIds.DefenderUpdateSignatures, confirmed: false).Started);
 
-        // Confirmed succeeds via elevated fallback and refreshes Defender status afterward
+        // Confirmed attempts standard-user only, withholds elevated fallback, and refreshes Defender status afterward
         int callsBefore = defenderProvider.QueryCount;
         SecurityActionStartResponse started = service.StartDefenderAction(SecurityActionIds.DefenderUpdateSignatures, confirmed: true);
         Assert.True(started.Started);
         await WaitForSecurityIdleAsync(service);
 
-        Assert.Equal(1, fakeElevated.StartCalls);
-        Assert.Equal(PrivilegedOperations.SecDefenderUpdateSignatures, fakeElevated.LastOperation);
+        Assert.Equal(0, fakeElevated.StartCalls); // V-06: Elevated Defender fallback is withheld!
         Assert.True(defenderProvider.QueryCount >= callsBefore + 2); // Pre-check + post-completion refresh
 
         var latest = Assert.Single(service.GetStateSnapshot().RecentResults);
-        Assert.Equal(SecurityOperationStatus.Completed, latest.Status);
-        Assert.True(latest.UsedElevation);
+        Assert.Equal(SecurityOperationStatus.Unavailable, latest.Status);
+        Assert.False(latest.UsedElevation);
+        Assert.Contains("withheld", latest.RawOutputExcerpt ?? latest.Summary, StringComparison.OrdinalIgnoreCase);
     }
 
     // -------------------------------------------------------------------------
@@ -276,28 +276,30 @@ public sealed class SecurityAndUpdatesTests
     [InlineData("updates:wingetElevated")]
     public void PrivilegedValidator_RejectsUnauthorizedSecurityAndElevatedWinGetOps(string forbiddenOp)
     {
-        string raw = JsonSerializer.Serialize(new PrivilegedRequest(forbiddenOp, "s1", ValidToken), PrivilegedJson.SerializerOptions);
+        string raw = JsonSerializer.Serialize(
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, forbiddenOp, "s1"),
+            PrivilegedJson.SerializerOptions);
         Assert.False(PrivilegedRequestValidator.Validate(raw, ValidToken).IsValid);
     }
 
     [Fact]
-    public void PrivilegedDispatcher_RejectsWrongPidAndUnexpectedArgsOnDefenderOps()
+    public void PrivilegedDispatcher_RejectsWithheldElevatedDefenderOperationsEvenWhenSigned()
     {
         var handlers = new RecordingDefenderHandlers();
         var dispatcher = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, handlers);
 
-        string validQuickScan = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.SecDefenderQuickScan, "s1", ValidToken),
+        string signedQuickScan = JsonSerializer.Serialize(
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.SecDefenderQuickScan, "s1"),
             PrivilegedJson.SerializerOptions);
 
-        using (var wrongPid = JsonDocument.Parse(dispatcher.HandleRawMessage(validQuickScan, actualCallerPid: 1111)))
+        using (var wrongPid = JsonDocument.Parse(dispatcher.HandleRawMessage(signedQuickScan, actualCallerPid: 1111)))
         {
             Assert.False(wrongPid.RootElement.GetProperty("ok").GetBoolean());
             Assert.Equal(0, handlers.StartCalls);
         }
 
         string withVolume = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.SecDefenderQuickScan, "s2", ValidToken, VolumeLetter: "C:"),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.SecDefenderQuickScan, "s2", volumeLetter: "C:"),
             PrivilegedJson.SerializerOptions);
         using (var badArg = JsonDocument.Parse(dispatcher.HandleRawMessage(withVolume, ExpectedPid)))
         {
@@ -305,10 +307,13 @@ public sealed class SecurityAndUpdatesTests
             Assert.Equal(0, handlers.StartCalls);
         }
 
-        using (var authorized = JsonDocument.Parse(dispatcher.HandleRawMessage(validQuickScan, ExpectedPid)))
+        // V-06: Even a properly signed request from the expected PID must be rejected because elevated Defender fallback is withheld.
+        var freshDispatcher = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, handlers);
+        using (var withheld = JsonDocument.Parse(freshDispatcher.HandleRawMessage(signedQuickScan, ExpectedPid)))
         {
-            Assert.True(authorized.RootElement.GetProperty("ok").GetBoolean());
-            Assert.Equal(1, handlers.StartCalls);
+            Assert.False(withheld.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Contains("withheld", withheld.RootElement.GetProperty("error").GetString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(0, handlers.StartCalls);
         }
     }
 
@@ -568,6 +573,8 @@ public sealed class SecurityAndUpdatesTests
             payload = new(jobId, false, false, "N/A");
             return true;
         }
+        public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation) =>
+            new(PrivilegedOperationStartOutcome.NotStarted, operation, "sec-fixture", DateTimeOffset.UtcNow, Error: "Scoped mutating operations are not used in SecurityAndUpdatesTests.");
     }
 
     private sealed class FakeSecurityCommandRunner : ISecurityCommandRunner

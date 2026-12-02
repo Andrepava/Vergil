@@ -58,6 +58,7 @@ function statusTone(status: MaintenanceOperationStatus): BadgeTone {
     case 'PartiallyCompleted':
     case 'Failed':
     case 'Inconclusive':
+    case 'PendingReconciliation':
       return 'warning';
     case 'NotRun':
     case 'Skipped':

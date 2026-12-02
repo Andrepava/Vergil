@@ -37,14 +37,83 @@ public static class VergilInstallNative
     public static readonly Guid FolderIdProgramFiles = new Guid("905E63B6-C1BF-494E-B29C-65B732D3D21A");
     public static readonly Guid FolderIdProgramData  = new Guid("62AB5D82-FDC1-4DC3-A9DD-070D1D495D97");
 
-    private const uint FILE_READ_ATTRIBUTES      = 0x00000080;
-    private const uint FILE_SHARE_ALL            = 0x00000007;
-    private const uint OPEN_EXISTING             = 3;
+    private const uint FILE_READ_ATTRIBUTES         = 0x00000080;
+    private const uint READ_CONTROL                 = 0x00020000;
+    private const uint FILE_SHARE_ALL               = 0x00000007;
+    private const uint OPEN_EXISTING                = 3;
     private const uint FILE_FLAG_BACKUP_SEMANTICS   = 0x02000000;
     private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
     private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
     private const uint FILE_ATTRIBUTE_DIRECTORY     = 0x00000010;
     private const uint FILE_TYPE_DISK               = 0x0001;
+
+    private const uint SE_FILE_OBJECT               = 1;
+    private const uint OWNER_SECURITY_INFORMATION   = 0x00000001;
+    private const uint DACL_SECURITY_INFORMATION    = 0x00000004;
+    private const int  AclSizeInformationClass      = 2;
+    private const uint SDDL_REVISION_1              = 1;
+
+    private const byte ACCESS_ALLOWED_ACE_TYPE      = 0x00;
+    private const byte ACCESS_DENIED_ACE_TYPE       = 0x01;
+    private const byte SYSTEM_AUDIT_ACE_TYPE        = 0x02;
+    private const byte SYSTEM_ALARM_ACE_TYPE        = 0x03;
+    private const byte INHERIT_ONLY_ACE             = 0x08;
+
+    private const string BuiltinAdministratorsSid   = "S-1-5-32-544";
+    private const string LocalSystemSid             = "S-1-5-18";
+    private const string TrustedInstallerSid        = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    private const string CreatorOwnerSid            = "S-1-3-0";
+    private const string BuiltinUsersSid            = "S-1-5-32-545";
+    private const string AuthenticatedUsersSid      = "S-1-5-11";
+
+    // Exact bitmasks synchronized with TrustedPrincipalPolicy.cs and LauncherSecurity.cpp (V-03 / R-011A-04).
+    private const uint ForbiddenUnprivilegedWriteMask =
+        0x00000002u   // FILE_WRITE_DATA
+        | 0x00000004u // FILE_APPEND_DATA
+        | 0x00000010u // FILE_WRITE_EA
+        | 0x00000040u // FILE_DELETE_CHILD
+        | 0x00000100u // FILE_WRITE_ATTRIBUTES
+        | 0x00010000u // DELETE
+        | 0x00040000u // WRITE_DAC
+        | 0x00080000u // WRITE_OWNER
+        | 0x40000000u // GENERIC_WRITE
+        | 0x10000000u;// GENERIC_ALL
+
+    private const uint ProgramDataForbiddenMask =
+        0x00000040u   // FILE_DELETE_CHILD
+        | 0x00010000u // DELETE
+        | 0x00040000u // WRITE_DAC
+        | 0x00080000u // WRITE_OWNER
+        | 0x40000000u // GENERIC_WRITE
+        | 0x10000000u;// GENERIC_ALL
+
+    private const uint WindowsProgramDataUsersCreateMask = 0x00000116u;
+
+    private const uint DriveRootForbiddenMask =
+        0x00000040u   // FILE_DELETE_CHILD
+        | 0x00010000u // DELETE
+        | 0x00040000u // WRITE_DAC
+        | 0x00080000u // WRITE_OWNER
+        | 0x40000000u // GENERIC_WRITE
+        | 0x10000000u;// GENERIC_ALL
+
+    private const uint WindowsDriveRootAuthenticatedUsersAppendBit = 0x00000004u;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ACL_SIZE_INFORMATION
+    {
+        public uint AceCount;
+        public uint AclBytesInUse;
+        public uint AclBytesFree;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ACE_HEADER
+    {
+        public byte AceType;
+        public byte AceFlags;
+        public ushort AceSize;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FILETIME
@@ -96,6 +165,365 @@ public static class VergilInstallNative
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint GetFileType(SafeFileHandle hFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("advapi32.dll")]
+    private static extern uint GetSecurityInfo(
+        SafeFileHandle handle,
+        uint objectType,
+        uint securityInfo,
+        out IntPtr ppsidOwner,
+        out IntPtr ppsidGroup,
+        out IntPtr ppDacl,
+        out IntPtr ppSacl,
+        out IntPtr ppSecurityDescriptor);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string stringSecurityDescriptor,
+        uint stringSDRevision,
+        out IntPtr securityDescriptor,
+        out uint securityDescriptorSize);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetSecurityDescriptorOwner(
+        IntPtr pSecurityDescriptor,
+        out IntPtr pOwner,
+        [MarshalAs(UnmanagedType.Bool)] out bool lpbOwnerDefaulted);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetSecurityDescriptorDacl(
+        IntPtr pSecurityDescriptor,
+        [MarshalAs(UnmanagedType.Bool)] out bool lpbDaclPresent,
+        out IntPtr pDacl,
+        [MarshalAs(UnmanagedType.Bool)] out bool lpbDaclDefaulted);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetAclInformation(
+        IntPtr pAcl,
+        ref ACL_SIZE_INFORMATION pAclInformation,
+        uint nAclInformationLength,
+        int dwAclInformationClass);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetAce(IntPtr pAcl, uint dwAceIndex, out IntPtr pAce);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsValidSid(IntPtr pSid);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertSidToStringSidW(IntPtr pSid, out IntPtr stringSid);
+
+    private static bool IsTrustedPrincipalSid(string sid)
+    {
+        if (string.IsNullOrWhiteSpace(sid))
+        {
+            return false;
+        }
+        return string.Equals(sid, BuiltinAdministratorsSid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(sid, LocalSystemSid, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(sid, TrustedInstallerSid, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string TrySidPointerToString(IntPtr sidPtr)
+    {
+        if (sidPtr == IntPtr.Zero || !IsValidSid(sidPtr))
+        {
+            return null;
+        }
+        IntPtr strPtr = IntPtr.Zero;
+        if (!ConvertSidToStringSidW(sidPtr, out strPtr) || strPtr == IntPtr.Zero)
+        {
+            return null;
+        }
+        try
+        {
+            return Marshal.PtrToStringUni(strPtr);
+        }
+        finally
+        {
+            LocalFree(strPtr);
+        }
+    }
+
+    private static bool IsPermittedWindowsAncestorAce(string scope, string sid, uint mask, bool isInheritOnly)
+    {
+        if (string.Equals(scope, "ApplicationOwned", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (string.Equals(scope, "WindowsProgramFilesRoot", StringComparison.OrdinalIgnoreCase))
+        {
+            return isInheritOnly && string.Equals(sid, CreatorOwnerSid, StringComparison.OrdinalIgnoreCase);
+        }
+        if (string.Equals(scope, "WindowsProgramDataRoot", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isInheritOnly && string.Equals(sid, CreatorOwnerSid, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (string.Equals(sid, BuiltinUsersSid, StringComparison.OrdinalIgnoreCase)
+                && (mask & ProgramDataForbiddenMask) == 0
+                && ((mask & ForbiddenUnprivilegedWriteMask) & ~WindowsProgramDataUsersCreateMask) == 0)
+            {
+                return true;
+            }
+            return false;
+        }
+        if (string.Equals(scope, "WindowsDriveRoot", StringComparison.OrdinalIgnoreCase))
+        {
+            if (isInheritOnly)
+            {
+                return true;
+            }
+            if (string.Equals(sid, AuthenticatedUsersSid, StringComparison.OrdinalIgnoreCase)
+                && (mask & DriveRootForbiddenMask) == 0
+                && ((mask & ForbiddenUnprivilegedWriteMask) & ~WindowsDriveRootAuthenticatedUsersAppendBit) == 0)
+            {
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private static string EvaluateRawDescriptor(IntPtr ownerSidPtr, IntPtr daclPtr, string scope, string pathLabel)
+    {
+        if (!string.Equals(scope, "ApplicationOwned", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(scope, "WindowsProgramFilesRoot", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(scope, "WindowsProgramDataRoot", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(scope, "WindowsDriveRoot", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Unknown security descriptor scope '" + scope + "' for '" + pathLabel + "'.";
+        }
+
+        string ownerSid = TrySidPointerToString(ownerSidPtr);
+        if (string.IsNullOrWhiteSpace(ownerSid))
+        {
+            return "Security descriptor for '" + pathLabel + "' has no resolvable owner SID.";
+        }
+
+        if (!IsTrustedPrincipalSid(ownerSid))
+        {
+            return "Untrusted owner SID '" + ownerSid + "' on '" + pathLabel + "'. Expected Administrators, SYSTEM, or TrustedInstaller.";
+        }
+
+        if (daclPtr == IntPtr.Zero)
+        {
+            return "Security descriptor for '" + pathLabel + "' has a null or missing DACL.";
+        }
+
+        ACL_SIZE_INFORMATION aclInfo = new ACL_SIZE_INFORMATION();
+        if (!GetAclInformation(daclPtr, ref aclInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), AclSizeInformationClass))
+        {
+            int err = Marshal.GetLastWin32Error();
+            return "GetAclInformation failed for '" + pathLabel + "' (Win32 error " + err + ").";
+        }
+
+        if (aclInfo.AceCount == 0)
+        {
+            return "Security descriptor for '" + pathLabel + "' has an empty DACL (0 ACEs).";
+        }
+
+        for (uint i = 0; i < aclInfo.AceCount; i++)
+        {
+            IntPtr acePtr;
+            if (!GetAce(daclPtr, i, out acePtr) || acePtr == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                return "GetAce(" + i + ") failed for '" + pathLabel + "' (Win32 error " + err + ").";
+            }
+
+            ACE_HEADER header = (ACE_HEADER)Marshal.PtrToStructure(acePtr, typeof(ACE_HEADER));
+            if (header.AceType == ACCESS_DENIED_ACE_TYPE
+                || header.AceType == SYSTEM_AUDIT_ACE_TYPE
+                || header.AceType == SYSTEM_ALARM_ACE_TYPE)
+            {
+                continue;
+            }
+
+            if (header.AceType != ACCESS_ALLOWED_ACE_TYPE)
+            {
+                return "Unsupported or ambiguous allow ACE type (0x" + header.AceType.ToString("X2") + ") rejected on '" + pathLabel + "'.";
+            }
+
+            uint mask = unchecked((uint)Marshal.ReadInt32(acePtr, 4));
+            IntPtr sidPtr = new IntPtr(acePtr.ToInt64() + 8);
+            string aceSid = TrySidPointerToString(sidPtr);
+            if (string.IsNullOrWhiteSpace(aceSid))
+            {
+                return "Unresolvable principal SID in allow ACE on '" + pathLabel + "'.";
+            }
+
+            if (IsTrustedPrincipalSid(aceSid))
+            {
+                continue;
+            }
+
+            if ((mask & ForbiddenUnprivilegedWriteMask) == 0)
+            {
+                continue;
+            }
+
+            bool isInheritOnly = (header.AceFlags & INHERIT_ONLY_ACE) != 0;
+            if (IsPermittedWindowsAncestorAce(scope, aceSid, mask, isInheritOnly))
+            {
+                continue;
+            }
+
+            return "Untrusted principal '" + aceSid + "' has forbidden rights 0x" + mask.ToString("X8") + " on '" + pathLabel + "' (scope=" + scope + ").";
+        }
+
+        return null;
+    }
+
+    public static string EvaluateSddlSecurityDescriptor(string sddl, string scope, string pathLabel)
+    {
+        if (string.IsNullOrWhiteSpace(sddl))
+        {
+            return "SDDL is empty for '" + pathLabel + "'.";
+        }
+
+        IntPtr sd = IntPtr.Zero;
+        try
+        {
+            uint sdSize;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, out sd, out sdSize) || sd == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                return "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for '" + pathLabel + "' (Win32 error " + err + ").";
+            }
+
+            IntPtr ownerSidPtr;
+            bool ownerDefaulted;
+            if (!GetSecurityDescriptorOwner(sd, out ownerSidPtr, out ownerDefaulted))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return "GetSecurityDescriptorOwner failed for '" + pathLabel + "' (Win32 error " + err + ").";
+            }
+
+            bool daclPresent;
+            IntPtr daclPtr;
+            bool daclDefaulted;
+            if (!GetSecurityDescriptorDacl(sd, out daclPresent, out daclPtr, out daclDefaulted))
+            {
+                int err = Marshal.GetLastWin32Error();
+                return "GetSecurityDescriptorDacl failed for '" + pathLabel + "' (Win32 error " + err + ").";
+            }
+
+            return EvaluateRawDescriptor(ownerSidPtr, daclPresent ? daclPtr : IntPtr.Zero, scope, pathLabel);
+        }
+        finally
+        {
+            if (sd != IntPtr.Zero)
+            {
+                LocalFree(sd);
+            }
+        }
+    }
+
+    public static void AssertStrictAclAndOwnership(string path, bool expectDirectory, string scope)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new InvalidOperationException("Filesystem path cannot be empty.");
+        }
+
+        SafeFileHandle handle = CreateFileW(
+            path,
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_ALL,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (handle == null || handle.IsInvalid)
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new Win32Exception(err, "Unable to open filesystem object '" + path + "' for ACL verification (Win32 error " + err + ").");
+        }
+
+        using (handle)
+        {
+            if (GetFileType(handle) != FILE_TYPE_DISK)
+            {
+                throw new InvalidOperationException("Unsafe non-disk filesystem object rejected: '" + path + "'.");
+            }
+
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, "GetFileInformationByHandle failed for '" + path + "' (Win32 error " + err + ").");
+            }
+
+            if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                throw new InvalidOperationException("Reparse point, junction, or symbolic link rejected: '" + path + "'.");
+            }
+
+            bool isDir = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (expectDirectory && !isDir)
+            {
+                throw new InvalidOperationException("Expected directory but found non-directory: '" + path + "'.");
+            }
+            if (!expectDirectory && isDir)
+            {
+                throw new InvalidOperationException("Expected regular file but found directory: '" + path + "'.");
+            }
+            if (!isDir && info.NumberOfLinks > 1)
+            {
+                throw new InvalidOperationException("Unexpected hard-linked file rejected (links=" + info.NumberOfLinks + "): '" + path + "'.");
+            }
+
+            IntPtr ownerSidPtr;
+            IntPtr groupSidPtr;
+            IntPtr daclPtr;
+            IntPtr saclPtr;
+            IntPtr sd = IntPtr.Zero;
+            uint status = GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                out ownerSidPtr,
+                out groupSidPtr,
+                out daclPtr,
+                out saclPtr,
+                out sd);
+
+            if (status != 0 || sd == IntPtr.Zero)
+            {
+                if (sd != IntPtr.Zero)
+                {
+                    LocalFree(sd);
+                }
+                throw new Win32Exception((int)status, "GetSecurityInfo failed for '" + path + "' (Win32 error " + status + ").");
+            }
+
+            try
+            {
+                string failure = EvaluateRawDescriptor(ownerSidPtr, daclPtr, scope, path);
+                if (failure != null)
+                {
+                    throw new InvalidOperationException(failure);
+                }
+            }
+            finally
+            {
+                LocalFree(sd);
+            }
+        }
+    }
 
     public static string GetKnownFolderPath(Guid folderId)
     {
@@ -468,47 +896,14 @@ function Reset-VergilChildAclsToCleanInheritance {
 function Test-VergilStrictAclAndOwnership {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][bool]$IsDirectory
+        [Parameter(Mandatory = $true)][bool]$IsDirectory,
+        [ValidateSet('ApplicationOwned', 'WindowsProgramFilesRoot', 'WindowsProgramDataRoot', 'WindowsDriveRoot')]
+        [string]$Scope = 'ApplicationOwned'
     )
 
-    [VergilInstallNative]::AssertSafeFilesystemObject($Path, $IsDirectory)
-
-    $acl = Get-Acl -LiteralPath $Path
-    $ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
-    if ($null -eq $ownerSid) {
-        throw "Unable to determine owner SID for '$Path'."
-    }
-
-    $trustedSids = @(
-        'S-1-5-32-544', # BUILTIN\Administrators
-        'S-1-5-18',     # NT AUTHORITY\SYSTEM
-        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # NT SERVICE\TrustedInstaller
-    )
-
-    if ($trustedSids -notcontains $ownerSid.Value) {
-        throw "Untrusted owner SID '$($ownerSid.Value)' on '$Path'. Expected Administrators or SYSTEM."
-    }
-
-    # Exact dangerous rights bitmask matching TrustedDeploymentValidator & LauncherSecurity:
-    # FILE_WRITE_DATA (0x2) | FILE_APPEND_DATA (0x4) | FILE_WRITE_EA (0x10) | FILE_DELETE_CHILD (0x40) |
-    # FILE_WRITE_ATTRIBUTES (0x100) | DELETE (0x10000) | WRITE_DAC (0x40000) | WRITE_OWNER (0x80000) |
-    # GENERIC_WRITE (0x40000000) | GENERIC_ALL (0x10000000)
-    $dangerousMask = [int64]0x500D0156
-
-    $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-    foreach ($rule in $rules) {
-        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
-            continue
-        }
-        $sidVal = $rule.IdentityReference.Value
-        if ($trustedSids -contains $sidVal) {
-            continue
-        }
-        $rightsInt = [int64]([uint32]$rule.FileSystemRights)
-        if (($rightsInt -band $dangerousMask) -ne 0) {
-            throw "Unprivileged write/delete/ACL permission detected on '$Path' for SID '$sidVal' (rights=0x$($rightsInt.ToString('X8')))."
-        }
-    }
+    # Raw handle-bound Win32 security descriptor inspection (GetSecurityInfo + GetAclInformation + GetAce),
+    # enforcing exact policy equivalence with TrustedPrincipalPolicy.cs and LauncherSecurity.cpp (R-011A-04).
+    [VergilInstallNative]::AssertStrictAclAndOwnership($Path, $IsDirectory, $Scope)
 }
 
 function Assert-VergilSubtreeAclAndOwnership {

@@ -558,6 +558,8 @@ public sealed class AcceptanceFixesTests
         { status = null; errorMessage = "Not used"; return false; }
         public bool TryCancelDiagnosticJob(string jobId, out ElevatedDiagnosticCancelPayload? result, out string? errorMessage)
         { result = null; errorMessage = "Not used"; return false; }
+        public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation) =>
+            new(PrivilegedOperationStartOutcome.NotStarted, operation, "accept-fixture", DateTimeOffset.UtcNow, Error: "Not used");
     }
 
     private sealed class FakeWinGetInstallRunner : ISecurityCommandRunner

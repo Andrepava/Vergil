@@ -1,9 +1,9 @@
 using System.Collections;
 using System.IO;
 using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text.Json;
 using Microsoft.Win32;
+using Vergil.Core.Privilege;
 
 namespace Vergil.Infrastructure.Privilege;
 
@@ -30,8 +30,9 @@ public interface ILaunchEnvironmentPolicy
 /// <summary>
 /// Enforces the mandatory guardrail prohibiting UAC elevation of binaries residing in
 /// untrusted or unprivileged-user-writable locations, and verifies pre-Main .NET startup
-/// isolation (self-contained runtime, disabled startup hooks, recursive NTFS ACLs, and
-/// absence of CLR/loader injection variables in the current process or HKCU\Environment).
+/// isolation (self-contained runtime, disabled startup hooks, unified trusted-owner and
+/// trusted-principal recursive NTFS ACLs, and absence of CLR/loader injection variables
+/// in the current process or HKCU\Environment).
 /// </summary>
 public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaunchEnvironmentPolicy
 {
@@ -40,6 +41,28 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
     public const string RecommendedInstallDir = @"C:\Program Files\VERGIL\Elevated";
     public const string RecommendedInstallPath = @"C:\Program Files\VERGIL\Elevated\Vergil.Launcher.exe";
     public const string RecommendedWorkerPath = @"C:\Program Files\VERGIL\Elevated\Vergil.Elevated.exe";
+
+    private readonly ISecurityDescriptorReader _securityDescriptorReader;
+    private readonly string[] _protectedProgramFilesRoots;
+
+    public TrustedDeploymentValidator()
+        : this(new WindowsSecurityDescriptorReader(), protectedProgramFilesRoots: null)
+    {
+    }
+
+    internal TrustedDeploymentValidator(
+        ISecurityDescriptorReader securityDescriptorReader,
+        string[]? protectedProgramFilesRoots = null)
+    {
+        _securityDescriptorReader = securityDescriptorReader ?? throw new ArgumentNullException(nameof(securityDescriptorReader));
+        _protectedProgramFilesRoots = protectedProgramFilesRoots is { Length: > 0 }
+            ? protectedProgramFilesRoots
+            :
+            [
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+            ];
+    }
 
     public static string ResolveDefaultHelperPath()
     {
@@ -70,27 +93,13 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
         return localCandidate;
     }
 
-    // Atomic write/delete/ACL/ownership rights + raw Win32 GENERIC_WRITE (0x40000000) / GENERIC_ALL (0x10000000).
-    // IMPORTANT: Never OR composite FileSystemRights.Modify (0x001301BF) or FileSystemRights.FullControl (0x001F01FF)
-    // into a bitmask check, because those composite flags include ReadAndExecute (0x001200A9) and Synchronize (0x00100000),
-    // which would falsely reject legitimate BUILTIN\Users ReadAndExecute ACEs.
-    internal const uint UnprivilegedForbiddenAccessMask =
-        (uint)FileSystemRights.WriteData                      // 0x00000002 (CreateFiles)
-        | (uint)FileSystemRights.AppendData                   // 0x00000004 (CreateDirectories)
-        | (uint)FileSystemRights.WriteExtendedAttributes      // 0x00000010
-        | (uint)FileSystemRights.DeleteSubdirectoriesAndFiles // 0x00000040
-        | (uint)FileSystemRights.WriteAttributes              // 0x00000100
-        | (uint)FileSystemRights.Delete                       // 0x00010000
-        | (uint)FileSystemRights.ChangePermissions            // 0x00040000 (WRITE_DAC)
-        | (uint)FileSystemRights.TakeOwnership                // 0x00080000 (WRITE_OWNER)
-        | 0x40000000u                                         // GENERIC_WRITE
-        | 0x10000000u;                                        // GENERIC_ALL
+    internal const uint UnprivilegedForbiddenAccessMask = TrustedPrincipalPolicy.ForbiddenUnprivilegedWriteMask;
 
     internal static bool HasForbiddenUnprivilegedWriteMask(FileSystemRights rights) =>
-        HasForbiddenUnprivilegedWriteMask(unchecked((uint)rights));
+        TrustedPrincipalPolicy.HasForbiddenUnprivilegedWriteMask(unchecked((uint)rights));
 
     internal static bool HasForbiddenUnprivilegedWriteMask(uint accessMask) =>
-        (accessMask & UnprivilegedForbiddenAccessMask) != 0;
+        TrustedPrincipalPolicy.HasForbiddenUnprivilegedWriteMask(accessMask);
 
     public TrustedDeploymentCheckResult ValidateElevatedExecutable(string candidatePath)
     {
@@ -135,7 +144,8 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
         }
 
         // Must reside inside an OS-protected Program Files root.
-        if (!IsInsideProtectedProgramFilesRoot(fullPath))
+        if (!TryMatchProtectedProgramFilesRoot(fullPath, _protectedProgramFilesRoots, out string? matchedRoot)
+            || string.IsNullOrWhiteSpace(matchedRoot))
         {
             return new TrustedDeploymentCheckResult(
                 false,
@@ -143,31 +153,31 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
                 $"Elevation blocked: '{Path.GetDirectoryName(fullPath)}' is outside OS-protected Program Files directories. Deploy VERGIL to '{RecommendedInstallDir}' before enabling Advanced Monitoring.");
         }
 
-        // Verify NTFS ACLs do not allow unprivileged users to modify intermediate Program Files subdirectories,
-        // the deployment directory, or the launcher binary.
+        // Verify unified trusted-owner and trusted-principal NTFS policy across ancestors,
+        // the deployment directory, and the launcher binary.
         string? directory = Path.GetDirectoryName(fullPath);
         if (string.IsNullOrWhiteSpace(directory))
         {
             return new TrustedDeploymentCheckResult(false, fullPath, "Elevation blocked: unable to resolve helper directory.");
         }
 
-        if (!HasRestrictiveParentDirectories(directory, out string? parentAclDetail))
+        if (!HasTrustedAncestorChain(directory, matchedRoot, out string? parentAclDetail))
         {
             return new TrustedDeploymentCheckResult(
                 false,
                 fullPath,
-                $"Elevation blocked: parent directory NTFS permissions allow non-administrator modification ({parentAclDetail}).");
+                $"Elevation blocked: ancestor directory security policy failed ({parentAclDetail}).");
         }
 
         string? exeAclDetail = null;
-        if (!HasRestrictiveAcl(directory, isDirectory: true, out string? dirAclDetail)
-            || !HasRestrictiveAcl(fullPath, isDirectory: false, out exeAclDetail))
+        if (!HasTrustedSecurityDescriptor(directory, SecurityDescriptorScope.ApplicationOwned, out string? dirAclDetail)
+            || !HasTrustedSecurityDescriptor(fullPath, SecurityDescriptorScope.ApplicationOwned, out exeAclDetail))
         {
-            string detail = dirAclDetail ?? exeAclDetail ?? "unprivileged write permission detected";
+            string detail = dirAclDetail ?? exeAclDetail ?? "untrusted ownership or write permission detected";
             return new TrustedDeploymentCheckResult(
                 false,
                 fullPath,
-                $"Elevation blocked: NTFS permissions on {LauncherFileName} or its directory allow non-administrator modification ({detail}).");
+                $"Elevation blocked: NTFS ownership or ACL policy failed on {LauncherFileName} or its directory ({detail}).");
         }
 
         string workerExe = Path.Combine(directory, WorkerFileName);
@@ -211,30 +221,44 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
         }
 
         // Recursively verify every subdirectory and file in the protected deployment directory has no reparse points
-        // and cannot be modified by non-administrators.
+        // and satisfies unified trusted-owner + trusted-write-principal NTFS security policy.
         try
         {
             foreach (string subDir in Directory.EnumerateDirectories(directory, "*", SearchOption.AllDirectories))
             {
-                if ((File.GetAttributes(subDir) & FileAttributes.ReparsePoint) != 0
-                    || !HasRestrictiveAcl(subDir, isDirectory: true))
+                if ((File.GetAttributes(subDir) & FileAttributes.ReparsePoint) != 0)
                 {
                     return new TrustedDeploymentCheckResult(
                         false,
                         fullPath,
-                        $"Elevation blocked: subdirectory '{Path.GetRelativePath(directory, subDir)}' is a reparse point or writable by non-administrators.");
+                        $"Elevation blocked: subdirectory '{Path.GetRelativePath(directory, subDir)}' is a reparse point.");
+                }
+
+                if (!HasTrustedSecurityDescriptor(subDir, SecurityDescriptorScope.ApplicationOwned, out string? subDirDetail))
+                {
+                    return new TrustedDeploymentCheckResult(
+                        false,
+                        fullPath,
+                        $"Elevation blocked: subdirectory '{Path.GetRelativePath(directory, subDir)}' failed security policy ({subDirDetail}).");
                 }
             }
 
             foreach (string depFile in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
             {
-                if ((File.GetAttributes(depFile) & FileAttributes.ReparsePoint) != 0
-                    || !HasRestrictiveAcl(depFile, isDirectory: false))
+                if ((File.GetAttributes(depFile) & FileAttributes.ReparsePoint) != 0)
                 {
                     return new TrustedDeploymentCheckResult(
                         false,
                         fullPath,
-                        $"Elevation blocked: deployed file '{Path.GetRelativePath(directory, depFile)}' is a reparse point or writable by non-administrators.");
+                        $"Elevation blocked: deployed file '{Path.GetRelativePath(directory, depFile)}' is a reparse point.");
+                }
+
+                if (!HasTrustedSecurityDescriptor(depFile, SecurityDescriptorScope.ApplicationOwned, out string? fileDetail))
+                {
+                    return new TrustedDeploymentCheckResult(
+                        false,
+                        fullPath,
+                        $"Elevation blocked: deployed file '{Path.GetRelativePath(directory, depFile)}' failed security policy ({fileDetail}).");
                 }
             }
         }
@@ -243,7 +267,7 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
             return new TrustedDeploymentCheckResult(
                 false,
                 fullPath,
-                "Elevation blocked: unable to verify NTFS permissions on deployed helper directory tree.");
+                "Elevation blocked: unable to verify NTFS ownership and permissions on deployed helper directory tree.");
         }
 
         return new TrustedDeploymentCheckResult(
@@ -523,12 +547,23 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
         ];
 
-        foreach (string root in roots)
+        return TryMatchProtectedProgramFilesRoot(fullPath, roots, out _);
+    }
+
+    private static bool TryMatchProtectedProgramFilesRoot(
+        string fullPath,
+        string[] candidateRoots,
+        out string? matchedRoot)
+    {
+        matchedRoot = null;
+        foreach (string root in candidateRoots)
         {
             if (string.IsNullOrWhiteSpace(root)) continue;
-            string normalizedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (fullPath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
+            string normalizedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+            string normalizedPrefix = normalizedRoot + Path.DirectorySeparatorChar;
+            if (fullPath.StartsWith(normalizedPrefix, StringComparison.OrdinalIgnoreCase))
             {
+                matchedRoot = normalizedRoot;
                 return true;
             }
         }
@@ -563,103 +598,67 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
         return false;
     }
 
-    private static bool HasRestrictiveParentDirectories(string directory, out string? failureDetail)
+    private bool HasTrustedAncestorChain(string directory, string matchedProgramFilesRoot, out string? failureDetail)
     {
         failureDetail = null;
         try
         {
+            string normalizedPfRoot = Path.GetFullPath(matchedProgramFilesRoot).TrimEnd(Path.DirectorySeparatorChar);
+
+            // 1. Verify intermediate application-owned directories strictly inside Program Files (e.g., Program Files\VERGIL).
             DirectoryInfo? parent = new DirectoryInfo(directory).Parent;
-            while (parent is not null && IsStrictlyInsideProtectedProgramFilesRoot(parent.FullName))
+            while (parent is not null)
             {
-                if (!HasRestrictiveAcl(parent.FullName, isDirectory: true, out failureDetail))
+                string parentNorm = Path.GetFullPath(parent.FullName).TrimEnd(Path.DirectorySeparatorChar);
+                if (parentNorm.Equals(normalizedPfRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                if (!parentNorm.StartsWith(normalizedPfRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                if (!HasTrustedSecurityDescriptor(parent.FullName, SecurityDescriptorScope.ApplicationOwned, out failureDetail))
                 {
                     return false;
                 }
+
                 parent = parent.Parent;
             }
+
+            // 2. Verify the Windows-managed Program Files root itself.
+            if (!HasTrustedSecurityDescriptor(normalizedPfRoot, SecurityDescriptorScope.WindowsProgramFilesRoot, out failureDetail))
+            {
+                return false;
+            }
+
+            // 3. Verify the drive root (e.g., C:\) if distinct from Program Files root.
+            string? driveRoot = Path.GetPathRoot(normalizedPfRoot);
+            if (!string.IsNullOrWhiteSpace(driveRoot)
+                && !driveRoot.TrimEnd(Path.DirectorySeparatorChar).Equals(normalizedPfRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!HasTrustedSecurityDescriptor(driveRoot, SecurityDescriptorScope.WindowsDriveRoot, out failureDetail))
+                {
+                    return false;
+                }
+            }
+
             return true;
         }
-        catch
+        catch (Exception ex)
         {
-            failureDetail = "unable to inspect parent directory ACL";
+            failureDetail = $"unable to inspect ancestor directory security descriptor ({ex.Message})";
             return false;
         }
     }
 
-    private static bool IsStrictlyInsideProtectedProgramFilesRoot(string fullDirPath)
+    private bool HasTrustedSecurityDescriptor(string path, SecurityDescriptorScope scope, out string? failureDetail)
     {
-        string normalizedDir = Path.GetFullPath(fullDirPath).TrimEnd(Path.DirectorySeparatorChar);
-        string[] roots =
-        [
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
-        ];
-
-        foreach (string root in roots)
-        {
-            if (string.IsNullOrWhiteSpace(root)) continue;
-            string normalizedRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
-            if (normalizedDir.Length > normalizedRoot.Length
-                && normalizedDir.StartsWith(normalizedRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool HasRestrictiveAcl(string path, bool isDirectory) =>
-        HasRestrictiveAcl(path, isDirectory, out _);
-
-    private static bool HasRestrictiveAcl(string path, bool isDirectory, out string? failureDetail)
-    {
-        failureDetail = null;
-        try
-        {
-            FileSystemSecurity security = isDirectory
-                ? new DirectoryInfo(path).GetAccessControl(AccessControlSections.Access)
-                : new FileInfo(path).GetAccessControl(AccessControlSections.Access);
-
-            var disallowedSids = new HashSet<SecurityIdentifier>
-            {
-                new(WellKnownSidType.WorldSid, null),
-                new(WellKnownSidType.AuthenticatedUserSid, null),
-                new(WellKnownSidType.BuiltinUsersSid, null),
-                new(WellKnownSidType.InteractiveSid, null)
-            };
-
-            SecurityIdentifier? currentUserSid = WindowsIdentity.GetCurrent().User;
-            bool isCurrentAdmin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
-            if (!isCurrentAdmin && currentUserSid is not null)
-            {
-                disallowedSids.Add(currentUserSid);
-            }
-
-            AuthorizationRuleCollection rules = security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
-            foreach (AuthorizationRule rule in rules)
-            {
-                if (rule is not FileSystemAccessRule fsRule || fsRule.AccessControlType != AccessControlType.Allow)
-                {
-                    continue;
-                }
-
-                if (fsRule.IdentityReference is SecurityIdentifier sid && disallowedSids.Contains(sid))
-                {
-                    if (HasForbiddenUnprivilegedWriteMask(fsRule.FileSystemRights))
-                    {
-                        failureDetail = $"{path} grants {sid.Value} mask 0x{unchecked((uint)fsRule.FileSystemRights):X8}";
-                        return false;
-                    }
-                }
-            }
-
-            return true;
-        }
-        catch
-        {
-            failureDetail = $"unable to read DACL for {path}";
-            return false; // Fail closed.
-        }
+        SecurityDescriptorSnapshot snapshot = _securityDescriptorReader.ReadNamedFileSecurityDescriptor(path);
+        SecurityDescriptorEvaluationResult evaluation = TrustedPrincipalPolicy.Evaluate(snapshot, scope, path);
+        failureDetail = evaluation.FailureReason;
+        return evaluation.IsTrusted;
     }
 }

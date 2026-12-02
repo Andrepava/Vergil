@@ -17,8 +17,31 @@ public enum MaintenanceOperationStatus
     Failed,
     Skipped,
     Unavailable,
-    Inconclusive
+    Inconclusive,
+    /// <summary>
+    /// Detached Windows servicing was started outside VERGIL's Job Object, but the IPC worker
+    /// disconnected or shut down before completion could be observed. Never reported as Completed.
+    /// Durable restart reconciliation depends on Task 011B persistence integration.
+    /// </summary>
+    PendingReconciliation
 }
+
+/// <summary>
+/// Lifecycle contract capturing a detached Windows servicing operation whose startup or completion
+/// remains unresolved after worker shutdown, disconnect, or indeterminate dispatch
+/// (V-15 / R-011A-03; durable storage and cross-restart PID+CreationTime reconciliation in Task 011B).
+/// </summary>
+public sealed record DetachedServicingReconciliationRecord(
+    string OperationId,
+    string PrivilegedOperation,
+    string? JobId,
+    DateTimeOffset StartedAtUtc,
+    int? DetachedProcessId,
+    string? CaptureFilePath,
+    string Reason,
+    string? RequestId = null,
+    bool StartupIndeterminate = false,
+    DateTimeOffset? ProcessCreationTimeUtc = null);
 
 public static class MaintenanceOperationIds
 {

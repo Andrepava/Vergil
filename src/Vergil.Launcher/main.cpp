@@ -85,13 +85,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         return 103;
     }
 
-    // 4. Verify launcher, fixed worker binary, self-contained runtime files, no reparse points, and restrictive NTFS ACLs.
+    // 4. V-03: Verify unified trusted ownership, ancestors, launcher, worker, and ALL deployed dependencies recursively.
     if (!vergil::launcher::VerifyProtectedDeployment(paths, selfPath, error))
     {
         return 104;
     }
 
-    // 5. Parse and strictly validate the exact 4 IPC bootstrap parameters.
+    // 5. Parse and strictly validate the exact 5 IPC bootstrap parameters (--pipe, --caller-pid, --caller-sid, --token-file, --scope).
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv == nullptr)
@@ -113,13 +113,31 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         return 106;
     }
 
-    // 6. Verify token file exists and has no reparse point in its directory chain.
-    if (vergil::launcher::HasReparsePointInPath(validated.tokenFilePath))
+    // 6. V-13: Verify launching desktop process identity (installed Vergil.Desktop.exe, matching SID, non-elevated, creation time).
+    uint64_t callerCreationTime100ns = 0;
+    if (!vergil::launcher::VerifyCallerProcessIdentity(
+            validated.callerPidValue,
+            validated.callerSid,
+            paths.desktopExe,
+            true,
+            callerCreationTime100ns,
+            error))
+    {
+        return 116;
+    }
+
+    // 7. V-04: Handle-bound verification of bootstrap token file (no reparse point, single-link, bounded size, owner/DACL, object identity).
+    std::wstring tokenIdentityArg;
+    if (!vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(
+            validated.tokenFilePath,
+            validated.callerSid,
+            tokenIdentityArg,
+            error))
     {
         return 107;
     }
 
-    // 7. Construct clean allowlisted child environment block strictly from Windows APIs (zero HKCU/caller inheritance).
+    // 8. Construct clean allowlisted child environment block strictly from Windows APIs (zero HKCU/caller inheritance).
     std::wstring sys32, winDir, pfDir, pf86Dir, progDataDir;
     if (!vergil::launcher::QueryTrustedSystemDirectories(sys32, winDir, pfDir, pf86Dir, progDataDir, error))
     {
@@ -129,69 +147,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     std::vector<wchar_t> cleanEnv = vergil::launcher::BuildCleanEnvironmentBlock(
         sys32, winDir, pfDir, pf86Dir, progDataDir);
 
-    // 8. Bind child worker lifetime to a Job Object so Vergil.Elevated and any non-servicing children
-    //    terminate automatically if the launcher exits. JOB_OBJECT_LIMIT_BREAKAWAY_OK allows ONLY
-    //    authorized Windows servicing children (SFC/DISM) explicitly spawned with CREATE_BREAKAWAY_FROM_JOB
-    //    to survive launcher/worker shutdown without leaving Windows servicing corrupted mid-operation.
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (job != nullptr)
-    {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limitInfo{};
-        limitInfo.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limitInfo, sizeof(limitInfo));
-    }
+    std::wstring finalCmdLine = vergil::launcher::BuildFinalWorkerCommandLine(
+        paths.workerExe,
+        validated,
+        callerCreationTime100ns,
+        tokenIdentityArg);
 
-    // 9. Spawn fixed Vergil.Elevated.exe with explicit path, validated command line, no inherited handles,
-    //    protected working directory, and the sanitized allowlisted environment block.
-    std::vector<wchar_t> mutableCmdLine(validated.commandLine.begin(), validated.commandLine.end());
-    mutableCmdLine.push_back(L'\0');
+    // 9. V-15: Fail-closed contained launch inside Kill-On-Job-Close + Breakaway-OK Job Object.
+    //    Never resumes an uncontained worker; terminates and cleans up on any containment or resumption failure.
+    vergil::launcher::WorkerContainmentOps ops = vergil::launcher::WorkerContainmentOps::CreateDefaultWin32();
+    vergil::launcher::ContainedLaunchResult launchResult = vergil::launcher::LaunchContainedWorker(
+        paths.workerExe,
+        finalCmdLine,
+        paths.installDir,
+        cleanEnv,
+        ops);
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-
-    PROCESS_INFORMATION pi{};
-    BOOL created = CreateProcessW(
-        paths.workerExe.c_str(),
-        mutableCmdLine.data(),
-        nullptr,
-        nullptr,
-        FALSE, // bInheritHandles = FALSE
-        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-        cleanEnv.data(),
-        paths.installDir.c_str(),
-        &si,
-        &pi);
-
-    if (!created)
-    {
-        if (job != nullptr)
-        {
-            CloseHandle(job);
-        }
-        return 109;
-    }
-
-    if (job != nullptr)
-    {
-        AssignProcessToJobObject(job, pi.hProcess);
-    }
-
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
-
-    WaitForSingleObject(pi.hProcess, INFINITE);
-
-    DWORD childExitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &childExitCode);
-
-    CloseHandle(pi.hProcess);
-    if (job != nullptr)
-    {
-        CloseHandle(job);
-    }
-
-    return static_cast<int>(childExitCode);
+    return launchResult.exitCode;
 }

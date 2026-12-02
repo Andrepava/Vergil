@@ -22,6 +22,66 @@ public enum ElevationState
     Error
 }
 
+/// <summary>
+/// Explicit authorization scope bound at UAC launch time via Vergil.Launcher (--scope).
+/// Prevents read-only monitoring or diagnostic elevation from silently expanding into
+/// system-modifying maintenance operations (V-13).
+/// </summary>
+public enum ElevatedSessionScope
+{
+    ReadOnlyMonitoringAndDiagnostics,
+    MaintenanceDismStartComponentCleanup,
+    MaintenanceDismRestoreHealth,
+    MaintenanceSfcScanNow
+}
+
+/// <summary>
+/// Explicit startup outcome for privileged mutating operations (R-011A-03).
+/// Distinguishes confirmed non-execution, confirmed authenticated startup, and indeterminate
+/// dispatch where the worker may have started the operation despite communication failure.
+/// </summary>
+public enum PrivilegedOperationStartOutcome
+{
+    /// <summary>Sufficient evidence establishes that the privileged operation was NOT started.</summary>
+    NotStarted,
+
+    /// <summary>An authenticated, correlated worker response confirmed the operation started.</summary>
+    Started,
+
+    /// <summary>
+    /// Request transmission may have begun or reached the worker, but no authenticated correlated
+    /// confirmation or rejection was received; execution cannot be excluded.
+    /// </summary>
+    Indeterminate
+}
+
+/// <summary>
+/// Cryptographically signed execution-state disposition returned by Vergil.Elevated on IPC responses (R-011A-03-R2).
+/// Separates response authenticity from proof of non-execution so negative responses occurring after
+/// operation dispatch/acceptance or response serialization failures are never misclassified as NotStarted.
+/// </summary>
+public enum PrivilegedExecutionDisposition
+{
+    /// <summary>Execution state cannot be established from this response (conservative default).</summary>
+    Unknown = 0,
+
+    /// <summary>
+    /// Server proves that this exact RequestId and Operation were rejected strictly BEFORE
+    /// any mutating operation was accepted or dispatched. Never emitted for duplicate-request
+    /// rejections, post-dispatch handler exceptions, or post-acceptance serialization failures.
+    /// </summary>
+    NotDispatched = 1,
+
+    /// <summary>Server confirmed the operation was accepted/dispatched.</summary>
+    Accepted = 2,
+
+    /// <summary>
+    /// Request reached handler dispatch, matched a previously seen mutating RequestId (duplicate),
+    /// or failed after acceptance/during response serialization; execution cannot be excluded.
+    /// </summary>
+    Indeterminate = 3
+}
+
 public sealed record MonitoringModeStatus(
     MonitoringMode ActiveMode,
     MonitoringMode RequestedMode,
@@ -41,7 +101,7 @@ public sealed record MonitoringModeChangeRequest(
 
 /// <summary>
 /// Strictly allowlisted operations accepted by the isolated Vergil.Elevated helper process.
-/// Arbitrary command execution, shell invocation, hardware tuning, and maintenance operations are never permitted.
+/// Arbitrary command execution, shell invocation, hardware tuning, and unverified operations are never permitted.
 /// </summary>
 public static class PrivilegedOperations
 {
@@ -66,10 +126,48 @@ public static class PrivilegedOperations
     public const string MaintDismRestoreHealth = "maintenance:dismRestoreHealth";
     public const string MaintSfcScanNow = "maintenance:sfcScanNow";
 
-    // Strictly allowlisted user-confirmed Microsoft Defender operations (fixed System32 commands only; never modifies AV settings).
+    // V-06: Elevated Defender operations are explicitly WITHHELD until command-provider provenance is independently verified.
     public const string SecDefenderUpdateSignatures = "security:defenderUpdateSignatures";
     public const string SecDefenderQuickScan = "security:defenderQuickScan";
 
+    public const string ScopeTokenReadOnly = "readonly";
+    public const string ScopeTokenMaintDismCleanup = "maint-dism-cleanup";
+    public const string ScopeTokenMaintDismRestore = "maint-dism-restore";
+    public const string ScopeTokenMaintSfcScanNow = "maint-sfc-scannow";
+
+    public static readonly IReadOnlySet<string> WithheldOperations = new HashSet<string>(StringComparer.Ordinal)
+    {
+        SecDefenderUpdateSignatures,
+        SecDefenderQuickScan
+    };
+
+    public static readonly IReadOnlySet<string> ReadOnlyOperations = new HashSet<string>(StringComparer.Ordinal)
+    {
+        Ping,
+        Shutdown,
+        GetCapabilities,
+        SampleAdvancedSensors,
+        GetDefenderStatus,
+        DiagSfcVerifyOnly,
+        DiagDismCheckHealth,
+        DiagDismScanHealth,
+        DiagDismAnalyzeStore,
+        DiagChkdskReadOnly,
+        DiagQueryVolumeDirtyBit,
+        DiagPollJob,
+        DiagCancelJob
+    };
+
+    public static readonly IReadOnlySet<string> MutatingOperations = new HashSet<string>(StringComparer.Ordinal)
+    {
+        MaintDismStartComponentCleanup,
+        MaintDismRestoreHealth,
+        MaintSfcScanNow
+    };
+
+    /// <summary>
+    /// Enabled allowlisted operations across all scopes (explicitly excludes withheld operations).
+    /// </summary>
     public static readonly IReadOnlySet<string> AllowedOperations = new HashSet<string>(StringComparer.Ordinal)
     {
         Ping,
@@ -87,15 +185,95 @@ public static class PrivilegedOperations
         DiagCancelJob,
         MaintDismStartComponentCleanup,
         MaintDismRestoreHealth,
-        MaintSfcScanNow,
-        SecDefenderUpdateSignatures,
-        SecDefenderQuickScan
+        MaintSfcScanNow
     };
+
+    public static bool IsMutatingOperation(string? operation) =>
+        !string.IsNullOrWhiteSpace(operation) && MutatingOperations.Contains(operation);
+
+    public static bool IsWithheldOperation(string? operation) =>
+        !string.IsNullOrWhiteSpace(operation) && WithheldOperations.Contains(operation);
+
+    public static string ToCliScopeToken(ElevatedSessionScope scope) => scope switch
+    {
+        ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics => ScopeTokenReadOnly,
+        ElevatedSessionScope.MaintenanceDismStartComponentCleanup => ScopeTokenMaintDismCleanup,
+        ElevatedSessionScope.MaintenanceDismRestoreHealth => ScopeTokenMaintDismRestore,
+        ElevatedSessionScope.MaintenanceSfcScanNow => ScopeTokenMaintSfcScanNow,
+        _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unknown elevated session scope.")
+    };
+
+    public static bool TryParseCliScopeToken(string? token, out ElevatedSessionScope scope)
+    {
+        switch (token)
+        {
+            case ScopeTokenReadOnly:
+                scope = ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics;
+                return true;
+            case ScopeTokenMaintDismCleanup:
+                scope = ElevatedSessionScope.MaintenanceDismStartComponentCleanup;
+                return true;
+            case ScopeTokenMaintDismRestore:
+                scope = ElevatedSessionScope.MaintenanceDismRestoreHealth;
+                return true;
+            case ScopeTokenMaintSfcScanNow:
+                scope = ElevatedSessionScope.MaintenanceSfcScanNow;
+                return true;
+            default:
+                scope = default;
+                return false;
+        }
+    }
+
+    public static bool TryGetRequiredScopeForOperation(string operation, out ElevatedSessionScope scope)
+    {
+        switch (operation)
+        {
+            case MaintDismStartComponentCleanup:
+                scope = ElevatedSessionScope.MaintenanceDismStartComponentCleanup;
+                return true;
+            case MaintDismRestoreHealth:
+                scope = ElevatedSessionScope.MaintenanceDismRestoreHealth;
+                return true;
+            case MaintSfcScanNow:
+                scope = ElevatedSessionScope.MaintenanceSfcScanNow;
+                return true;
+            default:
+                if (ReadOnlyOperations.Contains(operation))
+                {
+                    scope = ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics;
+                    return true;
+                }
+                scope = default;
+                return false;
+        }
+    }
+
+    public static bool IsAllowedInScope(string? operation, ElevatedSessionScope scope)
+    {
+        if (string.IsNullOrWhiteSpace(operation) || WithheldOperations.Contains(operation) || !AllowedOperations.Contains(operation))
+        {
+            return false;
+        }
+
+        return scope switch
+        {
+            ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics => ReadOnlyOperations.Contains(operation),
+            ElevatedSessionScope.MaintenanceDismStartComponentCleanup => operation is Ping or Shutdown or GetCapabilities or MaintDismStartComponentCleanup or DiagPollJob or DiagCancelJob,
+            ElevatedSessionScope.MaintenanceDismRestoreHealth => operation is Ping or Shutdown or GetCapabilities or MaintDismRestoreHealth or DiagPollJob or DiagCancelJob,
+            ElevatedSessionScope.MaintenanceSfcScanNow => operation is Ping or Shutdown or GetCapabilities or MaintSfcScanNow or DiagPollJob or DiagCancelJob,
+            _ => false
+        };
+    }
+
+    public static IReadOnlyList<string> GetOperationsForScope(ElevatedSessionScope scope) =>
+        AllowedOperations.Where(op => IsAllowedInScope(op, scope)).OrderBy(op => op, StringComparer.Ordinal).ToList();
 }
 
 /// <summary>
 /// Strictly typed local IPC request sent from Vergil.Desktop (standard user) to Vergil.Elevated (administrator).
-/// Contains zero arbitrary string command/path parameters.
+/// AuthToken carries a per-request HMAC-SHA256 proof ("hmac256:&lt;hex&gt;") derived from the bootstrap session secret
+/// so the raw secret is never transmitted over the named pipe.
 /// </summary>
 public sealed record PrivilegedRequest(
     string Operation,
@@ -110,7 +288,9 @@ public sealed record ElevatedDiagnosticJobStartPayload(
     string JobId,
     string Operation,
     bool IsServicingOperation,
-    DateTimeOffset StartedAtUtc);
+    DateTimeOffset StartedAtUtc,
+    bool DetachedProcessStarted = false,
+    int? DetachedProcessId = null);
 
 public sealed record ElevatedDiagnosticJobStatusPayload(
     string JobId,
@@ -123,7 +303,10 @@ public sealed record ElevatedDiagnosticJobStatusPayload(
     string? StdErr,
     long DurationMs,
     string? Error = null,
-    int? ProgressPercent = null);
+    int? ProgressPercent = null,
+    int? DetachedProcessId = null,
+    string? CaptureFilePath = null,
+    bool PendingReconciliation = false);
 
 public sealed record ElevatedDiagnosticCancelPayload(
     string JobId,
@@ -136,14 +319,19 @@ public sealed record PrivilegedResponse(
     bool Ok,
     string? RequestId = null,
     string? Error = null,
-    string? PayloadJson = null);
+    string? PayloadJson = null,
+    int? ServerPid = null,
+    string? ServerAuthProof = null,
+    PrivilegedExecutionDisposition ExecutionDisposition = PrivilegedExecutionDisposition.Unknown);
 
 public sealed record HelperCapabilitiesPayload(
     bool IsElevated,
     bool IsPawnIoInstalled,
     string? PawnIoVersion,
     bool IsPawnIoAccessible,
-    IReadOnlyList<string> SupportedOperations);
+    IReadOnlyList<string> SupportedOperations,
+    string? SessionScope = null,
+    IReadOnlyList<string>? WithheldOperations = null);
 
 public sealed record ElevatedGpuSensorReading(
     string Name,
@@ -190,7 +378,8 @@ public sealed record AdvancedSensorSnapshotPayload(
 public sealed record PrivilegedValidationResult(
     bool IsValid,
     PrivilegedRequest? Request,
-    string? Error);
+    string? Error,
+    bool IsAuthenticationFailure = false);
 
 /// <summary>
 /// Canonical JSON serialization options shared by Vergil.Desktop (client) and Vergil.Elevated (server).
@@ -213,26 +402,197 @@ public static class PrivilegedJson
 }
 
 /// <summary>
-/// Validates local IPC requests against payload limits, JSON depth, constant-time session token authentication,
-/// and the strict privileged operation allowlist.
+/// Mutual HMAC-SHA256 request and response authentication derived from the 256-bit bootstrap session secret (V-13).
+/// Ensures:
+/// 1. Raw bootstrap session secrets are never transmitted over the named pipe.
+/// 2. Requests cryptographically bind operation, requestId, and parameters.
+/// 3. Responses cryptographically prove server identity and bind requestId, operation, outcome, serverPid, and payload.
+/// </summary>
+public static class PrivilegedIpcAuthenticator
+{
+    public const string ProofPrefix = "hmac256:";
+
+    public static PrivilegedRequest CreateSignedRequest(
+        string sessionSecret,
+        string operation,
+        string requestId,
+        bool allowActiveGpuPolling = false,
+        bool includeMotherboardFans = false,
+        string? volumeLetter = null,
+        string? jobId = null)
+    {
+        string proof = ComputeRequestProof(
+            sessionSecret,
+            operation,
+            requestId,
+            allowActiveGpuPolling,
+            includeMotherboardFans,
+            volumeLetter,
+            jobId);
+
+        return new PrivilegedRequest(
+            Operation: operation,
+            RequestId: requestId,
+            AuthToken: proof,
+            AllowActiveGpuPolling: allowActiveGpuPolling,
+            IncludeMotherboardFans: includeMotherboardFans,
+            VolumeLetter: volumeLetter,
+            JobId: jobId);
+    }
+
+    public static string ComputeRequestProof(
+        string sessionSecret,
+        string operation,
+        string requestId,
+        bool allowActiveGpuPolling,
+        bool includeMotherboardFans,
+        string? volumeLetter,
+        string? jobId)
+    {
+        string canonical = string.Join(
+            '|',
+            "VERGIL-IPC-REQ-V1",
+            operation ?? string.Empty,
+            requestId ?? string.Empty,
+            allowActiveGpuPolling ? "1" : "0",
+            includeMotherboardFans ? "1" : "0",
+            volumeLetter ?? string.Empty,
+            jobId ?? string.Empty);
+
+        return ComputePrefixedHmac(sessionSecret, canonical);
+    }
+
+    public static bool VerifyRequestProof(string sessionSecret, PrivilegedRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(sessionSecret)
+            || request is null
+            || string.IsNullOrWhiteSpace(request.AuthToken)
+            || !request.AuthToken.StartsWith(ProofPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string expected = ComputeRequestProof(
+            sessionSecret,
+            request.Operation,
+            request.RequestId,
+            request.AllowActiveGpuPolling,
+            request.IncludeMotherboardFans,
+            request.VolumeLetter,
+            request.JobId);
+
+        return PrivilegedRequestValidator.FixedTimeEquals(request.AuthToken, expected);
+    }
+
+    public static string ComputeResponseProof(
+        string sessionSecret,
+        string operation,
+        bool ok,
+        string? requestId,
+        string? error,
+        string? payloadJson,
+        int? serverPid,
+        PrivilegedExecutionDisposition executionDisposition = PrivilegedExecutionDisposition.Unknown)
+    {
+        string payloadHash = ComputeSha256Hex(payloadJson ?? string.Empty);
+        string errorHash = ComputeSha256Hex(error ?? string.Empty);
+        string canonical = string.Join(
+            '|',
+            "VERGIL-IPC-RESP-V1",
+            operation ?? string.Empty,
+            ok ? "1" : "0",
+            requestId ?? string.Empty,
+            serverPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
+            payloadHash,
+            errorHash,
+            ((int)executionDisposition).ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        return ComputePrefixedHmac(sessionSecret, canonical);
+    }
+
+    public static bool VerifyResponseProof(
+        string sessionSecret,
+        PrivilegedResponse response,
+        string expectedOperation,
+        string expectedRequestId,
+        int? expectedServerPid = null)
+    {
+        if (string.IsNullOrWhiteSpace(sessionSecret)
+            || response is null
+            || string.IsNullOrWhiteSpace(response.ServerAuthProof)
+            || !response.ServerAuthProof.StartsWith(ProofPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!string.Equals(response.Operation, expectedOperation, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!string.Equals(response.RequestId, expectedRequestId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (expectedServerPid.HasValue && response.ServerPid != expectedServerPid.Value)
+        {
+            return false;
+        }
+
+        string expected = ComputeResponseProof(
+            sessionSecret,
+            response.Operation,
+            response.Ok,
+            response.RequestId,
+            response.Error,
+            response.PayloadJson,
+            response.ServerPid,
+            response.ExecutionDisposition);
+
+        return PrivilegedRequestValidator.FixedTimeEquals(response.ServerAuthProof, expected);
+    }
+
+    private static string ComputePrefixedHmac(string secret, string canonicalData)
+    {
+        byte[] key = Encoding.UTF8.GetBytes(secret);
+        byte[] data = Encoding.UTF8.GetBytes(canonicalData);
+        using var hmac = new HMACSHA256(key);
+        byte[] hash = hmac.ComputeHash(data);
+        return ProofPrefix + Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static string ComputeSha256Hex(string input)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(input);
+        return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    }
+}
+
+/// <summary>
+/// Validates local IPC requests against payload limits, JSON depth, constant-time HMAC-SHA256 authentication,
+/// strict operation allowlisting, withheld-operation blocking, and session authorization scope.
 /// </summary>
 public static class PrivilegedRequestValidator
 {
-    public const int MaxMessageBytes = 16 * 1024;
+    public const int MaxMessageBytes = PrivilegedIpcFraming.MaxRequestBytes;
     public const int MaxRequestIdLength = 64;
 
     private static readonly JsonSerializerOptions DeserializerOptions = PrivilegedJson.DeserializerOptions;
 
-    public static PrivilegedValidationResult Validate(string? rawJson, string expectedAuthToken)
+    public static PrivilegedValidationResult Validate(
+        string? rawJson,
+        string expectedAuthToken,
+        ElevatedSessionScope? sessionScope = null)
     {
         if (string.IsNullOrWhiteSpace(expectedAuthToken))
         {
-            return new PrivilegedValidationResult(false, null, "IPC server authentication secret is not configured.");
+            return new PrivilegedValidationResult(false, null, "IPC server authentication secret is not configured.", IsAuthenticationFailure: true);
         }
 
         if (string.IsNullOrWhiteSpace(rawJson) || Encoding.UTF8.GetByteCount(rawJson) > MaxMessageBytes)
         {
-            return new PrivilegedValidationResult(false, null, "IPC request rejected: empty or exceeds maximum message size.");
+            return new PrivilegedValidationResult(false, null, "IPC request rejected: empty or exceeds maximum message size.", IsAuthenticationFailure: true);
         }
 
         PrivilegedRequest? req;
@@ -242,17 +602,32 @@ public static class PrivilegedRequestValidator
         }
         catch (JsonException)
         {
-            return new PrivilegedValidationResult(false, null, "IPC request rejected: malformed JSON payload.");
+            return new PrivilegedValidationResult(false, null, "IPC request rejected: malformed JSON payload.", IsAuthenticationFailure: true);
         }
 
         if (req is null)
         {
-            return new PrivilegedValidationResult(false, null, "IPC request rejected: null request object.");
+            return new PrivilegedValidationResult(false, null, "IPC request rejected: null request object.", IsAuthenticationFailure: true);
         }
 
-        if (string.IsNullOrWhiteSpace(req.AuthToken) || !FixedTimeEquals(req.AuthToken, expectedAuthToken))
+        if (!PrivilegedIpcAuthenticator.VerifyRequestProof(expectedAuthToken, req))
         {
-            return new PrivilegedValidationResult(false, null, "IPC request rejected: unauthorized caller token.");
+            return new PrivilegedValidationResult(false, null, "IPC request rejected: unauthorized caller token.", IsAuthenticationFailure: true);
+        }
+
+        if (string.IsNullOrWhiteSpace(req.RequestId)
+            || req.RequestId.Length > MaxRequestIdLength
+            || !IsValidRequestId(req.RequestId))
+        {
+            return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid requestId.");
+        }
+
+        if (PrivilegedOperations.IsWithheldOperation(req.Operation))
+        {
+            return new PrivilegedValidationResult(
+                false,
+                null,
+                $"IPC request rejected: operation '{req.Operation}' is withheld in this release pending verified command-provider provenance.");
         }
 
         if (string.IsNullOrWhiteSpace(req.Operation) || !PrivilegedOperations.AllowedOperations.Contains(req.Operation))
@@ -260,9 +635,12 @@ public static class PrivilegedRequestValidator
             return new PrivilegedValidationResult(false, null, $"IPC request rejected: operation '{req.Operation ?? string.Empty}' is not allowlisted.");
         }
 
-        if (string.IsNullOrWhiteSpace(req.RequestId) || req.RequestId.Length > MaxRequestIdLength)
+        if (sessionScope.HasValue && !PrivilegedOperations.IsAllowedInScope(req.Operation, sessionScope.Value))
         {
-            return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid requestId.");
+            return new PrivilegedValidationResult(
+                false,
+                null,
+                $"IPC request rejected: operation '{req.Operation}' is outside the authorized session scope '{PrivilegedOperations.ToCliScopeToken(sessionScope.Value)}'.");
         }
 
         // Strict parameter validation for volume-targeted diagnostic operations (single ASCII drive letter A-Z only).
@@ -292,6 +670,20 @@ public static class PrivilegedRequestValidator
         }
 
         return new PrivilegedValidationResult(true, req, null);
+    }
+
+    private static bool IsValidRequestId(string requestId)
+    {
+        foreach (char c in requestId)
+        {
+            bool ok = (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || c == '-'
+                || c == '_';
+            if (!ok) return false;
+        }
+        return true;
     }
 
     private static bool IsValidHexJobId(string? jobId)

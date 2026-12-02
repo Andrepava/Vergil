@@ -105,7 +105,9 @@ public sealed record SecurityOperationResult(
 public sealed record DefenderActionAvailability(
     bool CanUpdateSignatures,
     bool CanRunQuickScan,
-    string? DisabledReason);
+    string? DisabledReason,
+    bool ElevatedFallbackAvailable = false,
+    string? ElevatedFallbackUnavailableReason = null);
 
 public sealed record SecurityAndUpdatesStateSnapshot(
     DefenderStatus? DefenderStatus,
@@ -123,28 +125,46 @@ public static partial class SecurityUpdateValidator
 {
     public const int MaxPackagesPerBatch = 20;
 
+    public const string ElevatedDefenderWithheldReason =
+        "Elevated Microsoft Defender fallback is intentionally withheld in this release because PowerShell command-provider provenance is not independently verified. Standard-user execution is attempted when Defender is active; run administrative scans or updates directly in Windows Security if standard-user access is denied.";
+
     public static DefenderActionAvailability EvaluateDefenderAvailability(DefenderStatus? status)
     {
         if (status is null)
         {
-            return new DefenderActionAvailability(false, false, "Refresh Microsoft Defender status first before running security actions.");
+            return new DefenderActionAvailability(
+                false, false,
+                "Refresh Microsoft Defender status first before running security actions.",
+                ElevatedFallbackAvailable: false,
+                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
         }
 
         return status.ProtectionState switch
         {
-            DefenderProtectionState.Active => new DefenderActionAvailability(true, true, null),
+            DefenderProtectionState.Active => new DefenderActionAvailability(
+                true, true, null,
+                ElevatedFallbackAvailable: false,
+                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
             DefenderProtectionState.ReplacedByThirdParty => new DefenderActionAvailability(
                 false, false,
-                "Disabled: a third-party antivirus product is actively managing system protection. VERGIL never enables Microsoft Defender or modifies third-party antivirus settings."),
+                "Disabled: a third-party antivirus product is actively managing system protection. VERGIL never enables Microsoft Defender or modifies third-party antivirus settings.",
+                ElevatedFallbackAvailable: false,
+                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
             DefenderProtectionState.Passive => new DefenderActionAvailability(
                 false, false,
-                "Disabled: Microsoft Defender is running in passive mode alongside another security product. VERGIL never alters Defender mode or policies."),
+                "Disabled: Microsoft Defender is running in passive mode alongside another security product. VERGIL never alters Defender mode or policies.",
+                ElevatedFallbackAvailable: false,
+                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
             DefenderProtectionState.Disabled => new DefenderActionAvailability(
                 false, false,
-                "Disabled: Microsoft Defender real-time protection is currently turned off. VERGIL never enables Defender automatically."),
+                "Disabled: Microsoft Defender real-time protection is currently turned off. VERGIL never enables Defender automatically.",
+                ElevatedFallbackAvailable: false,
+                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
             _ => new DefenderActionAvailability(
                 false, false,
-                status.UnavailableReason ?? "Disabled: Microsoft Defender status is currently unavailable.")
+                status.UnavailableReason ?? "Disabled: Microsoft Defender status is currently unavailable.",
+                ElevatedFallbackAvailable: false,
+                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason)
         };
     }
 

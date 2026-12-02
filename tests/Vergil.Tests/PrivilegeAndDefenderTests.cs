@@ -94,7 +94,9 @@ public sealed class PrivilegeAndDefenderTests
         var handlers = new FakeElevatedHandlers();
         var dispatcher = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, handlers);
 
-        string payload = JsonSerializer.Serialize(new PrivilegedRequest(badOp, "req-1", ValidToken), PrivilegedJson.SerializerOptions);
+        string payload = JsonSerializer.Serialize(
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, badOp, "req-1"),
+            PrivilegedJson.SerializerOptions);
         using var doc = JsonDocument.Parse(dispatcher.HandleRawMessage(payload, ExpectedPid));
 
         Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
@@ -108,7 +110,9 @@ public sealed class PrivilegeAndDefenderTests
         var dispatcher = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, handlers);
 
         // 1. Wrong caller PID (must be rejected without terminating server)
-        string validMsg = JsonSerializer.Serialize(new PrivilegedRequest(PrivilegedOperations.Ping, "req-1", ValidToken), PrivilegedJson.SerializerOptions);
+        string validMsg = JsonSerializer.Serialize(
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.Ping, "req-1"),
+            PrivilegedJson.SerializerOptions);
         using (var wrongPid = JsonDocument.Parse(dispatcher.HandleRawMessage(validMsg, actualCallerPid: 9999)))
         {
             Assert.False(wrongPid.RootElement.GetProperty("ok").GetBoolean());
@@ -117,7 +121,9 @@ public sealed class PrivilegeAndDefenderTests
         }
 
         // 2. Wrong auth token during initial handshake from launching PID -> rejected AND triggers fail-closed shutdown!
-        string badTokenMsg = JsonSerializer.Serialize(new PrivilegedRequest(PrivilegedOperations.Ping, "req-2", "WRONG-TOKEN"), PrivilegedJson.SerializerOptions);
+        string badTokenMsg = JsonSerializer.Serialize(
+            PrivilegedIpcAuthenticator.CreateSignedRequest("WRONG-TOKEN", PrivilegedOperations.Ping, "req-2"),
+            PrivilegedJson.SerializerOptions);
         using (var wrongTok = JsonDocument.Parse(dispatcher.HandleRawMessage(badTokenMsg, ExpectedPid)))
         {
             Assert.False(wrongTok.RootElement.GetProperty("ok").GetBoolean());
@@ -125,15 +131,17 @@ public sealed class PrivilegeAndDefenderTests
             Assert.True(handlers.ShutdownRequested);
         }
 
-        // 3. Malformed JSON
-        using (var malformed = JsonDocument.Parse(dispatcher.HandleRawMessage("{bad-json", ExpectedPid)))
+        // 3. Malformed JSON (fresh dispatcher since session #1 terminated fail-closed on initial auth failure)
+        var dispatcher2 = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, new FakeElevatedHandlers());
+        using (var malformed = JsonDocument.Parse(dispatcher2.HandleRawMessage("{bad-json", ExpectedPid)))
         {
             Assert.False(malformed.RootElement.GetProperty("ok").GetBoolean());
         }
 
         // 4. Oversized payload
+        var dispatcher3 = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, new FakeElevatedHandlers());
         string oversized = new string('x', PrivilegedRequestValidator.MaxMessageBytes + 10);
-        using (var tooBig = JsonDocument.Parse(dispatcher.HandleRawMessage(oversized, ExpectedPid)))
+        using (var tooBig = JsonDocument.Parse(dispatcher3.HandleRawMessage(oversized, ExpectedPid)))
         {
             Assert.False(tooBig.RootElement.GetProperty("ok").GetBoolean());
         }
@@ -145,9 +153,12 @@ public sealed class PrivilegeAndDefenderTests
         var handlers = new FakeElevatedHandlers();
         var dispatcher = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, handlers);
 
-        string pingMsg = JsonSerializer.Serialize(new PrivilegedRequest(PrivilegedOperations.Ping, "r1", ValidToken), PrivilegedJson.SerializerOptions);
+        string pingMsg = JsonSerializer.Serialize(
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.Ping, "r1"),
+            PrivilegedJson.SerializerOptions);
         Assert.Contains("\"operation\"", pingMsg, StringComparison.Ordinal);
         Assert.Contains("\"authToken\"", pingMsg, StringComparison.Ordinal);
+        Assert.DoesNotContain(ValidToken, pingMsg, StringComparison.Ordinal); // Raw secret NEVER sent on wire (V-13)
 
         using (var pingResp = JsonDocument.Parse(dispatcher.HandleRawMessage(pingMsg, ExpectedPid)))
         {
@@ -157,7 +168,7 @@ public sealed class PrivilegeAndDefenderTests
         }
 
         string sampleMsg = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.SampleAdvancedSensors, "r2", ValidToken, AllowActiveGpuPolling: true),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.SampleAdvancedSensors, "r2", allowActiveGpuPolling: true),
             PrivilegedJson.SerializerOptions);
         using (var sampleResp = JsonDocument.Parse(dispatcher.HandleRawMessage(sampleMsg, ExpectedPid)))
         {
@@ -167,19 +178,20 @@ public sealed class PrivilegeAndDefenderTests
 
         // Verify DefenderStatus string-enum round-trip with client deserialization options.
         string defMsg = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.GetDefenderStatus, "r-def", ValidToken),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.GetDefenderStatus, "r-def"),
             PrivilegedJson.SerializerOptions);
         var defRespObj = JsonSerializer.Deserialize<PrivilegedResponse>(
             dispatcher.HandleRawMessage(defMsg, ExpectedPid),
             PrivilegedJson.DeserializerOptions);
         Assert.NotNull(defRespObj);
         Assert.True(defRespObj!.Ok);
+        Assert.True(PrivilegedIpcAuthenticator.VerifyResponseProof(ValidToken, defRespObj, PrivilegedOperations.GetDefenderStatus, "r-def"));
         var defStatus = JsonSerializer.Deserialize<DefenderStatus>(defRespObj.PayloadJson!, PrivilegedJson.DeserializerOptions);
         Assert.NotNull(defStatus);
         Assert.Equal(DefenderProtectionState.Active, defStatus!.ProtectionState);
 
         string shutdownMsg = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.Shutdown, "r3", ValidToken),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.Shutdown, "r3"),
             PrivilegedJson.SerializerOptions);
         using (var shutdownResp = JsonDocument.Parse(dispatcher.HandleRawMessage(shutdownMsg, ExpectedPid)))
         {
@@ -193,8 +205,12 @@ public sealed class PrivilegeAndDefenderTests
     {
         var userSid = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
         int myPid = Environment.ProcessId;
+        var loopbackVerifier = new WindowsPipeServerIdentityVerifier(
+            expectedServerImagePath: Environment.ProcessPath,
+            allowedOwnerSids: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { userSid.Value },
+            rejectSameProcessAsServer: false);
 
-        // 1. Authenticated ping + shutdown over a live loopback Named Pipe
+        // 1. Authenticated ping + shutdown over a live bounded framed loopback Named Pipe
         string pipeName = $"vergil-elevated-test-{Guid.NewGuid():N}";
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var handlers = new CtsShutdownHandlers(cts);
@@ -203,24 +219,18 @@ public sealed class PrivilegeAndDefenderTests
 
         Task serverTask = server.RunAsync(cts.Token);
 
-        static async Task<PrivilegedResponse?> SendPipeAsync(string pipe, PrivilegedRequest req)
-        {
-            using var client = new System.IO.Pipes.NamedPipeClientStream(".", pipe, System.IO.Pipes.PipeDirection.InOut);
-            await client.ConnectAsync(2000);
-            using var writer = new StreamWriter(client, new System.Text.UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
-            using var reader = new StreamReader(client, System.Text.Encoding.UTF8, false, 4096, leaveOpen: true);
-            await writer.WriteLineAsync(JsonSerializer.Serialize(req, PrivilegedJson.SerializerOptions));
-            string? line = await reader.ReadLineAsync();
-            return string.IsNullOrWhiteSpace(line) ? null : JsonSerializer.Deserialize<PrivilegedResponse>(line, PrivilegedJson.DeserializerOptions);
-        }
+        PipeExchangeResult pingRes = await ElevatedPipeTransport.SendRequestAsync(
+            pipeName, ValidToken, PrivilegedOperations.Ping, loopbackVerifier, explicitRequestId: "p1");
+        Assert.True(pingRes.Succeeded, pingRes.FailureStage);
+        Assert.NotNull(pingRes.Response);
+        Assert.True(pingRes.Response!.Ok);
+        Assert.Equal(myPid, pingRes.VerifiedServerPid);
 
-        PrivilegedResponse? pingResp = await SendPipeAsync(pipeName, new PrivilegedRequest(PrivilegedOperations.Ping, "p1", ValidToken));
-        Assert.NotNull(pingResp);
-        Assert.True(pingResp!.Ok);
-
-        PrivilegedResponse? shutResp = await SendPipeAsync(pipeName, new PrivilegedRequest(PrivilegedOperations.Shutdown, "p2", ValidToken));
-        Assert.NotNull(shutResp);
-        Assert.True(shutResp!.Ok);
+        PipeExchangeResult shutRes = await ElevatedPipeTransport.SendRequestAsync(
+            pipeName, ValidToken, PrivilegedOperations.Shutdown, loopbackVerifier, pinnedServerPid: pingRes.VerifiedServerPid, explicitRequestId: "p2");
+        Assert.True(shutRes.Succeeded, shutRes.FailureStage);
+        Assert.NotNull(shutRes.Response);
+        Assert.True(shutRes.Response!.Ok);
         await serverTask.WaitAsync(TimeSpan.FromSeconds(2));
 
         // 2. Failed initial authentication over Named Pipe MUST flush rejection AND terminate pipe server immediately!
@@ -231,10 +241,21 @@ public sealed class PrivilegeAndDefenderTests
         var failServer = new ElevatedPipeServer(failPipe, userSid, failDispatcher);
 
         Task failServerTask = failServer.RunAsync(failCts.Token);
-        PrivilegedResponse? failResp = await SendPipeAsync(failPipe, new PrivilegedRequest(PrivilegedOperations.Ping, "f1", "WRONG-TOKEN"));
-        Assert.NotNull(failResp);
-        Assert.False(failResp!.Ok);
-        Assert.Contains("unauthorized", failResp.Error ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        using (var rawClient = new System.IO.Pipes.NamedPipeClientStream(".", failPipe, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous))
+        {
+            await rawClient.ConnectAsync(2000);
+            string badReq = JsonSerializer.Serialize(
+                PrivilegedIpcAuthenticator.CreateSignedRequest("WRONG-TOKEN", PrivilegedOperations.Ping, "f1"),
+                PrivilegedJson.SerializerOptions);
+            var wRes = await PrivilegedIpcFraming.WriteFrameAsync(rawClient, badReq, PrivilegedIpcFraming.MaxRequestBytes, TimeSpan.FromSeconds(2));
+            Assert.Equal(IpcFrameWriteStatus.Ok, wRes.Status);
+            var rRes = await PrivilegedIpcFraming.ReadFrameAsync(rawClient, PrivilegedIpcFraming.MaxResponseBytes, TimeSpan.FromSeconds(2));
+            Assert.Equal(IpcFrameReadStatus.Ok, rRes.Status);
+            var failResp = JsonSerializer.Deserialize<PrivilegedResponse>(rRes.Payload!, PrivilegedJson.DeserializerOptions);
+            Assert.NotNull(failResp);
+            Assert.False(failResp!.Ok);
+            Assert.Contains("unauthorized", failResp.Error ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
         await failServerTask.WaitAsync(TimeSpan.FromSeconds(2));
     }
 

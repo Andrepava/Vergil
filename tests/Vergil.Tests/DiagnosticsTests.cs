@@ -58,7 +58,9 @@ public sealed class DiagnosticsTests
     [InlineData("shell:cmd")]
     public void PrivilegedValidator_RejectsRepairAndNonAllowlistedDiagnosticOperations(string forbiddenOp)
     {
-        string raw = JsonSerializer.Serialize(new PrivilegedRequest(forbiddenOp, "r1", ValidToken), PrivilegedJson.SerializerOptions);
+        string raw = JsonSerializer.Serialize(
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, forbiddenOp, "r1"),
+            PrivilegedJson.SerializerOptions);
         PrivilegedValidationResult res = PrivilegedRequestValidator.Validate(raw, ValidToken);
         Assert.False(res.IsValid);
         Assert.Contains("not allowlisted", res.Error ?? string.Empty, StringComparison.OrdinalIgnoreCase);
@@ -67,31 +69,34 @@ public sealed class DiagnosticsTests
     [Fact]
     public void PrivilegedValidator_EnforcesStrictVolumeAndJobIdRules()
     {
-        string Serialize(PrivilegedRequest req) => JsonSerializer.Serialize(req, PrivilegedJson.SerializerOptions);
+        string SerializeSigned(string op, string reqId, string? vol = null, string? jobId = null) =>
+            JsonSerializer.Serialize(
+                PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, op, reqId, volumeLetter: vol, jobId: jobId),
+                PrivilegedJson.SerializerOptions);
 
         // CHKDSK requires valid volume letter
         Assert.False(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagChkdskReadOnly, "r1", ValidToken, VolumeLetter: null)), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagChkdskReadOnly, "r1", vol: null), ValidToken).IsValid);
         Assert.False(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagChkdskReadOnly, "r2", ValidToken, VolumeLetter: "C: /f")), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagChkdskReadOnly, "r2", vol: "C: /f"), ValidToken).IsValid);
         Assert.True(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagChkdskReadOnly, "r3", ValidToken, VolumeLetter: "C:")), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagChkdskReadOnly, "r3", vol: "C:"), ValidToken).IsValid);
 
         // SFC must reject unexpected VolumeLetter or JobId
         Assert.False(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagSfcVerifyOnly, "r4", ValidToken, VolumeLetter: "C:")), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagSfcVerifyOnly, "r4", vol: "C:"), ValidToken).IsValid);
         Assert.False(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagSfcVerifyOnly, "r5", ValidToken, JobId: "0123456789abcdef0123456789abcdef")), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagSfcVerifyOnly, "r5", jobId: "0123456789abcdef0123456789abcdef"), ValidToken).IsValid);
         Assert.True(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagSfcVerifyOnly, "r6", ValidToken)), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagSfcVerifyOnly, "r6"), ValidToken).IsValid);
 
         // Poll/Cancel require 32-hex JobId and reject VolumeLetter
         Assert.False(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagPollJob, "r7", ValidToken, JobId: "not-a-hex-job-id")), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagPollJob, "r7", jobId: "not-a-hex-job-id"), ValidToken).IsValid);
         Assert.False(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagCancelJob, "r8", ValidToken, JobId: "0123456789abcdef0123456789abcdef", VolumeLetter: "C:")), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagCancelJob, "r8", vol: "C:", jobId: "0123456789abcdef0123456789abcdef"), ValidToken).IsValid);
         Assert.True(PrivilegedRequestValidator.Validate(
-            Serialize(new PrivilegedRequest(PrivilegedOperations.DiagPollJob, "r9", ValidToken, JobId: "0123456789abcdef0123456789abcdef")), ValidToken).IsValid);
+            SerializeSigned(PrivilegedOperations.DiagPollJob, "r9", jobId: "0123456789abcdef0123456789abcdef"), ValidToken).IsValid);
     }
 
     [Fact]
@@ -102,7 +107,7 @@ public sealed class DiagnosticsTests
 
         // Wrong caller PID on SFC verifyonly
         string validSfc = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.DiagSfcVerifyOnly, "d1", ValidToken),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.DiagSfcVerifyOnly, "d1"),
             PrivilegedJson.SerializerOptions);
         using (var wrongPid = JsonDocument.Parse(dispatcher.HandleRawMessage(validSfc, actualCallerPid: 9999)))
         {
@@ -112,7 +117,7 @@ public sealed class DiagnosticsTests
 
         // Invalid volume on CHKDSK rejected before handler runs
         string badChkdsk = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.DiagChkdskReadOnly, "d2", ValidToken, VolumeLetter: "C: /f /r"),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.DiagChkdskReadOnly, "d2", volumeLetter: "C: /f /r"),
             PrivilegedJson.SerializerOptions);
         using (var badVol = JsonDocument.Parse(dispatcher.HandleRawMessage(badChkdsk, ExpectedPid)))
         {
@@ -518,6 +523,8 @@ public sealed class DiagnosticsTests
             payload = new(jobId, false, true, "Servicing operations are never forcibly terminated.");
             return true;
         }
+        public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation) =>
+            new(PrivilegedOperationStartOutcome.NotStarted, operation, "diag-fixture", DateTimeOffset.UtcNow, Error: "Diagnostics tests use read-only diagnostic jobs only.");
     }
 
     private sealed class FakeCancellableChkdskClient : IElevatedDiagnosticsClient
@@ -549,6 +556,8 @@ public sealed class DiagnosticsTests
             payload = new(jobId, Cancelled: true, DeferredForServicing: false, Message: "Cancelled non-servicing CHKDSK job.");
             return true;
         }
+        public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation) =>
+            new(PrivilegedOperationStartOutcome.NotStarted, operation, "chkdsk-fixture", DateTimeOffset.UtcNow, Error: "CHKDSK test uses read-only diagnostic jobs only.");
     }
 
     private sealed class StubHardwareMonitoringService(bool hasBattery) : IHardwareMonitoringService

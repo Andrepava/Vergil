@@ -842,9 +842,6 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         string fixedCommand = actionId == SecurityActionIds.DefenderUpdateSignatures
             ? "Update-MpSignature"
             : "Start-MpScan -ScanType QuickScan";
-        string elevatedOp = actionId == SecurityActionIds.DefenderUpdateSignatures
-            ? PrivilegedOperations.SecDefenderUpdateSignatures
-            : PrivilegedOperations.SecDefenderQuickScan;
 
         bool usedElevation = false;
         int? exitCode = null;
@@ -870,40 +867,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             }
             else if (stdResult.ExitCode != 0 && WinGetOutputParser.LooksLikeAccessDenied(stdResult.ExitCode, stdResult.StdOut, stdResult.StdErr))
             {
-                // Fall back to Vergil.Elevated ONLY when standard-user execution is denied by Windows Defender ACLs.
-                UpdateProgress(0, 1, null, $"{label} requires administrator privileges — requesting Vergil.Elevated...");
-                if (!_elevatedClient.EnsureElevatedForDiagnostics(out string? elevErr))
-                {
-                    accessDenied = true;
-                    stdErr = elevErr ?? "Administrative elevation was declined or unavailable.";
-                }
-                else if (!_elevatedClient.TryStartDiagnosticJob(elevatedOp, null, out var job, out string? startErr) || job is null)
-                {
-                    exitCode = -1;
-                    stdErr = startErr ?? "Vergil.Elevated rejected the Defender operation.";
-                }
-                else
-                {
-                    usedElevation = true;
-                    UpdateProgress(0, 1, null, $"Running {fixedCommand} via Vergil.Elevated...");
-                    while (true)
-                    {
-                        if (!_elevatedClient.TryPollDiagnosticJob(job.JobId, out var poll, out string? pollErr) || poll is null)
-                        {
-                            exitCode = -1;
-                            stdErr = pollErr ?? "IPC connection to Vergil.Elevated ended during Defender operation.";
-                            break;
-                        }
-                        if (poll.IsCompleted)
-                        {
-                            exitCode = poll.ExitCode;
-                            stdOut = poll.StdOut ?? string.Empty;
-                            stdErr = poll.Error ?? poll.StdErr ?? string.Empty;
-                            break;
-                        }
-                        await Task.Delay(500).ConfigureAwait(false);
-                    }
-                }
+                // V-06: Elevated Defender PowerShell fallback is explicitly withheld until command-provider
+                // provenance is independently verified under Windows integration testing.
+                accessDenied = true;
+                stdErr = SecurityUpdateValidator.ElevatedDefenderWithheldReason;
             }
         }
         catch (Exception ex)

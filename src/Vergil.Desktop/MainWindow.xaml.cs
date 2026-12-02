@@ -99,7 +99,8 @@ public partial class MainWindow : Window
             _diagnosticsService,
             _persistenceStore,
             _persistenceStore,
-            notificationService: _notificationService);
+            notificationService: _notificationService,
+            mutationAuthorizer: new NativeDesktopMutationAuthorizer(this, _settingsStore));
 
         _securityUpdateService = new SecurityUpdateService(
             _defenderProvider,

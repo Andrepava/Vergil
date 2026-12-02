@@ -15,34 +15,51 @@ public partial class App : System.Windows.Application
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         base.OnStartup(e);
 
-        _singleInstance = new SingleInstanceGuard();
-        if (!_singleInstance.TryAcquirePrimaryInstance())
-        {
-            _singleInstance.Dispose();
-            _singleInstance = null;
-            Shutdown(0);
-            return;
-        }
+        DesktopStartupCoordinator.ExecuteStartup(
+            args: e.Args,
+            inspector: new WindowsProcessTokenInspector(),
+            acquireSingleInstance: () =>
+            {
+                _singleInstance = new SingleInstanceGuard();
+                if (!_singleInstance.TryAcquirePrimaryInstance())
+                {
+                    _singleInstance.Dispose();
+                    _singleInstance = null;
+                    return false;
+                }
+                return true;
+            },
+            initializeAndShowMainWindow: launchedMinimizedArg =>
+            {
+                _mainWindow = new MainWindow(launchedMinimizedArg);
+                MainWindow = _mainWindow;
 
-        bool launchedMinimizedArg = e.Args.Any(a =>
-            string.Equals(a, WindowsStartupRegistrar.MinimizedArgument, StringComparison.OrdinalIgnoreCase));
+                if (_singleInstance is not null)
+                {
+                    _singleInstance.ActivationRequested += (_, _) =>
+                    {
+                        Dispatcher.InvokeAsync(() => _mainWindow?.RestoreAndActivate());
+                    };
+                }
 
-        _mainWindow = new MainWindow(launchedMinimizedArg);
-        MainWindow = _mainWindow;
-
-        _singleInstance.ActivationRequested += (_, _) =>
-        {
-            Dispatcher.InvokeAsync(() => _mainWindow?.RestoreAndActivate());
-        };
-
-        if (_mainWindow.ShouldStartMinimizedToTray)
-        {
-            _mainWindow.StartMinimizedInBackground();
-        }
-        else
-        {
-            _mainWindow.Show();
-        }
+                if (_mainWindow.ShouldStartMinimizedToTray)
+                {
+                    _mainWindow.StartMinimizedInBackground();
+                }
+                else
+                {
+                    _mainWindow.Show();
+                }
+            },
+            showErrorDialog: (title, message) =>
+            {
+                System.Windows.MessageBox.Show(
+                    message,
+                    title,
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            },
+            shutdownApplication: exitCode => Shutdown(exitCode));
     }
 
     protected override void OnExit(ExitEventArgs e)

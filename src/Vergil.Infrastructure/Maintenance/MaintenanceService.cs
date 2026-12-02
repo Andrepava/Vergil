@@ -28,10 +28,12 @@ public sealed class MaintenanceService : IMaintenanceService
     private readonly INotificationService? _notificationService;
     private readonly SafeTempCleanupEngine _tempCleanupEngine;
     private readonly IRecycleBinProvider _recycleBinProvider;
+    private readonly IPrivilegedMutationAuthorizer? _mutationAuthorizer;
 
     private readonly object _stateLock = new();
     private readonly Dictionary<string, MaintenanceExecutionResult> _latestByOp = new(StringComparer.Ordinal);
     private readonly List<MaintenanceExecutionResult> _recentResults = new();
+    private readonly List<DetachedServicingReconciliationRecord> _unresolvedDetachedOperations = new();
 
     private MaintenanceProgress _progress = IdleProgress();
     private TempCleanupPreview? _latestTempPreview;
@@ -40,6 +42,14 @@ public sealed class MaintenanceService : IMaintenanceService
     private RecycleBinPreview? _latestRecycleBinPreview;
     private bool _disposed;
 
+    public IReadOnlyList<DetachedServicingReconciliationRecord> GetUnresolvedDetachedOperations()
+    {
+        lock (_stateLock)
+        {
+            return _unresolvedDetachedOperations.ToList();
+        }
+    }
+
     public MaintenanceService(
         IElevatedDiagnosticsClient elevatedClient,
         IDiagnosticsService? diagnosticsService = null,
@@ -47,7 +57,8 @@ public sealed class MaintenanceService : IMaintenanceService
         IActivityEventSink? activitySink = null,
         SafeTempCleanupEngine? tempCleanupEngine = null,
         IRecycleBinProvider? recycleBinProvider = null,
-        INotificationService? notificationService = null)
+        INotificationService? notificationService = null,
+        IPrivilegedMutationAuthorizer? mutationAuthorizer = null)
     {
         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
         _diagnosticsService = diagnosticsService;
@@ -56,6 +67,7 @@ public sealed class MaintenanceService : IMaintenanceService
         _notificationService = notificationService;
         _tempCleanupEngine = tempCleanupEngine ?? new SafeTempCleanupEngine();
         _recycleBinProvider = recycleBinProvider ?? new WindowsRecycleBinProvider();
+        _mutationAuthorizer = mutationAuthorizer;
 
         HydrateFromPersistence();
     }
@@ -167,6 +179,61 @@ public sealed class MaintenanceService : IMaintenanceService
         if (def.IsServicingOperation && IsDiagnosticServicingActive())
         {
             return new MaintenanceExecuteResponse(false, request.OperationId, "A Windows servicing diagnostic (SFC/DISM) is currently running. Wait for it to finish before starting a servicing maintenance operation.");
+        }
+
+        // R-011A-03: Block incompatible servicing operations while any unresolved PendingReconciliation
+        // servicing operation remains pending within the current application session.
+        if (def.IsServicingOperation)
+        {
+            lock (_stateLock)
+            {
+                if (_unresolvedDetachedOperations.Count > 0)
+                {
+                    DetachedServicingReconciliationRecord activePending = _unresolvedDetachedOperations[^1];
+                    return new MaintenanceExecuteResponse(
+                        false,
+                        request.OperationId,
+                        $"A previous Windows servicing operation ('{activePending.OperationId}') is in PendingReconciliation state and may still be running in the background. Additional Windows servicing operations are blocked until completion is verified.");
+                }
+            }
+        }
+
+        // V-13 / R-011A-02: Native host authorization is MANDATORY for every privileged system-modifying
+        // maintenance operation (fail closed when authorizer is absent, denies consent, or throws).
+        if (def.RequiresElevation)
+        {
+            if (_mutationAuthorizer is null)
+            {
+                return new MaintenanceExecuteResponse(
+                    false,
+                    request.OperationId,
+                    "Privileged maintenance operation rejected: mandatory native host authorization gate is unavailable.");
+            }
+
+            bool hostConfirmed;
+            try
+            {
+                hostConfirmed = _mutationAuthorizer.ConfirmPrivilegedMutation(
+                    def.OperationId,
+                    def.DisplayName,
+                    def.ExactCommandOrScope,
+                    def.Consequences);
+            }
+            catch (Exception ex)
+            {
+                return new MaintenanceExecuteResponse(
+                    false,
+                    request.OperationId,
+                    $"Privileged maintenance operation rejected: native host authorization failed ({ex.Message}).");
+            }
+
+            if (!hostConfirmed)
+            {
+                return new MaintenanceExecuteResponse(
+                    false,
+                    request.OperationId,
+                    "Privileged maintenance operation was canceled in the native host confirmation dialog.");
+            }
         }
 
         IReadOnlyList<TempFileCandidate>? tempCandidatesSnapshot = null;
@@ -390,77 +457,167 @@ public sealed class MaintenanceService : IMaintenanceService
             _ => throw new InvalidOperationException("Unsupported servicing operation.")
         };
 
-        UpdateProgress(null, $"Requesting administrative elevation for {def.DisplayName}...");
+        UpdateProgress(null, $"Requesting operation-scoped administrative elevation for {def.DisplayName}...");
 
-        if (!_elevatedClient.EnsureElevatedForDiagnostics(out string? elevationError))
+        // V-13 / R-011A-02 / R-011A-03: Always launch a dedicated single-operation-scoped elevated session
+        // (never falling back to a read-only session) and handle NotStarted / Started / Indeterminate explicitly.
+        PrivilegedOperationStartResult startResult = _elevatedClient.StartScopedMutatingOperation(privilegedOp);
+
+        if (startResult.Outcome == PrivilegedOperationStartOutcome.NotStarted)
         {
             sw.Stop();
-            string reason = elevationError ?? "Administrative elevation was unavailable or declined.";
+            string reason = startResult.Error ?? "Administrative elevation was unavailable, declined, or rejected before operation start.";
+            bool isUnavailable = reason.Contains("declined", StringComparison.OrdinalIgnoreCase)
+                || reason.Contains("Program Files", StringComparison.OrdinalIgnoreCase)
+                || reason.Contains("untrusted", StringComparison.OrdinalIgnoreCase)
+                || reason.Contains("blocked", StringComparison.OrdinalIgnoreCase);
+
             return CreateResult(
-                def, MaintenanceOperationStatus.Unavailable, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
-                usedElevation: false, exitCode: null, 0, 0, 0, 0, false,
+                def,
+                isUnavailable ? MaintenanceOperationStatus.Unavailable : MaintenanceOperationStatus.Failed,
+                started,
+                DateTimeOffset.UtcNow,
+                sw.ElapsedMilliseconds,
+                usedElevation: !isUnavailable,
+                exitCode: null,
+                0, 0, 0,
+                failed: isUnavailable ? 0 : 1,
+                restartRecommended: false,
                 dataSource: "Vergil.Launcher / Vergil.Elevated",
                 summary: reason,
-                details: ["Deploy Vergil.Launcher.exe and Vergil.Elevated.exe to Program Files\\VERGIL\\Elevated and approve UAC to run this operation."]);
+                details: [reason]);
         }
 
-        if (!_elevatedClient.TryStartDiagnosticJob(privilegedOp, null, out ElevatedDiagnosticJobStartPayload? job, out string? startError)
-            || job is null)
+        if (startResult.Outcome == PrivilegedOperationStartOutcome.Indeterminate
+            || startResult.Session is null
+            || startResult.Payload is null)
         {
             sw.Stop();
-            string err = startError ?? "Vergil.Elevated declined to start the servicing operation.";
+            DateTimeOffset indeterminateAt = DateTimeOffset.UtcNow;
+            string indeterminateReason = startResult.Error
+                ?? "Privileged operation dispatch outcome is indeterminate; the Windows servicing operation may have started and may still be running in the background.";
+
+            lock (_stateLock)
+            {
+                _unresolvedDetachedOperations.Add(new DetachedServicingReconciliationRecord(
+                    OperationId: def.OperationId,
+                    PrivilegedOperation: privilegedOp,
+                    JobId: startResult.Payload?.JobId,
+                    StartedAtUtc: startResult.AttemptedAtUtc,
+                    DetachedProcessId: null,
+                    CaptureFilePath: null,
+                    Reason: indeterminateReason,
+                    RequestId: startResult.RequestId,
+                    StartupIndeterminate: true));
+            }
+
             return CreateResult(
-                def, MaintenanceOperationStatus.Failed, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
-                usedElevation: true, exitCode: null, 0, 0, 0, 1, false,
-                dataSource: "Vergil.Elevated",
-                summary: err,
-                details: [err]);
+                def,
+                MaintenanceOperationStatus.PendingReconciliation,
+                started,
+                indeterminateAt,
+                sw.ElapsedMilliseconds,
+                usedElevation: true,
+                exitCode: null,
+                0, 0, 0, 0,
+                restartRecommended: false,
+                dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
+                summary: $"Startup outcome is indeterminate (PendingReconciliation): {def.DisplayName} may still be running in the background and was not retried.",
+                details:
+                [
+                    indeterminateReason,
+                    $"RequestId: {startResult.RequestId}",
+                    "VERGIL did not automatically retry or forcibly terminate any potentially active Windows servicing process.",
+                    "Additional Windows servicing operations are blocked in this session until completion is verified in C:\\Windows\\Logs\\DISM\\dism.log or C:\\Windows\\Logs\\CBS\\CBS.log."
+                ]);
         }
 
+        ElevatedDiagnosticJobStartPayload job = startResult.Payload;
         UpdateProgress(null, $"Running {def.DisplayName} (Windows servicing — cannot be force-cancelled)...");
 
         ElevatedDiagnosticJobStatusPayload? finalStatus = null;
+        ElevatedDiagnosticJobStatusPayload? lastObservedStatus = null;
         string? pollError = null;
 
-        while (true)
+        using (startResult.Session)
         {
-            if (!_elevatedClient.TryPollDiagnosticJob(job.JobId, out ElevatedDiagnosticJobStatusPayload? status, out string? err)
-                || status is null)
+            while (true)
             {
-                pollError = err ?? "IPC connection to Vergil.Elevated ended while Windows servicing was running. Because servicing runs detached, Windows will finish the operation safely in the background.";
-                break;
+                bool polled = startResult.Session.TryPollJob(job.JobId, out ElevatedDiagnosticJobStatusPayload? status, out string? err);
+
+                if (!polled || status is null)
+                {
+                    pollError = err ?? "IPC connection to Vergil.Elevated ended while Windows servicing was running. Because servicing runs detached, Windows will finish the operation safely in the background.";
+                    break;
+                }
+
+                lastObservedStatus = status;
+
+                if (status.PendingReconciliation)
+                {
+                    pollError = "Elevated worker is shutting down while detached Windows servicing remains active. Completion is pending reconciliation.";
+                    break;
+                }
+
+                if (status.IsCompleted)
+                {
+                    finalStatus = status;
+                    break;
+                }
+
+                UpdateProgress(
+                    status.ProgressPercent,
+                    status.ProgressPercent.HasValue
+                        ? $"Running {def.DisplayName} ({status.ProgressPercent.Value}%) — Windows servicing continues safely if VERGIL closes."
+                        : $"Running {def.DisplayName} — Windows servicing in progress (indeterminate)...");
+
+                await Task.Delay(750).ConfigureAwait(false);
             }
-
-            if (status.IsCompleted)
-            {
-                finalStatus = status;
-                break;
-            }
-
-            UpdateProgress(
-                status.ProgressPercent,
-                status.ProgressPercent.HasValue
-                    ? $"Running {def.DisplayName} ({status.ProgressPercent.Value}%) — Windows servicing continues safely if VERGIL closes."
-                    : $"Running {def.DisplayName} — Windows servicing in progress (indeterminate)...");
-
-            await Task.Delay(750).ConfigureAwait(false);
         }
 
         sw.Stop();
         DateTimeOffset completedAt = DateTimeOffset.UtcNow;
 
+        // V-15: Never report Completed when worker disconnected or exited while detached servicing was in flight.
         if (finalStatus is null)
         {
+            int? observedDetachedPid = lastObservedStatus?.DetachedProcessId ?? job.DetachedProcessId;
+            bool confirmedDetachedLaunch = observedDetachedPid.HasValue || job.DetachedProcessStarted;
+            string unresolvedReason = pollError ?? "IPC disconnected while detached Windows servicing was running.";
+            lock (_stateLock)
+            {
+                _unresolvedDetachedOperations.Add(new DetachedServicingReconciliationRecord(
+                    OperationId: def.OperationId,
+                    PrivilegedOperation: privilegedOp,
+                    JobId: job.JobId,
+                    StartedAtUtc: started,
+                    DetachedProcessId: observedDetachedPid,
+                    CaptureFilePath: lastObservedStatus?.CaptureFilePath,
+                    Reason: unresolvedReason,
+                    RequestId: startResult.RequestId,
+                    StartupIndeterminate: !confirmedDetachedLaunch));
+            }
+
+            var details = new List<string>
+            {
+                confirmedDetachedLaunch
+                    ? "The Windows servicing process was confirmed launched detached from VERGIL's Job Object and was NOT forcibly terminated."
+                    : "The servicing job was accepted by Vergil.Elevated, but the connection ended before detached process creation could be confirmed; no servicing process was forcibly terminated.",
+                "Outcome is PendingReconciliation (not Completed) because the elevated worker exited or disconnected before exit status could be observed.",
+                $"RequestId: {startResult.RequestId}; JobId: {job.JobId}",
+                "Inspect C:\\Windows\\Logs\\DISM\\dism.log or C:\\Windows\\Logs\\CBS\\CBS.log to verify final completion."
+            };
+            if (observedDetachedPid is int detachedPid)
+            {
+                details.Add($"Detached servicing PID: {detachedPid}.");
+            }
+
             return CreateResult(
-                def, MaintenanceOperationStatus.Inconclusive, started, completedAt, sw.ElapsedMilliseconds,
+                def, MaintenanceOperationStatus.PendingReconciliation, started, completedAt, sw.ElapsedMilliseconds,
                 usedElevation: true, exitCode: null, 0, 0, 0, 0, false,
                 dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
-                summary: pollError ?? "IPC disconnected while servicing was running.",
-                details:
-                [
-                    "The Windows servicing process was launched detached from VERGIL's Job Object and was NOT forcibly terminated.",
-                    "Inspect C:\\Windows\\Logs\\DISM\\dism.log or C:\\Windows\\Logs\\CBS\\CBS.log to verify final completion."
-                ]);
+                summary: unresolvedReason,
+                details: details);
         }
 
         string combinedOutput = CombineOutput(finalStatus.StdOut, finalStatus.StdErr);
@@ -623,7 +780,9 @@ public sealed class MaintenanceService : IMaintenanceService
         NotificationSeverity notifSeverity = result.Status switch
         {
             MaintenanceOperationStatus.Failed => NotificationSeverity.Critical,
-            MaintenanceOperationStatus.PartiallyCompleted or MaintenanceOperationStatus.Inconclusive => NotificationSeverity.Warning,
+            MaintenanceOperationStatus.PartiallyCompleted
+            or MaintenanceOperationStatus.Inconclusive
+            or MaintenanceOperationStatus.PendingReconciliation => NotificationSeverity.Warning,
             _ => NotificationSeverity.Info
         };
         _notificationService?.NotifyOperationCompleted(
@@ -643,14 +802,18 @@ public sealed class MaintenanceService : IMaintenanceService
         ActivitySeverity severity = result.Status switch
         {
             MaintenanceOperationStatus.Failed => ActivitySeverity.Critical,
-            MaintenanceOperationStatus.PartiallyCompleted or MaintenanceOperationStatus.Inconclusive => ActivitySeverity.Warning,
+            MaintenanceOperationStatus.PartiallyCompleted
+            or MaintenanceOperationStatus.Inconclusive
+            or MaintenanceOperationStatus.PendingReconciliation => ActivitySeverity.Warning,
             _ => ActivitySeverity.Info
         };
 
         ActivityResult actResult = result.Status switch
         {
             MaintenanceOperationStatus.Completed => ActivityResult.Success,
-            MaintenanceOperationStatus.PartiallyCompleted or MaintenanceOperationStatus.Inconclusive => ActivityResult.Warning,
+            MaintenanceOperationStatus.PartiallyCompleted
+            or MaintenanceOperationStatus.Inconclusive
+            or MaintenanceOperationStatus.PendingReconciliation => ActivityResult.Warning,
             MaintenanceOperationStatus.Failed => ActivityResult.Failed,
             _ => ActivityResult.Info
         };
@@ -661,6 +824,7 @@ public sealed class MaintenanceService : IMaintenanceService
             MaintenanceOperationStatus.PartiallyCompleted => "maintenance:partial",
             MaintenanceOperationStatus.Skipped => "maintenance:skipped",
             MaintenanceOperationStatus.Failed => "maintenance:failed",
+            MaintenanceOperationStatus.PendingReconciliation => "maintenance:pendingReconciliation",
             _ => "maintenance:finished"
         };
 

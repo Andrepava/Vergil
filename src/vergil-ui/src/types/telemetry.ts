@@ -608,7 +608,8 @@ export type MaintenanceOperationStatus =
   | 'Failed'
   | 'Skipped'
   | 'Unavailable'
-  | 'Inconclusive';
+  | 'Inconclusive'
+  | 'PendingReconciliation';
 
 export interface MaintenanceOperationDefinition {
   operationId: string;

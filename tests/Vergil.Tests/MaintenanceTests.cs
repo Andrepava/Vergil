@@ -228,7 +228,9 @@ public sealed class MaintenanceTests
     [InlineData("maintenance:killProcess")]
     public void PrivilegedValidator_RejectsForbiddenMaintenanceOperations(string badOp)
     {
-        string raw = JsonSerializer.Serialize(new PrivilegedRequest(badOp, "m1", ValidToken), PrivilegedJson.SerializerOptions);
+        string raw = JsonSerializer.Serialize(
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, badOp, "m1"),
+            PrivilegedJson.SerializerOptions);
         Assert.False(PrivilegedRequestValidator.Validate(raw, ValidToken).IsValid);
     }
 
@@ -236,19 +238,22 @@ public sealed class MaintenanceTests
     public void PrivilegedValidator_RejectsUnexpectedParametersOnMaintenanceServicingOps()
     {
         string withVol = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.MaintSfcScanNow, "m1", ValidToken, VolumeLetter: "C:"),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.MaintSfcScanNow, "m1", volumeLetter: "C:"),
             PrivilegedJson.SerializerOptions);
         Assert.False(PrivilegedRequestValidator.Validate(withVol, ValidToken).IsValid);
 
         string withJob = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.MaintDismRestoreHealth, "m2", ValidToken, JobId: "0123456789abcdef0123456789abcdef"),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.MaintDismRestoreHealth, "m2", jobId: "0123456789abcdef0123456789abcdef"),
             PrivilegedJson.SerializerOptions);
         Assert.False(PrivilegedRequestValidator.Validate(withJob, ValidToken).IsValid);
 
         string valid = JsonSerializer.Serialize(
-            new PrivilegedRequest(PrivilegedOperations.MaintDismStartComponentCleanup, "m3", ValidToken),
+            PrivilegedIpcAuthenticator.CreateSignedRequest(ValidToken, PrivilegedOperations.MaintDismStartComponentCleanup, "m3"),
             PrivilegedJson.SerializerOptions);
-        Assert.True(PrivilegedRequestValidator.Validate(valid, ValidToken).IsValid);
+        Assert.True(PrivilegedRequestValidator.Validate(
+            valid,
+            ValidToken,
+            ElevatedSessionScope.MaintenanceDismStartComponentCleanup).IsValid);
     }
 
     [Fact]
@@ -274,13 +279,34 @@ public sealed class MaintenanceTests
         Assert.True(sfcServ);
         Assert.True(sfcUtf16);
 
-        // Verify non-overlapping guard when external sfc/dism is active
-        using var runner = new ElevatedDiagnosticRunner(
-            servicingLogDirectory: Path.Combine(Path.GetTempPath(), $"vergil-serv-overlap-{Guid.NewGuid():N}"),
-            externalServicingActiveCheck: () => true);
+        // Verify non-overlapping guard when external sfc/dism is active (using isolated fixture protector so overlap check is reached)
+        string overlapDir = Path.Combine(Path.GetTempPath(), $"vergil-serv-overlap-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(overlapDir);
+        try
+        {
+            using var runner = new ElevatedDiagnosticRunner(
+                servicingLogDirectory: overlapDir,
+                externalServicingActiveCheck: () => true,
+                directoryProtector: new PassThroughFixtureProtector(),
+                applyRestrictiveCaptureFileAcl: false);
 
-        Assert.Throws<InvalidOperationException>(() =>
-            runner.StartJob(PrivilegedOperations.MaintDismStartComponentCleanup, null));
+            var ex = Assert.Throws<InvalidOperationException>(() =>
+                runner.StartJob(PrivilegedOperations.MaintDismStartComponentCleanup, null));
+            Assert.Contains("servicing process", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { Directory.Delete(overlapDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class PassThroughFixtureProtector : IServicingOutputDirectoryProtector
+    {
+        public VerifiedServicingDirectory EnsureAndValidateProtectedDirectory(string directory)
+        {
+            Directory.CreateDirectory(directory);
+            return new VerifiedServicingDirectory(Path.GetFullPath(directory), 1, 1);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -611,6 +637,16 @@ public sealed class MaintenanceTests
             error = null;
             payload = new(jobId, false, true, "Deferred.");
             return true;
+        }
+        public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation)
+        {
+            StartCalls++;
+            return new(
+                PrivilegedOperationStartOutcome.NotStarted,
+                Operation: operation,
+                RequestId: "fixture-req",
+                AttemptedAtUtc: DateTimeOffset.UtcNow,
+                Error: "Not expected in this test.");
         }
     }
 

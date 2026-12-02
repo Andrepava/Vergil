@@ -4,13 +4,46 @@
 #include <sddl.h>
 #include <shlobj.h>
 #include <algorithm>
+#include <cstdio>
 #include <cwctype>
+#include <stack>
 #include <utility>
 
 namespace vergil::launcher
 {
     namespace
     {
+        constexpr wchar_t kAdministratorsSid[] = L"S-1-5-32-544";
+        constexpr wchar_t kLocalSystemSid[] = L"S-1-5-18";
+        constexpr wchar_t kTrustedInstallerSid[] = L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        constexpr wchar_t kCreatorOwnerSid[] = L"S-1-3-0";
+        constexpr wchar_t kBuiltinUsersSid[] = L"S-1-5-32-545";
+        constexpr wchar_t kAuthenticatedUsersSid[] = L"S-1-5-11";
+
+        constexpr ACCESS_MASK kProgramDataForbiddenMask =
+            FILE_DELETE_CHILD
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER
+            | GENERIC_WRITE
+            | GENERIC_ALL;
+
+        constexpr ACCESS_MASK kWindowsProgramDataUsersCreateMask =
+            FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES; // 0x00000116
+
+        constexpr ACCESS_MASK kDriveRootForbiddenMask =
+            FILE_DELETE_CHILD
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER
+            | GENERIC_WRITE
+            | GENERIC_ALL;
+
+        constexpr DWORD kMaxBootstrapTokenFileBytes = 128;
+
         bool GetKnownFolderString(REFKNOWNFOLDERID folderId, std::wstring& out)
         {
             PWSTR raw = nullptr;
@@ -80,6 +113,29 @@ namespace vergil::launcher
             return path;
         }
 
+        bool SidToString(PSID sid, std::wstring& out)
+        {
+            if (sid == nullptr || !IsValidSid(sid))
+            {
+                return false;
+            }
+            LPWSTR raw = nullptr;
+            if (!ConvertSidToStringSidW(sid, &raw) || raw == nullptr)
+            {
+                return false;
+            }
+            out.assign(raw);
+            LocalFree(raw);
+            return true;
+        }
+
+        bool IsTrustedPrincipalSidString(const std::wstring& sidStr)
+        {
+            return EqualsIgnoreCase(sidStr, kAdministratorsSid)
+                || EqualsIgnoreCase(sidStr, kLocalSystemSid)
+                || EqualsIgnoreCase(sidStr, kTrustedInstallerSid);
+        }
+
         bool HasForbiddenControlOrQuoteChars(const std::wstring& s)
         {
             for (wchar_t c : s)
@@ -115,8 +171,9 @@ namespace vergil::launcher
             return true;
         }
 
-        bool IsValidCallerPid(const std::wstring& pidStr)
+        bool IsValidCallerPid(const std::wstring& pidStr, DWORD& outPid)
         {
+            outPid = 0;
             if (pidStr.empty() || pidStr.size() > 10)
             {
                 return false;
@@ -134,7 +191,12 @@ namespace vergil::launcher
                     return false;
                 }
             }
-            return value >= 1ULL;
+            if (value < 1ULL)
+            {
+                return false;
+            }
+            outPid = static_cast<DWORD>(value);
+            return true;
         }
 
         bool IsValidCallerSid(const std::wstring& sidStr)
@@ -170,7 +232,6 @@ namespace vergil::launcher
             {
                 return false;
             }
-            // Require drive-letter absolute path (no UNC, no device paths, no relative paths).
             if (!((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'))
                 || path[1] != L':'
                 || path[2] != L'\\')
@@ -191,6 +252,135 @@ namespace vergil::launcher
             }
             return true;
         }
+
+        bool IsValidSessionScope(const std::wstring& scope)
+        {
+            return scope == L"readonly"
+                || scope == L"maint-dism-cleanup"
+                || scope == L"maint-dism-restore"
+                || scope == L"maint-sfc-scannow";
+        }
+
+        bool VerifyRecursiveSubtreeDeployment(const std::wstring& rootDir, std::wstring& error)
+        {
+            std::stack<std::wstring> pending;
+            pending.push(rootDir);
+
+            while (!pending.empty())
+            {
+                std::wstring currentDir = std::move(pending.top());
+                pending.pop();
+
+                std::wstring pattern = currentDir + L"\\*";
+                WIN32_FIND_DATAW fd{};
+                HANDLE hFind = FindFirstFileExW(
+                    pattern.c_str(),
+                    FindExInfoBasic,
+                    &fd,
+                    FindExSearchNameMatch,
+                    nullptr,
+                    0);
+
+                if (hFind == INVALID_HANDLE_VALUE)
+                {
+                    error = L"Unable to enumerate protected deployment directory: " + currentDir;
+                    return false;
+                }
+
+                do
+                {
+                    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+                    {
+                        continue;
+                    }
+
+                    std::wstring entryPath = currentDir + L"\\" + fd.cFileName;
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    {
+                        FindClose(hFind);
+                        error = L"Unexpected reparse point detected inside protected deployment directory: " + entryPath;
+                        return false;
+                    }
+
+                    bool isSubDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    if (!VerifyCanonicalPathMatches(entryPath, entryPath, isSubDir, error))
+                    {
+                        FindClose(hFind);
+                        return false;
+                    }
+
+                    if (!VerifySecurityDescriptor(entryPath, SecurityDescriptorScope::ApplicationOwned, error))
+                    {
+                        FindClose(hFind);
+                        return false;
+                    }
+
+                    if (isSubDir)
+                    {
+                        pending.push(std::move(entryPath));
+                    }
+                } while (FindNextFileW(hFind, &fd) != FALSE);
+
+                DWORD findErr = GetLastError();
+                FindClose(hFind);
+                if (findErr != ERROR_NO_MORE_FILES)
+                {
+                    error = L"Incomplete enumeration of protected deployment directory: " + currentDir;
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    WorkerContainmentOps WorkerContainmentOps::CreateDefaultWin32()
+    {
+        WorkerContainmentOps ops{};
+        ops.createJobObject = []() -> HANDLE {
+            return CreateJobObjectW(nullptr, nullptr);
+        };
+        ops.configureJobObject = [](HANDLE job, JOBOBJECT_EXTENDED_LIMIT_INFORMATION* info) -> BOOL {
+            return SetInformationJobObject(job, JobObjectExtendedLimitInformation, info, sizeof(*info));
+        };
+        ops.createSuspendedProcess = [](
+            const wchar_t* app,
+            wchar_t* cmdLine,
+            void* env,
+            const wchar_t* cwd,
+            STARTUPINFOW* si,
+            PROCESS_INFORMATION* pi) -> BOOL {
+            return CreateProcessW(
+                app,
+                cmdLine,
+                nullptr,
+                nullptr,
+                FALSE, // bInheritHandles = FALSE
+                CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                env,
+                cwd,
+                si,
+                pi);
+        };
+        ops.assignProcessToJob = [](HANDLE job, HANDLE process) -> BOOL {
+            return AssignProcessToJobObject(job, process);
+        };
+        ops.resumeMainThread = [](HANDLE thread) -> DWORD {
+            return ResumeThread(thread);
+        };
+        ops.terminateProcess = [](HANDLE process, UINT code) -> BOOL {
+            return TerminateProcess(process, code);
+        };
+        ops.waitForSingleObject = [](HANDLE handle, DWORD timeoutMs) -> DWORD {
+            return WaitForSingleObject(handle, timeoutMs);
+        };
+        ops.getExitCodeProcess = [](HANDLE process, DWORD* exitCode) -> BOOL {
+            return GetExitCodeProcess(process, exitCode);
+        };
+        ops.closeHandle = [](HANDLE handle) -> BOOL {
+            return CloseHandle(handle);
+        };
+        return ops;
     }
 
     bool ResolveFixedProtectedPaths(ProtectedPaths& out, std::wstring& error)
@@ -203,7 +393,9 @@ namespace vergil::launcher
         }
 
         out.programFilesDir = pf;
-        out.installDir = pf + L"\\VERGIL\\Elevated";
+        out.vergilDir = pf + L"\\VERGIL";
+        out.desktopExe = out.vergilDir + L"\\Vergil.Desktop.exe";
+        out.installDir = out.vergilDir + L"\\Elevated";
         out.launcherExe = out.installDir + L"\\Vergil.Launcher.exe";
         out.workerExe = out.installDir + L"\\Vergil.Elevated.exe";
         return true;
@@ -265,7 +457,9 @@ namespace vergil::launcher
             return false;
         }
 
-        DWORD flags = isDirectory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+        DWORD flags = isDirectory
+            ? (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            : (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT);
         HANDLE h = CreateFileW(
             existingPath.c_str(),
             FILE_READ_ATTRIBUTES,
@@ -283,11 +477,12 @@ namespace vergil::launcher
 
         BY_HANDLE_FILE_INFORMATION info{};
         bool infoOk = GetFileInformationByHandle(h, &info) != FALSE;
+        bool isReparse = infoOk && ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
         bool isDirAttr = infoOk && ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
-        if (!infoOk || isDirAttr != isDirectory)
+        if (!infoOk || isReparse || isDirAttr != isDirectory)
         {
             CloseHandle(h);
-            error = L"Protected path type mismatch: " + existingPath;
+            error = L"Protected path type or reparse mismatch: " + existingPath;
             return false;
         }
 
@@ -325,8 +520,7 @@ namespace vergil::launcher
     bool HasForbiddenUnprivilegedWriteMask(ACCESS_MASK mask)
     {
         // Atomic write/delete/ACL/ownership + generic write/all bits ONLY (0x500D0156).
-        // Deliberately excludes composite FILE_GENERIC_WRITE (which includes READ_CONTROL and SYNCHRONIZE),
-        // FILE_GENERIC_READ, FILE_GENERIC_EXECUTE, READ_CONTROL, and SYNCHRONIZE.
+        // Matches TrustedPrincipalPolicy.ForbiddenUnprivilegedWriteMask and Install-Vergil.ps1.
         constexpr ACCESS_MASK kForbiddenWriteMask =
             FILE_WRITE_DATA
             | FILE_APPEND_DATA
@@ -342,57 +536,42 @@ namespace vergil::launcher
         return (mask & kForbiddenWriteMask) != 0;
     }
 
-    bool VerifyRestrictiveAcl(const std::wstring& path, std::wstring& error)
+    bool EvaluateSecurityDescriptorPolicy(
+        PSID ownerSid,
+        PACL dacl,
+        SecurityDescriptorScope scope,
+        const std::wstring& pathLabel,
+        std::wstring& error)
     {
-        PACL dacl = nullptr;
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        DWORD res = GetNamedSecurityInfoW(
-            path.c_str(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            nullptr,
-            nullptr,
-            &dacl,
-            nullptr,
-            &sd);
-
-        if (res != ERROR_SUCCESS || sd == nullptr || dacl == nullptr)
+        std::wstring ownerSidStr;
+        if (!SidToString(ownerSid, ownerSidStr))
         {
-            if (sd != nullptr)
-            {
-                LocalFree(sd);
-            }
-            error = L"Unable to read NTFS DACL for protected path: " + path;
+            error = L"Unable to resolve owner SID for: " + pathLabel;
             return false;
         }
 
-        const WELL_KNOWN_SID_TYPE disallowedTypes[] = {
-            WinWorldSid,
-            WinAuthenticatedUserSid,
-            WinBuiltinUsersSid,
-            WinInteractiveSid
-        };
-
-        std::vector<std::vector<BYTE>> disallowedSids;
-        for (WELL_KNOWN_SID_TYPE sidType : disallowedTypes)
+        if (!IsTrustedPrincipalSidString(ownerSidStr))
         {
-            DWORD sidSize = SECURITY_MAX_SID_SIZE;
-            std::vector<BYTE> buf(sidSize);
-            if (!CreateWellKnownSid(sidType, nullptr, buf.data(), &sidSize))
-            {
-                LocalFree(sd);
-                error = L"Failed to construct well-known SID for ACL validation.";
-                return false;
-            }
-            buf.resize(sidSize);
-            disallowedSids.push_back(std::move(buf));
+            error = L"Untrusted owner SID '" + ownerSidStr + L"' on: " + pathLabel;
+            return false;
+        }
+
+        if (dacl == nullptr)
+        {
+            error = L"NULL DACL rejected on: " + pathLabel;
+            return false;
         }
 
         ACL_SIZE_INFORMATION aclInfo{};
         if (!GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation))
         {
-            LocalFree(sd);
-            error = L"Failed to inspect NTFS DACL entries: " + path;
+            error = L"Failed to inspect NTFS DACL entries: " + pathLabel;
+            return false;
+        }
+
+        if (aclInfo.AceCount == 0)
+        {
+            error = L"Empty DACL (0 ACEs) rejected on: " + pathLabel;
             return false;
         }
 
@@ -401,55 +580,215 @@ namespace vergil::launcher
             LPVOID acePtr = nullptr;
             if (!GetAce(dacl, i, &acePtr) || acePtr == nullptr)
             {
-                LocalFree(sd);
-                error = L"Failed to read NTFS ACE entry: " + path;
+                error = L"Failed to read NTFS ACE entry: " + pathLabel;
                 return false;
             }
 
             auto* header = static_cast<PACE_HEADER>(acePtr);
-            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+            if (header->AceType == ACCESS_DENIED_ACE_TYPE
+                || header->AceType == SYSTEM_AUDIT_ACE_TYPE
+                || header->AceType == SYSTEM_ALARM_ACE_TYPE)
             {
                 continue;
+            }
+
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+            {
+                // Fail closed on object, callback, compound, or unknown allow ACE types.
+                error = L"Unsupported or ambiguous ACE type rejected on: " + pathLabel;
+                return false;
             }
 
             auto* allowAce = static_cast<PACCESS_ALLOWED_ACE>(acePtr);
             PSID aceSid = reinterpret_cast<PSID>(&allowAce->SidStart);
 
-            for (const auto& disallowed : disallowedSids)
+            std::wstring aceSidStr;
+            if (!SidToString(aceSid, aceSidStr))
             {
-                if (EqualSid(aceSid, const_cast<BYTE*>(disallowed.data())))
+                error = L"Unresolvable principal SID in ACE on: " + pathLabel;
+                return false;
+            }
+
+            if (IsTrustedPrincipalSidString(aceSidStr))
+            {
+                continue;
+            }
+
+            if (!HasForbiddenUnprivilegedWriteMask(allowAce->Mask))
+            {
+                continue;
+            }
+
+            bool isInheritOnly = (header->AceFlags & INHERIT_ONLY_ACE) != 0;
+
+            if (scope == SecurityDescriptorScope::WindowsProgramFilesRoot)
+            {
+                if (isInheritOnly && EqualsIgnoreCase(aceSidStr, kCreatorOwnerSid))
                 {
-                    if (HasForbiddenUnprivilegedWriteMask(allowAce->Mask))
-                    {
-                        LocalFree(sd);
-                        error = L"NTFS ACL permits non-administrator write access on: " + path;
-                        return false;
-                    }
+                    continue;
                 }
             }
+            else if (scope == SecurityDescriptorScope::WindowsProgramDataRoot)
+            {
+                if (isInheritOnly && EqualsIgnoreCase(aceSidStr, kCreatorOwnerSid))
+                {
+                    continue;
+                }
+
+                constexpr ACCESS_MASK kForbiddenWriteMask =
+                    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+                    | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+                if (EqualsIgnoreCase(aceSidStr, kBuiltinUsersSid)
+                    && (allowAce->Mask & kProgramDataForbiddenMask) == 0
+                    && ((allowAce->Mask & kForbiddenWriteMask) & ~kWindowsProgramDataUsersCreateMask) == 0)
+                {
+                    continue;
+                }
+            }
+            else if (scope == SecurityDescriptorScope::WindowsDriveRoot)
+            {
+                if (isInheritOnly)
+                {
+                    continue;
+                }
+
+                constexpr ACCESS_MASK kForbiddenWriteMask =
+                    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+                    | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+                if (EqualsIgnoreCase(aceSidStr, kAuthenticatedUsersSid)
+                    && (allowAce->Mask & kDriveRootForbiddenMask) == 0
+                    && ((allowAce->Mask & kForbiddenWriteMask) & ~static_cast<ACCESS_MASK>(FILE_APPEND_DATA)) == 0)
+                {
+                    continue;
+                }
+            }
+
+            error = L"Untrusted principal '" + aceSidStr + L"' holds forbidden write/delete/ACL rights on: " + pathLabel;
+            return false;
         }
 
-        LocalFree(sd);
         return true;
+    }
+
+    bool EvaluateSddlSecurityDescriptorPolicy(
+        const std::wstring& sddl,
+        SecurityDescriptorScope scope,
+        const std::wstring& pathLabel,
+        std::wstring& error)
+    {
+        if (sddl.empty())
+        {
+            error = L"SDDL string is empty for: " + pathLabel;
+            return false;
+        }
+
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || sd == nullptr)
+        {
+            error = L"ConvertStringSecurityDescriptorToSecurityDescriptorW failed for: " + pathLabel;
+            return false;
+        }
+
+        PSID ownerSid = nullptr;
+        BOOL ownerDefaulted = FALSE;
+        if (!GetSecurityDescriptorOwner(sd, &ownerSid, &ownerDefaulted))
+        {
+            LocalFree(sd);
+            error = L"GetSecurityDescriptorOwner failed for: " + pathLabel;
+            return false;
+        }
+
+        BOOL daclPresent = FALSE;
+        PACL dacl = nullptr;
+        BOOL daclDefaulted = FALSE;
+        if (!GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted))
+        {
+            LocalFree(sd);
+            error = L"GetSecurityDescriptorDacl failed for: " + pathLabel;
+            return false;
+        }
+
+        bool ok = EvaluateSecurityDescriptorPolicy(ownerSid, daclPresent ? dacl : nullptr, scope, pathLabel, error);
+        LocalFree(sd);
+        return ok;
+    }
+
+    bool VerifySecurityDescriptor(
+        const std::wstring& path,
+        SecurityDescriptorScope scope,
+        std::wstring& error)
+    {
+        PSID ownerSid = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        DWORD res = GetNamedSecurityInfoW(
+            path.c_str(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &ownerSid,
+            nullptr,
+            &dacl,
+            nullptr,
+            &sd);
+
+        if (res != ERROR_SUCCESS || sd == nullptr)
+        {
+            if (sd != nullptr)
+            {
+                LocalFree(sd);
+            }
+            error = L"Unable to read NTFS owner/DACL for protected path: " + path;
+            return false;
+        }
+
+        bool ok = EvaluateSecurityDescriptorPolicy(ownerSid, dacl, scope, path, error);
+        LocalFree(sd);
+        return ok;
+    }
+
+    bool VerifyRestrictiveAcl(const std::wstring& path, std::wstring& error)
+    {
+        return VerifySecurityDescriptor(path, SecurityDescriptorScope::ApplicationOwned, error);
     }
 
     bool VerifyProtectedDeployment(const ProtectedPaths& paths, const std::wstring& currentExePath, std::wstring& error)
     {
-        // Also verify parent VERGIL directory inside Program Files so unprivileged users cannot rename Elevated.
-        std::wstring parentVergilDir = paths.programFilesDir + L"\\VERGIL";
+        // 1. Validate Windows-managed drive root and Program Files root ancestors.
+        if (paths.programFilesDir.size() >= 3 && paths.programFilesDir[1] == L':' && paths.programFilesDir[2] == L'\\')
+        {
+            std::wstring driveRoot = paths.programFilesDir.substr(0, 3);
+            if (!VerifySecurityDescriptor(driveRoot, SecurityDescriptorScope::WindowsDriveRoot, error))
+            {
+                return false;
+            }
+        }
+
+        if (!VerifyCanonicalPathMatches(paths.programFilesDir, paths.programFilesDir, true, error))
+        {
+            return false;
+        }
+        if (!VerifySecurityDescriptor(paths.programFilesDir, SecurityDescriptorScope::WindowsProgramFilesRoot, error))
+        {
+            return false;
+        }
+
+        // 2. Verify parent VERGIL directory inside Program Files (ApplicationOwned).
+        std::wstring parentVergilDir = paths.vergilDir.empty() ? (paths.programFilesDir + L"\\VERGIL") : paths.vergilDir;
         if (!VerifyCanonicalPathMatches(parentVergilDir, parentVergilDir, true, error))
         {
             return false;
         }
-        if (!VerifyRestrictiveAcl(parentVergilDir, error))
+        if (!VerifySecurityDescriptor(parentVergilDir, SecurityDescriptorScope::ApplicationOwned, error))
         {
             return false;
         }
+
+        // 3. Verify Elevated directory and launcher self-location (ApplicationOwned).
         if (!VerifyCanonicalPathMatches(paths.installDir, paths.installDir, true, error))
         {
             return false;
         }
-        if (!VerifyRestrictiveAcl(paths.installDir, error))
+        if (!VerifySecurityDescriptor(paths.installDir, SecurityDescriptorScope::ApplicationOwned, error))
         {
             return false;
         }
@@ -457,11 +796,12 @@ namespace vergil::launcher
         {
             return false;
         }
-        if (!VerifyRestrictiveAcl(paths.launcherExe, error))
+        if (!VerifySecurityDescriptor(paths.launcherExe, SecurityDescriptorScope::ApplicationOwned, error))
         {
             return false;
         }
 
+        // 4. Verify all required self-contained worker/runtime files exist.
         const wchar_t* requiredFiles[] = {
             L"Vergil.Elevated.exe",
             L"hostfxr.dll",
@@ -478,10 +818,13 @@ namespace vergil::launcher
             {
                 return false;
             }
-            if (!VerifyRestrictiveAcl(full, error))
-            {
-                return false;
-            }
+        }
+
+        // 5. V-03: Recursively verify EVERY subdirectory and EVERY file in Elevated
+        //    (covering all managed assemblies, native runtime dependencies, and config files).
+        if (!VerifyRecursiveSubtreeDeployment(paths.installDir, error))
+        {
+            return false;
         }
 
         return true;
@@ -494,10 +837,10 @@ namespace vergil::launcher
         ValidatedWorkerArgs& out,
         std::wstring& error)
     {
-        // Expect exact argv layout: argv[0] + 4 key-value pairs = 9 entries.
-        if (argc != 9 || argv == nullptr)
+        // Expect exact argv layout: argv[0] + 5 key-value pairs = 11 entries.
+        if (argc != 11 || argv == nullptr)
         {
-            error = L"Invalid argument count: expected exact 4 IPC bootstrap parameters.";
+            error = L"Invalid argument count: expected exact 5 IPC bootstrap parameters.";
             return false;
         }
 
@@ -505,6 +848,7 @@ namespace vergil::launcher
         bool hasPid = false;
         bool hasSid = false;
         bool hasToken = false;
+        bool hasScope = false;
 
         for (int i = 1; i < argc; i += 2)
         {
@@ -529,12 +873,14 @@ namespace vergil::launcher
             }
             else if (flag == L"--caller-pid")
             {
-                if (hasPid || !IsValidCallerPid(value))
+                DWORD parsedPid = 0;
+                if (hasPid || !IsValidCallerPid(value, parsedPid))
                 {
                     error = L"Invalid or duplicate --caller-pid argument.";
                     return false;
                 }
                 out.callerPid = value;
+                out.callerPidValue = parsedPid;
                 hasPid = true;
             }
             else if (flag == L"--caller-sid")
@@ -557,6 +903,16 @@ namespace vergil::launcher
                 out.tokenFilePath = value;
                 hasToken = true;
             }
+            else if (flag == L"--scope")
+            {
+                if (hasScope || !IsValidSessionScope(value))
+                {
+                    error = L"Invalid or duplicate --scope argument.";
+                    return false;
+                }
+                out.scope = value;
+                hasScope = true;
+            }
             else
             {
                 error = L"Unrecognized command-line flag rejected: " + flag;
@@ -564,7 +920,7 @@ namespace vergil::launcher
             }
         }
 
-        if (!hasPipe || !hasPid || !hasSid || !hasToken)
+        if (!hasPipe || !hasPid || !hasSid || !hasToken || !hasScope)
         {
             error = L"Missing required IPC bootstrap arguments.";
             return false;
@@ -575,8 +931,332 @@ namespace vergil::launcher
             + L"--pipe " + out.pipeName
             + L" --caller-pid " + out.callerPid
             + L" --caller-sid " + out.callerSid
-            + L" --token-file \"" + out.tokenFilePath + L"\"";
+            + L" --token-file \"" + out.tokenFilePath + L"\""
+            + L" --scope " + out.scope;
 
+        return true;
+    }
+
+    std::wstring BuildFinalWorkerCommandLine(
+        const std::wstring& fixedWorkerExe,
+        const ValidatedWorkerArgs& args,
+        uint64_t callerCreationTime100ns,
+        const std::wstring& tokenIdentityArg)
+    {
+        return L"\"" + fixedWorkerExe + L"\" "
+            + L"--pipe " + args.pipeName
+            + L" --caller-pid " + args.callerPid
+            + L" --caller-sid " + args.callerSid
+            + L" --token-file \"" + args.tokenFilePath + L"\""
+            + L" --scope " + args.scope
+            + L" --caller-ctime " + std::to_wstring(callerCreationTime100ns)
+            + L" --token-id " + tokenIdentityArg;
+    }
+
+    bool VerifyAndIdentifyBootstrapTokenFile(
+        const std::wstring& tokenFilePath,
+        const std::wstring& expectedCallerSid,
+        std::wstring& outTokenIdentityArg,
+        std::wstring& error)
+    {
+        outTokenIdentityArg.clear();
+        if (!IsValidTokenFilePath(tokenFilePath))
+        {
+            error = L"Bootstrap token path failed shape validation.";
+            return false;
+        }
+
+        if (HasReparsePointInPath(tokenFilePath))
+        {
+            error = L"Bootstrap token path or parent directory contains a reparse point.";
+            return false;
+        }
+
+        HANDLE h = CreateFileW(
+            tokenFilePath.c_str(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            error = L"Unable to open bootstrap token file handle.";
+            return false;
+        }
+
+        if (GetFileType(h) != FILE_TYPE_DISK)
+        {
+            CloseHandle(h);
+            error = L"Bootstrap token object is not a regular disk file.";
+            return false;
+        }
+
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(h, &info))
+        {
+            CloseHandle(h);
+            error = L"Unable to query bootstrap token file metadata.";
+            return false;
+        }
+
+        if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0)
+        {
+            CloseHandle(h);
+            error = L"Bootstrap token object is a reparse point or directory.";
+            return false;
+        }
+
+        if (info.nNumberOfLinks != 1)
+        {
+            CloseHandle(h);
+            error = L"Bootstrap token file has multiple hard links.";
+            return false;
+        }
+
+        uint64_t fileSize = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        if (fileSize == 0 || fileSize > kMaxBootstrapTokenFileBytes)
+        {
+            CloseHandle(h);
+            error = L"Bootstrap token file is empty or exceeds maximum allowed size.";
+            return false;
+        }
+
+        wchar_t finalBuf[1024]{};
+        DWORD len = GetFinalPathNameByHandleW(h, finalBuf, static_cast<DWORD>(std::size(finalBuf)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (len == 0 || len >= std::size(finalBuf))
+        {
+            CloseHandle(h);
+            error = L"Unable to resolve canonical path for bootstrap token file.";
+            return false;
+        }
+
+        std::wstring canonical = StripExtendedPrefix(std::wstring(finalBuf, len));
+        if (!EqualsIgnoreCase(canonical, StripExtendedPrefix(tokenFilePath)))
+        {
+            CloseHandle(h);
+            error = L"Bootstrap token handle canonical path mismatch.";
+            return false;
+        }
+
+        PSID ownerSid = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        DWORD secStatus = GetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &ownerSid,
+            nullptr,
+            &dacl,
+            nullptr,
+            &sd);
+        CloseHandle(h);
+
+        if (secStatus != ERROR_SUCCESS || sd == nullptr || dacl == nullptr)
+        {
+            if (sd != nullptr) LocalFree(sd);
+            error = L"Unable to verify bootstrap token security descriptor (missing or null DACL).";
+            return false;
+        }
+
+        std::wstring ownerSidStr;
+        if (!SidToString(ownerSid, ownerSidStr)
+            || !(EqualsIgnoreCase(ownerSidStr, expectedCallerSid)
+                 || EqualsIgnoreCase(ownerSidStr, kAdministratorsSid)
+                 || EqualsIgnoreCase(ownerSidStr, kLocalSystemSid)))
+        {
+            LocalFree(sd);
+            error = L"Bootstrap token file has untrusted owner SID.";
+            return false;
+        }
+
+        ACL_SIZE_INFORMATION aclInfo{};
+        if (!GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation))
+        {
+            LocalFree(sd);
+            error = L"Unable to inspect bootstrap token DACL entries.";
+            return false;
+        }
+
+        for (DWORD i = 0; i < aclInfo.AceCount; ++i)
+        {
+            LPVOID acePtr = nullptr;
+            if (!GetAce(dacl, i, &acePtr) || acePtr == nullptr)
+            {
+                LocalFree(sd);
+                error = L"Unable to read bootstrap token ACE.";
+                return false;
+            }
+
+            auto* header = static_cast<PACE_HEADER>(acePtr);
+            if (header->AceType == ACCESS_DENIED_ACE_TYPE
+                || header->AceType == SYSTEM_AUDIT_ACE_TYPE
+                || header->AceType == SYSTEM_ALARM_ACE_TYPE)
+            {
+                continue;
+            }
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+            {
+                LocalFree(sd);
+                error = L"Unsupported ACE type on bootstrap token file.";
+                return false;
+            }
+
+            auto* allowAce = static_cast<PACCESS_ALLOWED_ACE>(acePtr);
+            std::wstring aceSidStr;
+            if (!SidToString(reinterpret_cast<PSID>(&allowAce->SidStart), aceSidStr))
+            {
+                LocalFree(sd);
+                error = L"Unresolvable principal SID on bootstrap token file.";
+                return false;
+            }
+
+            bool principalAllowed = EqualsIgnoreCase(aceSidStr, expectedCallerSid)
+                || EqualsIgnoreCase(aceSidStr, kAdministratorsSid)
+                || EqualsIgnoreCase(aceSidStr, kLocalSystemSid);
+            if (!principalAllowed)
+            {
+                LocalFree(sd);
+                error = L"Bootstrap token file grants access to unauthorized principal: " + aceSidStr;
+                return false;
+            }
+        }
+
+        LocalFree(sd);
+
+        uint64_t fileIndex = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+        wchar_t idBuf[32]{};
+        swprintf_s(idBuf, std::size(idBuf), L"%08x:%016llx", info.dwVolumeSerialNumber, static_cast<unsigned long long>(fileIndex));
+        outTokenIdentityArg.assign(idBuf);
+        return true;
+    }
+
+    bool VerifyCallerProcessIdentity(
+        DWORD callerPid,
+        const std::wstring& expectedCallerSid,
+        const std::wstring& expectedDesktopExePath,
+        bool requireTrustedDesktopAcl,
+        uint64_t& outCreationTime100ns,
+        std::wstring& error)
+    {
+        outCreationTime100ns = 0;
+        if (callerPid == 0)
+        {
+            error = L"Invalid caller PID.";
+            return false;
+        }
+
+        HANDLE hCaller = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, callerPid);
+        if (hCaller == nullptr)
+        {
+            error = L"Unable to open launching caller process.";
+            return false;
+        }
+
+        DWORD exitCode = 0;
+        if (!GetExitCodeProcess(hCaller, &exitCode) || exitCode != STILL_ACTIVE)
+        {
+            CloseHandle(hCaller);
+            error = L"Launching caller process is no longer active.";
+            return false;
+        }
+
+        FILETIME creation{}, exitT{}, kernelT{}, userT{};
+        if (!GetProcessTimes(hCaller, &creation, &exitT, &kernelT, &userT))
+        {
+            CloseHandle(hCaller);
+            error = L"Unable to query caller process creation time.";
+            return false;
+        }
+
+        uint64_t ctime = (static_cast<uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+        if (ctime == 0)
+        {
+            CloseHandle(hCaller);
+            error = L"Caller process creation time was zero.";
+            return false;
+        }
+
+        wchar_t imageBuf[1024]{};
+        DWORD imageLen = static_cast<DWORD>(std::size(imageBuf));
+        if (!QueryFullProcessImageNameW(hCaller, 0, imageBuf, &imageLen) || imageLen == 0)
+        {
+            CloseHandle(hCaller);
+            error = L"Unable to query caller executable image path.";
+            return false;
+        }
+
+        std::wstring actualImage(imageBuf, imageLen);
+        if (!VerifyCanonicalPathMatches(actualImage, expectedDesktopExePath, false, error))
+        {
+            CloseHandle(hCaller);
+            error = L"Caller process image does not match installed Vergil.Desktop.exe.";
+            return false;
+        }
+
+        if (requireTrustedDesktopAcl
+            && !VerifySecurityDescriptor(expectedDesktopExePath, SecurityDescriptorScope::ApplicationOwned, error))
+        {
+            CloseHandle(hCaller);
+            return false;
+        }
+
+        HANDLE hToken = nullptr;
+        if (!OpenProcessToken(hCaller, TOKEN_QUERY, &hToken) || hToken == nullptr)
+        {
+            CloseHandle(hCaller);
+            error = L"Unable to open caller process token.";
+            return false;
+        }
+
+        // Verify caller process user SID matches --caller-sid.
+        DWORD needed = 0;
+        GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+        if (needed == 0 || needed > 4096)
+        {
+            CloseHandle(hToken);
+            CloseHandle(hCaller);
+            error = L"Unable to query caller token user size.";
+            return false;
+        }
+
+        std::vector<BYTE> userBuf(needed);
+        if (!GetTokenInformation(hToken, TokenUser, userBuf.data(), needed, &needed))
+        {
+            CloseHandle(hToken);
+            CloseHandle(hCaller);
+            error = L"Unable to query caller token user SID.";
+            return false;
+        }
+
+        auto* tokenUser = reinterpret_cast<PTOKEN_USER>(userBuf.data());
+        std::wstring actualUserSid;
+        if (!SidToString(tokenUser->User.Sid, actualUserSid) || !EqualsIgnoreCase(actualUserSid, expectedCallerSid))
+        {
+            CloseHandle(hToken);
+            CloseHandle(hCaller);
+            error = L"Caller process user SID does not match --caller-sid.";
+            return false;
+        }
+
+        // Defense-in-depth with V-02: launching desktop process must be non-elevated.
+        TOKEN_ELEVATION elevation{};
+        DWORD elevLen = sizeof(elevation);
+        if (!GetTokenInformation(hToken, TokenElevation, &elevation, sizeof(elevation), &elevLen)
+            || elevation.TokenIsElevated != 0)
+        {
+            CloseHandle(hToken);
+            CloseHandle(hCaller);
+            error = L"Caller desktop process must be non-elevated.";
+            return false;
+        }
+
+        CloseHandle(hToken);
+        CloseHandle(hCaller);
+        outCreationTime100ns = ctime;
         return true;
     }
 
@@ -612,7 +1292,6 @@ namespace vergil::launcher
             { L"WINDIR", windowsDir }
         };
 
-        // Windows CreateProcessW requires Unicode environment blocks sorted case-insensitively by variable name.
         std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
             return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0;
         });
@@ -668,5 +1347,133 @@ namespace vergil::launcher
         }
 
         return true;
+    }
+
+    ContainedLaunchResult LaunchContainedWorker(
+        const std::wstring& workerExe,
+        const std::wstring& commandLine,
+        const std::wstring& workingDirectory,
+        std::vector<wchar_t>& cleanEnvironment,
+        const WorkerContainmentOps& ops)
+    {
+        ContainedLaunchResult res{};
+
+        // 1. Fail closed if Job Object creation fails.
+        HANDLE job = ops.createJobObject ? ops.createJobObject() : nullptr;
+        if (job == nullptr || job == INVALID_HANDLE_VALUE)
+        {
+            res.succeeded = false;
+            res.exitCode = 110;
+            res.win32Error = GetLastError();
+            res.error = L"Fail-closed: CreateJobObjectW failed.";
+            return res;
+        }
+
+        // 2. Fail closed if Job Object configuration fails.
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limitInfo{};
+        limitInfo.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+
+        if (!ops.configureJobObject || !ops.configureJobObject(job, &limitInfo))
+        {
+            res.win32Error = GetLastError();
+            ops.closeHandle(job);
+            res.succeeded = false;
+            res.exitCode = 111;
+            res.error = L"Fail-closed: SetInformationJobObject failed.";
+            return res;
+        }
+
+        // 3. Create worker strictly suspended so it CANNOT execute before job assignment succeeds.
+        std::vector<wchar_t> mutableCmdLine(commandLine.begin(), commandLine.end());
+        mutableCmdLine.push_back(L'\0');
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+
+        PROCESS_INFORMATION pi{};
+        if (!ops.createSuspendedProcess
+            || !ops.createSuspendedProcess(
+                workerExe.c_str(),
+                mutableCmdLine.data(),
+                cleanEnvironment.empty() ? nullptr : cleanEnvironment.data(),
+                workingDirectory.c_str(),
+                &si,
+                &pi))
+        {
+            res.win32Error = GetLastError();
+            ops.closeHandle(job);
+            res.succeeded = false;
+            res.exitCode = 109;
+            res.error = L"Fail-closed: CreateProcessW(CREATE_SUSPENDED) failed.";
+            return res;
+        }
+
+        // 4. Fail closed if Job Object assignment fails — NEVER resume an uncontained worker!
+        if (!ops.assignProcessToJob || !ops.assignProcessToJob(job, pi.hProcess))
+        {
+            res.win32Error = GetLastError();
+            ops.terminateProcess(pi.hProcess, 112);
+            ops.waitForSingleObject(pi.hProcess, 5000);
+            ops.closeHandle(pi.hThread);
+            ops.closeHandle(pi.hProcess);
+            ops.closeHandle(job);
+            res.succeeded = false;
+            res.exitCode = 112;
+            res.error = L"Fail-closed: AssignProcessToJobObject failed; suspended worker terminated without resuming.";
+            return res;
+        }
+
+        // 5. Fail closed if thread resumption fails — terminate and dispose cleanly.
+        DWORD prevSuspendCount = ops.resumeMainThread ? ops.resumeMainThread(pi.hThread) : static_cast<DWORD>(-1);
+        if (prevSuspendCount == static_cast<DWORD>(-1))
+        {
+            res.win32Error = GetLastError();
+            ops.terminateProcess(pi.hProcess, 113);
+            ops.waitForSingleObject(pi.hProcess, 5000);
+            ops.closeHandle(pi.hThread);
+            ops.closeHandle(pi.hProcess);
+            ops.closeHandle(job);
+            res.succeeded = false;
+            res.exitCode = 113;
+            res.error = L"Fail-closed: ResumeThread failed; worker terminated.";
+            return res;
+        }
+
+        ops.closeHandle(pi.hThread);
+
+        // 6. Validate process wait and exit code retrieval.
+        DWORD waitResult = ops.waitForSingleObject(pi.hProcess, INFINITE);
+        if (waitResult != WAIT_OBJECT_0)
+        {
+            res.win32Error = GetLastError();
+            ops.closeHandle(pi.hProcess);
+            ops.closeHandle(job);
+            res.succeeded = false;
+            res.exitCode = 114;
+            res.error = L"WaitForSingleObject on worker process did not return WAIT_OBJECT_0.";
+            return res;
+        }
+
+        DWORD childExitCode = 0;
+        if (!ops.getExitCodeProcess(pi.hProcess, &childExitCode))
+        {
+            res.win32Error = GetLastError();
+            ops.closeHandle(pi.hProcess);
+            ops.closeHandle(job);
+            res.succeeded = false;
+            res.exitCode = 115;
+            res.error = L"GetExitCodeProcess failed for worker process.";
+            return res;
+        }
+
+        ops.closeHandle(pi.hProcess);
+        ops.closeHandle(job);
+
+        res.succeeded = true;
+        res.exitCode = static_cast<int>(childExitCode);
+        return res;
     }
 }

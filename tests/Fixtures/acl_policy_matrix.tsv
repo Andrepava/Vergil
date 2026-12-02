@@ -1,0 +1,74 @@
+# Shared ACL Policy Equivalence Matrix (V-03 / R-011A-04)
+# Consumed by:
+#   1. Managed xUnit tests (WindowsSecurityDescriptorReader + TrustedPrincipalPolicy)
+#   2. Native C++ launcher tests (EvaluateSddlSecurityDescriptorPolicy in LauncherSecurity.cpp)
+#   3. Installer PowerShell tests (VergilInstallNative::EvaluateSddlSecurityDescriptor in Install-Vergil.ps1)
+#
+# Format (tab-separated): Id<TAB>Scope<TAB>Expected<TAB>Sddl<TAB>Description
+# Expected: ALLOW or REJECT
+
+# --- Trusted and untrusted owners ---
+owner-ba-allow	ApplicationOwned	ALLOW	O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x001200a9;;;BU)	Administrators owner with read/execute for Users
+owner-sy-allow	ApplicationOwned	ALLOW	O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x001200a9;;;BU)	SYSTEM owner with read/execute for Users
+owner-ti-allow	ApplicationOwned	ALLOW	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x001200a9;;;BU)	TrustedInstaller owner with read/execute for Users
+owner-bu-reject	ApplicationOwned	REJECT	O:BUD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)	Untrusted BUILTIN\Users owner rejected
+owner-user-reject	ApplicationOwned	REJECT	O:S-1-5-21-1111111111-2222222222-3333333333-1009D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)	Untrusted individual user owner rejected
+owner-group-reject	ApplicationOwned	REJECT	O:S-1-5-21-1111111111-2222222222-3333333333-2501D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)	Untrusted custom group owner rejected
+owner-missing-reject	ApplicationOwned	REJECT	D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)	Missing owner SID rejected
+
+# --- Missing, NULL, and empty DACLs ---
+dacl-missing-reject	ApplicationOwned	REJECT	O:BA	Missing DACL rejected
+dacl-null-reject	ApplicationOwned	REJECT	O:BAD:NO_ACCESS_CONTROL	NULL DACL (Everyone Full Control) rejected
+dacl-empty-reject	ApplicationOwned	REJECT	O:BAD:P	Empty DACL (0 ACEs) rejected
+dacl-empty-pf-reject	WindowsProgramFilesRoot	REJECT	O:BAD:P	Empty DACL rejected even on Windows ancestor scope
+
+# --- Unsupported or ambiguous Allow ACE types ---
+ace-callback-bu-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(XA;;FR;;;BU;(EXISTS WIN://SYSAPPID))	ACCESS_ALLOWED_CALLBACK_ACE rejected
+ace-callback-ba-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(XA;;FA;;;BA;(EXISTS WIN://SYSAPPID))	ACCESS_ALLOWED_CALLBACK_ACE rejected even for trusted principal
+ace-object-bu-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(OA;;FR;bf967a86-0de6-11d0-a285-00aa003049e2;;BU)	ACCESS_ALLOWED_OBJECT_ACE rejected
+ace-callback-object-bu-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(ZA;;FR;bf967a86-0de6-11d0-a285-00aa003049e2;;BU;(EXISTS WIN://SYSAPPID))	ACCESS_ALLOWED_CALLBACK_OBJECT_ACE rejected
+
+# --- Explicit vs inherited permissions ---
+explicit-read-allow	ApplicationOwned	ALLOW	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x001200a9;;;BU)	Explicit ReadAndExecute for Users allowed
+inherited-read-allow	ApplicationOwned	ALLOW	O:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x001200a9;;;BU)	Inherited ReadAndExecute for Users allowed
+explicit-write-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x00000002;;;BU)	Explicit FILE_WRITE_DATA for Users rejected
+inherited-write-reject	ApplicationOwned	REJECT	O:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x00000002;;;BU)	Inherited FILE_WRITE_DATA for Users rejected
+
+# --- Inherit-only ACEs across scopes ---
+io-creator-app-reject	ApplicationOwned	REJECT	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;GA;;;CO)(A;;0x001200a9;;;BU)	CREATOR OWNER InheritOnly GENERIC_ALL rejected on ApplicationOwned
+io-creator-pf-allow	WindowsProgramFilesRoot	ALLOW	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;GA;;;CO)(A;;0x001200a9;;;BU)	CREATOR OWNER InheritOnly GENERIC_ALL allowed on WindowsProgramFilesRoot
+io-creator-pd-allow	WindowsProgramDataRoot	ALLOW	O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;GA;;;CO)(A;;0x001200a9;;;BU)	CREATOR OWNER InheritOnly GENERIC_ALL allowed on WindowsProgramDataRoot
+io-creator-drive-allow	WindowsDriveRoot	ALLOW	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;GA;;;CO)(A;;0x001200a9;;;BU)	CREATOR OWNER InheritOnly GENERIC_ALL allowed on WindowsDriveRoot
+io-users-app-reject	ApplicationOwned	REJECT	O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;GW;;;BU)	Users InheritOnly GENERIC_WRITE rejected on ApplicationOwned
+io-users-pf-reject	WindowsProgramFilesRoot	REJECT	O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;GW;;;BU)	Users InheritOnly GENERIC_WRITE rejected on WindowsProgramFilesRoot
+io-users-pd-ga-reject	WindowsProgramDataRoot	REJECT	O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;GA;;;BU)	Users InheritOnly GENERIC_ALL rejected on WindowsProgramDataRoot
+io-au-drive-modify-allow	WindowsDriveRoot	ALLOW	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;0x001301bf;;;AU)(A;;0x001200a9;;;BU)	Authenticated Users InheritOnly Modify allowed on WindowsDriveRoot
+
+# --- Generic access masks ---
+generic-rx-allow	ApplicationOwned	ALLOW	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;BU)	Users GENERIC_READ|GENERIC_EXECUTE allowed
+generic-write-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;GW;;;BU)	Users GENERIC_WRITE rejected
+generic-all-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;GA;;;BU)	Users GENERIC_ALL rejected
+
+# --- Individual user and custom group SIDs ---
+user-read-allow	ApplicationOwned	ALLOW	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x001200a9;;;S-1-5-21-1111111111-2222222222-3333333333-1009)	Individual user ReadAndExecute allowed
+user-append-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x00000004;;;S-1-5-21-1111111111-2222222222-3333333333-1009)	Individual user FILE_APPEND_DATA rejected
+user-writedac-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x00040000;;;S-1-5-21-1111111111-2222222222-3333333333-1009)	Individual user WRITE_DAC rejected
+user-writeowner-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x00080000;;;S-1-5-21-1111111111-2222222222-3333333333-1009)	Individual user WRITE_OWNER rejected
+group-delete-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x00010000;;;S-1-5-21-1111111111-2222222222-3333333333-2501)	Custom group DELETE rejected
+group-delchild-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x00000040;;;S-1-5-21-1111111111-2222222222-3333333333-2501)	Custom group FILE_DELETE_CHILD rejected
+group-writeattr-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x00000100;;;S-1-5-21-1111111111-2222222222-3333333333-2501)	Custom group FILE_WRITE_ATTRIBUTES rejected
+group-writeea-reject	ApplicationOwned	REJECT	O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x00000010;;;S-1-5-21-1111111111-2222222222-3333333333-2501)	Custom group FILE_WRITE_EA rejected
+
+# --- Windows-managed ancestor exceptions and strict boundaries ---
+pd-users-create-allow	WindowsProgramDataRoot	ALLOW	O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x00000116;;;BU)(A;;0x001200a9;;;BU)	ProgramData Users non-destructive create mask (0x116) allowed
+pd-users-delete-reject	WindowsProgramDataRoot	REJECT	O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x00010116;;;BU)	ProgramData Users create + DELETE rejected
+pd-users-delchild-reject	WindowsProgramDataRoot	REJECT	O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x00000156;;;BU)	ProgramData Users create + FILE_DELETE_CHILD rejected
+pd-users-gw-reject	WindowsProgramDataRoot	REJECT	O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;GW;;;BU)	ProgramData Users GENERIC_WRITE rejected
+pd-au-create-reject	WindowsProgramDataRoot	REJECT	O:SYD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x00000116;;;AU)	ProgramData Authenticated Users create mask rejected (Users-only exception)
+drive-au-append-allow	WindowsDriveRoot	ALLOW	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x00000004;;;AU)(A;;0x001200a9;;;BU)	DriveRoot Authenticated Users FILE_APPEND_DATA allowed
+drive-au-writedata-reject	WindowsDriveRoot	REJECT	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x00000006;;;AU)	DriveRoot Authenticated Users FILE_WRITE_DATA|FILE_APPEND_DATA rejected
+drive-au-delete-reject	WindowsDriveRoot	REJECT	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x00010004;;;AU)	DriveRoot Authenticated Users DELETE|FILE_APPEND_DATA rejected
+drive-users-append-reject	WindowsDriveRoot	REJECT	O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x00000004;;;BU)	DriveRoot Users FILE_APPEND_DATA rejected (AuthenticatedUsers-only exception)
+
+# --- Explicit Deny ACE ---
+deny-ace-allow	ApplicationOwned	ALLOW	O:BAD:P(D;;FA;;;WD)(A;;FA;;;BA)(A;;FA;;;SY)	Explicit ACCESS_DENIED_ACE alongside trusted Allow ACEs allowed

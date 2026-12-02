@@ -14,6 +14,30 @@ using Vergil.Core.Security;
 namespace Vergil.Elevated;
 
 /// <summary>
+/// Marks an InvalidOperationException as a proven pre-execution rejection thrown strictly BEFORE
+/// a privileged job is accepted, registered, or launched (R-011A-03-R2). Preserves the exact
+/// InvalidOperationException runtime type while allowing PrivilegedRequestDispatcher to distinguish
+/// proven pre-execution rejections from uncertain post-dispatch/post-acceptance faults without
+/// inspecting free-text error messages.
+/// </summary>
+internal static class PreExecutionRejectionMarker
+{
+    private const string DataKey = "Vergil.Elevated.ProvenPreExecutionRejection";
+
+    public static InvalidOperationException Create(string message, Exception? innerException = null)
+    {
+        var ex = innerException is null
+            ? new InvalidOperationException(message)
+            : new InvalidOperationException(message, innerException);
+        ex.Data[DataKey] = true;
+        return ex;
+    }
+
+    public static bool IsMarked(Exception ex) =>
+        ex is InvalidOperationException && ex.Data.Contains(DataKey) && ex.Data[DataKey] is true;
+}
+
+/// <summary>
 /// Strictly allowlisted elevated runner inside Vergil.Elevated for:
 /// - Read-only Windows diagnostics (SFC /verifyonly, DISM CheckHealth/ScanHealth/AnalyzeComponentStore, read-only CHKDSK, fsutil dirty query)
 /// - Confirmed Windows maintenance/repair servicing (DISM /StartComponentCleanup, DISM /RestoreHealth, SFC /scannow)
@@ -40,9 +64,12 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         public readonly object Sync = new();
         public Process? ContainedProcess;
         public ServicingProcessLauncher.DetachedServicingHandle? DetachedServicing;
+        public VerifiedServicingDirectory? VerifiedServicingDir;
+        public int? DetachedProcessId;
         public string? ServicingOutputFilePath;
         public bool IsCompleted;
         public bool WasCancelled;
+        public bool PendingReconciliation;
         public int? ExitCode;
         public string? StdOut;
         public string? StdErr;
@@ -54,14 +81,19 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
     private readonly ConcurrentDictionary<string, JobState> _jobs = new(StringComparer.Ordinal);
     private readonly string _servicingLogDirectory;
     private readonly Func<bool> _externalServicingActiveCheck;
-    private readonly Func<DefenderStatus> _defenderStatusCheck;
+    private readonly IServicingOutputDirectoryProtector _directoryProtector;
+    private readonly Func<string, string, string, string, string, VerifiedServicingDirectory?, ServicingProcessLauncher.DetachedServicingHandle> _detachedStarter;
+    private readonly bool _applyRestrictiveCaptureFileAcl;
     private JobState? _activeJob;
     private bool _disposed;
 
     public ElevatedDiagnosticRunner(
         string? servicingLogDirectory = null,
         Func<bool>? externalServicingActiveCheck = null,
-        Func<DefenderStatus>? defenderStatusCheck = null)
+        Func<DefenderStatus>? defenderStatusCheck = null,
+        IServicingOutputDirectoryProtector? directoryProtector = null,
+        Func<string, string, string, string, string, ServicingProcessLauncher.DetachedServicingHandle>? detachedStarter = null,
+        bool applyRestrictiveCaptureFileAcl = true)
     {
         _servicingLogDirectory = string.IsNullOrWhiteSpace(servicingLogDirectory)
             ? Path.Combine(
@@ -70,29 +102,50 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 "servicing")
             : servicingLogDirectory;
         _externalServicingActiveCheck = externalServicingActiveCheck ?? IsExternalWindowsServicingRunning;
-        _defenderStatusCheck = defenderStatusCheck ?? ElevatedDefenderProvider.QueryReadOnly;
+        _ = defenderStatusCheck; // Retained parameter for test/source compatibility; elevated Defender actions are withheld (V-06).
+        _directoryProtector = directoryProtector ?? new WindowsServicingOutputDirectoryProtector();
+        _applyRestrictiveCaptureFileAcl = applyRestrictiveCaptureFileAcl;
+        _detachedStarter = detachedStarter is not null
+            ? ((exe, args, cwd, outDir, id, _) => detachedStarter(exe, args, cwd, outDir, id))
+            : ((exe, args, cwd, outDir, id, verifiedDir) =>
+                ServicingProcessLauncher.StartDetached(exe, args, cwd, outDir, id, _applyRestrictiveCaptureFileAcl, verifiedDir));
     }
 
     public ElevatedDiagnosticJobStartPayload StartJob(string operation, string? volumeLetter)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_disposed)
+        {
+            throw PreExecutionRejectionMarker.Create("Elevated diagnostic runner has been disposed before job acceptance.");
+        }
 
+        // V-06: Elevated Defender PowerShell fallback is explicitly withheld until command-provider
+        // provenance is independently verified under Windows integration testing.
         if (operation is PrivilegedOperations.SecDefenderUpdateSignatures or PrivilegedOperations.SecDefenderQuickScan)
         {
-            DefenderStatus defender = _defenderStatusCheck();
-            DefenderActionAvailability avail = SecurityUpdateValidator.EvaluateDefenderAvailability(defender);
-            if (!avail.CanUpdateSignatures || !avail.CanRunQuickScan)
-            {
-                throw new InvalidOperationException(
-                    avail.DisabledReason ?? "Microsoft Defender is not active; VERGIL will not invoke Defender actions.");
-            }
+            throw PreExecutionRejectionMarker.Create(
+                "Elevated Microsoft Defender actions are withheld in this release because PowerShell command-provider provenance cannot be established solely from fixed executable paths.");
         }
 
         (string exePath, string arguments, bool isServicing, bool isUtf16Output) = ResolveFixedCommand(operation, volumeLetter);
 
         if (!File.Exists(exePath))
         {
-            throw new InvalidOperationException($"Trusted Windows executable not found in System32: {Path.GetFileName(exePath)}.");
+            throw PreExecutionRejectionMarker.Create($"Trusted Windows executable not found in System32: {Path.GetFileName(exePath)}.");
+        }
+
+        // V-05 / R-011A-01: Atomically provision and validate the servicing directory BEFORE allocating or starting any servicing process,
+        // binding its (VolumeSerialNumber, FileIndex) object identity to the job.
+        VerifiedServicingDirectory? verifiedDir = null;
+        if (isServicing)
+        {
+            try
+            {
+                verifiedDir = _directoryProtector.EnsureAndValidateProtectedDirectory(_servicingLogDirectory);
+            }
+            catch (Exception ex)
+            {
+                throw PreExecutionRejectionMarker.Create(ex.Message, ex);
+            }
         }
 
         string jobId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
@@ -103,20 +156,21 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             Operation = operation,
             IsServicingOperation = isServicing,
             IsUtf16Output = isUtf16Output,
-            StartedAtUtc = startedAt
+            StartedAtUtc = startedAt,
+            VerifiedServicingDir = verifiedDir
         };
 
         lock (_activeSync)
         {
             if (_activeJob is not null && !_activeJob.IsCompleted)
             {
-                throw new InvalidOperationException(
+                throw PreExecutionRejectionMarker.Create(
                     $"Another elevated operation ('{_activeJob.Operation}') is already running. Wait for it to finish before starting another operation.");
             }
 
             if (isServicing && _externalServicingActiveCheck())
             {
-                throw new InvalidOperationException(
+                throw PreExecutionRejectionMarker.Create(
                     "Another Windows servicing process (sfc.exe or dism.exe) is currently active on this system. Wait for it to complete before starting a new servicing operation.");
             }
 
@@ -129,7 +183,14 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             ? ExecuteDetachedServicingJobAsync(state, exePath, arguments)
             : ExecuteContainedJobAsync(state, exePath, arguments));
 
-        return new ElevatedDiagnosticJobStartPayload(jobId, operation, isServicing, startedAt);
+        // Job is accepted/queued; detached servicing process creation is confirmed separately once StartDetached returns a PID.
+        return new ElevatedDiagnosticJobStartPayload(
+            jobId,
+            operation,
+            isServicing,
+            startedAt,
+            DetachedProcessStarted: false,
+            DetachedProcessId: null);
     }
 
     public ElevatedDiagnosticJobStatusPayload PollJob(string jobId)
@@ -170,7 +231,10 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 StdErr: state.StdErr,
                 DurationMs: elapsed,
                 Error: state.Error,
-                ProgressPercent: progressPercent);
+                ProgressPercent: progressPercent,
+                DetachedProcessId: state.DetachedProcessId,
+                CaptureFilePath: state.ServicingOutputFilePath,
+                PendingReconciliation: state.PendingReconciliation);
         }
     }
 
@@ -267,20 +331,11 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             case PrivilegedOperations.MaintSfcScanNow:
                 return (Path.Combine(sys32, "sfc.exe"), "/scannow", true, true);
 
-            // Confirmed Microsoft Defender operations (fixed System32 PowerShell commands; never alters AV settings)
+            // V-06: Elevated Defender PowerShell commands are withheld until command provenance is verified.
             case PrivilegedOperations.SecDefenderUpdateSignatures:
-                return (
-                    Path.Combine(sys32, @"WindowsPowerShell\v1.0\powershell.exe"),
-                    "-NoProfile -NonInteractive -InputFormat None -Command \"Update-MpSignature\"",
-                    false,
-                    false);
-
             case PrivilegedOperations.SecDefenderQuickScan:
-                return (
-                    Path.Combine(sys32, @"WindowsPowerShell\v1.0\powershell.exe"),
-                    "-NoProfile -NonInteractive -InputFormat None -Command \"Start-MpScan -ScanType QuickScan\"",
-                    false,
-                    false);
+                throw new InvalidOperationException(
+                    "Elevated Microsoft Defender actions are withheld in this release because PowerShell command-provider provenance is not independently verified.");
 
             default:
                 throw new InvalidOperationException($"Privileged operation '{operation}' is not allowlisted.");
@@ -310,17 +365,29 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         ServicingProcessLauncher.DetachedServicingHandle? detached = null;
         try
         {
-            EnsureProtectedServicingLogDirectory(_servicingLogDirectory);
-            detached = ServicingProcessLauncher.StartDetached(
-                executablePath: exePath,
-                arguments: arguments,
-                workingDirectory: Environment.SystemDirectory,
-                outputDirectory: _servicingLogDirectory,
-                jobId: state.JobId);
+            // R-011A-01: Re-validate protected servicing directory and confirm object identity did not change since StartJob.
+            VerifiedServicingDirectory rechecked = _directoryProtector.EnsureAndValidateProtectedDirectory(_servicingLogDirectory);
+            if (state.VerifiedServicingDir is not null
+                && (rechecked.VolumeSerialNumber != state.VerifiedServicingDir.VolumeSerialNumber
+                    || rechecked.FileIndex != state.VerifiedServicingDir.FileIndex
+                    || !rechecked.CanonicalPath.Equals(state.VerifiedServicingDir.CanonicalPath, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException(
+                    "Servicing output directory object identity changed between validation and process startup (directory substitution detected).");
+            }
+
+            detached = _detachedStarter(
+                exePath,
+                arguments,
+                Environment.SystemDirectory,
+                _servicingLogDirectory,
+                state.JobId,
+                rechecked);
 
             lock (state.Sync)
             {
                 state.DetachedServicing = detached;
+                state.DetachedProcessId = detached.ProcessId;
                 state.ServicingOutputFilePath = detached.OutputFilePath;
             }
 
@@ -332,7 +399,14 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             if (_disposed)
             {
                 // Worker is shutting down while servicing continues independently in Windows.
-                // Release only our handle — NEVER terminate the detached servicing process!
+                // Mark as PendingReconciliation (never completed!) and release only our handle —
+                // NEVER terminate the detached servicing process or delete its active capture log!
+                lock (state.Sync)
+                {
+                    state.DetachedServicing = null;
+                    state.PendingReconciliation = true;
+                    state.IsCompleted = false;
+                }
                 return Task.CompletedTask;
             }
 
@@ -350,6 +424,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 state.StdOut = DiagnosticOutputClassifier.NormalizeConsoleOutput(captured);
                 state.StdErr = null;
                 state.DurationMs = sw.ElapsedMilliseconds;
+                state.PendingReconciliation = false;
                 state.IsCompleted = true;
             }
 
@@ -435,39 +510,6 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 state.Error = ex.Message;
                 state.IsCompleted = true;
             }
-        }
-    }
-
-    private static void EnsureProtectedServicingLogDirectory(string directory)
-    {
-        DirectoryInfo dir = Directory.CreateDirectory(directory);
-        if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
-        {
-            throw new InvalidOperationException("Servicing log directory cannot be a reparse point.");
-        }
-
-        // Lock directory ACL to Administrators + SYSTEM when running elevated.
-        try
-        {
-            var ds = new DirectorySecurity();
-            ds.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-            ds.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                FileSystemRights.FullControl,
-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                PropagationFlags.None,
-                AccessControlType.Allow));
-            ds.AddAccessRule(new FileSystemAccessRule(
-                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-                FileSystemRights.FullControl,
-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                PropagationFlags.None,
-                AccessControlType.Allow));
-            dir.SetAccessControl(ds);
-        }
-        catch
-        {
-            // Non-fatal in unprivileged unit test runs; elevated runs always hold SeSecurity/Admin ownership.
         }
     }
 

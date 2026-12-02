@@ -1,11 +1,8 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
-using System.IO.Pipes;
-using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Vergil.Core.Contracts;
@@ -53,7 +50,7 @@ internal sealed class WindowsUacProcessLauncher : IElevatedProcessLauncher
             Process? proc = Process.Start(psi);
             if (proc is null)
             {
-                return new ElevatedLaunchResult(ElevatedLaunchOutcome.Failed, null, "Windows did not return a handle for Vergil.Elevated.");
+                return new ElevatedLaunchResult(ElevatedLaunchOutcome.Failed, null, "Windows did not return a handle for Vergil.Launcher.");
             }
 
             return new ElevatedLaunchResult(ElevatedLaunchOutcome.Started, proc);
@@ -70,15 +67,21 @@ internal sealed class WindowsUacProcessLauncher : IElevatedProcessLauncher
 }
 
 /// <summary>
-/// Standard-user coordinator for Standard vs. Advanced Monitoring modes and authenticated IPC
-/// with the isolated Vergil.Elevated helper process.
-/// Defaults strictly to Standard Monitoring and falls back cleanly whenever elevation is denied,
-/// blocked by untrusted deployment location, or disconnected.
+/// Standard-user coordinator for Standard vs. Advanced Monitoring modes and mutually authenticated,
+/// scope-bounded IPC with the isolated Vergil.Elevated helper process (V-04, V-13, V-14).
+///
+/// Security guarantees:
+/// - Defaults strictly to Standard Monitoring and falls back cleanly on denied elevation or untrusted path.
+/// - Read-only monitoring and read-only diagnostics use ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics.
+/// - Mutating Windows servicing operations launch dedicated single-operation-scoped sessions (never reusing
+///   the read-only monitoring/diagnostics helper).
+/// - Bootstrap tokens are created atomically with owner-only DACLs and cleaned up exclusively by the
+///   standard-user desktop using handle-bound identity verification.
+/// - All pipe I/O uses bounded framing, early server identity verification, mutual HMAC proofs, and
+///   cancellation-aware deadlines so Dispose() / shutdown never deadlocks on a stalled peer.
 /// </summary>
 public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedDiagnosticsClient
 {
-    private static readonly JsonSerializerOptions SerializerOptions = PrivilegedJson.SerializerOptions;
-
     private static readonly JsonSerializerOptions DeserializerOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -86,11 +89,17 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
     };
 
     private readonly object _sync = new();
+    private readonly CancellationTokenSource _disposeCts = new();
     private readonly string _helperExecutablePath;
     private readonly ITrustedDeploymentPolicy _deploymentPolicy;
     private readonly ILaunchEnvironmentPolicy _environmentPolicy;
     private readonly IElevatedProcessLauncher _launcher;
+    private readonly IBootstrapTokenStore _tokenStore;
+    private readonly IPipeServerIdentityVerifier _serverIdentityVerifier;
     private readonly IActivityEventSink? _activitySink;
+    private readonly TimeSpan _connectTimeout;
+    private readonly TimeSpan _writeTimeout;
+    private readonly TimeSpan _readTimeout;
 
     private MonitoringMode _activeMode = MonitoringMode.Standard;
     private MonitoringMode _requestedMode = MonitoringMode.Standard;
@@ -99,15 +108,21 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
     private string _statusMessage = "Standard Monitoring active (read-only Windows user-mode APIs).";
     private string? _pipeName;
     private string? _sessionToken;
+    private int? _pinnedServerPid;
     private Process? _helperProcess;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public ElevatedHelperClient(
         string? helperExecutablePath = null,
         ITrustedDeploymentPolicy? deploymentPolicy = null,
         IElevatedProcessLauncher? launcher = null,
         ILaunchEnvironmentPolicy? environmentPolicy = null,
-        IActivityEventSink? activitySink = null)
+        IActivityEventSink? activitySink = null,
+        IBootstrapTokenStore? tokenStore = null,
+        IPipeServerIdentityVerifier? serverIdentityVerifier = null,
+        TimeSpan? connectTimeout = null,
+        TimeSpan? writeTimeout = null,
+        TimeSpan? readTimeout = null)
     {
         _helperExecutablePath = helperExecutablePath
             ?? TrustedDeploymentValidator.ResolveDefaultHelperPath();
@@ -116,6 +131,26 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             ?? (_deploymentPolicy as ILaunchEnvironmentPolicy ?? new TrustedDeploymentValidator());
         _launcher = launcher ?? new WindowsUacProcessLauncher();
         _activitySink = activitySink;
+        _tokenStore = tokenStore ?? new WindowsBootstrapTokenStore();
+        _connectTimeout = connectTimeout ?? PrivilegedIpcFraming.DefaultConnectTimeout;
+        _writeTimeout = writeTimeout ?? PrivilegedIpcFraming.DefaultClientWriteTimeout;
+        _readTimeout = readTimeout ?? PrivilegedIpcFraming.DefaultClientReadTimeout;
+
+        string? expectedWorkerPath = null;
+        try
+        {
+            string? dir = Path.GetDirectoryName(_helperExecutablePath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                expectedWorkerPath = Path.Combine(dir, TrustedDeploymentValidator.WorkerFileName);
+            }
+        }
+        catch
+        {
+        }
+
+        _serverIdentityVerifier = serverIdentityVerifier
+            ?? new WindowsPipeServerIdentityVerifier(expectedServerImagePath: expectedWorkerPath);
     }
 
     public MonitoringModeStatus GetStatus()
@@ -155,8 +190,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
                 return BuildStatusLocked();
             }
 
-            // Requested Advanced Monitoring:
-            // 1. If elevated helper is already running and responsive, simply update active GPU opt-in.
+            // Requested Advanced Monitoring (strictly ReadOnlyMonitoringAndDiagnostics scope):
             if (IsHelperRunningLocked() && TrySendRequestLocked(PrivilegedOperations.Ping, false, false, out _))
             {
                 _activeMode = MonitoringMode.Advanced;
@@ -174,7 +208,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
                 return BuildStatusLocked();
             }
 
-            if (!LaunchAndConnectHelperLocked("Advanced Monitoring", out ElevationState failureState, out string failureReason))
+            if (!LaunchAndConnectReadOnlyHelperLocked("Advanced Monitoring", out ElevationState failureState, out string failureReason))
             {
                 _activeMode = MonitoringMode.Standard;
                 _elevationState = failureState;
@@ -224,7 +258,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
                 return true;
             }
 
-            if (!LaunchAndConnectHelperLocked("Windows Diagnostics", out ElevationState failureState, out string reason))
+            if (!LaunchAndConnectReadOnlyHelperLocked("Windows Diagnostics", out ElevationState failureState, out string reason))
             {
                 if (_activeMode != MonitoringMode.Advanced)
                 {
@@ -237,7 +271,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             _elevationState = ElevationState.Connected;
             RecordActivity(ActivityCategory.Diagnostics, ActivitySeverity.Info, "elevation:connected",
                 "Elevated helper connected for Windows Diagnostics",
-                "Authenticated Vergil.Elevated session established for read-only administrative diagnostics.",
+                "Authenticated read-only Vergil.Elevated session established for administrative diagnostics.",
                 ActivityResult.Success);
             return true;
         }
@@ -251,6 +285,19 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
     {
         payload = null;
         error = null;
+
+        if (PrivilegedOperations.IsWithheldOperation(operation))
+        {
+            error = $"Operation '{operation}' is withheld in this release pending verified command-provider provenance.";
+            return false;
+        }
+
+        if (PrivilegedOperations.IsMutatingOperation(operation))
+        {
+            error = $"Mutating operation '{operation}' cannot execute on the read-only monitoring/diagnostics session. Use a dedicated operation-scoped session.";
+            return false;
+        }
+
         lock (_sync)
         {
             if (_disposed || !IsHelperRunningLocked())
@@ -397,13 +444,143 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         }
     }
 
-    private bool LaunchAndConnectHelperLocked(string purposeLabel, out ElevationState failureState, out string failureReason)
+    /// <summary>
+    /// V-13 &amp; R-011A-03: Launches an isolated, single-operation-scoped elevated session for an authorized
+    /// Windows servicing mutation, NEVER reusing the read-only monitoring/diagnostics helper and NEVER
+    /// automatically retrying an indeterminate mutating request.
+    /// </summary>
+    public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation)
     {
-        // 1. Enforce trusted read-only deployment location before ever invoking UAC.
+        DateTimeOffset attemptedAtUtc = DateTimeOffset.UtcNow;
+        string requestId = Guid.NewGuid().ToString("N");
+
+        if (_disposed)
+        {
+            return new PrivilegedOperationStartResult(
+                PrivilegedOperationStartOutcome.NotStarted,
+                operation ?? string.Empty,
+                requestId,
+                attemptedAtUtc,
+                Error: "Elevated helper client has been disposed.",
+                RequestTransmissionAttempted: false);
+        }
+
+        if (!PrivilegedOperations.IsMutatingOperation(operation)
+            || !PrivilegedOperations.TryGetRequiredScopeForOperation(operation, out ElevatedSessionScope requiredScope))
+        {
+            return new PrivilegedOperationStartResult(
+                PrivilegedOperationStartOutcome.NotStarted,
+                operation ?? string.Empty,
+                requestId,
+                attemptedAtUtc,
+                Error: $"Operation '{operation}' is not an authorized scoped mutating operation.",
+                RequestTransmissionAttempted: false);
+        }
+
+        if (!LaunchScopedProcessSession(
+                purposeLabel: $"Windows Servicing ({operation})",
+                scope: requiredScope,
+                out Process? scopedProc,
+                out string? pipeName,
+                out string? sessionSecret,
+                out int verifiedServerPid,
+                out _,
+                out string failureReason))
+        {
+            return new PrivilegedOperationStartResult(
+                PrivilegedOperationStartOutcome.NotStarted,
+                operation,
+                requestId,
+                attemptedAtUtc,
+                Error: failureReason,
+                RequestTransmissionAttempted: false);
+        }
+
+        var scopedSession = new ScopedElevatedOperationSession(
+            requiredScope,
+            scopedProc!,
+            pipeName!,
+            sessionSecret!,
+            verifiedServerPid,
+            _serverIdentityVerifier,
+            _connectTimeout,
+            _writeTimeout,
+            _readTimeout,
+            _disposeCts.Token);
+
+        PrivilegedOperationStartResult startResult = scopedSession.StartOperationOnce(operation, requestId, attemptedAtUtc);
+
+        if (startResult.Outcome == PrivilegedOperationStartOutcome.Started)
+        {
+            RecordActivity(ActivityCategory.Maintenance, ActivitySeverity.Info, "elevation:scopedSessionStarted",
+                $"Scoped elevated session started for {operation}",
+                $"Launched single-operation elevated session ({PrivilegedOperations.ToCliScopeToken(requiredScope)}, requestId={requestId}).",
+                ActivityResult.Success);
+            return startResult;
+        }
+
+        if (startResult.Outcome == PrivilegedOperationStartOutcome.Indeterminate)
+        {
+            RecordActivity(ActivityCategory.Maintenance, ActivitySeverity.Warning, "elevation:startupIndeterminate",
+                $"Indeterminate startup for {operation}",
+                startResult.Error ?? "Mutating request transmission may have reached Vergil.Elevated without an authenticated response.",
+                ActivityResult.Warning,
+                $"Op={operation}; RequestId={requestId}; TransmissionAttempted={startResult.RequestTransmissionAttempted}");
+            // Release client handles cleanly without forcibly terminating any detached servicing process.
+            scopedSession.Dispose();
+            return startResult;
+        }
+
+        scopedSession.Dispose();
+        return startResult;
+    }
+
+    private bool LaunchAndConnectReadOnlyHelperLocked(
+        string purposeLabel,
+        out ElevationState failureState,
+        out string failureReason)
+    {
+        ShutdownHelperLocked();
+
+        if (!LaunchScopedProcessSession(
+                purposeLabel: purposeLabel,
+                scope: ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics,
+                out Process? proc,
+                out string? pipeName,
+                out string? token,
+                out int verifiedServerPid,
+                out failureState,
+                out failureReason))
+        {
+            return false;
+        }
+
+        _helperProcess = proc;
+        _pipeName = pipeName;
+        _sessionToken = token;
+        _pinnedServerPid = verifiedServerPid;
+        return true;
+    }
+
+    private bool LaunchScopedProcessSession(
+        string purposeLabel,
+        ElevatedSessionScope scope,
+        out Process? helperProcess,
+        out string? pipeName,
+        out string? sessionToken,
+        out int verifiedServerPid,
+        out ElevationState failureState,
+        out string failureReason)
+    {
+        helperProcess = null;
+        pipeName = null;
+        sessionToken = null;
+        verifiedServerPid = 0;
+
+        // 1. Enforce unified trusted read-only deployment policy before ever invoking UAC.
         TrustedDeploymentCheckResult trustCheck = _deploymentPolicy.ValidateElevatedExecutable(_helperExecutablePath);
         if (!trustCheck.IsTrusted || string.IsNullOrWhiteSpace(trustCheck.ResolvedExecutablePath))
         {
-            ShutdownHelperLocked();
             failureState = ElevationState.BlockedUntrustedLocation;
             failureReason = trustCheck.Reason;
             RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:blocked",
@@ -417,7 +594,6 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         LaunchEnvironmentCheckResult envCheck = _environmentPolicy.ValidateLaunchEnvironment();
         if (!envCheck.IsSafe)
         {
-            ShutdownHelperLocked();
             failureState = ElevationState.Error;
             failureReason = envCheck.Reason;
             RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:blocked",
@@ -427,16 +603,17 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             return false;
         }
 
-        // 3. Generate per-session 256-bit random token stored in an owner-only NTFS file (never passed on CLI).
-        string pipeName = $"vergil-elevated-{Guid.NewGuid():N}";
-        string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        // 3. Generate per-session 256-bit random token and write atomically with restrictive DACL (V-04).
+        string generatedPipeName = $"vergil-elevated-{Guid.NewGuid():N}";
+        string generatedToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         string callerSid = WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;
         int callerPid = Environment.ProcessId;
+        string scopeCliToken = PrivilegedOperations.ToCliScopeToken(scope);
 
-        string? tokenFile;
+        BootstrapTokenArtifact tokenArtifact;
         try
         {
-            tokenFile = WriteProtectedSessionTokenFile(token);
+            tokenArtifact = _tokenStore.CreateProtectedTokenFile(generatedToken);
         }
         catch (Exception ex)
         {
@@ -452,15 +629,15 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         _elevationState = ElevationState.PendingUac;
         RecordActivity(ActivityCategory.Security, ActivitySeverity.Info, "elevation:requested",
             $"{purposeLabel} UAC elevation requested",
-            $"Requesting controlled administrative elevation via Vergil.Launcher for {purposeLabel}.",
+            $"Requesting controlled administrative elevation via Vergil.Launcher (scope: {scopeCliToken}) for {purposeLabel}.",
             ActivityResult.Info);
 
-        string args = $"--pipe \"{pipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenFile}\"";
+        string args = $"--pipe \"{generatedPipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenArtifact.FilePath}\" --scope {scopeCliToken}";
         ElevatedLaunchResult launch = _launcher.LaunchElevated(trustCheck.ResolvedExecutablePath, args);
 
         if (launch.Outcome == ElevatedLaunchOutcome.DeniedByUser)
         {
-            TryDeleteFile(tokenFile);
+            CleanupTokenArtifactWithAudit(tokenArtifact);
             failureState = ElevationState.DeniedByUser;
             failureReason = "Elevation was declined in UAC. Standard Monitoring remains active.";
             RecordActivity(ActivityCategory.Security, ActivitySeverity.Info, "elevation:denied",
@@ -472,7 +649,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
 
         if (launch.Outcome != ElevatedLaunchOutcome.Started || launch.Process is null)
         {
-            TryDeleteFile(tokenFile);
+            CleanupTokenArtifactWithAudit(tokenArtifact);
             failureState = ElevationState.Unavailable;
             failureReason = $"Unable to launch Vergil.Launcher ({launch.ErrorMessage ?? "unknown error"}).";
             RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:failed",
@@ -482,15 +659,22 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             return false;
         }
 
-        _helperProcess = launch.Process;
-        _pipeName = pipeName;
-        _sessionToken = token;
+        // 4. Verify mutually authenticated pipe handshake with timeout and secret-free diagnostics.
+        bool handshakeOk = WaitForHelperHandshake(
+            launch.Process,
+            generatedPipeName,
+            generatedToken,
+            TimeSpan.FromSeconds(8),
+            out int serverPid,
+            out string handshakeDiagnostic);
 
-        // 4. Verify pipe handshake with timeout and concise secret-free stage diagnostics.
-        if (!WaitForHelperHandshakeLocked(TimeSpan.FromSeconds(8), out string handshakeDiagnostic))
+        // V-04: Standard-user desktop ALWAYS performs handle-identity-verified cleanup of the bootstrap token file
+        // after handshake completes or fails (never privileged pathname deletion by worker).
+        CleanupTokenArtifactWithAudit(tokenArtifact);
+
+        if (!handshakeOk)
         {
-            TryDeleteFile(tokenFile);
-            ShutdownHelperLocked();
+            TryShutdownAndDisposeProcess(launch.Process, generatedPipeName, generatedToken, serverPid > 0 ? serverPid : null);
             failureState = ElevationState.Error;
             failureReason = $"Authenticated IPC handshake failed ({handshakeDiagnostic}).";
             RecordActivity(ActivityCategory.Security, ActivitySeverity.Critical, "elevation:failed",
@@ -500,9 +684,26 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             return false;
         }
 
+        helperProcess = launch.Process;
+        pipeName = generatedPipeName;
+        sessionToken = generatedToken;
+        verifiedServerPid = serverPid;
         failureState = ElevationState.Connected;
         failureReason = string.Empty;
         return true;
+    }
+
+    private void CleanupTokenArtifactWithAudit(BootstrapTokenArtifact artifact)
+    {
+        BootstrapTokenCleanupResult cleanup = _tokenStore.CleanupTokenFile(artifact);
+        if (!cleanup.Cleaned)
+        {
+            RecordActivity(ActivityCategory.Security, ActivitySeverity.Warning, "elevation:tokenCleanupFailed",
+                "Bootstrap token file cleanup incomplete",
+                "Standard-user cleanup of the temporary IPC bootstrap token file reported an error (secret not logged).",
+                ActivityResult.Warning,
+                cleanup.Error);
+        }
     }
 
     public AdvancedSensorSnapshotPayload? TrySampleAdvancedSensors()
@@ -609,86 +810,125 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             TrustedLocationGuidance: trust.IsTrusted ? null : trust.Reason);
     }
 
-    private bool WaitForHelperHandshakeLocked(TimeSpan timeout, out string diagnostic)
+    private bool WaitForHelperHandshake(
+        Process proc,
+        string pipeName,
+        string sessionToken,
+        TimeSpan timeout,
+        out int verifiedServerPid,
+        out string diagnostic)
     {
+        verifiedServerPid = 0;
         diagnostic = "pipe-connect: named pipe timed out waiting for Vergil.Elevated";
         var sw = Stopwatch.StartNew();
 
-        while (sw.Elapsed < timeout)
+        while (sw.Elapsed < timeout && !_disposeCts.IsCancellationRequested)
         {
-            if (!IsHelperRunningLocked())
+            if (HasProcessExitedSafe(proc))
             {
-                diagnostic = DescribePrematureExitLocked();
+                diagnostic = DescribePrematureExit(proc);
                 return false;
             }
 
-            if (TrySendRequestLocked(
-                    PrivilegedOperations.Ping,
-                    allowActiveGpuPolling: false,
-                    includeMotherboardFans: false,
-                    out PrivilegedResponse? resp,
-                    out string? transportStage))
+            PipeExchangeResult exchange = ElevatedPipeTransport.SendRequestAsync(
+                pipeName: pipeName,
+                sessionSecret: sessionToken,
+                operation: PrivilegedOperations.Ping,
+                serverIdentityVerifier: _serverIdentityVerifier,
+                pinnedServerPid: null,
+                connectTimeout: TimeSpan.FromMilliseconds(500),
+                writeTimeout: TimeSpan.FromSeconds(2),
+                readTimeout: TimeSpan.FromSeconds(2),
+                cancellationToken: _disposeCts.Token).GetAwaiter().GetResult();
+
+            if (exchange.Succeeded && exchange.Response is not null)
             {
-                if (resp?.Ok == true)
+                if (exchange.Response.Ok)
                 {
+                    verifiedServerPid = exchange.VerifiedServerPid;
                     diagnostic = "ok";
                     return true;
                 }
 
-                // Server explicitly rejected the handshake request (auth, PID, or validation failure) — fail fast.
-                diagnostic = $"ipc-auth: {resp?.Error ?? "handshake rejected by Vergil.Elevated"}";
+                // Server explicitly rejected the handshake request — fail fast.
+                diagnostic = $"ipc-auth: {exchange.Response.Error ?? "handshake rejected by Vergil.Elevated"}";
                 return false;
             }
 
-            if (!string.IsNullOrWhiteSpace(transportStage))
+            if (!string.IsNullOrWhiteSpace(exchange.FailureStage))
             {
-                diagnostic = transportStage;
+                diagnostic = exchange.FailureStage;
+                // Fail fast on server identity / spoofing / auth failures rather than retrying against a rogue peer.
+                if (exchange.FailureStage.StartsWith("ipc-server-identity:", StringComparison.Ordinal)
+                    || exchange.FailureStage.StartsWith("ipc-auth:", StringComparison.Ordinal))
+                {
+                    return false;
+                }
             }
 
-            Thread.Sleep(100);
+            try
+            {
+                if (_disposeCts.Token.WaitHandle.WaitOne(100))
+                {
+                    diagnostic = "cancelled";
+                    return false;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                diagnostic = "cancelled";
+                return false;
+            }
         }
 
         return false;
     }
 
-    private string DescribePrematureExitLocked()
+    internal static string DescribeExitCode(int code) => code switch
+    {
+        2 => "worker not elevated",
+        3 => "worker argument parsing failed",
+        4 => "invalid caller SID",
+        5 => "token file security/identity validation failed",
+        6 => "token file oversized or read failed",
+        7 => "invalid token format",
+        10 => "DLL search path hardening failed",
+        11 => "worker outside protected Program Files",
+        12 => "parent launcher verification failed",
+        13 => "sanitized environment check failed",
+        14 => "worker initial handshake timeout",
+        100 => "launcher DLL search hardening failed",
+        101 => "launcher not elevated",
+        102 => "launcher Program Files resolution failed",
+        103 => "launcher executable path resolution failed",
+        104 => "launcher protected deployment/ownership/ACL verification failed",
+        105 => "launcher command-line parsing failed",
+        106 => "launcher argument validation failed",
+        107 => "launcher token-file handle/security validation failed",
+        108 => "launcher system directory resolution failed",
+        109 => "launcher CreateProcessW failed",
+        110 => "launcher Job Object creation failed (fail-closed)",
+        111 => "launcher Job Object configuration failed (fail-closed)",
+        112 => "launcher Job Object assignment failed (fail-closed)",
+        113 => "launcher worker thread resumption failed (fail-closed)",
+        114 => "launcher worker wait failed",
+        115 => "launcher worker exit code query failed",
+        116 => "launcher caller desktop identity verification failed",
+        _ => "unexpected helper exit"
+    };
+
+    private static string DescribePrematureExit(Process? proc)
     {
         try
         {
-            if (_helperProcess is not null && _helperProcess.HasExited)
+            if (proc is not null && proc.HasExited)
             {
-                int code = _helperProcess.ExitCode;
-                string detail = code switch
-                {
-                    2 => "worker not elevated",
-                    3 => "worker argument parsing failed",
-                    4 => "invalid caller SID",
-                    5 => "token file validation failed",
-                    6 => "token file read/delete failed",
-                    7 => "invalid token format",
-                    10 => "DLL search path hardening failed",
-                    11 => "worker outside protected Program Files",
-                    12 => "parent launcher verification failed",
-                    13 => "sanitized environment check failed",
-                    14 => "worker initial handshake timeout",
-                    100 => "launcher DLL search hardening failed",
-                    101 => "launcher not elevated",
-                    102 => "launcher Program Files resolution failed",
-                    103 => "launcher executable path resolution failed",
-                    104 => "launcher protected deployment/ACL verification failed",
-                    105 => "launcher command-line parsing failed",
-                    106 => "launcher argument validation failed",
-                    107 => "launcher token-file path/reparse check failed",
-                    108 => "launcher system directory resolution failed",
-                    109 => "launcher CreateProcessW failed",
-                    _ => "unexpected helper exit"
-                };
-                return $"process-exit: exit code {code} ({detail})";
+                int code = proc.ExitCode;
+                return $"process-exit: exit code {code} ({DescribeExitCode(code)})";
             }
         }
         catch
         {
-            // Exit code unavailable.
         }
         return "process-exit: helper exited before handshake completed";
     }
@@ -718,81 +958,73 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             return false;
         }
 
-        try
+        PipeExchangeResult res = ElevatedPipeTransport.SendRequestAsync(
+            pipeName: _pipeName,
+            sessionSecret: _sessionToken,
+            operation: operation,
+            serverIdentityVerifier: _serverIdentityVerifier,
+            pinnedServerPid: _pinnedServerPid,
+            allowActiveGpuPolling: allowActiveGpuPolling,
+            includeMotherboardFans: includeMotherboardFans,
+            volumeLetter: volumeLetter,
+            jobId: jobId,
+            connectTimeout: _connectTimeout,
+            writeTimeout: _writeTimeout,
+            readTimeout: _readTimeout,
+            cancellationToken: _disposeCts.Token).GetAwaiter().GetResult();
+
+        if (!res.Succeeded)
         {
-            using var client = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.None);
-            try
-            {
-                client.Connect(timeout: 1000);
-            }
-            catch (TimeoutException)
-            {
-                failureStage = "pipe-connect: timed out waiting for Vergil.Elevated pipe server";
-                return false;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                failureStage = "pipe-connect: access denied opening Vergil.Elevated named pipe";
-                return false;
-            }
-
-            var req = new PrivilegedRequest(
-                Operation: operation,
-                RequestId: Guid.NewGuid().ToString("N"),
-                AuthToken: _sessionToken,
-                AllowActiveGpuPolling: allowActiveGpuPolling,
-                IncludeMotherboardFans: includeMotherboardFans,
-                VolumeLetter: volumeLetter,
-                JobId: jobId);
-
-            string reqJson = JsonSerializer.Serialize(req, SerializerOptions);
-            using var writer = new StreamWriter(client, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true };
-            using var reader = new StreamReader(client, Encoding.UTF8, false, 4096, leaveOpen: true);
-
-            writer.WriteLine(reqJson);
-            string? respLine = reader.ReadLine();
-            if (string.IsNullOrWhiteSpace(respLine))
-            {
-                failureStage = "ipc-protocol: Vergil.Elevated closed pipe without sending a response";
-                return false;
-            }
-
-            response = JsonSerializer.Deserialize<PrivilegedResponse>(respLine, DeserializerOptions);
-            if (response is null)
-            {
-                failureStage = "ipc-protocol: failed to deserialize IPC response";
-                return false;
-            }
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            failureStage = $"ipc-protocol: {ex.GetType().Name}";
+            failureStage = res.FailureStage;
             return false;
         }
+
+        response = res.Response;
+        return true;
     }
 
-    private bool IsHelperRunningLocked()
+    private bool IsHelperRunningLocked() =>
+        _helperProcess is not null && !HasProcessExitedSafe(_helperProcess);
+
+    private static bool HasProcessExitedSafe(Process proc)
     {
         try
         {
-            return _helperProcess is not null && !_helperProcess.HasExited;
+            return proc.HasExited;
         }
         catch
         {
-            return false;
+            return true;
         }
     }
 
     private void ShutdownHelperLocked()
     {
-        if (IsHelperRunningLocked())
+        TryShutdownAndDisposeProcess(_helperProcess, _pipeName, _sessionToken, _pinnedServerPid);
+        _helperProcess = null;
+        _pipeName = null;
+        _sessionToken = null;
+        _pinnedServerPid = null;
+    }
+
+    private void TryShutdownAndDisposeProcess(Process? proc, string? pipeName, string? sessionToken, int? pinnedPid)
+    {
+        if (proc is not null && !HasProcessExitedSafe(proc) && !string.IsNullOrWhiteSpace(pipeName) && !string.IsNullOrWhiteSpace(sessionToken))
         {
             try
             {
-                _ = TrySendRequestLocked(PrivilegedOperations.Shutdown, false, false, out _);
-                _helperProcess?.WaitForExit(2500);
+                using var shutdownCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+                _ = ElevatedPipeTransport.SendRequestAsync(
+                    pipeName: pipeName,
+                    sessionSecret: sessionToken,
+                    operation: PrivilegedOperations.Shutdown,
+                    serverIdentityVerifier: _serverIdentityVerifier,
+                    pinnedServerPid: pinnedPid,
+                    connectTimeout: TimeSpan.FromMilliseconds(500),
+                    writeTimeout: TimeSpan.FromMilliseconds(500),
+                    readTimeout: TimeSpan.FromMilliseconds(500),
+                    cancellationToken: shutdownCts.Token).GetAwaiter().GetResult();
+                proc.WaitForExit(1500);
             }
             catch
             {
@@ -800,37 +1032,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             }
         }
 
-        try { _helperProcess?.Dispose(); } catch { }
-        _helperProcess = null;
-        _pipeName = null;
-        _sessionToken = null;
-    }
-
-    private static string WriteProtectedSessionTokenFile(string token)
-    {
-        string dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "VERGIL",
-            "ipc");
-        Directory.CreateDirectory(dir);
-
-        string path = Path.Combine(dir, $"token-{Guid.NewGuid():N}.tmp");
-        File.WriteAllText(path, token, new UTF8Encoding(false));
-
-        // Lock NTFS ACL strictly to current user, Administrators, and LocalSystem.
-        var fileInfo = new FileInfo(path);
-        var fs = new FileSecurity();
-        fs.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        SecurityIdentifier? userSid = WindowsIdentity.GetCurrent().User;
-        if (userSid is not null)
-        {
-            fs.AddAccessRule(new FileSystemAccessRule(userSid, FileSystemRights.FullControl, AccessControlType.Allow));
-        }
-        fs.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
-        fs.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
-        fileInfo.SetAccessControl(fs);
-
-        return path;
+        try { proc?.Dispose(); } catch { }
     }
 
     private void RecordActivity(
@@ -853,19 +1055,213 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         }
     }
 
-    private static void TryDeleteFile(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path)) return;
-        try { if (File.Exists(path)) File.Delete(path); } catch { }
-    }
-
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        // V-14: Cancel pending overlapped async pipe I/O BEFORE acquiring _sync so shutdown NEVER deadlocks!
+        _disposed = true;
+        try { _disposeCts.Cancel(); } catch { }
+
         lock (_sync)
+        {
+            ShutdownHelperLocked();
+        }
+
+        _disposeCts.Dispose();
+    }
+
+    private sealed class ScopedElevatedOperationSession : IElevatedScopedOperationSession
+    {
+        private readonly object _sessionSync = new();
+        private readonly CancellationTokenSource _sessionCts;
+        private readonly Process _process;
+        private readonly string _pipeName;
+        private readonly string _sessionSecret;
+        private readonly int _pinnedServerPid;
+        private readonly IPipeServerIdentityVerifier _verifier;
+        private readonly TimeSpan _connectTimeout;
+        private readonly TimeSpan _writeTimeout;
+        private readonly TimeSpan _readTimeout;
+        private volatile bool _disposed;
+
+        public ElevatedSessionScope Scope { get; }
+
+        public ScopedElevatedOperationSession(
+            ElevatedSessionScope scope,
+            Process process,
+            string pipeName,
+            string sessionSecret,
+            int pinnedServerPid,
+            IPipeServerIdentityVerifier verifier,
+            TimeSpan connectTimeout,
+            TimeSpan writeTimeout,
+            TimeSpan readTimeout,
+            CancellationToken parentDisposeToken)
+        {
+            Scope = scope;
+            _process = process;
+            _pipeName = pipeName;
+            _sessionSecret = sessionSecret;
+            _pinnedServerPid = pinnedServerPid;
+            _verifier = verifier;
+            _connectTimeout = connectTimeout;
+            _writeTimeout = writeTimeout;
+            _readTimeout = readTimeout;
+            _sessionCts = CancellationTokenSource.CreateLinkedTokenSource(parentDisposeToken);
+        }
+
+        public PrivilegedOperationStartResult StartOperationOnce(string operation, string requestId, DateTimeOffset attemptedAtUtc)
+        {
+            lock (_sessionSync)
+            {
+                if (_disposed || HasProcessExitedSafe(_process))
+                {
+                    return new PrivilegedOperationStartResult(
+                        PrivilegedOperationStartOutcome.NotStarted,
+                        operation,
+                        requestId,
+                        attemptedAtUtc,
+                        Error: "Scoped elevated helper session is not active before request transmission.",
+                        RequestTransmissionAttempted: false);
+                }
+
+                PipeExchangeResult res = ElevatedPipeTransport.SendRequestAsync(
+                    pipeName: _pipeName,
+                    sessionSecret: _sessionSecret,
+                    operation: operation,
+                    serverIdentityVerifier: _verifier,
+                    pinnedServerPid: _pinnedServerPid,
+                    explicitRequestId: requestId,
+                    connectTimeout: _connectTimeout,
+                    writeTimeout: _writeTimeout,
+                    readTimeout: _readTimeout,
+                    cancellationToken: _sessionCts.Token).GetAwaiter().GetResult();
+
+                return ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
+                    operation,
+                    requestId,
+                    attemptedAtUtc,
+                    res,
+                    session: this,
+                    out _);
+            }
+        }
+
+        public bool TryPollJob(string jobId, out ElevatedDiagnosticJobStatusPayload? payload, out string? error)
+        {
+            payload = null;
+            error = null;
+            lock (_sessionSync)
+            {
+                if (_disposed || HasProcessExitedSafe(_process))
+                {
+                    error = "Scoped elevated helper disconnected while Windows servicing was running.";
+                    return false;
+                }
+
+                PipeExchangeResult res = ElevatedPipeTransport.SendRequestAsync(
+                    pipeName: _pipeName,
+                    sessionSecret: _sessionSecret,
+                    operation: PrivilegedOperations.DiagPollJob,
+                    serverIdentityVerifier: _verifier,
+                    pinnedServerPid: _pinnedServerPid,
+                    jobId: jobId,
+                    cancellationToken: _sessionCts.Token).GetAwaiter().GetResult();
+
+                if (!res.Succeeded || res.Response is null || !res.Response.Ok || string.IsNullOrWhiteSpace(res.Response.PayloadJson))
+                {
+                    error = res.Response?.Error ?? res.FailureStage ?? "Failed to poll scoped servicing job.";
+                    return false;
+                }
+
+                try
+                {
+                    payload = JsonSerializer.Deserialize<ElevatedDiagnosticJobStatusPayload>(res.Response.PayloadJson, DeserializerOptions);
+                    return payload is not null;
+                }
+                catch (Exception ex)
+                {
+                    error = $"Failed to parse scoped servicing status: {ex.Message}";
+                    return false;
+                }
+            }
+        }
+
+        public bool TryCancelJob(string jobId, out ElevatedDiagnosticCancelPayload? payload, out string? error)
+        {
+            payload = null;
+            error = null;
+            lock (_sessionSync)
+            {
+                if (_disposed || HasProcessExitedSafe(_process))
+                {
+                    error = "Scoped elevated helper is not active.";
+                    return false;
+                }
+
+                PipeExchangeResult res = ElevatedPipeTransport.SendRequestAsync(
+                    pipeName: _pipeName,
+                    sessionSecret: _sessionSecret,
+                    operation: PrivilegedOperations.DiagCancelJob,
+                    serverIdentityVerifier: _verifier,
+                    pinnedServerPid: _pinnedServerPid,
+                    jobId: jobId,
+                    cancellationToken: _sessionCts.Token).GetAwaiter().GetResult();
+
+                if (!res.Succeeded || res.Response is null || !res.Response.Ok || string.IsNullOrWhiteSpace(res.Response.PayloadJson))
+                {
+                    error = res.Response?.Error ?? res.FailureStage ?? "Failed to cancel scoped job.";
+                    return false;
+                }
+
+                try
+                {
+                    payload = JsonSerializer.Deserialize<ElevatedDiagnosticCancelPayload>(res.Response.PayloadJson, DeserializerOptions);
+                    return payload is not null;
+                }
+                catch (Exception ex)
+                {
+                    error = $"Failed to parse scoped cancellation response: {ex.Message}";
+                    return false;
+                }
+            }
+        }
+
+        public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            ShutdownHelperLocked();
+            try { _sessionCts.Cancel(); } catch { }
+
+            lock (_sessionSync)
+            {
+                if (!HasProcessExitedSafe(_process))
+                {
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+                        _ = ElevatedPipeTransport.SendRequestAsync(
+                            pipeName: _pipeName,
+                            sessionSecret: _sessionSecret,
+                            operation: PrivilegedOperations.Shutdown,
+                            serverIdentityVerifier: _verifier,
+                            pinnedServerPid: _pinnedServerPid,
+                            connectTimeout: TimeSpan.FromMilliseconds(500),
+                            writeTimeout: TimeSpan.FromMilliseconds(500),
+                            readTimeout: TimeSpan.FromMilliseconds(500),
+                            cancellationToken: cts.Token).GetAwaiter().GetResult();
+                        _process.WaitForExit(1500);
+                    }
+                    catch { }
+                }
+                try { _process.Dispose(); } catch { }
+            }
+
+            _sessionCts.Dispose();
         }
     }
 }

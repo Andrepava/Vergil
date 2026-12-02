@@ -482,6 +482,7 @@ export const EN_TRANSLATIONS = {
   'maintenance.status.Skipped': 'Skipped',
   'maintenance.status.Unavailable': 'Unavailable',
   'maintenance.status.Inconclusive': 'Inconclusive',
+  'maintenance.status.PendingReconciliation': 'Pending reconciliation (may still be running)',
 
   // Security & Updates
   'security.title': 'Security & Software Updates',
@@ -733,10 +734,10 @@ export const EN_TRANSLATIONS = {
   'security.defender.networkDisclosureLabel': 'Network disclosure:',
   'security.defender.networkDisclosureBody': 'Contacts Microsoft security intelligence distribution servers to fetch the latest definitions. VERGIL never transmits telemetry or activity logs externally.',
   'security.defender.sigPrivilegeLabel': 'Privilege:',
-  'security.defender.sigPrivilegeBody': 'Runs fixed Update-MpSignature; reuses Vergil.Elevated only if standard-user access is denied. Never modifies Defender configuration or exclusions.',
+  'security.defender.sigPrivilegeBody': 'Runs fixed Update-MpSignature as standard user only (elevated Defender fallback is withheld pending command-provider verification). Never modifies Defender configuration or exclusions.',
   'security.defender.remediationLabel': 'Remediation disclosure:',
   'security.defender.remediationBody': 'Microsoft Defender Quick Scan inspects common system locations and may quarantine or remediate detected threats automatically according to your existing Windows antivirus policies.',
-  'security.defender.scanPrivilegeBody': 'Runs fixed Start-MpScan -ScanType QuickScan; reuses Vergil.Elevated only if required. Never alters Defender settings or third-party antivirus configuration.',
+  'security.defender.scanPrivilegeBody': 'Runs fixed Start-MpScan -ScanType QuickScan as standard user only (elevated Defender fallback is withheld pending command-provider verification). Never alters Defender settings or third-party antivirus configuration.',
   'security.defender.registeredProducts': 'Registered Windows Security Center Antivirus Products',
   'security.defender.colProduct': 'Product',
   'security.defender.colState': 'State',
@@ -1248,6 +1249,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'maintenance.status.Skipped': 'Saltato',
   'maintenance.status.Unavailable': 'Non disponibile',
   'maintenance.status.Inconclusive': 'Non conclusivo',
+  'maintenance.status.PendingReconciliation': 'In attesa di riconciliazione (potrebbe essere ancora in esecuzione)',
 
   // Security & Updates
   'security.title': 'Sicurezza e Aggiornamenti Software',
@@ -1499,10 +1501,10 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'security.defender.networkDisclosureLabel': 'Informativa di rete:',
   'security.defender.networkDisclosureBody': 'Contatta i server di distribuzione delle definizioni Microsoft per scaricare gli ultimi aggiornamenti. VERGIL non trasmette mai telemetria o registri attività all\'esterno.',
   'security.defender.sigPrivilegeLabel': 'Privilegi:',
-  'security.defender.sigPrivilegeBody': 'Esegue il comando fisso Update-MpSignature; riutilizza Vergil.Elevated solo se l\'accesso utente standard viene negato. Non modifica mai la configurazione o le esclusioni di Defender.',
+  'security.defender.sigPrivilegeBody': 'Esegue il comando fisso Update-MpSignature solo come utente standard (il fallback elevato di Defender è sospeso in attesa della verifica del provider). Non modifica mai la configurazione o le esclusioni di Defender.',
   'security.defender.remediationLabel': 'Informativa sulla correzione:',
   'security.defender.remediationBody': 'La scansione rapida di Microsoft Defender esamina le posizioni comuni del sistema e può mettere in quarantena o rimuovere automaticamente le minacce rilevate secondo i criteri antivirus Windows configurati.',
-  'security.defender.scanPrivilegeBody': 'Esegue il comando fisso Start-MpScan -ScanType QuickScan; riutilizza Vergil.Elevated solo se necessario. Non modifica mai le impostazioni di Defender o di antivirus di terze parti.',
+  'security.defender.scanPrivilegeBody': 'Esegue il comando fisso Start-MpScan -ScanType QuickScan solo come utente standard (il fallback elevato di Defender è sospeso in attesa della verifica del provider). Non modifica mai le impostazioni di Defender o di antivirus di terze parti.',
   'security.defender.registeredProducts': 'Prodotti antivirus registrati nel Centro sicurezza Windows',
   'security.defender.colProduct': 'Prodotto',
   'security.defender.colState': 'Stato',

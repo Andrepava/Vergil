@@ -1,7 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Security.AccessControl;
 using System.Security.Principal;
 using Vergil.Core.Privilege;
 using Vergil.Core.Security;
@@ -70,7 +70,15 @@ internal static class Program
             return 13;
         }
 
-        if (!TryParseArgs(args, out string pipeName, out int callerPid, out string callerSidString, out string tokenFilePath))
+        if (!TryParseArgs(
+                args,
+                out string pipeName,
+                out int callerPid,
+                out string callerSidString,
+                out string tokenFilePath,
+                out ElevatedSessionScope sessionScope,
+                out ulong callerCreationTime100ns,
+                out (uint VolumeSerial, ulong FileIndex) expectedTokenIdentity))
         {
             return 3;
         }
@@ -85,40 +93,40 @@ internal static class Program
             return 4;
         }
 
-        string authToken;
-        try
+        // V-04: Handle-bound validation and bounded read without privileged pathname deletion.
+        BootstrapTokenReadResult tokenResult = BootstrapTokenReader.ReadAndValidateToken(
+            tokenFilePath,
+            callerSid,
+            expectedTokenIdentity);
+
+        if (!tokenResult.Succeeded || string.IsNullOrWhiteSpace(tokenResult.Token))
         {
-            string fullTokenPath = Path.GetFullPath(tokenFilePath);
-            if (!File.Exists(fullTokenPath)
-                || !fullTokenPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
-                || !fullTokenPath.Contains(@"\VERGIL\ipc\token-", StringComparison.OrdinalIgnoreCase)
-                || (File.GetAttributes(fullTokenPath) & FileAttributes.ReparsePoint) != 0
-                || !IsTokenFileOwnedByCallerOrAdmin(fullTokenPath, callerSid))
-            {
-                return 5;
-            }
-            authToken = (await File.ReadAllTextAsync(fullTokenPath)).Trim();
-            File.Delete(fullTokenPath);
-        }
-        catch
-        {
-            return 6;
+            return (int)tokenResult.FailureCode;
         }
 
-        if (authToken.Length != 64 || !IsAsciiHex(authToken))
+        string authToken = tokenResult.Token;
+
+        // V-13: Derive expected installed desktop executable path (parent of Elevated\ directory).
+        string? expectedDesktopExe = ResolveExpectedDesktopExecutablePath();
+        if (string.IsNullOrWhiteSpace(expectedDesktopExe))
         {
-            return 7;
+            return 11;
         }
 
         using var cts = new CancellationTokenSource();
         using var sensorProvider = new AdvancedSensorProvider();
         using var diagnosticRunner = new ElevatedDiagnosticRunner();
-        var handlers = new LiveElevatedHandlers(sensorProvider, diagnosticRunner, cts);
-        var dispatcher = new PrivilegedRequestDispatcher(authToken, callerPid, handlers);
-        var pipeServer = new ElevatedPipeServer(pipeName, callerSid, dispatcher);
+        var handlers = new LiveElevatedHandlers(sensorProvider, diagnosticRunner, sessionScope, cts);
+        var dispatcher = new PrivilegedRequestDispatcher(authToken, callerPid, handlers, sessionScope);
+        var clientVerifier = new WindowsPipeClientIdentityVerifier(
+            expectedCallerPid: callerPid,
+            expectedCallerSid: callerSid,
+            expectedCallerCreationTime100ns: callerCreationTime100ns,
+            expectedCallerImagePath: expectedDesktopExe);
+        var pipeServer = new ElevatedPipeServer(pipeName, callerSid, dispatcher, clientVerifier);
 
-        // Automatically terminate if the launching Vergil.Desktop standard-user process exits.
-        _ = WatchCallerProcessAsync(callerPid, cts);
+        // Automatically terminate if the launching Vergil.Desktop standard-user process exits (with creation-time pinning).
+        _ = WatchCallerProcessAsync(callerPid, callerCreationTime100ns, dispatcher, cts);
 
         // Fail closed if initial authenticated IPC handshake does not complete within 10 seconds,
         // ensuring Vergil.Elevated and parent Vergil.Launcher never linger on aborted startups.
@@ -131,6 +139,7 @@ internal static class Program
                 if (!dispatcher.IsHandshakeCompleted)
                 {
                     handshakeTimedOut = true;
+                    dispatcher.MarkSessionTerminated();
                     await cts.CancelAsync().ConfigureAwait(false);
                 }
             }
@@ -143,11 +152,20 @@ internal static class Program
         return handshakeTimedOut ? 14 : 0;
     }
 
-    private static async Task WatchCallerProcessAsync(int callerPid, CancellationTokenSource cts)
+    private static async Task WatchCallerProcessAsync(
+        int callerPid,
+        ulong expectedCreationTime100ns,
+        PrivilegedRequestDispatcher dispatcher,
+        CancellationTokenSource cts)
     {
         try
         {
             using var proc = Process.GetProcessById(callerPid);
+            if (!VerifyProcessCreationTime(proc.Handle, expectedCreationTime100ns))
+            {
+                // PID was already reused by another process -> terminate immediately.
+                return;
+            }
             await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
         }
         catch
@@ -156,21 +174,43 @@ internal static class Program
         }
         finally
         {
+            dispatcher.MarkSessionTerminated();
             try { await cts.CancelAsync().ConfigureAwait(false); } catch { }
         }
     }
 
-    private static bool TryParseArgs(
+    private static bool VerifyProcessCreationTime(IntPtr handle, ulong expectedCreationTime100ns)
+    {
+        if (!GetProcessTimes(handle, out System.Runtime.InteropServices.ComTypes.FILETIME creation, out _, out _, out _))
+        {
+            return false;
+        }
+
+        ulong actual = (((ulong)unchecked((uint)creation.dwHighDateTime)) << 32) | unchecked((uint)creation.dwLowDateTime);
+        return actual == expectedCreationTime100ns;
+    }
+
+    internal static bool TryParseArgs(
         string[] args,
         out string pipeName,
         out int callerPid,
         out string callerSid,
-        out string tokenFile)
+        out string tokenFile,
+        out ElevatedSessionScope sessionScope,
+        out ulong callerCreationTime100ns,
+        out (uint VolumeSerial, ulong FileIndex) expectedTokenIdentity)
     {
         pipeName = string.Empty;
         callerPid = 0;
         callerSid = string.Empty;
         tokenFile = string.Empty;
+        sessionScope = default;
+        callerCreationTime100ns = 0;
+        expectedTokenIdentity = default;
+
+        bool hasScope = false;
+        bool hasCtime = false;
+        bool hasTokenId = false;
 
         for (int i = 0; i < args.Length - 1; i++)
         {
@@ -180,13 +220,23 @@ internal static class Program
                     pipeName = args[++i];
                     break;
                 case "--caller-pid":
-                    _ = int.TryParse(args[++i], out callerPid);
+                    _ = int.TryParse(args[++i], NumberStyles.None, CultureInfo.InvariantCulture, out callerPid);
                     break;
                 case "--caller-sid":
                     callerSid = args[++i];
                     break;
                 case "--token-file":
                     tokenFile = args[++i];
+                    break;
+                case "--scope":
+                    hasScope = PrivilegedOperations.TryParseCliScopeToken(args[++i], out sessionScope);
+                    break;
+                case "--caller-ctime":
+                    hasCtime = ulong.TryParse(args[++i], NumberStyles.None, CultureInfo.InvariantCulture, out callerCreationTime100ns)
+                        && callerCreationTime100ns > 0;
+                    break;
+                case "--token-id":
+                    hasTokenId = BootstrapTokenReader.TryParseTokenIdentityArg(args[++i], out expectedTokenIdentity);
                     break;
             }
         }
@@ -195,7 +245,35 @@ internal static class Program
             && pipeName.StartsWith("vergil-elevated-", StringComparison.Ordinal)
             && callerPid > 0
             && !string.IsNullOrWhiteSpace(callerSid)
-            && !string.IsNullOrWhiteSpace(tokenFile);
+            && !string.IsNullOrWhiteSpace(tokenFile)
+            && hasScope
+            && hasCtime
+            && hasTokenId;
+    }
+
+    private static string? ResolveExpectedDesktopExecutablePath()
+    {
+        try
+        {
+            string? processPath = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(processPath))
+            {
+                return null;
+            }
+
+            string? elevatedDir = Path.GetDirectoryName(Path.GetFullPath(processPath));
+            string? vergilDir = string.IsNullOrWhiteSpace(elevatedDir) ? null : Path.GetDirectoryName(elevatedDir);
+            if (string.IsNullOrWhiteSpace(vergilDir))
+            {
+                return null;
+            }
+
+            return Path.GetFullPath(Path.Combine(vergilDir, "Vergil.Desktop.exe"));
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static bool IsRunningFromProtectedProgramFiles()
@@ -246,36 +324,6 @@ internal static class Program
         {
             return false;
         }
-    }
-
-    private static bool IsTokenFileOwnedByCallerOrAdmin(string fullTokenPath, SecurityIdentifier callerSid)
-    {
-        try
-        {
-            FileSecurity security = new FileInfo(fullTokenPath).GetAccessControl(AccessControlSections.Owner);
-            if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier ownerSid)
-            {
-                return false;
-            }
-
-            return ownerSid.Equals(callerSid)
-                || ownerSid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
-                || ownerSid.IsWellKnown(WellKnownSidType.LocalSystemSid);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool IsAsciiHex(string value)
-    {
-        foreach (char c in value)
-        {
-            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!hex) return false;
-        }
-        return value.Length > 0;
     }
 
     private static bool IsLaunchedByProtectedLauncher()
@@ -404,6 +452,16 @@ internal static class Program
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(
+        IntPtr hProcess,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpCreationTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpExitTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpKernelTime,
+        out System.Runtime.InteropServices.ComTypes.FILETIME lpUserTime);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -418,15 +476,18 @@ internal static class Program
     {
         private readonly AdvancedSensorProvider _sensors;
         private readonly ElevatedDiagnosticRunner _diagnostics;
+        private readonly ElevatedSessionScope _sessionScope;
         private readonly CancellationTokenSource _cts;
 
         public LiveElevatedHandlers(
             AdvancedSensorProvider sensors,
             ElevatedDiagnosticRunner diagnostics,
+            ElevatedSessionScope sessionScope,
             CancellationTokenSource cts)
         {
             _sensors = sensors;
             _diagnostics = diagnostics;
+            _sessionScope = sessionScope;
             _cts = cts;
         }
 
@@ -438,7 +499,9 @@ internal static class Program
                 IsPawnIoInstalled: installed,
                 PawnIoVersion: version,
                 IsPawnIoAccessible: accessible,
-                SupportedOperations: PrivilegedOperations.AllowedOperations.ToList());
+                SupportedOperations: PrivilegedOperations.GetOperationsForScope(_sessionScope),
+                SessionScope: PrivilegedOperations.ToCliScopeToken(_sessionScope),
+                WithheldOperations: PrivilegedOperations.WithheldOperations.OrderBy(o => o, StringComparer.Ordinal).ToList());
         }
 
         public AdvancedSensorSnapshotPayload SampleAdvancedSensors(bool allowActiveGpuPolling, bool includeMotherboardFans) =>

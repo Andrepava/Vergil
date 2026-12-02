@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -9,12 +11,15 @@ namespace Vergil.Elevated;
 /// <summary>
 /// Launches ONLY authorized Windows servicing processes (SFC / DISM) detached from Vergil.Launcher's
 /// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE Job Object via Win32 CreateProcessW(CREATE_BREAKAWAY_FROM_JOB),
-/// using PROC_THREAD_ATTRIBUTE_HANDLE_LIST to inherit strictly a file-backed stdout/stderr handle and NUL stdin.
+/// using PROC_THREAD_ATTRIBUTE_HANDLE_LIST to inherit strictly an exclusively created file-backed
+/// stdout/stderr handle and NUL stdin.
 ///
 /// Guarantees:
 /// - Closing VERGIL, switching monitoring modes, IPC disconnects, worker exit, or launcher crashes NEVER
 ///   forcibly terminate an active Windows servicing process or break its stdout/stderr handles.
 /// - Fails closed if CREATE_BREAKAWAY_FROM_JOB is rejected (never runs servicing inside a kill-on-close job).
+/// - Creates output capture files strictly with CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT and FILE_SHARE_READ only,
+///   preventing overwrites, collisions, and symlink redirection.
 /// - Non-servicing processes do not use this launcher and remain contained in Vergil.Launcher's Job Object.
 /// </summary>
 internal static class ServicingProcessLauncher
@@ -27,12 +32,20 @@ internal static class ServicingProcessLauncher
 
     private const uint GenericRead = 0x80000000;
     private const uint GenericWrite = 0x40000000;
+    private const uint FileGenericWrite = 0x00120116; // STANDARD_RIGHTS_WRITE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | FILE_APPEND_DATA | SYNCHRONIZE
+    private const uint DeleteAccess = 0x00010000;
+    private const uint FileReadAttributes = 0x00000080;
     private const uint FileShareRead = 0x00000001;
     private const uint FileShareWrite = 0x00000002;
-    private const uint FileShareDelete = 0x00000004;
-    private const uint CreateAlways = 2;
+    private const uint CreateNew = 1;
     private const uint OpenExisting = 3;
     private const uint FileAttributeNormal = 0x00000080;
+    private const uint FileAttributeReparsePoint = 0x00000400;
+    private const uint FileAttributeDirectory = 0x00000010;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileFlagOpenReparsePoint = 0x00200000;
+    private const int FileDispositionInfoClass = 4;
+    private const int ErrorFileExists = 80;
 
     internal sealed class DetachedServicingHandle : IDisposable
     {
@@ -71,163 +84,393 @@ internal static class ServicingProcessLauncher
         string arguments,
         string workingDirectory,
         string outputDirectory,
-        string jobId)
+        string jobId,
+        bool applyRestrictiveFileAcl = false,
+        VerifiedServicingDirectory? verifiedDirectory = null) =>
+        StartInternal(
+            executablePath,
+            arguments,
+            workingDirectory,
+            outputDirectory,
+            jobId,
+            applyRestrictiveFileAcl,
+            verifiedDirectory,
+            requireBreakawayFromJob: true);
+
+    /// <summary>
+    /// Internal test entry point that runs the IDENTICAL production capture-file creation,
+    /// handle narrowing, handle-list restriction, and pre-launch cleanup path, allowing
+    /// non-destructive live capture-file read tests inside CI/test-runner Job Objects that
+    /// disallow CREATE_BREAKAWAY_FROM_JOB. Production code ALWAYS calls StartDetached().
+    /// </summary>
+    internal static DetachedServicingHandle StartForCaptureSharingTest(
+        string executablePath,
+        string arguments,
+        string workingDirectory,
+        string outputDirectory,
+        string jobId,
+        bool requireBreakawayFromJob,
+        bool applyRestrictiveFileAcl = false,
+        VerifiedServicingDirectory? verifiedDirectory = null) =>
+        StartInternal(
+            executablePath,
+            arguments,
+            workingDirectory,
+            outputDirectory,
+            jobId,
+            applyRestrictiveFileAcl,
+            verifiedDirectory,
+            requireBreakawayFromJob);
+
+    private static DetachedServicingHandle StartInternal(
+        string executablePath,
+        string arguments,
+        string workingDirectory,
+        string outputDirectory,
+        string jobId,
+        bool applyRestrictiveFileAcl,
+        VerifiedServicingDirectory? verifiedDirectory,
+        bool requireBreakawayFromJob)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
 
-        Directory.CreateDirectory(outputDirectory);
+        if (!IsValidJobIdToken(jobId))
+        {
+            throw new InvalidOperationException("Servicing jobId contains invalid characters.");
+        }
+
+        // Verify directory handle before capture-file creation (rejects missing dir, reparse point, or substituted object identity).
+        VerifyOutputDirectoryHandle(outputDirectory, verifiedDirectory);
+
         string outputPath = Path.Combine(outputDirectory, $"servicing-{jobId}.log");
 
-        var inheritableSa = new SecurityAttributes
+        IntPtr fileSdPtr = IntPtr.Zero;
+        if (applyRestrictiveFileAcl)
         {
-            nLength = Marshal.SizeOf<SecurityAttributes>(),
-            lpSecurityDescriptor = IntPtr.Zero,
-            bInheritHandle = true
-        };
-
-        IntPtr hOutFile = CreateFileW(
-            outputPath,
-            GenericWrite,
-            FileShareRead | FileShareWrite | FileShareDelete,
-            ref inheritableSa,
-            CreateAlways,
-            FileAttributeNormal,
-            IntPtr.Zero);
-
-        if (hOutFile == IntPtr.Zero || hOutFile == new IntPtr(-1))
-        {
-            int err = Marshal.GetLastWin32Error();
-            throw new Win32Exception(err, $"Failed to create servicing output capture file (Win32 error {err}).");
+            byte[] sdBytes = BuildRestrictiveCaptureFileSecurityDescriptor();
+            fileSdPtr = Marshal.AllocHGlobal(sdBytes.Length);
+            Marshal.Copy(sdBytes, 0, fileSdPtr, sdBytes.Length);
         }
 
-        IntPtr hNulIn = CreateFileW(
-            "NUL",
-            GenericRead,
-            FileShareRead | FileShareWrite,
-            ref inheritableSa,
-            OpenExisting,
-            FileAttributeNormal,
-            IntPtr.Zero);
-
-        if (hNulIn == IntPtr.Zero || hNulIn == new IntPtr(-1))
-        {
-            int err = Marshal.GetLastWin32Error();
-            CloseHandle(hOutFile);
-            throw new Win32Exception(err, $"Failed to open NUL stdin handle for servicing process (Win32 error {err}).");
-        }
-
-        IntPtr attrListPtr = IntPtr.Zero;
-        IntPtr handleArrayPtr = IntPtr.Zero;
-        bool attrListInitialized = false;
+        IntPtr hOutFile = IntPtr.Zero;
+        IntPtr hChildOut = IntPtr.Zero;
+        IntPtr hNulIn = IntPtr.Zero;
+        bool processStarted = false;
 
         try
         {
-            IntPtr attrSize = IntPtr.Zero;
-            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
-            if (attrSize == IntPtr.Zero)
+            var outputSa = new SecurityAttributes
             {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to query PROC_THREAD_ATTRIBUTE_LIST size.");
-            }
-
-            attrListPtr = Marshal.AllocHGlobal(attrSize);
-            if (!InitializeProcThreadAttributeList(attrListPtr, 1, 0, ref attrSize))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to initialize PROC_THREAD_ATTRIBUTE_LIST.");
-            }
-            attrListInitialized = true;
-
-            // Explicitly restrict handle inheritance strictly to NUL stdin and the file-backed stdout/stderr handle.
-            IntPtr[] inheritedHandles = [hNulIn, hOutFile];
-            int arrayBytes = inheritedHandles.Length * IntPtr.Size;
-            handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
-            Marshal.Copy(inheritedHandles, 0, handleArrayPtr, inheritedHandles.Length);
-
-            if (!UpdateProcThreadAttribute(
-                    attrListPtr,
-                    0,
-                    new IntPtr(ProcThreadAttributeHandleList),
-                    handleArrayPtr,
-                    new IntPtr(arrayBytes),
-                    IntPtr.Zero,
-                    IntPtr.Zero))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to configure PROC_THREAD_ATTRIBUTE_HANDLE_LIST.");
-            }
-
-            var siEx = new StartupInfoExW
-            {
-                StartupInfo = new StartupInfoW
-                {
-                    cb = Marshal.SizeOf<StartupInfoExW>(),
-                    dwFlags = StartfUseStdHandles,
-                    hStdInput = hNulIn,
-                    hStdOutput = hOutFile,
-                    hStdError = hOutFile
-                },
-                lpAttributeList = attrListPtr
+                nLength = Marshal.SizeOf<SecurityAttributes>(),
+                lpSecurityDescriptor = fileSdPtr,
+                bInheritHandle = false // Parent-only handle (holds DELETE strictly for pre-launch handle-bound cleanup).
             };
 
-            string fullCmdLine = string.IsNullOrWhiteSpace(arguments)
-                ? $"\"{executablePath}\""
-                : $"\"{executablePath}\" {arguments}";
-            var cmdLineBuilder = new StringBuilder(fullCmdLine);
+            // Exclusive creation (CREATE_NEW) + no reparse-point traversal + FILE_SHARE_READ only.
+            // Include DELETE access on the parent-only handle so we can safely unlink by handle if post-create
+            // verification or CreateProcessW fails. Child processes never inherit DELETE access (see hChildOut below).
+            hOutFile = CreateFileW(
+                outputPath,
+                GenericWrite | DeleteAccess | FileReadAttributes,
+                FileShareRead,
+                ref outputSa,
+                CreateNew,
+                FileAttributeNormal | FileFlagOpenReparsePoint,
+                IntPtr.Zero);
 
-            uint flags = CreateNoWindow | ExtendedStartupInfoPresent | CreateBreakawayFromJob;
-
-            if (!CreateProcessW(
-                    executablePath,
-                    cmdLineBuilder,
-                    IntPtr.Zero,
-                    IntPtr.Zero,
-                    bInheritHandles: true,
-                    flags,
-                    IntPtr.Zero,
-                    workingDirectory,
-                    ref siEx,
-                    out ProcessInformation pi))
+            if (hOutFile == IntPtr.Zero || hOutFile == new IntPtr(-1))
             {
                 int err = Marshal.GetLastWin32Error();
-                if (err == 5 /* ERROR_ACCESS_DENIED */)
+                if (err == ErrorFileExists)
                 {
                     throw new InvalidOperationException(
-                        "Unable to launch Windows servicing process detached from the launcher Job Object (CREATE_BREAKAWAY_FROM_JOB denied). Update Vergil.Launcher.exe to enable safe servicing breakaway.");
+                        $"Servicing output capture file already exists (refusing to overwrite '{Path.GetFileName(outputPath)}').");
                 }
-                throw new Win32Exception(err, $"Failed to start servicing executable '{Path.GetFileName(executablePath)}' (Win32 error {err}).");
+                throw new Win32Exception(err, $"Failed to exclusively create servicing output capture file (Win32 error {err}).");
             }
 
-            if (pi.hThread != IntPtr.Zero)
+            // R-011A-01: Confirm the created file's canonical parent path and directory object identity
+            // STILL match the verified servicing directory before launching the servicing process!
+            if (verifiedDirectory is not null)
             {
-                CloseHandle(pi.hThread);
+                if (!Win32ServicingDirectoryFileSystem.TryGetFinalPath(hOutFile, out string finalFilePath))
+                {
+                    throw new InvalidOperationException("Unable to verify canonical path of newly created servicing capture file.");
+                }
+
+                string? actualParent = Path.GetDirectoryName(finalFilePath)?.TrimEnd(Path.DirectorySeparatorChar);
+                string expectedParent = verifiedDirectory.CanonicalPath.TrimEnd(Path.DirectorySeparatorChar);
+                if (string.IsNullOrWhiteSpace(actualParent)
+                    || !actualParent.Equals(expectedParent, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("Servicing capture file resolved outside the verified protected directory (possible substitution).");
+                }
+
+                VerifyOutputDirectoryHandle(outputDirectory, verifiedDirectory);
             }
 
-            return new DetachedServicingHandle
+            // R-011A-05: Duplicate an inheritable write-only handle (FILE_GENERIC_WRITE only, NO DELETE access)
+            // for the detached child's stdout/stderr so the child cannot mark its own capture file for deletion.
+            IntPtr currentProc = GetCurrentProcess();
+            if (!DuplicateHandle(
+                    currentProc,
+                    hOutFile,
+                    currentProc,
+                    out hChildOut,
+                    FileGenericWrite,
+                    bInheritHandle: true,
+                    dwOptions: 0)
+                || hChildOut == IntPtr.Zero
+                || hChildOut == new IntPtr(-1))
             {
-                ProcessId = unchecked((int)pi.dwProcessId),
-                ProcessHandle = new SafeProcessHandle(pi.hProcess, ownsHandle: true),
-                OutputFilePath = outputPath
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, $"Failed to duplicate write-only inheritable capture handle (Win32 error {err}).");
+            }
+
+            var nulSa = new SecurityAttributes
+            {
+                nLength = Marshal.SizeOf<SecurityAttributes>(),
+                lpSecurityDescriptor = IntPtr.Zero,
+                bInheritHandle = true
             };
+
+            hNulIn = CreateFileW(
+                "NUL",
+                GenericRead,
+                FileShareRead | FileShareWrite,
+                ref nulSa,
+                OpenExisting,
+                FileAttributeNormal,
+                IntPtr.Zero);
+
+            if (hNulIn == IntPtr.Zero || hNulIn == new IntPtr(-1))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new Win32Exception(err, $"Failed to open NUL stdin handle for servicing process (Win32 error {err}).");
+            }
+
+            IntPtr attrListPtr = IntPtr.Zero;
+            IntPtr handleArrayPtr = IntPtr.Zero;
+            bool attrListInitialized = false;
+
+            try
+            {
+                IntPtr attrSize = IntPtr.Zero;
+                InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+                if (attrSize == IntPtr.Zero)
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to query PROC_THREAD_ATTRIBUTE_LIST size.");
+                }
+
+                attrListPtr = Marshal.AllocHGlobal(attrSize);
+                if (!InitializeProcThreadAttributeList(attrListPtr, 1, 0, ref attrSize))
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to initialize PROC_THREAD_ATTRIBUTE_LIST.");
+                }
+                attrListInitialized = true;
+
+                // Explicitly restrict handle inheritance strictly to NUL stdin and the narrowed write-only capture handle.
+                IntPtr[] inheritedHandles = [hNulIn, hChildOut];
+                int arrayBytes = inheritedHandles.Length * IntPtr.Size;
+                handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
+                Marshal.Copy(inheritedHandles, 0, handleArrayPtr, inheritedHandles.Length);
+
+                if (!UpdateProcThreadAttribute(
+                        attrListPtr,
+                        0,
+                        new IntPtr(ProcThreadAttributeHandleList),
+                        handleArrayPtr,
+                        new IntPtr(arrayBytes),
+                        IntPtr.Zero,
+                        IntPtr.Zero))
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to configure PROC_THREAD_ATTRIBUTE_HANDLE_LIST.");
+                }
+
+                var siEx = new StartupInfoExW
+                {
+                    StartupInfo = new StartupInfoW
+                    {
+                        cb = Marshal.SizeOf<StartupInfoExW>(),
+                        dwFlags = StartfUseStdHandles,
+                        hStdInput = hNulIn,
+                        hStdOutput = hChildOut,
+                        hStdError = hChildOut
+                    },
+                    lpAttributeList = attrListPtr
+                };
+
+                string fullCmdLine = string.IsNullOrWhiteSpace(arguments)
+                    ? $"\"{executablePath}\""
+                    : $"\"{executablePath}\" {arguments}";
+                var cmdLineBuilder = new StringBuilder(fullCmdLine);
+
+                uint flags = CreateNoWindow | ExtendedStartupInfoPresent | (requireBreakawayFromJob ? CreateBreakawayFromJob : 0u);
+
+                if (!CreateProcessW(
+                        executablePath,
+                        cmdLineBuilder,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        bInheritHandles: true,
+                        flags,
+                        IntPtr.Zero,
+                        workingDirectory,
+                        ref siEx,
+                        out ProcessInformation pi))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 5 /* ERROR_ACCESS_DENIED */)
+                    {
+                        throw new InvalidOperationException(
+                            "Unable to launch Windows servicing process detached from the launcher Job Object (CREATE_BREAKAWAY_FROM_JOB denied). Update Vergil.Launcher.exe to enable safe servicing breakaway.");
+                    }
+                    throw new Win32Exception(err, $"Failed to start servicing executable '{Path.GetFileName(executablePath)}' (Win32 error {err}).");
+                }
+
+                processStarted = true;
+
+                if (pi.hThread != IntPtr.Zero)
+                {
+                    CloseHandle(pi.hThread);
+                }
+
+                return new DetachedServicingHandle
+                {
+                    ProcessId = unchecked((int)pi.dwProcessId),
+                    ProcessHandle = new SafeProcessHandle(pi.hProcess, ownsHandle: true),
+                    OutputFilePath = outputPath
+                };
+            }
+            finally
+            {
+                if (attrListInitialized)
+                {
+                    DeleteProcThreadAttributeList(attrListPtr);
+                }
+                if (attrListPtr != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(attrListPtr);
+                }
+                if (handleArrayPtr != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(handleArrayPtr);
+                }
+            }
         }
         finally
         {
-            if (attrListInitialized)
+            if (fileSdPtr != IntPtr.Zero)
             {
-                DeleteProcThreadAttributeList(attrListPtr);
+                Marshal.FreeHGlobal(fileSdPtr);
             }
-            if (attrListPtr != IntPtr.Zero)
+            // Close our parent copies of the file handles; the detached child owns its duplicated write-only handle.
+            if (hChildOut != IntPtr.Zero && hChildOut != new IntPtr(-1))
             {
-                Marshal.FreeHGlobal(attrListPtr);
+                CloseHandle(hChildOut);
             }
-            if (handleArrayPtr != IntPtr.Zero)
+            if (hOutFile != IntPtr.Zero && hOutFile != new IntPtr(-1))
             {
-                Marshal.FreeHGlobal(handleArrayPtr);
+                if (!processStarted)
+                {
+                    // Handle-bound cleanup (never delete by pathname!) if verification or CreateProcessW failed.
+                    var disp = new FileDispositionInfo { DeleteFile = true };
+                    _ = SetFileInformationByHandle(hOutFile, FileDispositionInfoClass, ref disp, (uint)Marshal.SizeOf<FileDispositionInfo>());
+                }
+                CloseHandle(hOutFile);
             }
-            // Close our parent copies of the file handles; the detached child owns its duplicated kernel handles.
-            CloseHandle(hOutFile);
-            CloseHandle(hNulIn);
+            if (hNulIn != IntPtr.Zero && hNulIn != new IntPtr(-1))
+            {
+                CloseHandle(hNulIn);
+            }
         }
+    }
+
+    private static void VerifyOutputDirectoryHandle(string outputDirectory, VerifiedServicingDirectory? verifiedDirectory)
+    {
+        IntPtr hDir = CreateFileW(
+            outputDirectory,
+            FileReadAttributes,
+            FileShareRead | FileShareWrite,
+            IntPtr.Zero,
+            OpenExisting,
+            FileFlagBackupSemantics | FileFlagOpenReparsePoint,
+            IntPtr.Zero);
+
+        if (hDir == IntPtr.Zero || hDir == new IntPtr(-1))
+        {
+            throw new InvalidOperationException($"Protected servicing output directory does not exist or cannot be opened: '{outputDirectory}'.");
+        }
+
+        try
+        {
+            if (!GetFileInformationByHandle(hDir, out ByHandleFileInformation info))
+            {
+                throw new InvalidOperationException("Unable to inspect servicing output directory handle metadata.");
+            }
+
+            if ((info.dwFileAttributes & FileAttributeReparsePoint) != 0)
+            {
+                throw new InvalidOperationException("Servicing output directory cannot be a reparse point.");
+            }
+
+            if ((info.dwFileAttributes & FileAttributeDirectory) == 0)
+            {
+                throw new InvalidOperationException("Servicing output path is not a directory.");
+            }
+
+            if (verifiedDirectory is not null)
+            {
+                ulong actualIndex = ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+                if (info.dwVolumeSerialNumber != verifiedDirectory.VolumeSerialNumber
+                    || actualIndex != verifiedDirectory.FileIndex)
+                {
+                    throw new InvalidOperationException(
+                        "Servicing output directory object identity changed between validation and capture-file creation (directory substitution detected).");
+                }
+
+                if (!Win32ServicingDirectoryFileSystem.TryGetFinalPath(hDir, out string canonical)
+                    || !canonical.TrimEnd(Path.DirectorySeparatorChar).Equals(
+                        verifiedDirectory.CanonicalPath.TrimEnd(Path.DirectorySeparatorChar),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("Servicing output directory canonical path changed before capture-file creation.");
+                }
+            }
+        }
+        finally
+        {
+            CloseHandle(hDir);
+        }
+    }
+
+    private static bool IsValidJobIdToken(string jobId)
+    {
+        if (jobId.Length < 4 || jobId.Length > 64) return false;
+        foreach (char c in jobId)
+        {
+            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static byte[] BuildRestrictiveCaptureFileSecurityDescriptor()
+    {
+        var fs = new FileSecurity();
+        fs.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        fs.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            FileSystemRights.FullControl,
+            AccessControlType.Allow));
+        fs.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            FileSystemRights.FullControl,
+            AccessControlType.Allow));
+        return fs.GetSecurityDescriptorBinaryForm();
     }
 
     internal static string ReadBoundedCaptureFile(string path, bool isUtf16, int maxChars)
@@ -239,6 +482,10 @@ internal static class ServicingProcessLauncher
 
         try
         {
+            // R-011A-05: FileShare.ReadWrite | FileShare.Delete declares sharing compatibility with the
+            // active servicing FILE_OBJECT (originally created with GenericWrite | DeleteAccess and
+            // FileShareRead-only). This grants NO write or delete authorization and does not allow
+            // concurrent writers/deleters (still blocked by the creator handle's FileShareRead).
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             int maxBytes = Math.Min((int)Math.Min(fs.Length, 256 * 1024), isUtf16 ? maxChars * 2 : maxChars * 2);
             if (maxBytes <= 0)
@@ -332,6 +579,53 @@ internal static class ServicingProcessLauncher
         public uint dwThreadId;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ByHandleFileInformation
+    {
+        public uint dwFileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+        public uint dwVolumeSerialNumber;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint nNumberOfLinks;
+        public uint nFileIndexHigh;
+        public uint nFileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileDispositionInfo
+    {
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool DeleteFile;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(IntPtr hFile, out ByHandleFileInformation lpFileInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileInformationByHandle(
+        IntPtr hFile,
+        int fileInformationClass,
+        ref FileDispositionInfo lpFileInformation,
+        uint dwBufferSize);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern IntPtr CreateFileW(
@@ -391,6 +685,22 @@ internal static class ServicingProcessLauncher
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DuplicateHandle(
+        IntPtr hSourceProcessHandle,
+        IntPtr hSourceHandle,
+        IntPtr hTargetProcessHandle,
+        out IntPtr lpTargetHandle,
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwOptions);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
