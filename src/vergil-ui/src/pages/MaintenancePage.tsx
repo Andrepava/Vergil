@@ -64,6 +64,7 @@ function statusTone(status: MaintenanceOperationStatus): BadgeTone {
     case 'PendingReconciliation':
       return 'warning';
     case 'NotRun':
+    case 'Cancelled':
     case 'Skipped':
     case 'Unavailable':
     case 'ConfirmedNotStarted':
@@ -165,6 +166,17 @@ export function MaintenancePage({
     setBusyAction(true);
     try {
       const resp = await openNativeWindowsTool('storageSettings');
+      setBanner({ text: localizeRuntimeText(language, resp.message), tone: resp.opened ? 'accent' : 'warning' });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleOpenNativeRecycleBin = async () => {
+    if (!hostAvailable || busyAction) return;
+    setBusyAction(true);
+    try {
+      const resp = await openNativeWindowsTool('recycleBin');
       setBanner({ text: localizeRuntimeText(language, resp.message), tone: resp.opened ? 'accent' : 'warning' });
     } finally {
       setBusyAction(false);
@@ -699,7 +711,7 @@ export function MaintenancePage({
 
               {selectedOp.operationId === 'cleanup:recycleBin' && recyclePreview && (
                 <>
-                  <div className="vergil-grid-2">
+                  <div className="vergil-grid-3">
                     <div className="vergil-subpanel">
                       <div className="vergil-metric-label">{t('maintenance.recycleBin.snapshotSpaceLabel')}</div>
                       <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
@@ -712,9 +724,24 @@ export function MaintenancePage({
                         {formatNumberLocale(recyclePreview.itemCount, 0, locale)}
                       </div>
                     </div>
+                    <div className="vergil-subpanel">
+                      <div className="vergil-metric-label">{t('activity.colTime')}</div>
+                      <div className="font-mono" style={{ fontSize: '12px', marginTop: '6px' }}>
+                        {formatTimestampDateTime(recyclePreview.createdAtUtc, locale)}
+                      </div>
+                    </div>
                   </div>
-                  <div className="vergil-notice" style={{ fontSize: '12px' }}>
+                  <div className="vergil-notice warning" style={{ fontSize: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
                     <span>{t('maintenance.recycleBin.directPurgeWithheldNotice')}</span>
+                    <button
+                      type="button"
+                      className="vergil-btn vergil-btn-secondary"
+                      style={{ height: '26px', fontSize: '11.5px', flexShrink: 0 }}
+                      disabled={!hostAvailable || busyAction}
+                      onClick={() => void handleOpenNativeRecycleBin()}
+                    >
+                      {t('maintenance.recycleBin.openNativeButton')}
+                    </button>
                   </div>
                 </>
               )}
@@ -788,9 +815,11 @@ export function MaintenancePage({
                   <span>
                     {selectedOp.delegatesToNativeInterface
                       ? t('maintenance.recycleBin.openNativeButton')
-                      : selectedOp.operationId === 'cleanup:tempFiles'
-                        ? t('maintenance.temp.deleteSelectedButton', { count: selectedTempCandidateIds.length })
-                        : t('maintenance.action.execute')}
+                      : selectedOp.operationId === 'cleanup:recycleBin'
+                        ? t('maintenance.recycleBin.emptyLiveButton')
+                        : selectedOp.operationId === 'cleanup:tempFiles'
+                          ? t('maintenance.temp.deleteSelectedButton', { count: selectedTempCandidateIds.length })
+                          : t('maintenance.action.execute')}
                   </span>
                 </button>
               </div>
@@ -844,7 +873,9 @@ export function MaintenancePage({
                           </div>
                           <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
                             {res.usedElevation ? t('common.elevated') : t('common.standardUser')}
-                            {res.deletedBytes > 0 ? ` · ${formatBytesCompact(res.deletedBytes, unitSystem, locale)}` : ''}
+                            {res.deletionMetricsAvailable !== false && res.deletedBytes > 0
+                              ? ` · ${formatBytesCompact(res.deletedBytes, unitSystem, locale)}`
+                              : ''}
                           </div>
                         </td>
                         <td>
@@ -882,6 +913,9 @@ export function MaintenancePage({
                                 <span><strong>{t('common.source')}:</strong> {res.dataSource}</span>
                                 {res.exitCode !== null && res.exitCode !== undefined && (
                                   <span><strong>{t('common.exitCode')}:</strong> <code className="font-mono">{res.exitCode}</code></span>
+                                )}
+                                {res.deletionMetricsAvailable === false && (
+                                  <span>{t('maintenance.recycleBin.metricsUnavailable')}</span>
                                 )}
                               </div>
                               {res.details.length > 0 && (

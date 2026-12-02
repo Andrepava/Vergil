@@ -92,10 +92,10 @@ const IT_MAINTENANCE_OPS: Record<
     consequences: 'ELIMINAZIONE IRREVERSIBILE: le cartelle temporanee possono contenere dati utili; gli indicatori contestuali non dimostrano che un file sia privo di valore personale. Esamina e seleziona esplicitamente solo i file da eliminare. Documenti, foto, archivi, eseguibili, file di ripristino, file recenti (<15 min), bloccati, reparse point e hard link restano esclusi automaticamente.'
   },
   'cleanup:recycleBin': {
-    displayName: 'Cestino di Windows (Apri in Windows)',
-    purpose: 'Mostra una stima in sola lettura del Cestino e apre l\'interfaccia nativa del Cestino di Windows per rivedere gli elementi attuali e svuotarli direttamente in Windows.',
-    exactCommandOrScope: 'Stima in sola lettura (SHQueryRecycleBinW) + apertura Cestino nativo di Windows (%SystemRoot%\\explorer.exe shell:RecycleBinFolder); svuotamento diretto sospeso.',
-    consequences: 'SVUOTAMENTO DIRETTO SOSPESO: VERGIL non esegue svuotamenti aggregati diretti perché le stime di anteprima non possono garantire che il contenuto attuale non sia cambiato. Confermando viene aperto il Cestino nativo di Windows; VERGIL elimina 0 file.'
+    displayName: 'Svuota Cestino Windows',
+    purpose: 'Mostra una stima informativa istantanea del Cestino e svuota definitivamente il Cestino attuale dell\'utente tramite l\'API nativa di Windows Shell con conferma nativa Windows.',
+    exactCommandOrScope: 'Cestino attuale dell\'utente tramite Shell32 SHEmptyRecycleBinW come utente standard con conferma nativa di Windows sempre attiva (SHERB_NOCONFIRMATION mai usato); ispezione opzionale tramite explorer.exe shell:RecycleBinFolder.',
+    consequences: 'OPERAZIONE IRREVERSIBILE SUL CONTENUTO ATTUALE: svuota definitivamente il Cestino attuale del tuo account utente. I conteggi e le dimensioni dell\'anteprima sono solo stime informative: il contenuto potrebbe essere cambiato dopo l\'anteprima e anche gli elementi aggiunti successivamente verranno eliminati definitivamente. È sempre richiesta una nuova conferma nativa di Windows Shell prima dell\'eliminazione; conteggi esatti e spazio liberato non sono restituiti da Windows Shell.'
   },
   'maint:dismComponentCleanup': {
     displayName: 'Pulizia Archivio Componenti Windows (DISM)',

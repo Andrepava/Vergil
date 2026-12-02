@@ -629,6 +629,7 @@ export type MaintenanceOperationStatus =
   | 'Completed'
   | 'PartiallyCompleted'
   | 'Failed'
+  | 'Cancelled'
   | 'Skipped'
   | 'Unavailable'
   | 'Inconclusive'
@@ -729,6 +730,7 @@ export interface MaintenanceExecutionResult {
   summary: string;
   details: string[];
   rawOutputExcerpt?: string | null;
+  deletionMetricsAvailable?: boolean;
 }
 
 export interface MaintenanceProgress {

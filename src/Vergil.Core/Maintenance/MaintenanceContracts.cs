@@ -15,6 +15,7 @@ public enum MaintenanceOperationStatus
     Completed,
     PartiallyCompleted,
     Failed,
+    Cancelled,
     Skipped,
     Unavailable,
     Inconclusive,
@@ -220,7 +221,7 @@ public sealed record RecycleBinPreview(
     bool IsAvailable,
     string? UnavailableReason = null,
     bool IsSnapshotEstimate = true,
-    bool DirectPurgeWithheld = true,
+    bool DirectPurgeWithheld = false,
     string? SnapshotDisclaimer = null);
 
 public sealed record MaintenanceRecommendation(
@@ -250,7 +251,8 @@ public sealed record MaintenanceExecutionResult(
     string Summary,
     IReadOnlyList<string> Details,
     string? RawOutputExcerpt = null,
-    ServicingReconciliationState? ReconciliationState = null);
+    ServicingReconciliationState? ReconciliationState = null,
+    bool DeletionMetricsAvailable = true);
 
 public sealed record MaintenanceProgress(
     bool IsRunning,
@@ -314,19 +316,19 @@ public static class MaintenanceCatalog
         new(
             MaintenanceOperationIds.RecycleBinEmpty,
             MaintenanceCategory.Cleanup,
-            "Recycle Bin (Open in Windows)",
-            "Inspects read-only Recycle Bin aggregate estimates and opens the native Windows Recycle Bin interface so you can review live contents and empty them directly in Windows.",
-            "DIRECT PURGE WITHHELD: VERGIL does not execute silent or aggregate Recycle Bin deletion because preview counts and byte totals are point-in-time estimates that cannot guarantee live contents have not changed. Confirming opens the native Windows Recycle Bin; VERGIL deletes 0 files.",
-            "Immediate (opens native Windows Recycle Bin)",
+            "Empty Windows Recycle Bin",
+            "Displays an informational point-in-time Recycle Bin estimate and permanently empties the current user's live Windows Recycle Bin through the native Windows Shell API with fresh native confirmation.",
+            "IRREVERSIBLE LIVE OPERATION: Permanently empties the current live Recycle Bin for your user account. Preview counts and byte totals are informational estimates only — contents may have changed since preview generation, and items added after the preview will also be permanently removed. A fresh native Windows Shell confirmation dialog is always required before deletion begins, and exact deleted counts/freed bytes are not reported by Windows Shell.",
+            "Seconds (standard user · native Windows confirmation)",
             RequiresElevation: false,
             IsServicingOperation: false,
             SupportsPreview: true,
-            IsIrreversible: false,
+            IsIrreversible: true,
             UsesWindowsUpdate: false,
             MayRequireRestart: false,
-            ExactCommandOrScope: "Read-only SHQueryRecycleBinW estimate + native Windows Recycle Bin (%SystemRoot%\\explorer.exe shell:RecycleBinFolder); direct purge withheld",
-            DelegatesToNativeInterface: true,
-            DirectExecutionWithheld: true,
+            ExactCommandOrScope: "Live current-user Windows Recycle Bin via standard-user Shell32 SHEmptyRecycleBinW with native Windows confirmation enabled (SHERB_NOCONFIRMATION never used); optional native Recycle Bin inspection via explorer.exe shell:RecycleBinFolder",
+            DelegatesToNativeInterface: false,
+            DirectExecutionWithheld: false,
             NativeToolTarget: Vergil.Core.Messaging.NativeWindowsToolTargets.RecycleBin),
 
         new(

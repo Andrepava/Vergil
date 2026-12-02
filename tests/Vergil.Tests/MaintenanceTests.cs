@@ -189,9 +189,10 @@ public sealed class MaintenanceTests
         Assert.True(rbExec.Started);
         await WaitForMaintenanceIdleAsync(service);
 
-        Assert.Equal(1, fakeRecycle.OpenCalls);
+        Assert.Equal(1, fakeRecycle.EmptyCalls);
         MaintenanceExecutionResult rbRes = service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
-        Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface, rbRes.Status);
+        Assert.Equal(MaintenanceOperationStatus.Completed, rbRes.Status);
+        Assert.False(rbRes.DeletionMetricsAvailable);
         Assert.Equal(0, rbRes.DeletedFileCount);
         Assert.Equal(0, rbRes.DeletedBytes);
 
@@ -608,8 +609,23 @@ public sealed class MaintenanceTests
     private sealed class FakeRecycleBinProvider(long itemCount, long bytes) : IRecycleBinProvider
     {
         public int OpenCalls { get; private set; }
+        public int EmptyCalls { get; private set; }
         public RecycleBinPreview QueryPreview() =>
             new(Guid.NewGuid().ToString("N")[..12], DateTimeOffset.UtcNow, itemCount, bytes, true);
+        public RecycleBinEmptyResult EmptyRecycleBin()
+        {
+            EmptyCalls++;
+            return new RecycleBinEmptyResult(
+                Disposition: RecycleBinEmptyDisposition.Completed,
+                HResult: 0,
+                NativeConfirmationRequired: true,
+                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
+                PostQuerySucceeded: true,
+                PostItemCount: 0,
+                PostSizeBytes: 0,
+                PostQueryHResult: 0,
+                Message: "Emptied the live Windows Recycle Bin (fixture).");
+        }
         public RecycleBinNativeOpenResult OpenNativeRecycleBin()
         {
             OpenCalls++;

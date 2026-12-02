@@ -443,8 +443,8 @@ public sealed class SecurityHardening011AR1Tests
         Assert.True(exec.Started);
         await WaitForMaintenanceIdleAsync(service);
 
-        Assert.Equal(1, fakeRecycle.OpenCalls);
-        Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface,
+        Assert.Equal(1, fakeRecycle.EmptyCalls);
+        Assert.Equal(MaintenanceOperationStatus.Completed,
             service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty].Status);
         Assert.Equal(0, elevated.ScopedStartCalls);
     }
@@ -784,7 +784,7 @@ public sealed class SecurityHardening011AR1Tests
             new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: rbPrev.RecycleBinPreview!.PreviewId));
         Assert.True(rbExec.Started);
         await WaitForMaintenanceIdleAsync(service);
-        Assert.Equal(1, fakeRecycle.OpenCalls);
+        Assert.Equal(1, fakeRecycle.EmptyCalls);
 
         // 4. Verify UI EN/IT translation strings explicitly communicate PendingReconciliation ("may still be running").
         string translationsPath = Path.Combine(FindRepoRoot(), "src", "vergil-ui", "src", "i18n", "translations.ts");
@@ -1203,7 +1203,22 @@ public sealed class SecurityHardening011AR1Tests
     private sealed class SimpleRecycleBinProvider(long items, long bytes) : IRecycleBinProvider
     {
         public int OpenCalls { get; private set; }
+        public int EmptyCalls { get; private set; }
         public RecycleBinPreview QueryPreview() => new(Guid.NewGuid().ToString("N")[..12], DateTimeOffset.UtcNow, items, bytes, true);
+        public RecycleBinEmptyResult EmptyRecycleBin()
+        {
+            EmptyCalls++;
+            return new RecycleBinEmptyResult(
+                Disposition: RecycleBinEmptyDisposition.Completed,
+                HResult: 0,
+                NativeConfirmationRequired: true,
+                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
+                PostQuerySucceeded: true,
+                PostItemCount: 0,
+                PostSizeBytes: 0,
+                PostQueryHResult: 0,
+                Message: "Emptied live Windows Recycle Bin (fixture).");
+        }
         public RecycleBinNativeOpenResult OpenNativeRecycleBin()
         {
             OpenCalls++;
