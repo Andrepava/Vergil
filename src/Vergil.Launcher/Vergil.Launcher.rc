@@ -1,3 +1,36 @@
 #include <winuser.h>
+#include <winver.h>
 
 1 RT_MANIFEST "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS 0x3L
+#else
+ FILEFLAGS 0x2L
+#endif
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "VERGIL"
+            VALUE "FileDescription", "VERGIL Native UAC Elevation Launcher"
+            VALUE "FileVersion", "0.1.0.0"
+            VALUE "InternalName", "Vergil.Launcher.exe"
+            VALUE "OriginalFilename", "Vergil.Launcher.exe"
+            VALUE "ProductName", "VERGIL"
+            VALUE "ProductVersion", "0.1.0-alpha"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

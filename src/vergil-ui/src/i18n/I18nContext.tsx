@@ -1,7 +1,8 @@
-import { createContext, useContext, useMemo, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react';
 import type { AppLanguage, AppNotification, UnitSystem } from '../types/telemetry';
 import { translateMessage, type TranslationKey } from './translations';
 import { localizeNotificationParams, localizeRuntimeText } from './domainLocalizer';
+import { syncDocumentLanguage } from '../utils/modalAccessibility';
 import {
   formatBytesCompact,
   formatBytesGiB,
@@ -39,9 +40,14 @@ interface I18nProviderProps {
 }
 
 export function I18nProvider({ language, unitSystem, children }: I18nProviderProps) {
-  // Synchronously update global formatter preferences before rendering children so any direct
-  // formatter calls across all pages immediately reflect language and decimal/binary units.
+  // Synchronously update global formatter preferences and document language before rendering children
+  // so direct formatter calls and screen-reader/HTML language metadata match immediately.
   setDisplayFormattingPreferences(language, unitSystem);
+  syncDocumentLanguage(language);
+
+  useEffect(() => {
+    syncDocumentLanguage(language);
+  }, [language]);
 
   const value = useMemo<I18nContextValue>(() => {
     const locale: 'en-US' | 'it-IT' = language === 'it' ? 'it-IT' : 'en-US';

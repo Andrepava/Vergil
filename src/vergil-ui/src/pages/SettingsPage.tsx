@@ -26,6 +26,7 @@ import type {
 import { clearStorageData, requestStorageStatistics } from '../services/hostBridge';
 import { useI18n } from '../i18n/I18nContext';
 import { StatusBadge } from '../components/StatusBadge';
+import { AccessibleModalDialog } from '../components/AccessibleModalDialog';
 
 type SettingsTab = 'general' | 'monitoring' | 'notifications' | 'storage' | 'about';
 
@@ -1014,63 +1015,88 @@ export function SettingsPage({
       )}
 
       {/* Confirmation Modal: Enable Advanced Monitoring */}
-      {showAdvancedConfirm && (
-        <div className="vergil-modal-backdrop" role="dialog" aria-modal="true">
-          <div className="vergil-modal" style={{ padding: '18px', maxWidth: '460px' }}>
-            <h3 style={{ margin: '0 0 8px', fontSize: '15px' }}>{t('settings.monitoring.confirmAdvancedTitle')}</h3>
-            <p style={{ margin: '0 0 16px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              {t('settings.monitoring.confirmAdvancedBody')}
-            </p>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-              <button type="button" className="vergil-btn" onClick={() => setShowAdvancedConfirm(false)}>
-                {t('common.cancel')}
-              </button>
-              <button
-                type="button"
-                className="vergil-btn vergil-btn-primary"
-                onClick={() => {
-                  setShowAdvancedConfirm(false);
-                  onChangeMonitoringMode('Advanced', allowGpuPolling);
-                }}
-              >
-                {t('common.confirm')}
-              </button>
-            </div>
-          </div>
+      <AccessibleModalDialog
+        isOpen={showAdvancedConfirm}
+        onClose={() => setShowAdvancedConfirm(false)}
+        labelledBy="vergil-modal-advanced-title"
+        describedBy="vergil-modal-advanced-desc"
+        dialogStyle={{ padding: '18px', maxWidth: '460px' }}
+      >
+        <h3 id="vergil-modal-advanced-title" style={{ margin: '0 0 8px', fontSize: '15px' }}>
+          {t('settings.monitoring.confirmAdvancedTitle')}
+        </h3>
+        <p
+          id="vergil-modal-advanced-desc"
+          style={{ margin: '0 0 16px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}
+        >
+          {t('settings.monitoring.confirmAdvancedBody')}
+        </p>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+          <button
+            type="button"
+            className="vergil-btn"
+            data-modal-initial-focus="true"
+            onClick={() => setShowAdvancedConfirm(false)}
+          >
+            {t('common.cancel')}
+          </button>
+          <button
+            type="button"
+            className="vergil-btn vergil-btn-primary"
+            onClick={() => {
+              setShowAdvancedConfirm(false);
+              onChangeMonitoringMode('Advanced', allowGpuPolling);
+            }}
+          >
+            {t('common.confirm')}
+          </button>
         </div>
-      )}
+      </AccessibleModalDialog>
 
       {/* Confirmation Modal: Clear SQLite Data */}
-      {pendingClearTarget && (
-        <div className="vergil-modal-backdrop" role="dialog" aria-modal="true">
-          <div className="vergil-modal" style={{ padding: '18px', maxWidth: '440px' }}>
-            <h3 style={{ margin: '0 0 8px', fontSize: '15px' }}>
-              {pendingClearTarget === 'telemetry'
-                ? t('settings.storage.clearTelemetry')
-                : t('settings.storage.clearActivity')}
-            </h3>
-            <p style={{ margin: '0 0 16px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              {pendingClearTarget === 'telemetry'
-                ? t('settings.storage.confirmClearTelemetry')
-                : t('settings.storage.confirmClearActivity')}
-            </p>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-              <button type="button" className="vergil-btn" onClick={() => setPendingClearTarget(null)}>
-                {t('common.cancel')}
-              </button>
-              <button
-                type="button"
-                className="vergil-btn vergil-btn-danger"
-                disabled={clearBusy}
-                onClick={() => void handleConfirmClear()}
-              >
-                <Trash2 size={13} />
-                <span>{t('common.confirm')}</span>
-              </button>
-            </div>
-          </div>
+      <AccessibleModalDialog
+        isOpen={pendingClearTarget !== null}
+        onClose={() => setPendingClearTarget(null)}
+        disableDismiss={clearBusy}
+        labelledBy="vergil-modal-clear-title"
+        describedBy="vergil-modal-clear-desc"
+        dialogStyle={{ padding: '18px', maxWidth: '440px' }}
+      >
+        <h3 id="vergil-modal-clear-title" style={{ margin: '0 0 8px', fontSize: '15px' }}>
+          {pendingClearTarget === 'telemetry'
+            ? t('settings.storage.clearTelemetry')
+            : t('settings.storage.clearActivity')}
+        </h3>
+        <p
+          id="vergil-modal-clear-desc"
+          style={{ margin: '0 0 16px', fontSize: '12.5px', color: 'var(--text-secondary)', lineHeight: 1.5 }}
+        >
+          {pendingClearTarget === 'telemetry'
+            ? t('settings.storage.confirmClearTelemetry')
+            : t('settings.storage.confirmClearActivity')}
+        </p>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+          <button
+            type="button"
+            className="vergil-btn"
+            data-modal-initial-focus="true"
+            disabled={clearBusy}
+            onClick={() => setPendingClearTarget(null)}
+          >
+            {t('common.cancel')}
+          </button>
+          <button
+            type="button"
+            className="vergil-btn vergil-btn-danger"
+            data-modal-destructive="true"
+            disabled={clearBusy}
+            onClick={() => void handleConfirmClear()}
+          >
+            <Trash2 size={13} aria-hidden="true" />
+            <span>{t('common.confirm')}</span>
+          </button>
         </div>
-      )}
+      </AccessibleModalDialog>
     </div>
   );
 }

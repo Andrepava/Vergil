@@ -3,8 +3,8 @@
 **Hardware Monitoring & System Management for Windows 11 (`0.1.0-alpha` — Unsigned Educational Alpha)**
 
 > **Release Status:** `0.1.0-alpha` (Unsigned Educational Alpha — Boolean AI Web Developer Project).  
-> All seven application sections (**Dashboard**, **Hardware**, **Diagnostics**, **Maintenance**, **Security & Updates**, **Activity Log**, and **Settings**), local SQLite persistence, English/Italian localization, notifications, Windows system tray integration, and the two-stage privilege-separated elevation boundary are implemented and verified against automated regression tests.  
-> **Important:** This is an **unsigned educational alpha** release. It is **not** code-signed, **not** certified as production-ready, and requires manual verification under active antivirus protections (see [Unsigned Alpha & Antivirus Compatibility Notice](#unsigned-alpha--antivirus-compatibility-notice)).
+> All seven application sections (**Dashboard**, **Hardware**, **Diagnostics**, **Maintenance**, **Security & Updates**, **Activity Log**, and **Settings**), local SQLite persistence, English/Italian localization, notifications, Windows system tray integration, and the two-stage privilege-separated elevation boundary are implemented.  
+> **Important:** This is an **unsigned educational alpha** release. Neither the compiled binaries nor the PowerShell deployment scripts are Authenticode-signed. Release SHA-256 manifests verify integrity against accidental corruption or modification, **not** cryptographic publisher authenticity. It is **not** certified as production-ready and requires controlled verification under active antivirus protections (see [Unsigned Alpha & Antivirus Compatibility Notice](#unsigned-alpha--antivirus-compatibility-notice)).
 
 ---
 
@@ -64,7 +64,7 @@ The UI follows a dark-graphite design system prototyped in **Google Stitch** and
 | **Native UAC Launcher** | `Vergil.Launcher` — x64 C++20 Win32 (`/MT`, `/DEPENDENTLOADFLAG:0x800`, `requireAdministrator`, zero CLR, KnownDLL-only imports) |
 | **Isolated Elevated Worker** | `Vergil.Elevated` — self-contained `.NET 10` (`win-x64`, `asInvoker`, `System.StartupHookProvider.IsSupported=false`), official System32 `nvml.dll` / `atiadlxx.dll`, Storage WMI + NVMe SMART IOCTL, fixed System32 `sfc.exe`/`dism.exe`/`chkdsk.exe`/`fsutil.exe` templates |
 | **Frontend UI** | React 19, TypeScript (strict), Vite 6, locally bundled `@fontsource/inter`, `@fontsource/jetbrains-mono`, `lucide-react` |
-| **Local Persistence** | `Microsoft.Data.Sqlite` (`10.0.0`) + `SQLitePCLRaw.lib.e_sqlite3` (`2.1.14`) — WAL mode, versioned schema v5 |
+| **Local Persistence** | `Microsoft.Data.Sqlite` (`10.0.0`) + `SQLitePCLRaw.lib.e_sqlite3` (`2.1.14`) — WAL mode, versioned schema v7 |
 | **Automated Testing** | xUnit (`2.9.3`), `Microsoft.NET.Test.Sdk` (`17.13.0`), native C++ `Vergil.Launcher.Tests.exe` |
 
 Third-party license notices are preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
@@ -80,7 +80,7 @@ VERGIL strictly separates standard-user execution from opt-in administrative ope
 │ Vergil.Desktop.exe (WPF + WebView2, standard user: asInvoker)       │
 │  • Local virtual host https://app.vergil.local/ (strict CSP, no CDN)│
 │  • Allowlisted WebView2 JSON IPC (size-capped, rate-limited)        │
-│  • Standard Monitoring (2s/5s/10s), SQLite WAL v5, Settings, Tray   │
+│  • Standard Monitoring (2s/5s/10s), SQLite WAL v7, Settings, Tray   │
 │  • Standard-user Temp Cleanup & Microsoft-signed WinGet updates     │
 └───────────────────────────────┬──────────────────────────────────────┘
                                 │ Opt-in UAC only (TrustedDeploymentValidator)
@@ -136,7 +136,7 @@ Pop-Location
 # 2. Build Release solution (includes TypeScript typecheck + Vite frontend bundle)
 dotnet build Vergil.slnx -c Release
 
-# 3. Run C# regression suite (167 tests)
+# 3. Run C# xUnit regression suite
 dotnet test Vergil.slnx -c Release --no-build
 
 # 4. Run standard-user desktop app from build output (Standard Monitoring only)
@@ -145,52 +145,71 @@ dotnet run --project src/Vergil.Desktop/Vergil.Desktop.csproj -c Release --no-bu
 
 ### Package the Unsigned `0.1.0-alpha` Release
 
-Produces `release\VERGIL-0.1.0-alpha-win-x64\` and `release\VERGIL-0.1.0-alpha-win-x64.zip` with `Desktop\`, `Elevated\` (`Vergil.Launcher.exe` + self-contained `Vergil.Elevated`), install/uninstall scripts, notices, release notes, and `SHA256SUMS.txt` (**does not install automatically**):
+`scripts/package-alpha-release.ps1` requires a **clean Git working tree** and consistent repository version metadata (`0.1.0-alpha` across `.csproj`, `package.json`, and `package-lock.json`). It rebuilds the native C++ launcher (`Vergil.Launcher.exe`), the React/TypeScript frontend (`wwwroot\`), and the self-contained `.NET 10` (`win-x64`) desktop and elevated components cleanly from the same recorded Git commit, embeds and verifies the commit revision in distributed VERGIL managed assemblies, writes `RELEASE_PROVENANCE.json` and `SHA256SUMS.txt`, verifies the generated ZIP archive against `SHA256SUMS.txt`, and records the final archive SHA-256 separately in `release\VERGIL-0.1.0-alpha-win-x64.zip.sha256` and `release\VERGIL-0.1.0-alpha-win-x64.provenance.json` (**does not install automatically**):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\package-alpha-release.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-alpha-release.ps1
 ```
 
 ### Install or Upgrade (`C:\Program Files\VERGIL`)
 
 Elevated features (Advanced Monitoring, administrative Diagnostics, Windows Servicing) require deployment under `C:\Program Files\VERGIL` with protected NTFS permissions.
 
-1. Extract `VERGIL-0.1.0-alpha-win-x64.zip` (or open `release\VERGIL-0.1.0-alpha-win-x64\`).
-2. Verify `SHA256SUMS.txt` if desired.
-3. Open an **Administrator PowerShell** terminal and run:
+1. Close any running VERGIL instance (`Install-Vergil.ps1` refuses to run while `Vergil.Desktop`, `Vergil.Launcher`, `Vergil.Elevated`, `sfc`, or `dism` are active; it does **not** kill running processes).
+2. Extract `VERGIL-0.1.0-alpha-win-x64.zip`.
+3. Optionally verify the archive hash against `VERGIL-0.1.0-alpha-win-x64.zip.sha256` (integrity check only; does not establish publisher authenticity for an unsigned release).
+4. Open an **Administrator** Windows PowerShell prompt inside the extracted package folder and run:
 
 ```powershell
-# Fresh install or in-place upgrade (stops running Vergil.Desktop, preserves %LOCALAPPDATA%\VERGIL data)
-powershell -ExecutionPolicy Bypass -File .\Install-Vergil.ps1
+# Fresh install or verified in-place upgrade (preserves %LOCALAPPDATA%\VERGIL user data)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-Vergil.ps1
 ```
 
-`Install-Vergil.ps1` copies `Desktop\` to `C:\Program Files\VERGIL\Desktop\` and `Elevated\` to `C:\Program Files\VERGIL\Elevated\`, applies hardened NTFS ACLs (`Administrators` + `SYSTEM` Full Control; `Users` Read & Execute; `Administrators` owner), and creates a Start Menu shortcut. Upgrading in place preserves `%LOCALAPPDATA%\VERGIL\vergil.db` and `settings.json`.
+**Actual deployment layout & safety behavior:**
+- `Install-Vergil.ps1` verifies every file in the extracted package against `SHA256SUMS.txt`, flattens `Desktop\` directly into `C:\Program Files\VERGIL\` (so `Vergil.Desktop.exe`, `wwwroot\`, and `Assets\` live directly under `C:\Program Files\VERGIL\`), and deploys `Elevated\` (`Vergil.Launcher.exe` and self-contained `Vergil.Elevated.exe`) into `C:\Program Files\VERGIL\Elevated\`.
+- It writes a persistent installation ownership inventory (`C:\Program Files\VERGIL\vergil-install-inventory.json`) bound to `C:\Program Files\VERGIL`, applies hardened NTFS ACLs (`Administrators` + `SYSTEM` Full Control; `Users` Read & Execute; `Administrators` owner), serializes deployment via an exclusive lock and durable recovery journal under `%ProgramData%\VERGIL\deployment\`, and creates/updates the `VERGIL.lnk` Start Menu shortcut only if absent or verified to point to `C:\Program Files\VERGIL\Vergil.Desktop.exe`.
+- Upgrading refuses to overwrite unrelated protected directories, directories containing unexpected files, or directories with missing/invalid `vergil-install-inventory.json`. For pre-011E legacy VERGIL installations that lack `vergil-install-inventory.json` but contain a valid `SHA256SUMS.txt` matching every file present, use `-AllowLegacyMigration` after inspecting the directory.
+- Optional supported parameters on `Install-Vergil.ps1`: `-SkipStartMenuShortcut`, `-AllowLegacyMigration`, `-RecoverOnly` (reconciles an interrupted deployment transaction without starting a new install).
+- Existing `%LOCALAPPDATA%\VERGIL` user data (`vergil.db`, `settings.json`, WebView2 profile) is preserved untouched across upgrades.
 
 ### Uninstall
 
-Open an **Administrator PowerShell** terminal in the package directory and run:
+Close any running VERGIL instance first. Open an **Administrator** Windows PowerShell prompt and run:
 
 ```powershell
-# Remove installed binaries, Start Menu shortcut, and HKCU startup registration (preserves local data)
-powershell -ExecutionPolicy Bypass -File .\Uninstall-Vergil.ps1
-
-# Optional: also remove %LOCALAPPDATA%\VERGIL (SQLite DB + settings) and %ProgramData%\VERGIL
-powershell -ExecutionPolicy Bypass -File .\Uninstall-Vergil.ps1 -RemoveUserData
+# Remove verified C:\Program Files\VERGIL installation, verified Start Menu shortcut,
+# and verified current-account HKCU startup entry (always preserves %LOCALAPPDATA%\VERGIL)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\VERGIL\Uninstall-Vergil.ps1"
 ```
+
+Supported parameters on `Uninstall-Vergil.ps1`: `-AllowLegacyUninstall` (only for pre-011E installations whose contents strictly match `SHA256SUMS.txt` with zero unexpected files) and `-RecoverOnly`. There is **no** `-RemoveUserData` switch: `Uninstall-Vergil.ps1` intentionally never deletes user-writable `%LOCALAPPDATA%\VERGIL` data from an elevated process.
+
+**Optional standard-user local data & startup cleanup:**
+- To optionally delete local settings, SQLite history, and WebView2 cache, open a **standard (non-elevated)** Windows PowerShell prompt and run:
+  ```powershell
+  Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'VERGIL') -Recurse -Force
+  ```
+- If "Start VERGIL with Windows" was enabled under a standard user account different from the administrator account running `Uninstall-Vergil.ps1`, disable it inside **Settings -> General** before uninstalling, or verify that `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\VERGIL` points to `C:\Program Files\VERGIL\Vergil.Desktop.exe` before removing it (do not blindly remove an unverified `VERGIL` startup entry).
 
 ---
 
-## 7. Local Data Storage & Privacy
+## 7. Local-First Architecture, Data Storage & Network Activity Disclosure
 
-VERGIL is **100% local-first**:
+VERGIL follows a **local-first architecture** (application state and persistence stay local, and VERGIL itself sends no analytics, crash reports, or proprietary cloud requests), which is **not** the same as the complete absence of network traffic:
 
-- **Telemetry & Activity Database**: `%LOCALAPPDATA%\VERGIL\vergil.db` (SQLite WAL mode, versioned schema v5).
+- **Telemetry & Activity Database**: `%LOCALAPPDATA%\VERGIL\vergil.db` (SQLite WAL mode, versioned schema v7).
   - Validated hardware telemetry persisted every 30 seconds (7-day automatic retention).
   - Structured Activity Log, Diagnostic runs, Maintenance runs, Security/Update runs, and local notifications (90-day retention).
   - Exportable to CSV/TXT/HTML and clearable from **Settings**.
 - **Preferences**: `%LOCALAPPDATA%\VERGIL\settings.json` (versioned schema v1, atomic write-and-replace, automatic backup & reset on corruption).
-- **Servicing Logs (when elevated servicing runs)**: `%ProgramData%\VERGIL\servicing` (ACL-restricted).
-- **Zero External Telemetry**: VERGIL makes no cloud API calls, sends no analytics/crash reports, loads no remote CDNs (enforced by WebView2 strict CSP and local host mapping), and inspects zero network packet payloads. The only external network traffic occurs if the user explicitly triggers Microsoft Defender signature updates or WinGet package updates via official Windows components.
+- **Protected Deployment & Servicing State**: `%ProgramData%\VERGIL\deployment` (ACL-restricted transaction lock and recovery journal) and `%ProgramData%\VERGIL\servicing` (ACL-restricted servicing logs when elevated `SFC`/`DISM` runs).
+- **Network Activity Disclosure**:
+  - VERGIL's local WebView2 UI is served from a local virtual host (`https://app.vergil.local/`) with a restrictive CSP (`default-src 'self'; connect-src 'self'`), loads no remote CDNs, and performs no VERGIL-owned telemetry or background cloud polling.
+  - **External network traffic DOES occur** when the user initiates supported Windows operations through official Windows components:
+    - **WinGet Software Updates** (`winget upgrade` / `winget list` via Microsoft App Installer) contacts configured package repositories (such as the Microsoft/WinGet community catalog and vendor download URLs) to check for and download software updates.
+    - **Microsoft Defender Security Intelligence Updates** (`Update-MpSignature`) contacts Microsoft Update / Defender definition servers when explicitly triggered.
+    - **Windows Servicing** (`DISM /RestoreHealth`) may contact Windows Update to download healthy component repair files when explicitly triggered.
+    - Standard OS-level Windows and Microsoft Edge WebView2 runtime maintenance/network checks remain governed by Windows itself.
 
 ---
 
@@ -215,35 +234,18 @@ VERGIL is **100% local-first**:
 
 ---
 
-## 10. Automated Test Results & Runtime Measurements
+## 10. Automated Verification Suites
 
-Verified on Windows 11 x64 (`it-IT`, standard user `Elevated: False`, hybrid multi-GPU laptop) prior to packaging `0.1.0-alpha`:
+VERGIL maintains version-controlled automated regression suites covering managed .NET services, native C++ launcher security checks, frontend behavioral logic, and PowerShell deployment/packaging integrity:
 
-### Build & Regression Suites
-
-| Suite | Command / Target | Result |
+| Suite | Command / Target | Scope |
 | :--- | :--- | :--- |
-| **Frontend Typecheck & Bundle** | `npm run typecheck && npm run build` (`src/vergil-ui`) | **Passed** (`0` errors; `1,655` modules bundled; `16 / 16` TS capability/localization assertions) |
-| **Complete .NET Release Build** | `dotnet build Vergil.slnx -c Release` | **Passed** (`0` warnings, `0` errors) |
-| **C# xUnit Regression Suite** | `dotnet test Vergil.slnx -c Release --no-build` | **167 / 167 passed** (`0` failed, `0` skipped, ~5 s) |
-| **Native C++ Launcher Tests** | `Vergil.Launcher.Tests.exe` (ACL, reparse, path, env, job/argument guards) | **49 / 49 passed** (`0` failed) |
+| **Frontend Typecheck, Build & Behavioral Tests** | `npm run typecheck`, `npm run build`, `node --test tests/*.test.ts` (`src/vergil-ui`) | TypeScript strict check, Vite production bundle, history/capability/localization/modal-accessibility behavioral logic |
+| **Complete .NET Release Build & xUnit Suite** | `dotnet build Vergil.slnx -c Release` & `dotnet test Vergil.slnx -c Release --no-build` | Telemetry, persistence, maintenance, diagnostics, security, and privilege contracts |
+| **Native C++ Launcher Tests** | `Vergil.Launcher.Tests.exe` | ACL, reparse, path, environment, job, and argument guards |
+| **PowerShell Deployment & Packaging Suites** | `tests/PowerShell/*.Tests.ps1` | Shared ACL policy equivalence, packaging provenance & destination safety, installed-content ownership, and transactional recovery |
 
-### 30-Second Standard-User Runtime Observation (Backend Monitoring & SQLite Host)
-
-Measured in an isolated 30-second standard-user validation run (`Standard Monitoring`, live interval transitions `2s -> 5s -> 2s`, SQLite WAL schema v5):
-
-- **Monitoring Default**: `Standard` (`asInvoker`, zero elevation prompts)
-- **Sampling Latency**: `min = 30.1 ms`, `avg = 91.2 ms` (steady-state `~30 ms`), `max = 518.5 ms` (initial cold WMI/PDH sample)
-- **Host Process Overhead**: `0.35%` average CPU; `73.6 MiB` Working Set; `32.9 MiB` Private Memory *(note: the full desktop WPF + WebView2 Chromium UI adds ~80–120 MiB Working Set in interactive use)*
-- **Telemetry & Guardrail Checks Verified Live**:
-  - Global-only CPU clock attribution (`3870 MHz` global, per-core marked `Unsupported` — zero duplication)
-  - CPU package temperature reported `AccessDenied` (never fabricated as `0 °C`)
-  - Hybrid GPU detected (`2` adapters, passive-only default, zero active vendor polling)
-  - Storage diagnostic returned `Inconclusive` (partial coverage — OS Healthy only, SMART unavailable)
-  - Isolated temporary cleanup preview enumerated safe candidate without deleting real system files
-  - Defender status detected `ReplacedByThirdParty` (`canQuickScan = False`, `canSigUpdate = False`)
-  - WinGet capability probe succeeded (`v1.29.380.0`) via verified Microsoft App Installer package binding
-  - SQLite v5 WAL healthy (`94,208` bytes, persisted telemetry samples + activity events)
+> **Scope Note:** Automated unit and fixture-based suites do not replace controlled real-world Windows installation, UAC elevation, live WebView2 keyboard/assistive-technology testing, or cross-hardware acceptance testing.
 
 ---
 
@@ -259,9 +261,10 @@ The following scenarios have **not** been fully verified end-to-end across diver
 
 ## 12. Unsigned Alpha & Antivirus Compatibility Notice
 
-- **Unsigned Binaries**: `Vergil.Desktop.exe`, `Vergil.Launcher.exe`, and `Vergil.Elevated.exe` in `0.1.0-alpha` are **not Authenticode-signed**. Windows SmartScreen or third-party antivirus heuristic shields (such as Avast Behavior Shield `IDP.Generic`) may flag newly built unsigned executables that invoke system utilities or elevation boundaries.
-- **Prior Behavior Shield Investigation & Fix**: During Task 008 development, Avast Behavior Shield flagged `Vergil.Desktop.exe` when clicking *Check for updates*. Investigation confirmed the WinGet execution path had launched an indirect/unverified path; the implementation was hardened to bind WinGet directly to the verified Microsoft-signed App Installer package (`Microsoft.DesktopAppInstaller`), with full regression coverage.
-- **Manual Verification Guidance**: Verify the packaged `0.1.0-alpha` release manually with your antivirus protections **enabled**. **Do not** disable real-time protection or add blind antivirus exclusions to force execution; if a heuristic alert occurs, inspect the exact process/path reported and verify hashes against `SHA256SUMS.txt`.
+- **Unsigned Binaries & Scripts**: `Vergil.Desktop.exe`, `Vergil.Launcher.exe`, `Vergil.Elevated.exe`, `Install-Vergil.ps1`, and `Uninstall-Vergil.ps1` in `0.1.0-alpha` are **not Authenticode-signed**. Windows SmartScreen or third-party antivirus heuristic shields (such as Avast Behavior Shield `IDP.Generic`) may prompt on or block unsigned local executables that invoke system utilities or elevation boundaries.
+- **Integrity vs. Authenticity**: `SHA256SUMS.txt` and `VERGIL-0.1.0-alpha-win-x64.zip.sha256` detect accidental corruption or modification of the distributed files, but checksums alone do **not** provide cryptographic publisher authenticity for an unsigned release.
+- **Prior Behavior Shield Investigation & Hardening**: During development, Avast Behavior Shield flagged `Vergil.Desktop.exe` when invoking WinGet via an indirect path; WinGet resolution was subsequently hardened to bind to the verified Microsoft App Installer package (`Microsoft.DesktopAppInstaller`). Because binaries remain unsigned, heuristic alerts can still occur on any Windows endpoint.
+- **Manual Verification Guidance**: Verify packaged releases with antivirus protections **enabled**. **Do not** disable real-time protection or add blind antivirus exclusions to force execution; if a heuristic alert occurs, inspect the exact process/path reported and verify file hashes against `SHA256SUMS.txt`.
 
 ---
 
@@ -272,7 +275,7 @@ VERGIL was created as an educational Vibe Coding project for the **Boolean AI We
 - **Human Oversight & Verification**: Product direction, task decomposition (Tasks 001–010), strict safety/privilege boundaries, visual inspection of 22 live application screenshots to identify UX/localization/telemetry defects, antivirus behavior review, and final release approval.
 - **ChatGPT**: Initial product specification, structured Prompt Engineering, safety guardrail definition, and task review prompts.
 - **Google Stitch**: UI/UX exploration, dark-graphite visual design system, and all seven primary screen prototypes (`docs/design/`).
-- **Google Antigravity (Gemini)**: End-to-end C#/.NET 10, native C++20 Win32 launcher, SQLite persistence, React/TypeScript frontend implementation, security hardening, automated regression test authoring (`159` C# + `49` C++ tests), runtime benchmarking, and release packaging.
+- **Google Antigravity (Gemini)**: End-to-end C#/.NET 10, native C++20 Win32 launcher, SQLite persistence, React/TypeScript frontend implementation, security hardening, automated regression test authoring, and release packaging.
 - **Git & GitHub**: Version control, prompt archive, architectural specifications, and audit history.
 
 ---

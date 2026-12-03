@@ -44,20 +44,22 @@
   </Target>
 
   <Target Name="CopyFrontendAssets" AfterTargets="Build" Condition="Exists('$(FrontendDistDir)')">
+    <RemoveDir Directories="$(OutputPath)wwwroot" Condition="Exists('$(OutputPath)wwwroot')" />
     <ItemGroup>
       <FrontendOutputFiles Include="$(FrontendDistDir)\**\*" />
     </ItemGroup>
     <Copy SourceFiles="@(FrontendOutputFiles)"
           DestinationFiles="@(FrontendOutputFiles->'$(OutputPath)wwwroot\%(RecursiveDir)%(Filename)%(Extension)')"
-          SkipUnchangedFiles="true" />
+          SkipUnchangedFiles="false" />
   </Target>
 
   <Target Name="PublishFrontendAssets" AfterTargets="Publish" Condition="Exists('$(FrontendDistDir)')">
+    <RemoveDir Directories="$(PublishDir)wwwroot" Condition="Exists('$(PublishDir)wwwroot')" />
     <ItemGroup>
       <FrontendPublishFiles Include="$(FrontendDistDir)\**\*" />
     </ItemGroup>
     <Copy SourceFiles="@(FrontendPublishFiles)"
           DestinationFiles="@(FrontendPublishFiles->'$(PublishDir)wwwroot\%(RecursiveDir)%(Filename)%(Extension)')"
-          SkipUnchangedFiles="true" />
+          SkipUnchangedFiles="false" />
   </Target>
 </Project>
