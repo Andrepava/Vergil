@@ -10,6 +10,7 @@ using Vergil.Core.Diagnostics;
 using Vergil.Core.Notifications;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
+using Vergil.Core.Settings;
 using Vergil.Core.Telemetry;
 using Vergil.Infrastructure.Maintenance;
 
@@ -33,6 +34,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
     private readonly IActivityEventSink? _activitySink;
     private readonly INotificationService? _notificationService;
     private readonly IServicingOperationCoordinator _servicingCoordinator;
+    private readonly Func<int> _storageTempAdvisoryThresholdProvider;
     private readonly string _reportsDirectory;
 
     private readonly object _stateLock = new();
@@ -53,7 +55,8 @@ public sealed class DiagnosticsService : IDiagnosticsService
         IActivityEventSink? activitySink = null,
         string? reportsDirectory = null,
         INotificationService? notificationService = null,
-        IServicingOperationCoordinator? servicingCoordinator = null)
+        IServicingOperationCoordinator? servicingCoordinator = null,
+        Func<int>? storageTempAdvisoryThresholdProvider = null)
     {
         _monitoringService = monitoringService ?? throw new ArgumentNullException(nameof(monitoringService));
         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
@@ -61,6 +64,8 @@ public sealed class DiagnosticsService : IDiagnosticsService
         _activitySink = activitySink;
         _notificationService = notificationService;
         _servicingCoordinator = servicingCoordinator ?? new ServicingOperationCoordinator(persistenceStore);
+        _storageTempAdvisoryThresholdProvider = storageTempAdvisoryThresholdProvider
+            ?? (() => NotificationSettings.Default.SsdTempThresholdC);
         _reportsDirectory = string.IsNullOrWhiteSpace(reportsDirectory)
             ? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -553,115 +558,238 @@ public sealed class DiagnosticsService : IDiagnosticsService
             findings: findings, durationMsOverride: sw.ElapsedMilliseconds);
     }
 
+    internal enum RegistryIndicatorState
+    {
+        ObservedAbsent,
+        ObservedPresent,
+        ObservationFailed
+    }
+
+    internal sealed record RegistryIndicatorObservation(
+        string Name,
+        RegistryIndicatorState State,
+        string? Detail = null,
+        string? Error = null);
+
+    internal sealed record PendingRestartObservation(
+        RegistryIndicatorObservation CbsRebootPending,
+        RegistryIndicatorObservation CbsRebootInProgress,
+        RegistryIndicatorObservation WindowsUpdateRebootRequired,
+        RegistryIndicatorObservation ComputerRename,
+        RegistryIndicatorObservation PendingFileRenameOperations,
+        int PendingFileRenameCount = 0);
+
     private DiagnosticCheckResult RunPendingRestartCheck(
         string runGroupId, DiagnosticCheckDefinition def, DateTimeOffset started, Stopwatch sw)
     {
-        var findings = new List<DiagnosticFinding>();
-        int strongIndicators = 0;
+        PendingRestartObservation observation = ObservePendingRestartIndicators();
+        var (status, summary, findings) = EvaluatePendingRestartObservation(observation);
 
-        static bool SubKeyExists(string path)
+        sw.Stop();
+        return CreateSimpleResult(
+            runGroupId, def, status, started, DateTimeOffset.UtcNow,
+            usedElevation: false, exitCode: 0, dataSource: "Windows Registry (Read-Only)",
+            summary: summary, findings: findings, durationMsOverride: sw.ElapsedMilliseconds);
+    }
+
+    private static PendingRestartObservation ObservePendingRestartIndicators()
+    {
+        static RegistryIndicatorObservation ProbeSubKey(string indicatorName, string path)
         {
             try
             {
                 using RegistryKey? key = Registry.LocalMachine.OpenSubKey(path, writable: false);
-                return key is not null;
+                return key is not null
+                    ? new RegistryIndicatorObservation(indicatorName, RegistryIndicatorState.ObservedPresent, $"HKLM\\{path} is present.")
+                    : new RegistryIndicatorObservation(indicatorName, RegistryIndicatorState.ObservedAbsent);
             }
-            catch
+            catch (Exception ex)
             {
-                return false;
+                return new RegistryIndicatorObservation(indicatorName, RegistryIndicatorState.ObservationFailed, Error: ex.Message);
             }
         }
 
-        if (SubKeyExists(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"))
-        {
-            strongIndicators++;
-            findings.Add(new DiagnosticFinding(
-                "Windows Servicing (CBS) restart pending",
-                "HKLM\\...\\Component Based Servicing\\RebootPending is present.",
-                "Warning",
-                "Restart Windows at your convenience to finalize pending servicing updates."));
-        }
+        RegistryIndicatorObservation cbsPending = ProbeSubKey(
+            "Windows Servicing (CBS) RebootPending",
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending");
 
-        if (SubKeyExists(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootInProgress"))
-        {
-            strongIndicators++;
-            findings.Add(new DiagnosticFinding(
-                "Windows Servicing reboot in progress flag",
-                "HKLM\\...\\Component Based Servicing\\RebootInProgress is present.",
-                "Warning",
-                "Restart Windows before running additional Windows servicing operations."));
-        }
+        RegistryIndicatorObservation cbsInProgress = ProbeSubKey(
+            "Windows Servicing (CBS) RebootInProgress",
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootInProgress");
 
-        if (SubKeyExists(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired"))
-        {
-            strongIndicators++;
-            findings.Add(new DiagnosticFinding(
-                "Windows Update restart required",
-                "HKLM\\...\\WindowsUpdate\\Auto Update\\RebootRequired is present.",
-                "Warning",
-                "Restart Windows to finish installing downloaded Windows updates."));
-        }
+        RegistryIndicatorObservation wuRequired = ProbeSubKey(
+            "Windows Update RebootRequired",
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired");
 
+        RegistryIndicatorObservation renameObs;
         try
         {
             using RegistryKey? activeKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName", writable: false);
             using RegistryKey? pendingKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName", writable: false);
             string? activeName = activeKey?.GetValue("ComputerName")?.ToString();
             string? pendingName = pendingKey?.GetValue("ComputerName")?.ToString();
-            if (!string.IsNullOrWhiteSpace(activeName) && !string.IsNullOrWhiteSpace(pendingName)
-                && !activeName.Equals(pendingName, StringComparison.OrdinalIgnoreCase))
+            if (activeKey is null || pendingKey is null || string.IsNullOrWhiteSpace(activeName) || string.IsNullOrWhiteSpace(pendingName))
             {
-                strongIndicators++;
-                findings.Add(new DiagnosticFinding(
-                    "Pending computer rename",
-                    $"Active name '{activeName}' differs from configured name '{pendingName}'.",
-                    "Warning",
-                    "Restart Windows to apply the pending computer name change."));
+                renameObs = new RegistryIndicatorObservation(
+                    "ComputerName rename comparison",
+                    RegistryIndicatorState.ObservationFailed,
+                    Error: "ActiveComputerName or ComputerName registry value could not be read.");
+            }
+            else if (!activeName.Equals(pendingName, StringComparison.OrdinalIgnoreCase))
+            {
+                renameObs = new RegistryIndicatorObservation(
+                    "ComputerName rename comparison",
+                    RegistryIndicatorState.ObservedPresent,
+                    $"Active name '{activeName}' differs from configured name '{pendingName}'.");
+            }
+            else
+            {
+                renameObs = new RegistryIndicatorObservation("ComputerName rename comparison", RegistryIndicatorState.ObservedAbsent);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            renameObs = new RegistryIndicatorObservation(
+                "ComputerName rename comparison",
+                RegistryIndicatorState.ObservationFailed,
+                Error: ex.Message);
+        }
 
+        RegistryIndicatorObservation pfroObs;
         int pendingRenameCount = 0;
         try
         {
             using RegistryKey? smKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager", writable: false);
-            if (smKey?.GetValue("PendingFileRenameOperations") is string[] ops)
+            if (smKey is null)
+            {
+                pfroObs = new RegistryIndicatorObservation(
+                    "Session Manager PendingFileRenameOperations",
+                    RegistryIndicatorState.ObservationFailed,
+                    Error: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager key could not be opened.");
+            }
+            else if (smKey.GetValue("PendingFileRenameOperations") is string[] ops)
             {
                 pendingRenameCount = ops.Count(s => !string.IsNullOrWhiteSpace(s));
+                pfroObs = pendingRenameCount > 0
+                    ? new RegistryIndicatorObservation(
+                        "Session Manager PendingFileRenameOperations",
+                        RegistryIndicatorState.ObservedPresent,
+                        $"{pendingRenameCount} path entry/entries queued for rename/delete on next boot.")
+                    : new RegistryIndicatorObservation("Session Manager PendingFileRenameOperations", RegistryIndicatorState.ObservedAbsent);
+            }
+            else
+            {
+                pfroObs = new RegistryIndicatorObservation("Session Manager PendingFileRenameOperations", RegistryIndicatorState.ObservedAbsent);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            pfroObs = new RegistryIndicatorObservation(
+                "Session Manager PendingFileRenameOperations",
+                RegistryIndicatorState.ObservationFailed,
+                Error: ex.Message);
+        }
 
-        if (pendingRenameCount > 0)
+        return new PendingRestartObservation(cbsPending, cbsInProgress, wuRequired, renameObs, pfroObs, pendingRenameCount);
+    }
+
+    /// <summary>
+    /// V-22: Evaluates pending-restart registry observations tracking observation coverage separately
+    /// from detected findings. Failed/inaccessible registry observations never produce Passed;
+    /// confirmed abnormal indicators remain FindingsDetected even when other observations failed.
+    /// </summary>
+    internal static (DiagnosticCheckStatus Status, string Summary, IReadOnlyList<DiagnosticFinding> Findings)
+        EvaluatePendingRestartObservation(PendingRestartObservation obs)
+    {
+        var findings = new List<DiagnosticFinding>();
+        int strongIndicators = 0;
+        var failedObservations = new List<RegistryIndicatorObservation>();
+
+        void RecordStrong(RegistryIndicatorObservation item, string title, string defaultDetail, string recommendation)
+        {
+            if (item.State == RegistryIndicatorState.ObservedPresent)
+            {
+                strongIndicators++;
+                findings.Add(new DiagnosticFinding(title, item.Detail ?? defaultDetail, "Warning", recommendation));
+            }
+            else if (item.State == RegistryIndicatorState.ObservationFailed)
+            {
+                failedObservations.Add(item);
+            }
+        }
+
+        RecordStrong(
+            obs.CbsRebootPending,
+            "Windows Servicing (CBS) restart pending",
+            "HKLM\\...\\Component Based Servicing\\RebootPending is present.",
+            "Restart Windows at your convenience to finalize pending servicing updates.");
+
+        RecordStrong(
+            obs.CbsRebootInProgress,
+            "Windows Servicing reboot in progress flag",
+            "HKLM\\...\\Component Based Servicing\\RebootInProgress is present.",
+            "Restart Windows before running additional Windows servicing operations.");
+
+        RecordStrong(
+            obs.WindowsUpdateRebootRequired,
+            "Windows Update restart required",
+            "HKLM\\...\\WindowsUpdate\\Auto Update\\RebootRequired is present.",
+            "Restart Windows to finish installing downloaded Windows updates.");
+
+        RecordStrong(
+            obs.ComputerRename,
+            "Pending computer rename",
+            "Active computer name differs from configured pending computer name.",
+            "Restart Windows to apply the pending computer name change.");
+
+        if (obs.PendingFileRenameOperations.State == RegistryIndicatorState.ObservedPresent && obs.PendingFileRenameCount > 0)
         {
             findings.Add(new DiagnosticFinding(
                 "PendingFileRenameOperations entries present",
-                $"{pendingRenameCount} path entry/entries queued for rename/delete on next boot. Routine background updaters frequently populate this key without requiring an immediate restart.",
+                $"{obs.PendingFileRenameCount} path entry/entries queued for rename/delete on next boot. Routine background updaters frequently populate this key without requiring an immediate restart.",
                 "Info"));
+        }
+        else if (obs.PendingFileRenameOperations.State == RegistryIndicatorState.ObservationFailed)
+        {
+            failedObservations.Add(obs.PendingFileRenameOperations);
+        }
+
+        if (failedObservations.Count > 0)
+        {
+            string failedDetails = string.Join("; ", failedObservations.Select(f =>
+                string.IsNullOrWhiteSpace(f.Error) ? f.Name : $"{f.Name} ({f.Error})"));
+            findings.Add(new DiagnosticFinding(
+                $"Incomplete registry observation coverage ({failedObservations.Count} indicator(s) unreadable)",
+                $"One or more Windows registry restart indicators could not be observed: {failedDetails}. Unreadable keys are not treated as clear.",
+                "Warning",
+                "Verify registry read permissions or re-run the check when the Windows registry path is accessible."));
         }
 
         if (findings.Count == 0)
         {
             findings.Add(new DiagnosticFinding(
                 "No pending restart indicators detected",
-                "Windows Servicing (CBS), Windows Update, computer rename, and PendingFileRenameOperations flags are clear.",
+                "All checked Windows Servicing (CBS), Windows Update, computer rename, and PendingFileRenameOperations registry indicators were observed clear.",
                 "Info"));
         }
 
-        sw.Stop();
         DiagnosticCheckStatus status = strongIndicators > 0
             ? DiagnosticCheckStatus.FindingsDetected
-            : DiagnosticCheckStatus.Passed;
-        string summary = strongIndicators > 0
-            ? $"{strongIndicators} Windows restart indicator(s) detected."
-            : pendingRenameCount > 0
-                ? $"No Windows Update/CBS restart required ({pendingRenameCount} routine PendingFileRenameOperations entries present)."
-                : "No pending system restart detected.";
+            : failedObservations.Count > 0
+                ? DiagnosticCheckStatus.Inconclusive
+                : DiagnosticCheckStatus.Passed;
 
-        return CreateSimpleResult(
-            runGroupId, def, status, started, DateTimeOffset.UtcNow,
-            usedElevation: false, exitCode: 0, dataSource: "Windows Registry (Read-Only)",
-            summary: summary, findings: findings, durationMsOverride: sw.ElapsedMilliseconds);
+        string summary = strongIndicators > 0
+            ? (failedObservations.Count > 0
+                ? $"{strongIndicators} Windows restart indicator(s) detected (partial coverage: {failedObservations.Count} registry indicator(s) could not be read)."
+                : $"{strongIndicators} Windows restart indicator(s) detected.")
+            : failedObservations.Count > 0
+                ? $"Pending restart check is inconclusive: {failedObservations.Count} of 5 registry indicator(s) could not be observed, so a clear restart state cannot be confirmed."
+                : obs.PendingFileRenameCount > 0
+                    ? $"No Windows Update/CBS restart required ({obs.PendingFileRenameCount} routine PendingFileRenameOperations entries present; all registry indicators observed)."
+                    : "No pending system restart detected (all registry indicators observed clear).";
+
+        return (status, summary, findings);
     }
 
     private DiagnosticCheckResult RunStartupAppsCheck(
@@ -881,12 +1009,19 @@ public sealed class DiagnosticsService : IDiagnosticsService
 
         var findings = new List<DiagnosticFinding>();
         int warningCount = 0;
+        int tempAdvisoryOnlyCount = 0;
         int smartUnavailableCount = 0;
+        int partialCoverageCount = 0;
         bool usedElevatedSmart = false;
+        int advisoryTempThresholdC = Math.Clamp(_storageTempAdvisoryThresholdProvider(), 40, 100);
 
         foreach (PhysicalDriveTelemetry drive in drives)
         {
             bool driveWarning = false;
+            bool driveCritical = false;
+            bool driveTempAdvisory = false;
+            bool nvmeTempCritical = false;
+            bool drivePartialCoverage = false;
             bool hasSmartCoverage = drive.SmartAvailability == MetricAvailabilityState.Available;
             if (!hasSmartCoverage)
             {
@@ -901,12 +1036,6 @@ public sealed class DiagnosticsService : IDiagnosticsService
                     : $"Windows OS Health: {drive.HealthSummary} (OS indicator only — full SMART telemetry unavailable)"
             };
 
-            if (drive.Health.Availability == MetricAvailabilityState.Available && drive.Health.Value.HasValue)
-            {
-                details.Add($"Remaining life: {drive.Health.Value.Value:F0}%");
-                if (drive.Health.Value.Value <= 15) driveWarning = true;
-            }
-
             if (drive.Temperature.Availability == MetricAvailabilityState.Available && drive.Temperature.Value.HasValue)
             {
                 details.Add($"Temp: {drive.Temperature.Value.Value:F0} °C ({drive.Temperature.DataSource})");
@@ -915,7 +1044,6 @@ public sealed class DiagnosticsService : IDiagnosticsService
                 {
                     usedElevatedSmart = true;
                 }
-                if (drive.Temperature.Value.Value >= 70) driveWarning = true;
             }
 
             if (drive.OperatingHours.Availability == MetricAvailabilityState.Available && drive.OperatingHours.Value.HasValue)
@@ -928,28 +1056,183 @@ public sealed class DiagnosticsService : IDiagnosticsService
                 || drive.HealthSummary.Contains("Degraded", StringComparison.OrdinalIgnoreCase))
             {
                 driveWarning = true;
+                if (drive.HealthSummary.Contains("Unhealthy", StringComparison.OrdinalIgnoreCase))
+                {
+                    driveCritical = true;
+                }
             }
 
-            foreach (SmartAttributeTelemetry attr in drive.SmartAttributes)
+            // V-11: Evaluate typed NVMe health evidence directly whenever available (never relying on ReadErrorsTotal or invented spare thresholds).
+            if (drive.NvmeHealth is NvmeHealthTelemetry nvme)
             {
-                if (attr.Availability != MetricAvailabilityState.Available || !attr.Value.HasValue) continue;
-                if (attr.Name.Contains("Critical Warning", StringComparison.OrdinalIgnoreCase) && attr.Value.Value > 0)
+                usedElevatedSmart = true;
+
+                if (nvme.CriticalWarningAvailability == MetricAvailabilityState.Available && nvme.CriticalWarning.HasValue)
                 {
-                    driveWarning = true;
-                    details.Add($"SMART Critical Warning = {attr.Value.Value:F0}");
+                    byte cw = nvme.CriticalWarning.Value;
+                    if (cw != 0)
+                    {
+                        driveWarning = true;
+                        driveCritical = true;
+                        nvmeTempCritical = (cw & 0x02) != 0;
+                        details.Add($"NVMe Critical Warning = 0x{cw:X2} ({DescribeNvmeCriticalWarningBits(cw)})");
+                    }
+                    else
+                    {
+                        details.Add("NVMe Critical Warning = 0x00");
+                    }
                 }
-                else if (attr.Name.Contains("Media", StringComparison.OrdinalIgnoreCase)
-                         && attr.Name.Contains("Error", StringComparison.OrdinalIgnoreCase)
-                         && attr.Value.Value > 0)
+                else
                 {
-                    driveWarning = true;
-                    details.Add($"{attr.Name} = {attr.Value.Value:F0}");
+                    drivePartialCoverage = true;
+                    details.Add("NVMe Critical Warning: unavailable");
                 }
-                else if (attr.Name.Contains("Available Spare", StringComparison.OrdinalIgnoreCase) && attr.Value.Value < 20)
+
+                if (nvme.MediaErrorsAvailability == MetricAvailabilityState.Available && nvme.MediaErrors.HasValue)
                 {
-                    driveWarning = true;
-                    details.Add($"{attr.Name} = {attr.Value.Value:F0}%");
+                    if (nvme.MediaErrors.Value > 0)
+                    {
+                        driveWarning = true;
+                        driveCritical = true;
+                        bool approx = nvme.MediaErrorsIsApproximate || nvme.MediaErrors.Value > NvmeHealthTelemetry.MaxExactDoubleInteger;
+                        details.Add(approx
+                            ? $"NVMe Media Errors ≈ {nvme.MediaErrors.Value.ToString("G6", CultureInfo.InvariantCulture)} (approximate 128-bit counter exceeding exact double integer precision; nonzero fault confirmed)"
+                            : $"NVMe Media Errors = {nvme.MediaErrors.Value:F0}");
+                    }
+                    else
+                    {
+                        details.Add("NVMe Media Errors = 0");
+                    }
                 }
+                else
+                {
+                    drivePartialCoverage = true;
+                    details.Add("NVMe Media Errors: unavailable");
+                }
+
+                if (nvme.AvailableSpareAvailability == MetricAvailabilityState.Available
+                    && nvme.AvailableSparePercent.HasValue
+                    && nvme.AvailableSpareThresholdAvailability == MetricAvailabilityState.Available
+                    && nvme.AvailableSpareThresholdPercent.HasValue)
+                {
+                    double spare = nvme.AvailableSparePercent.Value;
+                    double thr = nvme.AvailableSpareThresholdPercent.Value;
+                    if (spare < thr)
+                    {
+                        driveWarning = true;
+                        driveCritical = true;
+                        details.Add($"NVMe Available Spare = {spare:F0}% (below controller threshold {thr:F0}%)");
+                    }
+                    else
+                    {
+                        details.Add($"NVMe Available Spare = {spare:F0}% (controller threshold {thr:F0}%)");
+                    }
+                }
+                else
+                {
+                    drivePartialCoverage = true;
+                    if (nvme.AvailableSpareAvailability == MetricAvailabilityState.Available && nvme.AvailableSparePercent.HasValue)
+                    {
+                        details.Add($"NVMe Available Spare = {nvme.AvailableSparePercent.Value:F0}% (controller threshold unavailable)");
+                    }
+                    else
+                    {
+                        details.Add("NVMe Available Spare / Threshold: unavailable");
+                    }
+                }
+
+                if (nvme.PercentageUsedAvailability == MetricAvailabilityState.Available && nvme.PercentageUsed.HasValue)
+                {
+                    double used = nvme.PercentageUsed.Value;
+                    if (used >= 100.0)
+                    {
+                        // V-11: Per Microsoft NVME_HEALTH_INFO_LOG docs, PercentageUsed >= 100 (including 120, 255)
+                        // is an endurance-consumption estimate, NOT proof of confirmed device failure.
+                        driveWarning = true;
+                        details.Add($"NVMe Percentage Used = {used:F0}% (estimated endurance reached/exceeded; endurance estimate — does not by itself confirm device failure)");
+                    }
+                    else if (used >= 90.0)
+                    {
+                        driveWarning = true;
+                        details.Add($"NVMe Percentage Used = {used:F0}% (high estimated endurance consumption)");
+                    }
+                    else
+                    {
+                        details.Add($"NVMe Percentage Used = {used:F0}%");
+                    }
+                }
+                else
+                {
+                    drivePartialCoverage = true;
+                    details.Add("NVMe Percentage Used: unavailable");
+                }
+
+                if (nvme.IsPartialCoverage)
+                {
+                    drivePartialCoverage = true;
+                    if (!string.IsNullOrWhiteSpace(nvme.CoverageNote))
+                    {
+                        details.Add($"NVMe coverage note: {nvme.CoverageNote}");
+                    }
+                }
+            }
+            else
+            {
+                // Non-NVMe / SATA / WMI reliability path.
+                bool hasNonTempHealthIndicator = false;
+
+                if (drive.Health.Availability == MetricAvailabilityState.Available && drive.Health.Value.HasValue)
+                {
+                    hasNonTempHealthIndicator = true;
+                    details.Add($"Remaining life: {drive.Health.Value.Value:F0}%");
+                    if (drive.Health.Value.Value <= 15) driveWarning = true;
+                }
+
+                foreach (SmartAttributeTelemetry attr in drive.SmartAttributes)
+                {
+                    if (attr.Availability != MetricAvailabilityState.Available || !attr.Value.HasValue) continue;
+                    if (attr.Id is "WEAR" or "RERR" or "WERR" or "NVME_CW" or "NVME_MEDIA_ERR" or "NVME_SPARE" or "NVME_USED")
+                    {
+                        hasNonTempHealthIndicator = true;
+                    }
+                    if (attr.Name.Contains("Critical Warning", StringComparison.OrdinalIgnoreCase) && attr.Value.Value > 0)
+                    {
+                        driveWarning = true;
+                        driveCritical = true;
+                        details.Add($"SMART Critical Warning = {attr.Value.Value:F0}");
+                    }
+                    else if (attr.Name.Contains("Media", StringComparison.OrdinalIgnoreCase)
+                             && attr.Name.Contains("Error", StringComparison.OrdinalIgnoreCase)
+                             && attr.Value.Value > 0)
+                    {
+                        driveWarning = true;
+                        driveCritical = true;
+                        details.Add($"{attr.Name} = {attr.Value.Value:F0}");
+                    }
+                    else if (attr.Id is "RERR" or "WERR" && attr.Value.Value > 0)
+                    {
+                        driveWarning = true;
+                        details.Add($"{attr.Name} = {attr.Value.Value:F0}");
+                    }
+                }
+
+                if (hasSmartCoverage && !hasNonTempHealthIndicator)
+                {
+                    drivePartialCoverage = true;
+                    details.Add("Partial SMART coverage: only drive temperature/operating counters were available; health wear and error counters were unavailable.");
+                }
+            }
+
+            // R4 (V-11 & V-28): Preserve an indicative elevated storage-temperature advisory reusing the
+            // configured storage temperature threshold, without classifying the drive as failed or critical
+            // unless a verified controller-reported thermal warning (e.g. NVMe CriticalWarning 0x02) is present.
+            if (!nvmeTempCritical
+                && drive.Temperature.Availability == MetricAvailabilityState.Available
+                && drive.Temperature.Value.HasValue
+                && drive.Temperature.Value.Value >= advisoryTempThresholdC)
+            {
+                driveTempAdvisory = true;
+                details.Add($"Temperature advisory: {drive.Temperature.Value.Value:F0} °C meets or exceeds configured indicative threshold ({advisoryTempThresholdC} °C; indicative advisory only, not a verified device-specific failure limit)");
             }
 
             if (drive.SmartAvailability != MetricAvailabilityState.Available && !string.IsNullOrWhiteSpace(drive.SmartAvailabilityReason))
@@ -957,25 +1240,41 @@ public sealed class DiagnosticsService : IDiagnosticsService
                 details.Add($"SMART note: {drive.SmartAvailabilityReason}");
             }
 
-            if (driveWarning) warningCount++;
+            bool hasHealthWarning = driveWarning;
+            bool hasAnyFinding = driveWarning || driveTempAdvisory;
+            if (hasAnyFinding) warningCount++;
+            if (driveTempAdvisory && !hasHealthWarning) tempAdvisoryOnlyCount++;
+            if (drivePartialCoverage) partialCoverageCount++;
+
+            string? recommendation = hasHealthWarning
+                ? "Back up important data and review full SMART attributes in the Storage section."
+                : (driveTempAdvisory
+                    ? "Check enclosure airflow, heatsink contact, and the drive manufacturer's operating temperature specification. This indicative advisory does not by itself indicate drive failure."
+                    : null);
 
             findings.Add(new DiagnosticFinding(
                 $"Disk {drive.DriveIndex}: {drive.Model}",
                 string.Join(" | ", details),
-                driveWarning ? "Warning" : "Info",
-                driveWarning ? "Back up important data and review full SMART attributes in the Storage section." : null));
+                driveCritical ? "Error" : (hasAnyFinding ? "Warning" : "Info"),
+                recommendation));
         }
 
         sw.Stop();
         DiagnosticCheckStatus finalStatus = warningCount > 0
             ? DiagnosticCheckStatus.FindingsDetected
-            : (smartUnavailableCount > 0 ? DiagnosticCheckStatus.Inconclusive : DiagnosticCheckStatus.Passed);
+            : (smartUnavailableCount > 0 || partialCoverageCount > 0
+                ? DiagnosticCheckStatus.Inconclusive
+                : DiagnosticCheckStatus.Passed);
 
         string finalSummary = warningCount > 0
-            ? $"Inspected {drives.Count} physical drive(s): {warningCount} drive(s) reported health, temperature, or SMART warnings."
-            : smartUnavailableCount > 0
-                ? $"Inspected {drives.Count} physical drive(s): Windows OS health reported Healthy, but SMART telemetry was unavailable for {smartUnavailableCount} drive(s) (partial coverage — does not confirm full SMART verification)."
-                : $"Inspected {drives.Count} physical drive(s): Windows OS health and supported SMART telemetry reported normal status.";
+            ? (tempAdvisoryOnlyCount == warningCount
+                ? $"Inspected {drives.Count} physical drive(s): {tempAdvisoryOnlyCount} drive(s) triggered an indicative elevated-temperature advisory (no confirmed SMART/NVMe failure reported)."
+                : (smartUnavailableCount > 0 || partialCoverageCount > 0
+                    ? $"Inspected {drives.Count} physical drive(s): {warningCount} drive(s) reported health, SMART, or temperature findings (with partial coverage on {smartUnavailableCount + partialCoverageCount} drive(s))."
+                    : $"Inspected {drives.Count} physical drive(s): {warningCount} drive(s) reported health, SMART, or temperature findings."))
+            : (smartUnavailableCount > 0 || partialCoverageCount > 0)
+                ? $"Inspected {drives.Count} physical drive(s): no warnings were reported among observed indicators, but full SMART/NVMe health coverage was incomplete for {smartUnavailableCount + partialCoverageCount} drive(s) (partial coverage — does not confirm full health verification)."
+                : $"Inspected {drives.Count} physical drive(s): Windows OS health and supported SMART/NVMe health indicators reported normal status.";
 
         return CreateSimpleResult(
             runGroupId, def,
@@ -986,6 +1285,18 @@ public sealed class DiagnosticsService : IDiagnosticsService
             dataSource: usedElevatedSmart ? "Windows Storage APIs + Elevated NVMe/SMART IOCTL" : "Windows Storage APIs (Standard User)",
             summary: finalSummary,
             findings: findings, durationMsOverride: sw.ElapsedMilliseconds);
+    }
+
+    private static string DescribeNvmeCriticalWarningBits(byte cw)
+    {
+        var flags = new List<string>();
+        if ((cw & 0x01) != 0) flags.Add("Available spare below threshold");
+        if ((cw & 0x02) != 0) flags.Add("Temperature exceeded critical threshold");
+        if ((cw & 0x04) != 0) flags.Add("NVM subsystem reliability degraded");
+        if ((cw & 0x08) != 0) flags.Add("Media in read-only mode");
+        if ((cw & 0x10) != 0) flags.Add("Volatile memory backup device failed");
+        if ((cw & 0xE0) != 0) flags.Add($"Vendor/reserved bits 0x{cw & 0xE0:X2}");
+        return flags.Count > 0 ? string.Join(", ", flags) : $"0x{cw:X2}";
     }
 
     private DiagnosticCheckResult RunStorageCapacityAndFsCheck(
@@ -1142,29 +1453,42 @@ public sealed class DiagnosticsService : IDiagnosticsService
         string runGroupId, DiagnosticCheckDefinition def, DateTimeOffset started, Stopwatch sw)
     {
         TelemetrySnapshotEnvelope? snap = _monitoringService.GetLatestSnapshot();
-        BatteryTelemetry? bat = snap?.Battery;
-        BatteryInventory? inv = snap?.Inventory.Battery;
+        var (status, summary, findings) = EvaluateBatteryHealth(snap?.Battery, snap?.Inventory.Battery);
+        sw.Stop();
 
+        return CreateSimpleResult(
+            runGroupId, def, status, started, DateTimeOffset.UtcNow,
+            usedElevation: false, exitCode: status == DiagnosticCheckStatus.Unavailable ? null : 0,
+            dataSource: "Windows Battery / ACPI Telemetry",
+            summary: summary, findings: findings, durationMsOverride: sw.ElapsedMilliseconds);
+    }
+
+    /// <summary>
+    /// V-22: Evaluates battery health without classifying unavailable wear/capacity measurements as Passed.
+    /// Preserves confirmed wear warnings even when partial coverage exists across multi-battery systems.
+    /// </summary>
+    internal static (DiagnosticCheckStatus Status, string Summary, IReadOnlyList<DiagnosticFinding> Findings)
+        EvaluateBatteryHealth(BatteryTelemetry? bat, BatteryInventory? inv)
+    {
         bool hasBattery = bat?.HasBattery ?? inv?.HasBattery ?? false;
         if (!hasBattery || bat is null)
         {
-            sw.Stop();
-            return CreateSimpleResult(
-                runGroupId, def, DiagnosticCheckStatus.Unavailable, started, DateTimeOffset.UtcNow,
-                usedElevation: false, exitCode: null, dataSource: "Windows Battery / ACPI Telemetry",
-                summary: "No battery hardware detected (desktop or AC-only system).",
-                findings: [new DiagnosticFinding("No battery present", "This Windows system does not expose a battery device. Battery health diagnostics apply only to portable/UPS systems.", "Info")],
-                durationMsOverride: sw.ElapsedMilliseconds);
+            return (
+                DiagnosticCheckStatus.Unavailable,
+                "No battery hardware detected (desktop or AC-only system).",
+                [new DiagnosticFinding("No battery present", "This Windows system does not expose a battery device. Battery health diagnostics apply only to portable/UPS systems.", "Info")]);
         }
 
         var findings = new List<DiagnosticFinding>();
         bool wearWarning = false;
+        bool hasAnyWearEvidence = false;
+        bool hasMissingHealthEvidence = false;
 
         string designText = bat.DesignCapacity.Availability == MetricAvailabilityState.Available && bat.DesignCapacity.Value.HasValue
             ? $"{bat.DesignCapacity.Value.Value:F0} {bat.DesignCapacity.Unit}"
-            : inv?.DesignCapacityMWh.HasValue == true
+            : (!bat.IsRelativeCapacity && inv?.DesignCapacityMWh.HasValue == true
                 ? $"{inv.DesignCapacityMWh.Value:F0} mWh"
-                : "Unavailable";
+                : "Unavailable");
         string fullText = bat.FullChargeCapacity.Availability == MetricAvailabilityState.Available && bat.FullChargeCapacity.Value.HasValue
             ? $"{bat.FullChargeCapacity.Value.Value:F0} {bat.FullChargeCapacity.Unit}"
             : "Unavailable";
@@ -1175,33 +1499,105 @@ public sealed class DiagnosticsService : IDiagnosticsService
             ? $"{bat.ChargeCycles.Value.Value:F0}"
             : "Unavailable";
 
-        if (bat.BatteryWear.Availability == MetricAvailabilityState.Available && bat.BatteryWear.Value >= 40.0)
+        // R2 (V-20 & V-22): Account for incomplete battery enumeration or unreadable packs even when
+        // only 1 pack was successfully observed on a multi-battery system.
+        if (bat.HasIncompleteBatteryCoverage
+            || (bat.DetectedBatteryCount > 0 && bat.DetectedBatteryCount > bat.ObservedBatteryCount))
         {
-            wearWarning = true;
+            hasMissingHealthEvidence = true;
         }
 
-        findings.Add(new DiagnosticFinding(
+        if (bat.Devices is { Count: > 0 } && (bat.Devices.Count > 1 || bat.HasIncompleteBatteryCoverage || bat.Devices.Any(d => d.ObservationFailed)))
+        {
+            foreach (BatteryDeviceTelemetry dev in bat.Devices)
+            {
+                if (dev.ObservationFailed)
+                {
+                    hasMissingHealthEvidence = true;
+                    findings.Add(new DiagnosticFinding(
+                        $"{dev.Name} ({dev.DeviceId}) — Observation failed",
+                        $"Battery pack was detected but could not be queried: {dev.ObservationFailureReason ?? "device read failed"}. Unreadable packs are not treated as healthy.",
+                        "Warning",
+                        "Verify battery seating/ACPI firmware status or generate the Windows Battery Report to inspect all battery packs."));
+                    continue;
+                }
+
+                bool devHasWear = dev.BatteryWear.Availability == MetricAvailabilityState.Available && dev.BatteryWear.Value.HasValue;
+                if (devHasWear)
+                {
+                    hasAnyWearEvidence = true;
+                    if (dev.BatteryWear.Value!.Value >= 40.0)
+                    {
+                        wearWarning = true;
+                    }
+                }
+                else
+                {
+                    hasMissingHealthEvidence = true;
+                }
+
+                string devDesign = dev.DesignCapacity.Availability == MetricAvailabilityState.Available && dev.DesignCapacity.Value.HasValue
+                    ? $"{dev.DesignCapacity.Value.Value:F0} {dev.DesignCapacity.Unit}"
+                    : "Unavailable";
+                string devFull = dev.FullChargeCapacity.Availability == MetricAvailabilityState.Available && dev.FullChargeCapacity.Value.HasValue
+                    ? $"{dev.FullChargeCapacity.Value.Value:F0} {dev.FullChargeCapacity.Unit}"
+                    : "Unavailable";
+                string devWear = devHasWear ? $"{dev.BatteryWear.Value!.Value:F1}%" : "Unavailable";
+
+                findings.Add(new DiagnosticFinding(
+                    $"{dev.Name} ({dev.DeviceId})",
+                    $"Design: {devDesign} | Full charge: {devFull} | Estimated wear: {devWear} | State: {dev.ChargeState}",
+                    devHasWear && dev.BatteryWear.Value!.Value >= 40.0 ? "Warning" : (!devHasWear ? "Warning" : "Info"),
+                    !devHasWear ? "Battery capacity/wear measurements were unavailable for this battery pack; health cannot be confirmed clear." : null));
+            }
+        }
+        else
+        {
+            if (bat.BatteryWear.Availability == MetricAvailabilityState.Available && bat.BatteryWear.Value.HasValue)
+            {
+                hasAnyWearEvidence = true;
+                if (bat.BatteryWear.Value.Value >= 40.0)
+                {
+                    wearWarning = true;
+                }
+            }
+            else
+            {
+                hasMissingHealthEvidence = true;
+            }
+        }
+
+        findings.Insert(0, new DiagnosticFinding(
             "Battery Identity & Power State",
             $"{inv?.Name ?? "System Battery"} ({inv?.Chemistry ?? "Unknown chemistry"}) — AC: {bat.AcAdapterStatus}, State: {bat.ChargeState}"
             + (bat.ChargePercent.Value.HasValue ? $" ({bat.ChargePercent.Value.Value:F0}%)" : string.Empty),
             "Info"));
 
-        findings.Add(new DiagnosticFinding(
+        findings.Insert(1, new DiagnosticFinding(
             "Capacity & Wear",
             $"Design capacity: {designText} | Full charge capacity: {fullText} | Estimated wear: {wearText} | Cycle count: {cyclesText}",
-            wearWarning ? "Warning" : "Info",
-            wearWarning ? "Battery full-charge capacity has degraded significantly (>= 40% wear). Generate the Windows Battery Report to inspect historical capacity decline." : null));
+            wearWarning || hasMissingHealthEvidence ? "Warning" : "Info",
+            wearWarning
+                ? "Battery full-charge capacity has degraded significantly (>= 40% wear). Generate the Windows Battery Report to inspect historical capacity decline."
+                : (hasMissingHealthEvidence
+                    ? "Battery design/full-charge wear measurements are unavailable or incomplete. Run the Windows Battery Report or verify ACPI battery telemetry."
+                    : null)));
 
-        sw.Stop();
-        return CreateSimpleResult(
-            runGroupId, def,
-            wearWarning ? DiagnosticCheckStatus.FindingsDetected : DiagnosticCheckStatus.Passed,
-            started, DateTimeOffset.UtcNow,
-            usedElevation: false, exitCode: 0, dataSource: "Windows Battery / ACPI Telemetry",
-            summary: wearWarning
-                ? $"Battery wear is elevated ({wearText}; full charge {fullText} vs design {designText})."
-                : $"Battery status checked (wear: {wearText}, cycles: {cyclesText}, AC: {bat.AcAdapterStatus}).",
-            findings: findings, durationMsOverride: sw.ElapsedMilliseconds);
+        DiagnosticCheckStatus status = wearWarning
+            ? DiagnosticCheckStatus.FindingsDetected
+            : (!hasAnyWearEvidence || hasMissingHealthEvidence)
+                ? DiagnosticCheckStatus.Inconclusive
+                : DiagnosticCheckStatus.Passed;
+
+        string summary = wearWarning
+            ? (hasMissingHealthEvidence
+                ? $"Battery wear is elevated ({wearText}; partial coverage: health data unavailable for one or more battery packs)."
+                : $"Battery wear is elevated ({wearText}; full charge {fullText} vs design {designText}).")
+            : (!hasAnyWearEvidence || hasMissingHealthEvidence)
+                ? $"Battery is present (AC: {bat.AcAdapterStatus}, state: {bat.ChargeState}), but battery wear/capacity health measurements are unavailable or incomplete; health verdict is inconclusive."
+                : $"Battery health verified (wear: {wearText}, cycles: {cyclesText}, AC: {bat.AcAdapterStatus}).";
+
+        return (status, summary, findings);
     }
 
     private DiagnosticCheckResult RunBatteryReportCheck(

@@ -24,6 +24,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
 import { localizeActivityEvent } from '../i18n/eventLocalizer';
 import { shouldShowTemperatureChart } from '../utils/sensorCapabilities';
+import { resolveRangeMetricStats } from '../utils/historyRequestController';
 import {
   formatDurationSeconds,
   formatFrequency,
@@ -81,13 +82,13 @@ export function DashboardPage({
   const primaryVolume = snapshot?.storage.logicalVolumes[0] ?? null;
   const battery = snapshot?.battery ?? null;
 
-  const cpuTempStats = rangeStats['cpu:temperature'] ?? snapshot?.sessionStats['cpu:temperature'];
-  const igpuTempStats = rangeStats['gpu:integrated:temperature'] ?? snapshot?.sessionStats['gpu:integrated:temperature'];
-  const dgpuTempStats = rangeStats['gpu:dedicated:temperature'] ?? snapshot?.sessionStats['gpu:dedicated:temperature'];
+  const cpuTempStats = resolveRangeMetricStats(rangeStats, 'cpu:temperature', isRangeAvailable);
+  const igpuTempStats = resolveRangeMetricStats(rangeStats, 'gpu:integrated:temperature', isRangeAvailable);
+  const dgpuTempStats = resolveRangeMetricStats(rangeStats, 'gpu:dedicated:temperature', isRangeAvailable);
 
-  const hasCpuTemp = historyPoints.some((p) => p.cpuTemperature !== null);
-  const hasDgpuTemp = historyPoints.some((p) => (p.dedicatedGpuTemperature ?? null) !== null);
-  const hasIgpuTemp = historyPoints.some((p) => (p.integratedGpuTemperature ?? null) !== null);
+  const hasCpuTemp = isRangeAvailable && historyPoints.some((p) => p.cpuTemperature !== null);
+  const hasDgpuTemp = isRangeAvailable && historyPoints.some((p) => (p.dedicatedGpuTemperature ?? null) !== null);
+  const hasIgpuTemp = isRangeAvailable && historyPoints.some((p) => (p.integratedGpuTemperature ?? null) !== null);
 
   const igpuName = integratedGpu?.name ?? historyIntegratedGpuName ?? igpuTempStats?.hardwareName ?? t('hw.gpu.kindIntegrated');
   const dgpuName = dedicatedGpu?.name ?? historyDedicatedGpuName ?? dgpuTempStats?.hardwareName ?? t('hw.gpu.kindDedicated');

@@ -90,6 +90,7 @@ public sealed class NotificationService : INotificationService
                     ? "CPU"
                     : snapshot.Inventory.Cpu.Name;
 
+                bool cpuHardwareThrottling = snapshot.Cpu.IsThermalThrottling == true;
                 changed |= EvaluateThermalMetricLocked(
                     key: "thermal:cpu",
                     metric: snapshot.Cpu.Temperature,
@@ -98,7 +99,13 @@ public sealed class NotificationService : INotificationService
                     messageKey: "notif.cpuTemp.message",
                     deviceLabel: cpuName,
                     fallbackTitle: "CPU temperature threshold reached",
-                    now: now);
+                    now: now,
+                    verifiedCriticalLimitC: null,
+                    verifiedCriticalLimitSource: null,
+                    deviceReportedCriticalThermal: cpuHardwareThrottling,
+                    deviceReportedCriticalReason: cpuHardwareThrottling
+                        ? "CPU hardware thermal throttling indicator is active"
+                        : null);
             }
 
             // 2. GPU temperatures (per adapter, strictly Available & finite).
@@ -115,7 +122,11 @@ public sealed class NotificationService : INotificationService
                         messageKey: "notif.gpuTemp.message",
                         deviceLabel: string.IsNullOrWhiteSpace(gpu.Name) ? "GPU" : gpu.Name,
                         fallbackTitle: "GPU temperature threshold reached",
-                        now: now);
+                        now: now,
+                        verifiedCriticalLimitC: gpu.CriticalTemperatureC,
+                        verifiedCriticalLimitSource: gpu.CriticalTemperatureSource,
+                        deviceReportedCriticalThermal: false,
+                        deviceReportedCriticalReason: null);
                 }
             }
 
@@ -128,6 +139,12 @@ public sealed class NotificationService : INotificationService
 
                     if (_settings.SsdTempEnabled)
                     {
+                        // NVMe CriticalWarning bit 1 (0x02): controller reports temperature exceeded critical threshold.
+                        bool nvmeControllerTempCritical = disk.NvmeHealth is not null
+                            && disk.NvmeHealth.CriticalWarningAvailability == MetricAvailabilityState.Available
+                            && disk.NvmeHealth.CriticalWarning.HasValue
+                            && (disk.NvmeHealth.CriticalWarning.Value & 0x02) != 0;
+
                         changed |= EvaluateThermalMetricLocked(
                             key: $"thermal:ssd:{disk.DeviceId}",
                             metric: disk.Temperature,
@@ -136,7 +153,13 @@ public sealed class NotificationService : INotificationService
                             messageKey: "notif.ssdTemp.message",
                             deviceLabel: diskName,
                             fallbackTitle: "Storage temperature threshold reached",
-                            now: now);
+                            now: now,
+                            verifiedCriticalLimitC: null,
+                            verifiedCriticalLimitSource: null,
+                            deviceReportedCriticalThermal: nvmeControllerTempCritical,
+                            deviceReportedCriticalReason: nvmeControllerTempCritical
+                                ? "NVMe controller reported CriticalWarning temperature threshold bit (0x02)"
+                                : null);
                     }
 
                     if (_settings.SmartWarningsEnabled)
@@ -356,7 +379,11 @@ public sealed class NotificationService : INotificationService
         string messageKey,
         string deviceLabel,
         string fallbackTitle,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        double? verifiedCriticalLimitC = null,
+        string? verifiedCriticalLimitSource = null,
+        bool deviceReportedCriticalThermal = false,
+        string? deviceReportedCriticalReason = null)
     {
         // Strictly ignore unavailable, unsupported, access-denied, stale, or physically invalid sensor values.
         if (!IsValidTemperatureMetric(metric, out double tempC))
@@ -364,8 +391,74 @@ public sealed class NotificationService : INotificationService
             return false;
         }
 
+        bool hasVerifiedLimit = verifiedCriticalLimitC.HasValue
+            && double.IsFinite(verifiedCriticalLimitC.Value)
+            && verifiedCriticalLimitC.Value >= 40.0
+            && verifiedCriticalLimitC.Value <= 150.0;
+
+        bool exceedsVerifiedDeviceLimit = hasVerifiedLimit && tempC >= verifiedCriticalLimitC!.Value;
+        bool isVerifiedHardwareCritical = deviceReportedCriticalThermal || exceedsVerifiedDeviceLimit;
+        bool exceedsUserThreshold = tempC >= thresholdC;
+
+        bool changed = false;
+
+        // V-28: Evaluate verified hardware-critical thermal conditions independently of arbitrary threshold offsets.
+        // Never infer Critical hardware-health severity solely from user threshold + fixed offset!
+        string criticalKey = $"{key}:hwCritical";
+        ConditionState criticalState = GetOrCreateConditionLocked(criticalKey);
+        if (isVerifiedHardwareCritical)
+        {
+            if (CanTriggerLocked(criticalState, now))
+            {
+                criticalState.IsActive = true;
+                criticalState.LastTriggeredUtc = now;
+
+                // Mark user-threshold state active at the same timestamp so we don't emit a redundant Warning right beside Critical.
+                ConditionState userState = GetOrCreateConditionLocked(key);
+                if (exceedsUserThreshold)
+                {
+                    userState.IsActive = true;
+                    userState.LastTriggeredUtc = now;
+                }
+
+                double rounded = Math.Round(tempC, 1);
+                string limitDetail = exceedsVerifiedDeviceLimit
+                    ? $"{Math.Round(verifiedCriticalLimitC!.Value, 1):0.0} °C ({verifiedCriticalLimitSource ?? "device-reported thermal limit"})"
+                    : (deviceReportedCriticalReason ?? "verified device thermal warning");
+
+                var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["device"] = deviceLabel,
+                    ["value"] = rounded.ToString("0.0", CultureInfo.InvariantCulture),
+                    ["limit"] = limitDetail
+                };
+
+                AddNotificationLocked(
+                    notificationKey: criticalKey,
+                    titleKey: "notif.thermalHardwareCritical.title",
+                    messageKey: "notif.thermalHardwareCritical.message",
+                    parameters: parameters,
+                    category: NotificationCategory.Thermal,
+                    severity: NotificationSeverity.Critical,
+                    title: $"{deviceLabel}: device-reported critical thermal condition",
+                    message: $"{deviceLabel} reached {rounded:0.0} °C and triggered a verified device thermal condition: {limitDetail}.",
+                    createdAtUtc: now,
+                    recordActivity: true);
+                changed = true;
+            }
+        }
+        else if (criticalState.IsActive)
+        {
+            bool belowVerifiedLimitHysteresis = !hasVerifiedLimit || tempC <= verifiedCriticalLimitC!.Value - ThermalHysteresisC;
+            if (!deviceReportedCriticalThermal && belowVerifiedLimitHysteresis)
+            {
+                criticalState.IsActive = false;
+            }
+        }
+
+        // User-configured notification threshold: always Warning (never escalated to Critical without verified hardware evidence).
         ConditionState state = GetOrCreateConditionLocked(key);
-        if (tempC >= thresholdC)
+        if (exceedsUserThreshold && !isVerifiedHardwareCritical)
         {
             if (CanTriggerLocked(state, now))
             {
@@ -386,12 +479,12 @@ public sealed class NotificationService : INotificationService
                     messageKey: messageKey,
                     parameters: parameters,
                     category: NotificationCategory.Thermal,
-                    severity: tempC >= thresholdC + 10 ? NotificationSeverity.Critical : NotificationSeverity.Warning,
+                    severity: NotificationSeverity.Warning,
                     title: fallbackTitle,
-                    message: $"{deviceLabel} reached {rounded:0.0} °C (configured notification threshold: {thresholdC} °C).",
+                    message: $"{deviceLabel} reached {rounded:0.0} °C (your configured notification threshold: {thresholdC} °C; not a verified hardware safety limit).",
                     createdAtUtc: now,
                     recordActivity: true);
-                return true;
+                changed = true;
             }
         }
         else if (state.IsActive && tempC <= thresholdC - ThermalHysteresisC)
@@ -399,7 +492,7 @@ public sealed class NotificationService : INotificationService
             state.IsActive = false;
         }
 
-        return false;
+        return changed;
     }
 
     private bool EvaluateSmartHealthLocked(PhysicalDriveTelemetry disk, string diskName, DateTimeOffset now)
@@ -420,7 +513,48 @@ public sealed class NotificationService : INotificationService
             || health.Equals("Critical", StringComparison.OrdinalIgnoreCase);
 
         string? criticalAttrDetail = null;
-        if (disk.SmartAttributes is not null)
+        bool isControllerCritical = health.Equals("Unhealthy", StringComparison.OrdinalIgnoreCase)
+            || health.Equals("Critical", StringComparison.OrdinalIgnoreCase);
+
+        // V-11: Evaluate typed NVMe health evidence directly before generic SMART attribute fallback.
+        if (disk.NvmeHealth is NvmeHealthTelemetry nvme)
+        {
+            if (nvme.CriticalWarningAvailability == MetricAvailabilityState.Available
+                && nvme.CriticalWarning.HasValue
+                && nvme.CriticalWarning.Value != 0)
+            {
+                criticalAttrDetail = $"NVMe Critical Warning (0x{nvme.CriticalWarning.Value:X2})";
+                isControllerCritical = true;
+            }
+            else if (nvme.MediaErrorsAvailability == MetricAvailabilityState.Available
+                     && nvme.MediaErrors.HasValue
+                     && nvme.MediaErrors.Value > 0)
+            {
+                bool approx = nvme.MediaErrorsIsApproximate || nvme.MediaErrors.Value > NvmeHealthTelemetry.MaxExactDoubleInteger;
+                criticalAttrDetail = approx
+                    ? $"NVMe Media Errors: ~{nvme.MediaErrors.Value.ToString("G6", CultureInfo.InvariantCulture)} (approximate 128-bit count)"
+                    : $"NVMe Media Errors: {nvme.MediaErrors.Value:0}";
+                isControllerCritical = true;
+            }
+            else if (nvme.AvailableSpareAvailability == MetricAvailabilityState.Available
+                     && nvme.AvailableSparePercent.HasValue
+                     && nvme.AvailableSpareThresholdAvailability == MetricAvailabilityState.Available
+                     && nvme.AvailableSpareThresholdPercent.HasValue
+                     && nvme.AvailableSparePercent.Value < nvme.AvailableSpareThresholdPercent.Value)
+            {
+                criticalAttrDetail = $"NVMe Available Spare {nvme.AvailableSparePercent.Value:0}% below controller threshold ({nvme.AvailableSpareThresholdPercent.Value:0}%)";
+                isControllerCritical = true;
+            }
+            else if (nvme.PercentageUsedAvailability == MetricAvailabilityState.Available
+                     && nvme.PercentageUsed.HasValue
+                     && nvme.PercentageUsed.Value >= 90.0)
+            {
+                // PercentageUsed is an endurance consumption estimate, never escalated to Critical alone.
+                criticalAttrDetail = $"NVMe endurance estimate: {nvme.PercentageUsed.Value:0}% used";
+            }
+        }
+
+        if (criticalAttrDetail is null && disk.SmartAttributes is not null)
         {
             foreach (SmartAttributeTelemetry attr in disk.SmartAttributes)
             {
@@ -432,9 +566,10 @@ public sealed class NotificationService : INotificationService
                 }
 
                 string nameLower = (attr.Name ?? string.Empty).ToLowerInvariant();
-                if (nameLower.Contains("wear", StringComparison.Ordinal) && attr.Value.Value >= 90.0)
+                if ((nameLower.Contains("wear", StringComparison.Ordinal) || nameLower.Contains("percentage used", StringComparison.Ordinal))
+                    && attr.Value.Value >= 90.0)
                 {
-                    criticalAttrDetail = $"High wear ({attr.Value.Value:0}%)";
+                    criticalAttrDetail = $"High endurance/wear estimate ({attr.Value.Value:0}%)";
                     break;
                 }
 
@@ -468,7 +603,9 @@ public sealed class NotificationService : INotificationService
         state.IsActive = true;
         state.LastTriggeredUtc = now;
 
-        string statusDetail = healthDegraded ? health : criticalAttrDetail!;
+        string statusDetail = healthDegraded && criticalAttrDetail is not null
+            ? $"{health}; {criticalAttrDetail}"
+            : (criticalAttrDetail ?? health);
         var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["disk"] = diskName,
@@ -481,10 +618,7 @@ public sealed class NotificationService : INotificationService
             messageKey: "notif.smartWarning.message",
             parameters: parameters,
             category: NotificationCategory.Storage,
-            severity: health.Equals("Unhealthy", StringComparison.OrdinalIgnoreCase)
-                || health.Equals("Critical", StringComparison.OrdinalIgnoreCase)
-                ? NotificationSeverity.Critical
-                : NotificationSeverity.Warning,
+            severity: isControllerCritical ? NotificationSeverity.Critical : NotificationSeverity.Warning,
             title: $"Storage health warning: {diskName}",
             message: $"Drive '{diskName}' reported a supported SMART/storage health warning ({statusDetail}). Consider backing up important data and running Storage Diagnostics.",
             createdAtUtc: now,

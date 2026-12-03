@@ -26,8 +26,10 @@ internal static class NativeMethods
     public const uint IoctlBatteryQueryInformation = 0x294044;
     public const uint IoctlBatteryQueryStatus = 0x29404C;
     public const uint BatteryInformationLevel = 0;
+    public const uint BatteryCapacityRelative = 0x40000000;
     public const int BatteryUnknownRate = unchecked((int)0x80000000);
     public const uint BatteryUnknownCapacity = 0xFFFFFFFF;
+    public const uint BatteryUnknownTime = 0xFFFFFFFF;
     public const uint BatteryPowerOnLine = 0x00000001;
     public const uint BatteryDischarging = 0x00000002;
     public const uint BatteryCharging = 0x00000004;
@@ -341,6 +343,37 @@ internal static class NativeMethods
         [PreserveSig] int EnumAdapters1(uint adapter, [MarshalAs(UnmanagedType.Interface)] out IDxgiAdapter1 adapterInterface);
         [PreserveSig] [return: MarshalAs(UnmanagedType.Bool)] bool IsCurrent();
     }
+
+    // Passive Windows Configuration Manager (cfgmgr32.dll) property query for PCI bus/device/function (zero hardware wakes).
+    public static readonly DevPropKey DevPKeyDeviceBusNumber = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 21);
+    public static readonly DevPropKey DevPKeyDeviceAddress = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 28);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DevPropKey
+    {
+        public Guid FmtId;
+        public uint Pid;
+
+        public DevPropKey(Guid fmtId, uint pid)
+        {
+            FmtId = fmtId;
+            Pid = pid;
+        }
+    }
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static extern uint CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static extern uint CM_Get_DevNode_PropertyW(
+        uint dnDevInst,
+        ref DevPropKey propertyKey,
+        out uint propertyType,
+        IntPtr propertyBuffer,
+        ref uint propertyBufferSize,
+        uint ulFlags);
 
     [DllImport("dxgi.dll", ExactSpelling = true)]
     public static extern int CreateDXGIFactory1(

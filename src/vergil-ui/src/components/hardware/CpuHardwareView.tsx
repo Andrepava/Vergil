@@ -12,6 +12,7 @@ import { StatusBadge } from '../StatusBadge';
 import { useI18n } from '../../i18n/I18nContext';
 import { localizeRuntimeText } from '../../i18n/domainLocalizer';
 import { adaptiveGridClass, getCpuCapabilitySummary } from '../../utils/sensorCapabilities';
+import { resolveRangeMetricStats } from '../../utils/historyRequestController';
 import {
   availabilityLabel,
   availabilityTone,
@@ -49,7 +50,7 @@ export function CpuHardwareView({
 
   const inv = snapshot.inventory.cpu;
   const cpu = snapshot.cpu;
-  const tempStats = rangeStats['cpu:temperature'] ?? snapshot.sessionStats['cpu:temperature'];
+  const tempStats = resolveRangeMetricStats(rangeStats, 'cpu:temperature', isRangeAvailable);
 
   const hasPerCoreFreq = cpu.physicalCores.some(
     (c) => c.frequency.availability === 'Available' && c.frequency.value !== null
@@ -73,7 +74,7 @@ export function CpuHardwareView({
     );
   })();
 
-  const hasTempData = historyPoints.some((p) => p.cpuTemperature !== null);
+  const hasTempData = isRangeAvailable && historyPoints.some((p) => p.cpuTemperature !== null);
   const cap = getCpuCapabilitySummary(cpu, hasTempData);
 
   return (

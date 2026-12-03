@@ -82,6 +82,13 @@ export interface GpuDeviceInfo {
   driverDate: string | null;
   passiveMonitoringOnly: boolean;
   monitoringLimitationNote?: string | null;
+  pnpDeviceId?: string | null;
+  pciBusId?: string | null;
+  pciVendorId?: number | null;
+  pciDeviceId?: number | null;
+  pciSubsystemId?: number | null;
+  hasVerifiedIdentity?: boolean;
+  persistentHardwareId?: string | null;
 }
 
 export interface PhysicalDriveInfo {
@@ -115,6 +122,8 @@ export interface BatteryInventory {
   name: string | null;
   chemistry: string | null;
   designCapacityMWh: number | null;
+  isRelativeCapacity?: boolean;
+  batteryCount?: number;
 }
 
 export interface NetworkAdapterInfo {
@@ -197,6 +206,13 @@ export interface GpuTelemetry {
   sharedMemoryUsed: TelemetryMetric;
   power: TelemetryMetric;
   fanSpeed: TelemetryMetric;
+  pnpDeviceId?: string | null;
+  pciBusId?: string | null;
+  adapterUuid?: string | null;
+  criticalTemperatureC?: number | null;
+  criticalTemperatureSource?: string | null;
+  hasVerifiedPersistentIdentity?: boolean;
+  persistentHardwareId?: string | null;
 }
 
 export interface SmartAttributeTelemetry {
@@ -207,6 +223,23 @@ export interface SmartAttributeTelemetry {
   dataSource: string;
   availability: MetricAvailabilityState;
   reason?: string | null;
+}
+
+export interface NvmeHealthTelemetry {
+  criticalWarning: number | null;
+  criticalWarningAvailability: MetricAvailabilityState;
+  availableSparePercent: number | null;
+  availableSpareAvailability: MetricAvailabilityState;
+  availableSpareThresholdPercent: number | null;
+  availableSpareThresholdAvailability: MetricAvailabilityState;
+  percentageUsed: number | null;
+  percentageUsedAvailability: MetricAvailabilityState;
+  mediaErrors: number | null;
+  mediaErrorsAvailability: MetricAvailabilityState;
+  dataSource: string;
+  isPartialCoverage?: boolean;
+  coverageNote?: string | null;
+  mediaErrorsIsApproximate?: boolean;
 }
 
 export interface PhysicalDriveTelemetry {
@@ -225,6 +258,7 @@ export interface PhysicalDriveTelemetry {
   totalDataRead: TelemetryMetric;
   totalDataWritten: TelemetryMetric;
   smartAttributes: SmartAttributeTelemetry[];
+  nvmeHealth?: NvmeHealthTelemetry | null;
 }
 
 export interface LogicalVolumeTelemetry {
@@ -248,12 +282,30 @@ export interface CoolingSensorTelemetry {
   name: string;
   deviceName: string;
   metric: TelemetryMetric;
+  targetSpeed?: TelemetryMetric | null;
 }
 
 export interface CoolingTelemetry {
   fans: CoolingSensorTelemetry[];
   thermalSensors: CoolingSensorTelemetry[];
   limitationNote?: string | null;
+}
+
+export interface BatteryDeviceTelemetry {
+  deviceId: string;
+  name: string;
+  chemistry: string | null;
+  isRelativeCapacity: boolean;
+  capacityUnit: string;
+  chargeState: string;
+  chargePercent: TelemetryMetric;
+  designCapacity: TelemetryMetric;
+  fullChargeCapacity: TelemetryMetric;
+  batteryWear: TelemetryMetric;
+  chargeCycles: TelemetryMetric;
+  powerRate: TelemetryMetric;
+  observationFailed?: boolean;
+  observationFailureReason?: string | null;
 }
 
 export interface BatteryTelemetry {
@@ -267,6 +319,12 @@ export interface BatteryTelemetry {
   chargeCycles: TelemetryMetric;
   estimatedRemainingTime: TelemetryMetric;
   powerRate: TelemetryMetric;
+  isRelativeCapacity?: boolean;
+  measurementLimitationNote?: string | null;
+  devices?: BatteryDeviceTelemetry[] | null;
+  detectedBatteryCount?: number;
+  observedBatteryCount?: number;
+  hasIncompleteBatteryCoverage?: boolean;
 }
 
 export interface NetworkInterfaceTelemetry {
@@ -316,6 +374,10 @@ export interface MetricSessionStats {
   max: number | null;
   validSampleCount: number;
   hardwareName?: string | null;
+  hardwareId?: string | null;
+  isLegacyRoleAggregate?: boolean;
+  lastKnownValue?: number | null;
+  lastKnownTimestampUtc?: string | null;
 }
 
 export interface HistorySamplePoint {
@@ -329,6 +391,8 @@ export interface HistorySamplePoint {
   integratedGpuUtilization?: number | null;
   dedicatedGpuTemperature?: number | null;
   dedicatedGpuUtilization?: number | null;
+  gpuTemperaturesByDeviceId?: Record<string, number | null> | null;
+  gpuUtilizationsByDeviceId?: Record<string, number | null> | null;
 }
 
 export interface TelemetryHistoryResponse {
@@ -344,6 +408,8 @@ export interface TelemetryHistoryResponse {
   dedicatedGpuName?: string | null;
   primaryGpuName?: string | null;
   isPersisted?: boolean;
+  gpuNamesByDeviceId?: Record<string, string> | null;
+  hasLegacyRoleGpuHistory?: boolean;
 }
 
 export interface TelemetrySnapshotEnvelope {

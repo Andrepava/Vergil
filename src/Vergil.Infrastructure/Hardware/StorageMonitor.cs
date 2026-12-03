@@ -173,169 +173,22 @@ internal sealed class StorageMonitor
             ElevatedStorageSmartReading? elevSmart = null;
             elevatedSmartByIndex?.TryGetValue(drive.DriveIndex, out elevSmart);
 
-            double? tempVal = elevSmart?.TemperatureC ?? rel?.TemperatureC;
-            double? wearVal = elevSmart?.WearPercent ?? rel?.WearPercent;
-            double? pohVal = elevSmart?.PowerOnHours ?? rel?.PowerOnHours;
-            double? rErrVal = elevSmart?.ReadErrorsTotal ?? rel?.ReadErrorsTotal;
-            double? wErrVal = elevSmart?.WriteErrorsTotal ?? rel?.WriteErrorsTotal;
-            string smartSource = elevSmart is not null ? elevSmart.DataSource : ReliabilityWmiSource;
-
-            MetricAvailabilityState smartMissingState = (rel?.AccessDenied == true || _reliabilityAccessDenied)
-                ? MetricAvailabilityState.AccessDenied
-                : MetricAvailabilityState.Unsupported;
-
-            string smartMissingReason = smartMissingState == MetricAvailabilityState.AccessDenied
-                ? "SMART reliability counters require Advanced Monitoring (elevated access)."
-                : "SMART reliability attributes were not returned under standard user privileges. Enable Advanced Monitoring for elevated SMART access.";
-
-            var tempMetric = TelemetryMetric.FromReading(
-                drive.DeviceId,
-                $"{drive.DeviceId}:temperature",
-                "Temperature",
-                tempVal,
-                "°C",
-                timestamp,
-                smartSource,
-                minValid: 1,
-                maxValid: 120,
-                missingState: smartMissingState,
-                missingReason: smartMissingReason);
-
-            // Health percentage is ONLY reported when genuine wear percentage is returned by storage reliability counters (Remaining Life = 100 - Wear).
-            double? remainingLife = wearVal is double wear && wear >= 0 && wear <= 100
-                ? 100.0 - wear
-                : null;
-
-            var healthMetric = TelemetryMetric.FromReading(
-                drive.DeviceId,
-                $"{drive.DeviceId}:health:remainingLife",
-                "Health",
-                remainingLife,
-                "%",
-                timestamp,
-                smartSource,
-                minValid: 0,
-                maxValid: 100,
-                missingState: smartMissingState,
-                missingReason: "Remaining-life percentage is unavailable without SMART wear counters.");
-
-            string healthSummary = rel?.HealthSummary ?? "Unavailable";
-
-            var hoursMetric = TelemetryMetric.FromReading(
-                drive.DeviceId,
-                $"{drive.DeviceId}:operatingHours",
-                "OperatingHours",
-                pohVal,
-                "h",
-                timestamp,
-                smartSource,
-                minValid: 0,
-                maxValid: 1_000_000,
-                missingState: smartMissingState,
-                missingReason: smartMissingReason);
-
             readRatesByIndex.TryGetValue(drive.DriveIndex, out double? readMiBs);
             writeRatesByIndex.TryGetValue(drive.DriveIndex, out double? writeMiBs);
 
-            var readRateMetric = TelemetryMetric.FromReading(
-                drive.DeviceId,
-                $"{drive.DeviceId}:io:readRate",
-                "TransferRate",
+            driveTelemetry.Add(BuildPhysicalDriveTelemetry(
+                drive,
+                rel?.TemperatureC,
+                rel?.WearPercent,
+                rel?.PowerOnHours,
+                rel?.ReadErrorsTotal,
+                rel?.WriteErrorsTotal,
+                rel?.HealthSummary,
+                rel?.AccessDenied == true || _reliabilityAccessDenied,
+                elevSmart,
                 readMiBs,
-                "MiB/s",
-                timestamp,
-                PhysicalDiskPdhSource,
-                minValid: 0,
-                missingState: MetricAvailabilityState.TemporarilyUnavailable,
-                missingReason: "Awaiting PhysicalDisk counter baseline.");
-
-            var writeRateMetric = TelemetryMetric.FromReading(
-                drive.DeviceId,
-                $"{drive.DeviceId}:io:writeRate",
-                "TransferRate",
                 writeMiBs,
-                "MiB/s",
-                timestamp,
-                PhysicalDiskPdhSource,
-                minValid: 0,
-                missingState: MetricAvailabilityState.TemporarilyUnavailable,
-                missingReason: "Awaiting PhysicalDisk counter baseline.");
-
-            var totalReadMetric = TelemetryMetric.Unavailable(
-                drive.DeviceId,
-                $"{drive.DeviceId}:io:totalRead",
-                "DataTransferred",
-                "GiB",
-                timestamp,
-                "SMART / NVMe Health Log",
-                smartMissingState,
-                "Lifetime host reads require raw NVMe/SMART controller access.");
-
-            var totalWrittenMetric = TelemetryMetric.Unavailable(
-                drive.DeviceId,
-                $"{drive.DeviceId}:io:totalWritten",
-                "DataTransferred",
-                "GiB",
-                timestamp,
-                "SMART / NVMe Health Log",
-                smartMissingState,
-                "Lifetime host writes require raw NVMe/SMART controller access.");
-
-            var smartAttrs = new List<SmartAttributeTelemetry>();
-            if (tempVal.HasValue)
-            {
-                smartAttrs.Add(new SmartAttributeTelemetry("TEMP", "Drive Temperature", Math.Round(tempVal.Value, 1), "°C", smartSource, MetricAvailabilityState.Available));
-            }
-            if (wearVal.HasValue)
-            {
-                smartAttrs.Add(new SmartAttributeTelemetry("WEAR", "Media Wear Level", Math.Round(wearVal.Value, 1), "%", smartSource, MetricAvailabilityState.Available));
-            }
-            if (pohVal.HasValue)
-            {
-                smartAttrs.Add(new SmartAttributeTelemetry("POH", "Power-On Hours", Math.Round(pohVal.Value, 0), "h", smartSource, MetricAvailabilityState.Available));
-            }
-            if (rErrVal.HasValue)
-            {
-                smartAttrs.Add(new SmartAttributeTelemetry("RERR", "Read Errors Total", rErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
-            }
-            if (wErrVal.HasValue)
-            {
-                smartAttrs.Add(new SmartAttributeTelemetry("WERR", "Write Errors Total", wErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
-            }
-
-            MetricAvailabilityState smartAvailability = smartAttrs.Count > 0
-                ? MetricAvailabilityState.Available
-                : smartMissingState;
-            string? smartAvailabilityReason = smartAttrs.Count > 0 ? null : smartMissingReason;
-
-            if (smartAttrs.Count == 0)
-            {
-                smartAttrs.Add(new SmartAttributeTelemetry(
-                    "SMART",
-                    "S.M.A.R.T. Reliability Counters",
-                    null,
-                    string.Empty,
-                    ReliabilityWmiSource,
-                    smartMissingState,
-                    smartMissingReason));
-            }
-
-            driveTelemetry.Add(new PhysicalDriveTelemetry(
-                DeviceId: drive.DeviceId,
-                DriveIndex: drive.DriveIndex,
-                Model: drive.Model,
-                MediaType: drive.MediaType,
-                Temperature: tempMetric,
-                Health: healthMetric,
-                HealthSummary: healthSummary,
-                SmartAvailability: smartAvailability,
-                SmartAvailabilityReason: smartAvailabilityReason,
-                OperatingHours: hoursMetric,
-                ReadRate: readRateMetric,
-                WriteRate: writeRateMetric,
-                TotalDataRead: totalReadMetric,
-                TotalDataWritten: totalWrittenMetric,
-                SmartAttributes: smartAttrs));
+                timestamp));
         }
 
         // Logical volumes (live capacity & free space via DriveInfo in binary GiB — never double-counted with physical disk raw size)
@@ -375,6 +228,348 @@ internal sealed class StorageMonitor
         }
 
         return new StorageTelemetry(driveTelemetry, volumeTelemetry);
+    }
+
+    internal static PhysicalDriveTelemetry BuildPhysicalDriveTelemetry(
+        PhysicalDriveInfo drive,
+        double? wmiTempC,
+        double? wmiWearPercent,
+        double? wmiPowerOnHours,
+        double? wmiReadErrorsTotal,
+        double? wmiWriteErrorsTotal,
+        string? wmiHealthSummary,
+        bool smartAccessDenied,
+        ElevatedStorageSmartReading? elevSmart,
+        double? readMiBs,
+        double? writeMiBs,
+        DateTimeOffset timestamp)
+    {
+        double? tempVal = elevSmart?.TemperatureC ?? wmiTempC;
+        double? pohVal = elevSmart?.PowerOnHours ?? wmiPowerOnHours;
+        double? rErrVal = elevSmart?.ReadErrorsTotal ?? wmiReadErrorsTotal;
+        double? wErrVal = elevSmart?.WriteErrorsTotal ?? wmiWriteErrorsTotal;
+        string smartSource = elevSmart is not null ? elevSmart.DataSource : ReliabilityWmiSource;
+
+        MetricAvailabilityState smartMissingState = smartAccessDenied
+            ? MetricAvailabilityState.AccessDenied
+            : MetricAvailabilityState.Unsupported;
+
+        string smartMissingReason = smartMissingState == MetricAvailabilityState.AccessDenied
+            ? "SMART reliability counters require Advanced Monitoring (elevated access)."
+            : "SMART reliability attributes were not returned under standard user privileges. Enable Advanced Monitoring for elevated SMART access.";
+
+        // V-11: Preserve typed NVMe health fields with per-field availability and partial-coverage tracking.
+        NvmeHealthTelemetry? nvmeHealth = null;
+        if (elevSmart?.HasNvmeHealthLog == true)
+        {
+            MetricAvailabilityState cwAvail = elevSmart.NvmeCriticalWarning.HasValue
+                ? MetricAvailabilityState.Available
+                : MetricAvailabilityState.Unsupported;
+            MetricAvailabilityState spareAvail = elevSmart.NvmeAvailableSparePercent.HasValue
+                ? MetricAvailabilityState.Available
+                : MetricAvailabilityState.Unsupported;
+            MetricAvailabilityState spareThrAvail = elevSmart.NvmeAvailableSpareThresholdPercent.HasValue
+                ? MetricAvailabilityState.Available
+                : MetricAvailabilityState.Unsupported;
+            MetricAvailabilityState usedAvail = elevSmart.NvmePercentageUsed.HasValue
+                ? MetricAvailabilityState.Available
+                : MetricAvailabilityState.Unsupported;
+            MetricAvailabilityState mediaErrAvail = elevSmart.NvmeMediaErrors.HasValue
+                ? MetricAvailabilityState.Available
+                : MetricAvailabilityState.Unsupported;
+
+            var missingFields = new List<string>();
+            if (cwAvail != MetricAvailabilityState.Available) missingFields.Add("CriticalWarning");
+            if (spareAvail != MetricAvailabilityState.Available) missingFields.Add("AvailableSpare");
+            if (spareThrAvail != MetricAvailabilityState.Available) missingFields.Add("AvailableSpareThreshold");
+            if (usedAvail != MetricAvailabilityState.Available) missingFields.Add("PercentageUsed");
+            if (mediaErrAvail != MetricAvailabilityState.Available) missingFields.Add("MediaErrors");
+
+            bool partial = missingFields.Count > 0;
+            bool mediaErrorsApprox = elevSmart.NvmeMediaErrorsApproximate
+                || (elevSmart.NvmeMediaErrors.HasValue && elevSmart.NvmeMediaErrors.Value > NvmeHealthTelemetry.MaxExactDoubleInteger);
+            nvmeHealth = new NvmeHealthTelemetry(
+                CriticalWarning: elevSmart.NvmeCriticalWarning,
+                CriticalWarningAvailability: cwAvail,
+                AvailableSparePercent: elevSmart.NvmeAvailableSparePercent,
+                AvailableSpareAvailability: spareAvail,
+                AvailableSpareThresholdPercent: elevSmart.NvmeAvailableSpareThresholdPercent,
+                AvailableSpareThresholdAvailability: spareThrAvail,
+                PercentageUsed: elevSmart.NvmePercentageUsed,
+                PercentageUsedAvailability: usedAvail,
+                MediaErrors: elevSmart.NvmeMediaErrors,
+                MediaErrorsAvailability: mediaErrAvail,
+                DataSource: smartSource,
+                IsPartialCoverage: partial,
+                CoverageNote: partial ? $"Unavailable NVMe health field(s): {string.Join(", ", missingFields)}." : null,
+                MediaErrorsIsApproximate: mediaErrorsApprox);
+        }
+
+        var tempMetric = TelemetryMetric.FromReading(
+            drive.DeviceId,
+            $"{drive.DeviceId}:temperature",
+            "Temperature",
+            tempVal,
+            "°C",
+            timestamp,
+            smartSource,
+            minValid: 1,
+            maxValid: 120,
+            missingState: smartMissingState,
+            missingReason: smartMissingReason);
+
+        // Endurance-based remaining life: clamp [0..100] when PercentageUsed exceeds 100 (e.g. 120, 255)
+        // while keeping full PercentageUsed value preserved in NvmeHealth and SMART attributes.
+        double? wearVal = elevSmart?.NvmePercentageUsed ?? elevSmart?.WearPercent ?? wmiWearPercent;
+        double? remainingLife = wearVal is double wear && wear >= 0 && wear <= 255
+            ? Math.Clamp(100.0 - wear, 0.0, 100.0)
+            : null;
+
+        var healthMetric = TelemetryMetric.FromReading(
+            drive.DeviceId,
+            $"{drive.DeviceId}:health:remainingLife",
+            "Health",
+            remainingLife,
+            "%",
+            timestamp,
+            smartSource,
+            minValid: 0,
+            maxValid: 100,
+            missingState: smartMissingState,
+            missingReason: "Remaining-life percentage is unavailable without SMART wear counters.");
+
+        string healthSummary = wmiHealthSummary ?? "Unavailable";
+        if (nvmeHealth is not null)
+        {
+            bool nvmeCritical = nvmeHealth.CriticalWarningAvailability == MetricAvailabilityState.Available
+                && nvmeHealth.CriticalWarning.HasValue
+                && nvmeHealth.CriticalWarning.Value != 0;
+            bool nvmeMediaErrors = nvmeHealth.MediaErrorsAvailability == MetricAvailabilityState.Available
+                && nvmeHealth.MediaErrors.HasValue
+                && nvmeHealth.MediaErrors.Value > 0;
+            bool nvmeLowSpare = nvmeHealth.AvailableSpareAvailability == MetricAvailabilityState.Available
+                && nvmeHealth.AvailableSpareThresholdAvailability == MetricAvailabilityState.Available
+                && nvmeHealth.AvailableSparePercent.HasValue
+                && nvmeHealth.AvailableSpareThresholdPercent.HasValue
+                && nvmeHealth.AvailableSparePercent.Value < nvmeHealth.AvailableSpareThresholdPercent.Value;
+            bool nvmeEnduranceReached = nvmeHealth.PercentageUsedAvailability == MetricAvailabilityState.Available
+                && nvmeHealth.PercentageUsed.HasValue
+                && nvmeHealth.PercentageUsed.Value >= 100.0;
+
+            if (nvmeCritical)
+            {
+                healthSummary = "Unhealthy";
+            }
+            else if (nvmeMediaErrors || nvmeLowSpare)
+            {
+                healthSummary = string.Equals(healthSummary, "Unhealthy", StringComparison.OrdinalIgnoreCase)
+                    ? "Unhealthy"
+                    : "Warning";
+            }
+            else if (nvmeEnduranceReached)
+            {
+                // V-11: PercentageUsed >= 100 is an endurance estimate, NOT proof of confirmed device failure.
+                if (string.IsNullOrWhiteSpace(wmiHealthSummary)
+                    || string.Equals(wmiHealthSummary, "Healthy", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(wmiHealthSummary, "Unavailable", StringComparison.OrdinalIgnoreCase))
+                {
+                    healthSummary = "Endurance Reached (Estimate)";
+                }
+            }
+            else if (nvmeHealth.IsPartialCoverage)
+            {
+                if (string.IsNullOrWhiteSpace(wmiHealthSummary)
+                    || string.Equals(wmiHealthSummary, "Unavailable", StringComparison.OrdinalIgnoreCase))
+                {
+                    healthSummary = "Partial Coverage";
+                }
+            }
+            else if (string.IsNullOrWhiteSpace(wmiHealthSummary)
+                || string.Equals(wmiHealthSummary, "Unavailable", StringComparison.OrdinalIgnoreCase))
+            {
+                healthSummary = "Healthy";
+            }
+        }
+
+        var hoursMetric = TelemetryMetric.FromReading(
+            drive.DeviceId,
+            $"{drive.DeviceId}:operatingHours",
+            "OperatingHours",
+            pohVal,
+            "h",
+            timestamp,
+            smartSource,
+            minValid: 0,
+            maxValid: 1_000_000,
+            missingState: smartMissingState,
+            missingReason: smartMissingReason);
+
+        var readRateMetric = TelemetryMetric.FromReading(
+            drive.DeviceId,
+            $"{drive.DeviceId}:io:readRate",
+            "TransferRate",
+            readMiBs,
+            "MiB/s",
+            timestamp,
+            PhysicalDiskPdhSource,
+            minValid: 0,
+            missingState: MetricAvailabilityState.TemporarilyUnavailable,
+            missingReason: "Awaiting PhysicalDisk counter baseline.");
+
+        var writeRateMetric = TelemetryMetric.FromReading(
+            drive.DeviceId,
+            $"{drive.DeviceId}:io:writeRate",
+            "TransferRate",
+            writeMiBs,
+            "MiB/s",
+            timestamp,
+            PhysicalDiskPdhSource,
+            minValid: 0,
+            missingState: MetricAvailabilityState.TemporarilyUnavailable,
+            missingReason: "Awaiting PhysicalDisk counter baseline.");
+
+        var totalReadMetric = TelemetryMetric.Unavailable(
+            drive.DeviceId,
+            $"{drive.DeviceId}:io:totalRead",
+            "DataTransferred",
+            "GiB",
+            timestamp,
+            "SMART / NVMe Health Log",
+            smartMissingState,
+            "Lifetime host reads require raw NVMe/SMART controller access.");
+
+        var totalWrittenMetric = TelemetryMetric.Unavailable(
+            drive.DeviceId,
+            $"{drive.DeviceId}:io:totalWritten",
+            "DataTransferred",
+            "GiB",
+            timestamp,
+            "SMART / NVMe Health Log",
+            smartMissingState,
+            "Lifetime host writes require raw NVMe/SMART controller access.");
+
+        var smartAttrs = new List<SmartAttributeTelemetry>();
+        if (tempVal.HasValue)
+        {
+            smartAttrs.Add(new SmartAttributeTelemetry("TEMP", "Drive Temperature", Math.Round(tempVal.Value, 1), "°C", smartSource, MetricAvailabilityState.Available));
+        }
+
+        if (nvmeHealth is not null)
+        {
+            if (nvmeHealth.CriticalWarningAvailability == MetricAvailabilityState.Available && nvmeHealth.CriticalWarning.HasValue)
+            {
+                smartAttrs.Add(new SmartAttributeTelemetry(
+                    "NVME_CW",
+                    "NVMe Critical Warning",
+                    nvmeHealth.CriticalWarning.Value,
+                    "",
+                    smartSource,
+                    MetricAvailabilityState.Available,
+                    nvmeHealth.CriticalWarning.Value != 0 ? $"Bitmask 0x{nvmeHealth.CriticalWarning.Value:X2}" : null));
+            }
+            if (nvmeHealth.AvailableSpareAvailability == MetricAvailabilityState.Available && nvmeHealth.AvailableSparePercent.HasValue)
+            {
+                smartAttrs.Add(new SmartAttributeTelemetry(
+                    "NVME_SPARE",
+                    "NVMe Available Spare",
+                    Math.Round(nvmeHealth.AvailableSparePercent.Value, 1),
+                    "%",
+                    smartSource,
+                    MetricAvailabilityState.Available,
+                    nvmeHealth.AvailableSpareThresholdPercent.HasValue
+                        ? $"Controller threshold: {nvmeHealth.AvailableSpareThresholdPercent.Value:0}%"
+                        : null));
+            }
+            if (nvmeHealth.AvailableSpareThresholdAvailability == MetricAvailabilityState.Available && nvmeHealth.AvailableSpareThresholdPercent.HasValue)
+            {
+                smartAttrs.Add(new SmartAttributeTelemetry(
+                    "NVME_SPARE_THR",
+                    "NVMe Available Spare Threshold",
+                    Math.Round(nvmeHealth.AvailableSpareThresholdPercent.Value, 1),
+                    "%",
+                    smartSource,
+                    MetricAvailabilityState.Available));
+            }
+            if (nvmeHealth.PercentageUsedAvailability == MetricAvailabilityState.Available && nvmeHealth.PercentageUsed.HasValue)
+            {
+                smartAttrs.Add(new SmartAttributeTelemetry(
+                    "NVME_USED",
+                    "NVMe Percentage Used",
+                    Math.Round(nvmeHealth.PercentageUsed.Value, 0),
+                    "%",
+                    smartSource,
+                    MetricAvailabilityState.Available,
+                    nvmeHealth.PercentageUsed.Value >= 100
+                        ? "Endurance consumption estimate reached/exceeded (does not alone confirm device failure)"
+                        : null));
+            }
+            if (nvmeHealth.MediaErrorsAvailability == MetricAvailabilityState.Available && nvmeHealth.MediaErrors.HasValue)
+            {
+                string? mediaReason = nvmeHealth.MediaErrorsIsApproximate
+                    ? "Approximate value: 128-bit NVMe MediaErrors counter exceeds exact IEEE-754 double integer precision (2^53); nonzero media-error status preserved."
+                    : null;
+                smartAttrs.Add(new SmartAttributeTelemetry(
+                    "NVME_MEDIA_ERR",
+                    "NVMe Media Errors",
+                    nvmeHealth.MediaErrors.Value,
+                    "",
+                    smartSource,
+                    MetricAvailabilityState.Available,
+                    mediaReason));
+            }
+        }
+        else if (wearVal.HasValue)
+        {
+            smartAttrs.Add(new SmartAttributeTelemetry("WEAR", "Media Wear Level", Math.Round(wearVal.Value, 1), "%", smartSource, MetricAvailabilityState.Available));
+        }
+
+        if (pohVal.HasValue)
+        {
+            smartAttrs.Add(new SmartAttributeTelemetry("POH", "Power-On Hours", Math.Round(pohVal.Value, 0), "h", smartSource, MetricAvailabilityState.Available));
+        }
+        if (rErrVal.HasValue)
+        {
+            smartAttrs.Add(new SmartAttributeTelemetry("RERR", "Read Errors Total", rErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
+        }
+        if (wErrVal.HasValue)
+        {
+            smartAttrs.Add(new SmartAttributeTelemetry("WERR", "Write Errors Total", wErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
+        }
+
+        MetricAvailabilityState smartAvailability = smartAttrs.Count > 0
+            ? MetricAvailabilityState.Available
+            : smartMissingState;
+        string? smartAvailabilityReason = smartAttrs.Count > 0 ? null : smartMissingReason;
+
+        if (smartAttrs.Count == 0)
+        {
+            smartAttrs.Add(new SmartAttributeTelemetry(
+                "SMART",
+                "S.M.A.R.T. Reliability Counters",
+                null,
+                string.Empty,
+                ReliabilityWmiSource,
+                smartMissingState,
+                smartMissingReason));
+        }
+
+        return new PhysicalDriveTelemetry(
+            DeviceId: drive.DeviceId,
+            DriveIndex: drive.DriveIndex,
+            Model: drive.Model,
+            MediaType: drive.MediaType,
+            Temperature: tempMetric,
+            Health: healthMetric,
+            HealthSummary: healthSummary,
+            SmartAvailability: smartAvailability,
+            SmartAvailabilityReason: smartAvailabilityReason,
+            OperatingHours: hoursMetric,
+            ReadRate: readRateMetric,
+            WriteRate: writeRateMetric,
+            TotalDataRead: totalReadMetric,
+            TotalDataWritten: totalWrittenMetric,
+            SmartAttributes: smartAttrs,
+            NvmeHealth: nvmeHealth);
     }
 
     private static LogicalVolumeTelemetry UnavailableVolume(LogicalVolumeInfo vol, DateTimeOffset timestamp, string reason) =>

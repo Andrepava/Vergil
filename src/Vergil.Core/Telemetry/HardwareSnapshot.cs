@@ -55,7 +55,14 @@ public sealed record GpuTelemetry(
     TelemetryMetric DedicatedVramTotal,
     TelemetryMetric SharedMemoryUsed,
     TelemetryMetric Power,
-    TelemetryMetric FanSpeed);
+    TelemetryMetric FanSpeed,
+    string? PnpDeviceId = null,
+    string? PciBusId = null,
+    string? AdapterUuid = null,
+    double? CriticalTemperatureC = null,
+    string? CriticalTemperatureSource = null,
+    bool HasVerifiedPersistentIdentity = false,
+    string? PersistentHardwareId = null);
 
 public sealed record SmartAttributeTelemetry(
     string Id,
@@ -65,6 +72,29 @@ public sealed record SmartAttributeTelemetry(
     string DataSource,
     MetricAvailabilityState Availability,
     string? Reason = null);
+
+public sealed record NvmeHealthTelemetry(
+    byte? CriticalWarning,
+    MetricAvailabilityState CriticalWarningAvailability,
+    double? AvailableSparePercent,
+    MetricAvailabilityState AvailableSpareAvailability,
+    double? AvailableSpareThresholdPercent,
+    MetricAvailabilityState AvailableSpareThresholdAvailability,
+    double? PercentageUsed,
+    MetricAvailabilityState PercentageUsedAvailability,
+    double? MediaErrors,
+    MetricAvailabilityState MediaErrorsAvailability,
+    string DataSource,
+    bool IsPartialCoverage = false,
+    string? CoverageNote = null,
+    bool MediaErrorsIsApproximate = false)
+{
+    /// <summary>
+    /// Maximum exact integer representable without precision loss in IEEE-754 double (2^53).
+    /// Any 128-bit NVMe MediaErrors counter exceeding this bound is explicitly flagged as approximate.
+    /// </summary>
+    public const ulong MaxExactDoubleInteger = 9_007_199_254_740_992UL;
+}
 
 public sealed record PhysicalDriveTelemetry(
     string DeviceId,
@@ -81,7 +111,8 @@ public sealed record PhysicalDriveTelemetry(
     TelemetryMetric WriteRate,
     TelemetryMetric TotalDataRead,
     TelemetryMetric TotalDataWritten,
-    IReadOnlyList<SmartAttributeTelemetry> SmartAttributes);
+    IReadOnlyList<SmartAttributeTelemetry> SmartAttributes,
+    NvmeHealthTelemetry? NvmeHealth = null);
 
 public sealed record LogicalVolumeTelemetry(
     string VolumeId,
@@ -101,12 +132,29 @@ public sealed record StorageTelemetry(
 public sealed record CoolingSensorTelemetry(
     string Name,
     string DeviceName,
-    TelemetryMetric Metric);
+    TelemetryMetric Metric,
+    TelemetryMetric? TargetSpeed = null);
 
 public sealed record CoolingTelemetry(
     IReadOnlyList<CoolingSensorTelemetry> Fans,
     IReadOnlyList<CoolingSensorTelemetry> ThermalSensors,
     string? LimitationNote);
+
+public sealed record BatteryDeviceTelemetry(
+    string DeviceId,
+    string Name,
+    string? Chemistry,
+    bool IsRelativeCapacity,
+    string CapacityUnit,
+    string ChargeState,
+    TelemetryMetric ChargePercent,
+    TelemetryMetric DesignCapacity,
+    TelemetryMetric FullChargeCapacity,
+    TelemetryMetric BatteryWear,
+    TelemetryMetric ChargeCycles,
+    TelemetryMetric PowerRate,
+    bool ObservationFailed = false,
+    string? ObservationFailureReason = null);
 
 public sealed record BatteryTelemetry(
     bool HasBattery,
@@ -118,7 +166,13 @@ public sealed record BatteryTelemetry(
     TelemetryMetric BatteryWear,
     TelemetryMetric ChargeCycles,
     TelemetryMetric EstimatedRemainingTime,
-    TelemetryMetric PowerRate);
+    TelemetryMetric PowerRate,
+    bool IsRelativeCapacity = false,
+    string? MeasurementLimitationNote = null,
+    IReadOnlyList<BatteryDeviceTelemetry>? Devices = null,
+    int DetectedBatteryCount = 0,
+    int ObservedBatteryCount = 0,
+    bool HasIncompleteBatteryCoverage = false);
 
 public sealed record NetworkInterfaceTelemetry(
     string DeviceId,

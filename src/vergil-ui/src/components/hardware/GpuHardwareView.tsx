@@ -13,6 +13,7 @@ import { StatusBadge } from '../StatusBadge';
 import { useI18n } from '../../i18n/I18nContext';
 import { localizeRuntimeText } from '../../i18n/domainLocalizer';
 import { adaptiveGridClass, getGpuCapabilitySummary } from '../../utils/sensorCapabilities';
+import { resolveSelectedGpuBinding } from '../../utils/historyRequestController';
 import {
   availabilityLabel,
   availabilityTone,
@@ -43,7 +44,7 @@ export function GpuHardwareView({
   rangeStats
 }: GpuHardwareViewProps) {
   const { t, language, locale, unitSystem } = useI18n();
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const gpus = snapshot.gpus;
@@ -67,9 +68,27 @@ export function GpuHardwareView({
     );
   }
 
-  const safeIndex = Math.min(selectedIndex, gpus.length - 1);
-  const gpu = gpus[safeIndex];
-  const inv = invList[safeIndex];
+  // R1 + R2 (V-19 / V-25 / 011D-R2): Bind selection strictly to stable session GpuTelemetry.deviceId,
+  // resolve persisted ranges via canonical verified persistentHardwareId, and isolate selected-range
+  // statistics strictly to rangeStats (never silently falling back to sessionStats).
+  const {
+    gpu,
+    inv,
+    adapterTempStatKey,
+    adapterTempAccessor,
+    hasAdapterTempData,
+    adapterTempStats,
+    hasVerifiedPersistentIdentity
+  } = resolveSelectedGpuBinding(
+    gpus,
+    invList,
+    selectedDeviceId,
+    historyPoints,
+    rangeStats,
+    selectedRange,
+    isRangeAvailable,
+    snapshot.sessionStats
+  );
 
   const vramPercent =
     gpu.dedicatedVramUsed.availability === 'Available' &&
@@ -87,11 +106,18 @@ export function GpuHardwareView({
       ? t('hw.gpu.footerDisabledHybrid')
       : t('hw.gpu.footerDisabledVendor');
 
-  const hasAdapterTempData = historyPoints.some((p) =>
-    inv.adapterKind === 'Dedicated'
-      ? (p.dedicatedGpuTemperature ?? null) !== null
-      : (p.integratedGpuTemperature ?? null) !== null
-  );
+  const sameRoleCount = gpus.filter((item) => item.adapterKind === gpu.adapterKind).length;
+  const legacyRoleStat =
+    isRangeAvailable && sameRoleCount === 1
+      ? (gpu.adapterKind === 'Dedicated'
+          ? rangeStats['gpu:dedicated:temperature']
+          : gpu.adapterKind === 'Integrated'
+            ? rangeStats['gpu:integrated:temperature']
+            : null)
+      : null;
+  const hasSeparateLegacyRoleHistory =
+    Boolean(legacyRoleStat?.isLegacyRoleAggregate && (legacyRoleStat.validSampleCount ?? 0) > 0);
+  const isPersistedRange = selectedRange === '24h' || selectedRange === '7d';
   const cap = getGpuCapabilitySummary(gpu, hasAdapterTempData);
 
   return (
@@ -110,17 +136,18 @@ export function GpuHardwareView({
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           {gpus.length > 1 && (
             <div className="vergil-tabs" role="tablist" aria-label={t('hw.gpu.noAdaptersTitle')}>
-              {invList.map((item, idx) => (
+              {gpus.map((item, idx) => (
                 <button
                   key={item.deviceId}
                   type="button"
                   role="tab"
-                  aria-selected={idx === safeIndex}
-                  className={`vergil-tab ${idx === safeIndex ? 'active' : ''}`}
+                  aria-selected={item.deviceId === gpu.deviceId}
+                  className={`vergil-tab ${item.deviceId === gpu.deviceId ? 'active' : ''}`}
                   style={{ padding: '4px 10px', fontSize: '12px' }}
-                  onClick={() => setSelectedIndex(idx)}
+                  onClick={() => setSelectedDeviceId(item.deviceId)}
                 >
                   GPU {idx}: {kindLabel(item.adapterKind)}
+                  {item.pciBusId ? ` (${item.pciBusId})` : ''}
                 </button>
               ))}
             </div>
@@ -198,7 +225,7 @@ export function GpuHardwareView({
         )}
       </section>
 
-      {/* Per-Adapter Temperature History — hidden when confirmed unsupported and no history exists */}
+      {/* Per-Adapter Temperature History — strictly keyed by physical adapter DeviceId (V-19) */}
       {cap.showTemperatureChart && (
         <TemperatureHistoryChart
           title={t('hw.gpu.tempHistoryTitle', { kind: kindLabel(inv.adapterKind) })}
@@ -209,23 +236,22 @@ export function GpuHardwareView({
           unavailableReason={rangeUnavailableReason}
           series={[
             {
-              key: inv.adapterKind === 'Dedicated' ? 'dgpuTemp' : 'igpuTemp',
-              label: inv.name,
+              key: adapterTempStatKey,
+              label: inv.pciBusId ? `${inv.name} (${inv.pciBusId})` : inv.name,
               color: inv.adapterKind === 'Dedicated' ? '#D29922' : '#3FB950',
-              accessor: (p) =>
-                inv.adapterKind === 'Dedicated'
-                  ? (p.dedicatedGpuTemperature ?? null)
-                  : (p.integratedGpuTemperature ?? null)
+              accessor: adapterTempAccessor
             }
           ]}
-          primaryStats={
-            inv.adapterKind === 'Dedicated'
-              ? (rangeStats['gpu:dedicated:temperature'] ?? snapshot.sessionStats['gpu:dedicated:temperature'])
-              : (rangeStats['gpu:integrated:temperature'] ?? snapshot.sessionStats['gpu:integrated:temperature'])
-          }
-          primaryStatsLabel={inv.name}
+          primaryStats={adapterTempStats}
+          primaryStatsLabel={inv.pciBusId ? `${inv.name} (${inv.pciBusId})` : inv.name}
           unit="°C"
-          emptyDataMessage={t('hw.gpu.tempHistoryEmpty', { name: inv.name, range: selectedRange })}
+          emptyDataMessage={
+            isPersistedRange && !hasVerifiedPersistentIdentity
+              ? t('hw.gpu.sessionOnlyHistoryNote', { name: inv.name, range: selectedRange })
+              : hasSeparateLegacyRoleHistory
+                ? t('hw.gpu.legacyHistoryNote', { name: inv.name, range: selectedRange })
+                : t('hw.gpu.tempHistoryEmpty', { name: inv.name, range: selectedRange })
+          }
         />
       )}
 
@@ -378,6 +404,14 @@ export function GpuHardwareView({
               <div className="vergil-kv-item">
                 <span className="vergil-kv-label">{t('hw.gpu.luid')}</span>
                 <span className="vergil-kv-value font-mono">{inv.luid ?? t('common.unavailable')}</span>
+              </div>
+              <div className="vergil-kv-item">
+                <span className="vergil-kv-label">{t('hw.gpu.pciBusId')}</span>
+                <span className="vergil-kv-value font-mono">{gpu.pciBusId ?? inv.pciBusId ?? t('common.unavailable')}</span>
+              </div>
+              <div className="vergil-kv-item">
+                <span className="vergil-kv-label">{t('hw.gpu.deviceId')}</span>
+                <span className="vergil-kv-value font-mono" style={{ wordBreak: 'break-all' }}>{gpu.deviceId}</span>
               </div>
               <div className="vergil-kv-item">
                 <span className="vergil-kv-label">{t('hw.gpu.activeSources')}</span>

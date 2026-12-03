@@ -103,8 +103,8 @@ public sealed class PersistenceAndActivityTests : IDisposable
             new CpuInventory("cpu:0", "AMD Ryzen 9 5900HX", "AMD", "x64", 8, 16, 3300, null, null, null, null, null, []),
             new MemoryInventory("memory:0", 16L * 1024 * 1024 * 1024, null, 2, []),
             [
-                new GpuDeviceInfo("gpu:0", "AMD Radeon(TM) Graphics", "AMD", GpuAdapterKind.Integrated, "0x1", null, null, "30.0", null, false),
-                new GpuDeviceInfo("gpu:1", "NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA", GpuAdapterKind.Dedicated, "0x2", 6L * 1024 * 1024 * 1024, null, "581.57", null, false)
+                new GpuDeviceInfo("gpu:pnp:pci_ven_1002_dev_1638_igpu", "AMD Radeon(TM) Graphics", "AMD", GpuAdapterKind.Integrated, "0x1", null, null, "30.0", null, false, PnpDeviceId: @"PCI\VEN_1002&DEV_1638\IGPU", PciBusId: "0000:05:00.0", HasVerifiedIdentity: true),
+                new GpuDeviceInfo("gpu:pnp:pci_ven_10de_dev_2520_dgpu", "NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA", GpuAdapterKind.Dedicated, "0x2", 6L * 1024 * 1024 * 1024, null, "581.57", null, false, PnpDeviceId: @"PCI\VEN_10DE&DEV_2520\DGPU", PciBusId: "0000:01:00.0", HasVerifiedIdentity: true)
             ],
             new StorageInventory([new PhysicalDriveInfo("disk:0", 0, "SK hynix NVMe", "NVMe SSD", "NVMe", 1_000_000_000_000, "NVMe")], []),
             new BatteryInventory(true, "battery:0", "Primary Battery", "Li-Ion", 90000),
@@ -138,7 +138,7 @@ public sealed class PersistenceAndActivityTests : IDisposable
                 new TelemetryMetric("memory:0", "memory:utilization", "Utilization", 51.2, "%", now, "Win32", MetricAvailabilityState.Available)),
             Gpus:
             [
-                new GpuTelemetry("gpu:0", "AMD Radeon(TM) Graphics", GpuAdapterKind.Integrated, false, null,
+                new GpuTelemetry("gpu:pnp:pci_ven_1002_dev_1638_igpu", "AMD Radeon(TM) Graphics", GpuAdapterKind.Integrated, false, null,
                     new TelemetryMetric("gpu:0", "gpu:0:utilization", "Utilization", 8.0, "%", now, "PDH", MetricAvailabilityState.Available),
                     TelemetryMetric.Unavailable("gpu:0", "gpu:0:temperature", "Temperature", "°C", now, "AMD ADL2", MetricAvailabilityState.Unsupported),
                     TelemetryMetric.Unavailable("gpu:0", "gpu:0:hotspot", "Temperature", "°C", now, "AMD ADL2", MetricAvailabilityState.Unsupported),
@@ -148,8 +148,9 @@ public sealed class PersistenceAndActivityTests : IDisposable
                     TelemetryMetric.Unavailable("gpu:0", "gpu:0:vram:total", "MemoryCapacity", "GiB", now, "DXGI", MetricAvailabilityState.Unsupported),
                     TelemetryMetric.Unavailable("gpu:0", "gpu:0:shared", "MemoryUsage", "GiB", now, "PDH", MetricAvailabilityState.Unsupported),
                     TelemetryMetric.Unavailable("gpu:0", "gpu:0:power", "Power", "W", now, "AMD ADL2", MetricAvailabilityState.Unsupported),
-                    TelemetryMetric.Unavailable("gpu:0", "gpu:0:fan", "FanSpeed", "RPM", now, "AMD ADL2", MetricAvailabilityState.Unsupported)),
-                new GpuTelemetry("gpu:1", "NVIDIA GeForce RTX 3060 Laptop GPU", GpuAdapterKind.Dedicated, false, null,
+                    TelemetryMetric.Unavailable("gpu:0", "gpu:0:fan", "FanSpeed", "RPM", now, "AMD ADL2", MetricAvailabilityState.Unsupported),
+                    PnpDeviceId: @"PCI\VEN_1002&DEV_1638\IGPU", PciBusId: "0000:05:00.0", HasVerifiedPersistentIdentity: true),
+                new GpuTelemetry("gpu:pnp:pci_ven_10de_dev_2520_dgpu", "NVIDIA GeForce RTX 3060 Laptop GPU", GpuAdapterKind.Dedicated, false, null,
                     new TelemetryMetric("gpu:1", "gpu:1:utilization", "Utilization", 22.0, "%", now, "NVML", MetricAvailabilityState.Available),
                     new TelemetryMetric("gpu:1", "gpu:1:temperature", "Temperature", 61.0, "°C", now, "Official NVIDIA NVML", MetricAvailabilityState.Available),
                     TelemetryMetric.Unavailable("gpu:1", "gpu:1:hotspot", "Temperature", "°C", now, "NVML", MetricAvailabilityState.Unsupported),
@@ -159,7 +160,8 @@ public sealed class PersistenceAndActivityTests : IDisposable
                     TelemetryMetric.Unavailable("gpu:1", "gpu:1:vram:total", "MemoryCapacity", "GiB", now, "DXGI", MetricAvailabilityState.Unsupported),
                     TelemetryMetric.Unavailable("gpu:1", "gpu:1:shared", "MemoryUsage", "GiB", now, "PDH", MetricAvailabilityState.Unsupported),
                     new TelemetryMetric("gpu:1", "gpu:1:power", "Power", 38.4, "W", now, "NVML", MetricAvailabilityState.Available),
-                    TelemetryMetric.Unavailable("gpu:1", "gpu:1:fan", "FanSpeed", "RPM", now, "NVML", MetricAvailabilityState.Unsupported))
+                    TelemetryMetric.Unavailable("gpu:1", "gpu:1:fan", "FanSpeed", "RPM", now, "NVML", MetricAvailabilityState.Unsupported),
+                    PnpDeviceId: @"PCI\VEN_10DE&DEV_2520\DGPU", PciBusId: "0000:01:00.0", HasVerifiedPersistentIdentity: true)
             ],
             Storage: new StorageTelemetry(
             [
@@ -204,11 +206,13 @@ public sealed class PersistenceAndActivityTests : IDisposable
         Assert.DoesNotContain(extracted, s => s.SensorId == "cpu:temperature:primary");
         Assert.DoesNotContain(extracted, s => s.SensorId == "cpu:frequency:average");
         Assert.DoesNotContain(extracted, s => s.SensorId == "cpu:power:package");
-        Assert.DoesNotContain(extracted, s => s.SensorId == "gpu:integrated:temperature");
+        Assert.DoesNotContain(extracted, s => s.HardwareRole == "IntegratedGpu" && s.MetricType == "Temperature");
 
-        // Accepted: legitimate 0% CPU utilization, NVIDIA dedicated GPU temp explicitly attributed to NVIDIA!
+        // Accepted: legitimate 0% CPU utilization, NVIDIA dedicated GPU temp explicitly attributed to per-adapter sensor ID (V-19)!
         Assert.Contains(extracted, s => s.SensorId == "cpu:utilization:total" && s.Value == 0.0);
-        var nvTemp = Assert.Single(extracted, s => s.SensorId == "gpu:dedicated:temperature");
+        var nvTemp = Assert.Single(extracted, s => s.HardwareRole == "DedicatedGpu" && s.MetricType == "Temperature");
+        Assert.StartsWith("gpu:adapter:", nvTemp.SensorId, StringComparison.Ordinal);
+        Assert.EndsWith(":temperature", nvTemp.SensorId, StringComparison.Ordinal);
         Assert.Equal("DedicatedGpu", nvTemp.HardwareRole);
         Assert.Equal("NVIDIA GeForce RTX 3060 Laptop GPU", nvTemp.HardwareName);
         Assert.Equal(61.0, nvTemp.Value);

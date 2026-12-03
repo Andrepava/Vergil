@@ -105,7 +105,8 @@ public partial class MainWindow : Window
             _persistenceStore,
             _persistenceStore,
             notificationService: _notificationService,
-            servicingCoordinator: _servicingCoordinator);
+            servicingCoordinator: _servicingCoordinator,
+            storageTempAdvisoryThresholdProvider: () => _settingsStore.GetCurrent().EffectiveNotifications.SsdTempThresholdC);
 
         var mutationAuthorizer = new NativeDesktopMutationAuthorizer(this, _settingsStore, _windowShutdownCts.Token);
 

@@ -154,6 +154,7 @@ export const EN_TRANSLATIONS = {
   'chart.emptyDefault': 'No valid temperature readings available in this range. Missing or restricted sensors are excluded from statistics.',
   'chart.unavailableRange': 'The {range} range requires local SQLite persistence.',
   'chart.gapsNotice': 'Missing samples are preserved as visible gaps (never interpolated or fabricated).',
+  'chart.lastKnown': 'Last known',
 
   // Hardware (All 8 tabs)
   'hardware.title': 'Hardware Monitoring',
@@ -231,6 +232,8 @@ export const EN_TRANSLATIONS = {
   'hw.gpu.footerUnsupportedSensor': 'Not exposed by driver/hardware',
   'hw.gpu.tempHistoryTitle': '{kind} GPU Temperature History',
   'hw.gpu.tempHistoryEmpty': 'No temperature readings recorded for {name} in the {range} window.',
+  'hw.gpu.legacyHistoryNote': 'No per-adapter temperature readings recorded for {name} in the {range} window. Legacy role-level GPU history is retained separately and not attributed to individual adapters.',
+  'hw.gpu.sessionOnlyHistoryNote': 'Cross-session persisted history ({range}) is withheld for {name} because only a session-local identifier is available. Live monitoring and in-session history (5m/15m/1h) remain active.',
   'hw.gpu.extendedTitle': 'Extended GPU Sensors',
   'hw.gpu.extendedSub': 'Dedicated VRAM tracked separately from shared system memory',
   'hw.gpu.hotspot': 'Hotspot Temp',
@@ -246,6 +249,8 @@ export const EN_TRANSLATIONS = {
   'hw.gpu.sharedPool': 'Shared Memory Pool',
   'hw.gpu.sharedInUse': 'Shared Memory In Use',
   'hw.gpu.luid': 'DXGI Adapter LUID',
+  'hw.gpu.pciBusId': 'PCI Bus Address',
+  'hw.gpu.deviceId': 'Adapter Device ID',
   'hw.gpu.activeSources': 'Active Telemetry Sources',
 
   // Hardware - Memory
@@ -328,6 +333,7 @@ export const EN_TRANSLATIONS = {
   'hw.cooling.sub': 'Read-only fan sensors and auxiliary Windows ACPI thermal zones',
   'hw.cooling.fansTitle': 'Fan Speeds (RPM)',
   'hw.cooling.fansActive': '{count} active',
+  'hw.cooling.targetSpeedLabel': 'Requested target (non-tachometer)',
   'hw.cooling.fansEmptyStandard': 'Motherboard fan RPM sensors are not exposed by Windows user-mode APIs. Supported GPU fan RPM sensors require Advanced Monitoring with active GPU polling; motherboard Super I/O and Embedded Controller probing remains disabled.',
   'hw.cooling.fansEmptyAdvanced': 'Advanced Monitoring is active, but no GPU fan RPM sensors were exposed via NVML/ADL2. Motherboard Super I/O and Embedded Controller sensors require kernel drivers that VERGIL does not install.',
   'hw.cooling.acpiTitle': 'ACPI Thermal Zones',
@@ -361,6 +367,9 @@ export const EN_TRANSLATIONS = {
   'hw.power.fullCap': 'Full Charge Capacity',
   'hw.power.estWear': 'Estimated Wear',
   'hw.power.cycles': 'Charge Cycles',
+  'hw.power.devicesTitle': 'Individual Battery Packs',
+  'hw.power.devicesSub': '{count} battery packs reported separately from system-wide power status',
+  'hw.power.colBattery': 'Battery',
 
   'hw.net.titleDefault': 'Network Interfaces',
   'hw.net.summary': '{physical} physical · {virtual} virtual · Per-interface byte counters only (link speed in bits/s)',
@@ -714,11 +723,13 @@ export const EN_TRANSLATIONS = {
 
   // Dynamic Notifications (MessageKeys from NotificationService)
   'notif.cpuTemp.title': 'CPU temperature threshold reached',
-  'notif.cpuTemp.message': '{device} reached {value} °C (configured notification threshold: {threshold} °C).',
+  'notif.cpuTemp.message': '{device} reached {value} °C (your configured notification threshold: {threshold} °C; not a verified hardware thermal limit).',
   'notif.gpuTemp.title': 'GPU temperature threshold reached',
-  'notif.gpuTemp.message': '{device} reached {value} °C (configured notification threshold: {threshold} °C).',
+  'notif.gpuTemp.message': '{device} reached {value} °C (your configured notification threshold: {threshold} °C; not a verified hardware thermal limit).',
   'notif.ssdTemp.title': 'Storage temperature threshold reached',
-  'notif.ssdTemp.message': '{device} reached {value} °C (configured notification threshold: {threshold} °C).',
+  'notif.ssdTemp.message': '{device} reached {value} °C (your configured notification threshold: {threshold} °C; not a verified hardware thermal limit).',
+  'notif.thermalHardwareCritical.title': 'Device-reported critical thermal condition: {device}',
+  'notif.thermalHardwareCritical.message': '{device} reached {value} °C and triggered a verified device thermal condition ({limit}).',
   'notif.smartWarning.title': 'Storage health warning: {disk}',
   'notif.smartWarning.message': 'Drive "{disk}" reported a supported SMART/storage health warning ({status}). Consider backing up important data and running Storage Diagnostics.',
   'notif.lowDisk.title': 'Low disk space on {drive}',
@@ -975,6 +986,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'chart.emptyDefault': 'Nessuna lettura di temperatura valida disponibile in questo intervallo. I sensori mancanti o limitati sono esclusi dalle statistiche.',
   'chart.unavailableRange': 'L\'intervallo {range} richiede la persistenza locale SQLite.',
   'chart.gapsNotice': 'I campioni mancanti sono preservati come interruzioni visibili (mai interpolati o fabbricati).',
+  'chart.lastKnown': 'Ultimo noto',
 
   // Hardware (All 8 tabs)
   'hardware.title': 'Monitoraggio Hardware',
@@ -1052,6 +1064,8 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'hw.gpu.footerUnsupportedSensor': 'Non esposto da driver/hardware',
   'hw.gpu.tempHistoryTitle': 'Storico Temperatura GPU {kind}',
   'hw.gpu.tempHistoryEmpty': 'Nessuna lettura di temperatura registrata per {name} nell\'intervallo {range}.',
+  'hw.gpu.legacyHistoryNote': 'Nessuna lettura di temperatura per singolo adattatore registrata per {name} nell\'intervallo {range}. Lo storico GPU legacy per ruolo è conservato separatamente e non attribuito a singole schede.',
+  'hw.gpu.sessionOnlyHistoryNote': 'Lo storico persistente tra sessioni ({range}) non è associato a {name} perché è disponibile solo un identificatore locale di sessione. Il monitoraggio live e lo storico di sessione (5m/15m/1h) restano attivi.',
   'hw.gpu.extendedTitle': 'Sensori GPU Estesi',
   'hw.gpu.extendedSub': 'VRAM dedicata monitorata separatamente dalla memoria di sistema condivisa',
   'hw.gpu.hotspot': 'Temp Hotspot',
@@ -1067,6 +1081,8 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'hw.gpu.sharedPool': 'Pool Memoria Condivisa',
   'hw.gpu.sharedInUse': 'Memoria Condivisa in Uso',
   'hw.gpu.luid': 'LUID Adattatore DXGI',
+  'hw.gpu.pciBusId': 'Indirizzo Bus PCI',
+  'hw.gpu.deviceId': 'ID Dispositivo Scheda',
   'hw.gpu.activeSources': 'Origini Telemetria Attive',
 
   // Hardware - Memory
@@ -1149,6 +1165,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'hw.cooling.sub': 'Sensori ventole di sola lettura e zone termiche ACPI ausiliarie di Windows',
   'hw.cooling.fansTitle': 'Velocità Ventole (RPM)',
   'hw.cooling.fansActive': '{count} attive',
+  'hw.cooling.targetSpeedLabel': 'Velocità target richiesta (non tachimetrico)',
   'hw.cooling.fansEmptyStandard': 'I sensori RPM delle ventole della scheda madre non sono esposti dalle API utente Windows. I sensori ventola GPU supportati richiedono Monitoraggio Avanzato con polling GPU attivo; il probing Super I/O ed Embedded Controller resta disattivato.',
   'hw.cooling.fansEmptyAdvanced': 'Il Monitoraggio Avanzato è attivo, ma nessun sensore RPM GPU è stato esposto tramite NVML/ADL2. I sensori Super I/O ed Embedded Controller richiedono driver kernel che VERGIL non installa.',
   'hw.cooling.acpiTitle': 'Zone Termiche ACPI',
@@ -1182,6 +1199,9 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'hw.power.fullCap': 'Capacità a Carica Piena',
   'hw.power.estWear': 'Usura Stimata',
   'hw.power.cycles': 'Cicli di Carica',
+  'hw.power.devicesTitle': 'Singoli Pacchi Batteria',
+  'hw.power.devicesSub': '{count} batterie monitorate separatamente dallo stato di alimentazione di sistema',
+  'hw.power.colBattery': 'Batteria',
 
   'hw.net.titleDefault': 'Interfacce di Rete',
   'hw.net.summary': '{physical} fisiche · {virtual} virtuali · Solo contatori byte per interfaccia (velocità link in bit/s)',
@@ -1535,11 +1555,13 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
 
   // Dynamic Notifications (MessageKeys from NotificationService)
   'notif.cpuTemp.title': 'Soglia temperatura CPU raggiunta',
-  'notif.cpuTemp.message': '{device} ha raggiunto {value} °C (soglia di notifica configurata: {threshold} °C).',
+  'notif.cpuTemp.message': '{device} ha raggiunto {value} °C (soglia di notifica personale configurata: {threshold} °C; non un limite termico hardware verificato).',
   'notif.gpuTemp.title': 'Soglia temperatura GPU raggiunta',
-  'notif.gpuTemp.message': '{device} ha raggiunto {value} °C (soglia di notifica configurata: {threshold} °C).',
+  'notif.gpuTemp.message': '{device} ha raggiunto {value} °C (soglia di notifica personale configurata: {threshold} °C; non un limite termico hardware verificato).',
   'notif.ssdTemp.title': 'Soglia temperatura archiviazione raggiunta',
-  'notif.ssdTemp.message': '{device} ha raggiunto {value} °C (soglia di notifica configurata: {threshold} °C).',
+  'notif.ssdTemp.message': '{device} ha raggiunto {value} °C (soglia di notifica personale configurata: {threshold} °C; non un limite termico hardware verificato).',
+  'notif.thermalHardwareCritical.title': 'Condizione termica critica segnalata dal dispositivo: {device}',
+  'notif.thermalHardwareCritical.message': '{device} ha raggiunto {value} °C e ha attivato una condizione termica critica verificata dal dispositivo ({limit}).',
   'notif.smartWarning.title': 'Avviso integrità disco: {disk}',
   'notif.smartWarning.message': 'L\'unità "{disk}" ha segnalato un avviso SMART/integrità supportato ({status}). Valuta un backup dei dati importanti ed esegui la Diagnostica Archiviazione.',
   'notif.lowDisk.title': 'Spazio disco ridotto su {drive}',

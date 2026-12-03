@@ -401,14 +401,18 @@ public sealed class PrivilegeAndDefenderTests
         Assert.Equal(1234, parsed.PowerOnHours);
         Assert.Equal(0, parsed.MediaErrors);
 
-        // Invalid 0 K temperature and invalid >100% wear must be ignored/null
-        byte[] invalidLog = new byte[512];
-        invalidLog[5] = 250;
-        BitConverter.TryWriteBytes(invalidLog.AsSpan(128, 8), 2_000_000UL);
-        var invalidParsed = AdvancedSensorProvider.ParseNvmeHealthInfoLog(invalidLog);
-        Assert.Null(invalidParsed?.TemperatureC);
-        Assert.Null(invalidParsed?.PercentageUsed);
-        Assert.Null(invalidParsed?.PowerOnHours);
+        // V-11: Per Microsoft NVME_HEALTH_INFO_LOG spec, PercentageUsed is a valid 0..255 byte (values >100 are valid endurance estimates).
+        // Invalid 0 K temperature and out-of-range PowerOnHours must still be rejected as null, and AvailableSpare > 100 is rejected.
+        byte[] boundaryLog = new byte[512];
+        boundaryLog[3] = 200; // Invalid AvailableSpare (>100%)
+        boundaryLog[5] = 250; // Valid NVMe PercentageUsed > 100
+        BitConverter.TryWriteBytes(boundaryLog.AsSpan(128, 8), 2_000_000UL);
+        var boundaryParsed = AdvancedSensorProvider.ParseNvmeHealthInfoLog(boundaryLog);
+        Assert.NotNull(boundaryParsed);
+        Assert.Null(boundaryParsed!.TemperatureC);
+        Assert.Null(boundaryParsed.AvailableSparePercent);
+        Assert.Equal(250, boundaryParsed.PercentageUsed);
+        Assert.Null(boundaryParsed.PowerOnHours);
     }
 
     [Fact]

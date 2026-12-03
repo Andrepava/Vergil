@@ -229,7 +229,8 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
                     recent,
                     integratedGpuName: persistedMeta.IntegratedGpuName,
                     dedicatedGpuName: persistedMeta.DedicatedGpuName,
-                    primaryGpuName: persistedMeta.PrimaryGpuName);
+                    primaryGpuName: persistedMeta.PrimaryGpuName,
+                    gpuNamesByDeviceId: persistedMeta.GpuNamesByDeviceId);
             }
         }
         catch

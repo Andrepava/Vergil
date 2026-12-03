@@ -232,6 +232,21 @@ export function TemperatureHistoryChart({
             <span className="vergil-stat-label">{t('common.current')}</span>
             <span className="vergil-stat-value tabular-nums">{formatStat(primaryStats.current)}</span>
           </div>
+          {primaryStats.current === null &&
+            primaryStats.lastKnownValue !== null &&
+            primaryStats.lastKnownValue !== undefined &&
+            primaryStats.lastKnownTimestampUtc && (
+              <div className="vergil-stat-item">
+                <span className="vergil-stat-label">{t('chart.lastKnown')}</span>
+                <span className="vergil-stat-value tabular-nums" style={{ fontSize: '12px' }}>
+                  {formatStat(primaryStats.lastKnownValue)} (
+                  {selectedRange === '24h' || selectedRange === '7d'
+                    ? formatTimestampDateTime(primaryStats.lastKnownTimestampUtc, locale)
+                    : formatTimestampTime(primaryStats.lastKnownTimestampUtc, locale)}
+                  )
+                </span>
+              </div>
+            )}
           <div className="vergil-stat-item">
             <span className="vergil-stat-label">{t('common.min')}</span>
             <span className="vergil-stat-value tabular-nums">{formatStat(primaryStats.min)}</span>

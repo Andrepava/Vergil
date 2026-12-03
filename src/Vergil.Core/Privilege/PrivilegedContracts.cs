@@ -384,7 +384,14 @@ public sealed record ElevatedGpuSensorReading(
     double? MemoryClockMHz,
     double? PowerW,
     double? FanSpeedRpm,
-    string DataSource);
+    string DataSource,
+    string? PnpDeviceId = null,
+    string? PciBusId = null,
+    string? AdapterUuid = null,
+    uint? PciVendorId = null,
+    uint? PciDeviceId = null,
+    double? CriticalTemperatureC = null,
+    string? CriticalTemperatureSource = null);
 
 public sealed record ElevatedStorageSmartReading(
     int DriveIndex,
@@ -393,13 +400,22 @@ public sealed record ElevatedStorageSmartReading(
     double? PowerOnHours,
     double? ReadErrorsTotal,
     double? WriteErrorsTotal,
-    string DataSource);
+    string DataSource,
+    bool HasNvmeHealthLog = false,
+    byte? NvmeCriticalWarning = null,
+    double? NvmeAvailableSparePercent = null,
+    double? NvmeAvailableSpareThresholdPercent = null,
+    double? NvmePercentageUsed = null,
+    double? NvmeMediaErrors = null,
+    bool NvmeMediaErrorsApproximate = false);
 
 public sealed record ElevatedFanReading(
     string DeviceName,
     string SensorName,
     double Rpm,
-    string DataSource);
+    string DataSource,
+    bool IsMeasuredTachometer = true,
+    double? DesiredSpeedRpm = null);
 
 public sealed record AdvancedSensorSnapshotPayload(
     DateTimeOffset CapturedAtUtc,

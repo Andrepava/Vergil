@@ -30,40 +30,39 @@ public static partial class DiagnosticOutputClassifier
         string text = Combine(rawStdOut, rawStdErr);
         string lower = text.ToLowerInvariant();
 
+        // V-23: Mutually exclusive localized clean vs violation matchers.
+        // Crucially, negated clean phrases (e.g., German "keine Integritätsverletzungen gefunden")
+        // MUST NEVER trigger positive violation matching.
         bool explicitClean =
-            lower.Contains("did not find any integrity violations", StringComparison.Ordinal)
+            lower.Contains("did not find any integrity violations", StringComparison.Ordinal) // en-US
             || lower.Contains("nessuna violazione di integrit", StringComparison.Ordinal) // it-IT
             || lower.Contains("keine integritätsverletzungen gefunden", StringComparison.Ordinal) // de-DE
             || lower.Contains("n'a trouvé aucune violation d'intégrité", StringComparison.Ordinal) // fr-FR
-            || lower.Contains("no encontró ninguna infracción de integridad", StringComparison.Ordinal); // es-ES
+            || lower.Contains("aucune violation d'intégrité", StringComparison.Ordinal) // fr-FR variant
+            || lower.Contains("no encontró ninguna infracción de integridad", StringComparison.Ordinal) // es-ES
+            || lower.Contains("não encontrou nenhuma violação de integridade", StringComparison.Ordinal); // pt-BR/PT
 
         bool explicitViolations =
-            lower.Contains("found integrity violations", StringComparison.Ordinal)
-            || lower.Contains("violazioni di integrit", StringComparison.Ordinal)
-            || lower.Contains("integritätsverletzungen gefunden", StringComparison.Ordinal)
-            || lower.Contains("a trouvé des violations d'intégrité", StringComparison.Ordinal)
-            || lower.Contains("encontró infracciones de integridad", StringComparison.Ordinal);
+            lower.Contains("found integrity violations", StringComparison.Ordinal) // en-US
+            || lower.Contains("found corrupt files", StringComparison.Ordinal) // en-US variant
+            || SfcItalianViolationRegex().IsMatch(lower) // it-IT (excludes "nessuna violazione")
+            || SfcGermanViolationRegex().IsMatch(lower) // de-DE (excludes "keine Integritätsverletzungen gefunden")
+            || SfcFrenchViolationRegex().IsMatch(lower) // fr-FR (excludes "aucune violation")
+            || SfcSpanishViolationRegex().IsMatch(lower) // es-ES (excludes "ninguna infracción")
+            || SfcPortugueseViolationRegex().IsMatch(lower); // pt (excludes "nenhuma violação")
 
         bool couldNotPerform =
             lower.Contains("could not perform the requested operation", StringComparison.Ordinal)
             || lower.Contains("impossibile eseguire l'operazione richiesta", StringComparison.Ordinal)
+            || lower.Contains("konnte den angeforderten vorgang nicht ausführen", StringComparison.Ordinal)
+            || lower.Contains("n'a pas pu exécuter l'opération demandée", StringComparison.Ordinal)
+            || lower.Contains("no pudo realizar la operación solicitada", StringComparison.Ordinal)
+            || lower.Contains("não pôde executar a operação solicitada", StringComparison.Ordinal)
             || lower.Contains("must be an administrator", StringComparison.Ordinal)
-            || lower.Contains("amministratore", StringComparison.Ordinal) && lower.Contains("console", StringComparison.Ordinal);
+            || (lower.Contains("amministratore", StringComparison.Ordinal) && lower.Contains("console", StringComparison.Ordinal))
+            || (lower.Contains("administrator", StringComparison.Ordinal) && lower.Contains("konsole", StringComparison.Ordinal));
 
-        if (explicitViolations)
-        {
-            return new ClassifiedDiagnosticOutput(
-                DiagnosticCheckStatus.FindingsDetected,
-                "Windows Resource Protection detected system file integrity violations (read-only verification).",
-                [
-                    new DiagnosticFinding(
-                        "System file integrity violations found",
-                        "SFC /verifyonly reported integrity violations in protected Windows files. Review C:\\Windows\\Logs\\CBS\\CBS.log for details.",
-                        "Warning",
-                        "Run DISM /ScanHealth first, then consider a user-initiated repair workflow when ready. VERGIL never runs automatic repairs.")
-                ]);
-        }
-
+        // 1. Explicit failure precedence: operational errors or nonzero exit codes never classify as Passed.
         if (couldNotPerform || exitCode != 0)
         {
             return new ClassifiedDiagnosticOutput(
@@ -78,6 +77,36 @@ public static partial class DiagnosticOutputClassifier
                 ]);
         }
 
+        // 2. Conflicting signals (both clean and violation phrases present in output) -> conservative Inconclusive.
+        if (explicitClean && explicitViolations)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.Inconclusive,
+                "SFC /verifyonly output contained conflicting clean and integrity-violation statements.",
+                [
+                    new DiagnosticFinding(
+                        "Conflicting SFC output detected",
+                        "Captured output matched both clean and integrity-violation patterns. Review the captured output or C:\\Windows\\Logs\\CBS\\CBS.log directly.",
+                        "Warning")
+                ]);
+        }
+
+        // 3. Confirmed integrity violations.
+        if (explicitViolations)
+        {
+            return new ClassifiedDiagnosticOutput(
+                DiagnosticCheckStatus.FindingsDetected,
+                "Windows Resource Protection detected system file integrity violations (read-only verification).",
+                [
+                    new DiagnosticFinding(
+                        "System file integrity violations found",
+                        "SFC /verifyonly reported integrity violations in protected Windows files. Review C:\\Windows\\Logs\\CBS\\CBS.log for details.",
+                        "Warning",
+                        "Run DISM /ScanHealth first, then consider a user-initiated repair workflow when ready. VERGIL never runs automatic repairs.")
+                ]);
+        }
+
+        // 4. Confirmed clean result (exit code 0 + recognized clean phrase + no violations/errors).
         if (explicitClean)
         {
             return new ClassifiedDiagnosticOutput(
@@ -91,7 +120,7 @@ public static partial class DiagnosticOutputClassifier
                 ]);
         }
 
-        // Conservative handling of localized or ambiguous output: exit code 0 alone is not treated as Passed.
+        // 5. Conservative handling of unknown or unrecognized localized output: exit code 0 alone is never Passed.
         return new ClassifiedDiagnosticOutput(
             DiagnosticCheckStatus.Inconclusive,
             "SFC /verifyonly exited with code 0, but localized output could not be conclusively matched as clean.",
@@ -472,4 +501,19 @@ public static partial class DiagnosticOutputClassifier
 
     [GeneratedRegex(@"component\s+store\s+cleanup\s+recommended\s*:\s*no", RegexOptions.IgnoreCase)]
     private static partial Regex CleanupNoRegex();
+
+    [GeneratedRegex(@"(?<!nessuna\s+)violazioni?\s+di\s+integrit", RegexOptions.CultureInvariant)]
+    private static partial Regex SfcItalianViolationRegex();
+
+    [GeneratedRegex(@"(?<!keine\s+)integritätsverletzungen\s+gefunden", RegexOptions.CultureInvariant)]
+    private static partial Regex SfcGermanViolationRegex();
+
+    [GeneratedRegex(@"(?<!aucune\s+)violations?\s+d['’]intégrité", RegexOptions.CultureInvariant)]
+    private static partial Regex SfcFrenchViolationRegex();
+
+    [GeneratedRegex(@"(?<!ninguna\s+)infracci(?:ón|ones)\s+de\s+integridad", RegexOptions.CultureInvariant)]
+    private static partial Regex SfcSpanishViolationRegex();
+
+    [GeneratedRegex(@"(?<!nenhuma\s+)violaç(?:ão|ões)\s+de\s+integridade", RegexOptions.CultureInvariant)]
+    private static partial Regex SfcPortugueseViolationRegex();
 }

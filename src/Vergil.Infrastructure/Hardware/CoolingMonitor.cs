@@ -23,17 +23,52 @@ internal sealed class CoolingMonitor
             int idx = 0;
             foreach (var fan in advanced.Fans)
             {
-                var metric = TelemetryMetric.FromReading(
-                    deviceId: $"cooling:fan:{idx}",
-                    sensorId: $"cooling:fan:{idx}:rpm",
-                    metricType: "FanSpeed",
-                    rawValue: fan.Rpm,
-                    unit: "RPM",
-                    timestamp: timestamp,
-                    dataSource: fan.DataSource,
-                    minValid: 0,
-                    maxValid: 20000);
-                fans.Add(new CoolingSensorTelemetry(fan.SensorName, fan.DeviceName, metric));
+                string deviceId = $"cooling:fan:{idx}";
+                if (fan.IsMeasuredTachometer)
+                {
+                    var metric = TelemetryMetric.FromReading(
+                        deviceId: deviceId,
+                        sensorId: $"{deviceId}:rpm",
+                        metricType: "FanSpeed",
+                        rawValue: fan.Rpm,
+                        unit: "RPM",
+                        timestamp: timestamp,
+                        dataSource: fan.DataSource,
+                        minValid: 0,
+                        maxValid: 20000);
+                    fans.Add(new CoolingSensorTelemetry(fan.SensorName, fan.DeviceName, metric));
+                }
+                else
+                {
+                    // V-21: Win32_Fan.DesiredSpeed is a requested target speed, NOT a measured tachometer RPM.
+                    // Represent measured RPM as Unsupported (never 0, never Available) and expose DesiredSpeed only as TargetSpeed.
+                    var unavailableMeasuredRpm = TelemetryMetric.Unavailable(
+                        deviceId: deviceId,
+                        sensorId: $"{deviceId}:rpm",
+                        metricType: "FanSpeed",
+                        unit: "RPM",
+                        timestamp: timestamp,
+                        dataSource: fan.DataSource,
+                        state: MetricAvailabilityState.Unsupported,
+                        reason: "Measured tachometer RPM is unavailable; Windows WMI Win32_Fan.DesiredSpeed reports only a requested target speed.");
+
+                    TelemetryMetric? targetSpeed = fan.DesiredSpeedRpm.HasValue
+                        ? TelemetryMetric.FromReading(
+                            deviceId: deviceId,
+                            sensorId: $"{deviceId}:targetRpm",
+                            metricType: "FanTargetSpeed",
+                            rawValue: fan.DesiredSpeedRpm.Value,
+                            unit: "RPM",
+                            timestamp: timestamp,
+                            dataSource: fan.DataSource,
+                            minValid: 1,
+                            maxValid: 20000,
+                            missingState: MetricAvailabilityState.Unsupported,
+                            missingReason: "Requested target fan speed is out of valid range.")
+                        : null;
+
+                    fans.Add(new CoolingSensorTelemetry(fan.SensorName, fan.DeviceName, unavailableMeasuredRpm, TargetSpeed: targetSpeed));
+                }
                 idx++;
             }
         }
@@ -57,11 +92,16 @@ internal sealed class CoolingMonitor
             thermals.Add(new CoolingSensorTelemetry(zoneName, "ACPI Thermal Zone", metric));
         }
 
-        string limitationNote = fans.Count > 0
-            ? "Read-only fan RPM sensors reported via Advanced Monitoring. Fan control and curve tuning are permanently disabled."
-            : (advanced is null
-                ? "Motherboard fan RPM sensors are not exposed by Windows user-mode APIs. Supported GPU fan RPM sensors require Advanced Monitoring with active GPU polling; motherboard Super I/O and Embedded Controller fans require kernel drivers that VERGIL does not install."
-                : "Advanced Monitoring is active, but no fan RPM sensors were exposed by supported vendor APIs (NVML/ADL2). Motherboard Super I/O and Embedded Controller fan sensors require kernel drivers that VERGIL intentionally does not install.");
+        bool hasMeasuredFans = fans.Any(f => f.Metric.Availability == MetricAvailabilityState.Available);
+        bool hasDesiredSpeedOnly = !hasMeasuredFans && fans.Any(f => f.TargetSpeed?.Availability == MetricAvailabilityState.Available);
+
+        string limitationNote = hasMeasuredFans
+            ? "Read-only measured fan tachometer RPM sensors reported via Advanced Monitoring. Fan control and curve tuning are permanently disabled."
+            : hasDesiredSpeedOnly
+                ? "Measured tachometer RPM sensors are not exposed; Windows WMI Win32_Fan reports only requested target speeds (DesiredSpeed), which are excluded from measured RPM telemetry."
+                : (advanced is null
+                    ? "Motherboard fan RPM sensors are not exposed by Windows user-mode APIs. Supported GPU fan RPM sensors require Advanced Monitoring with active GPU polling; motherboard Super I/O and Embedded Controller fans require kernel drivers that VERGIL does not install."
+                    : "Advanced Monitoring is active, but no measured fan tachometer RPM sensors were exposed by supported vendor APIs (NVML/ADL2). Motherboard Super I/O and Embedded Controller fan sensors require kernel drivers that VERGIL intentionally does not install.");
 
         return new CoolingTelemetry(
             Fans: fans,

@@ -50,7 +50,7 @@ internal sealed class AmdAdlProvider : IDisposable
 
     public void Sample(
         DateTimeOffset timestamp,
-        IReadOnlyDictionary<string, (string Vendor, bool IsD0)> displayD0States,
+        IReadOnlyList<AdvancedSensorProvider.DisplayAdapterPowerState> displayD0States,
         List<ElevatedGpuSensorReading> gpus,
         List<ElevatedFanReading> fans,
         List<string> notes,
@@ -59,6 +59,10 @@ internal sealed class AmdAdlProvider : IDisposable
         ref double? apuCpuPowerW,
         ref string? apuCpuPowerSource)
     {
+        var amdAdapters = displayD0States
+            .Where(a => a.Vendor.Equals("AMD", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
         if (!EnsureInitialized(notes))
         {
             return;
@@ -108,30 +112,38 @@ internal sealed class AmdAdlProvider : IDisposable
                         || name.Contains("890M", StringComparison.OrdinalIgnoreCase);
                     bool isDedicated = !isIntegrated;
 
-                    if (isDedicated)
+                    string? pciBusId = info.BusNumber >= 0 && info.DeviceNumber >= 0 && info.FunctionNumber >= 0
+                        ? $"0000:{info.BusNumber:x2}:{info.DeviceNumber:x2}.{info.FunctionNumber:x1}"
+                        : null;
+                    string? rawPnp = string.IsNullOrWhiteSpace(info.PNPString) ? null : info.PNPString.Trim();
+                    var (pnpVen, pnpDev) = AdvancedSensorProvider.ParsePciVendorAndDeviceIds(rawPnp);
+
+                    AdvancedSensorProvider.DisplayAdapterPowerState? matchedPnp = MatchAmdDisplayAdapter(amdAdapters, rawPnp, pciBusId, name);
+                    string? resolvedPnp = matchedPnp?.PnpDeviceId ?? rawPnp;
+                    uint? resolvedVen = (uint)info.VendorID > 0 ? (uint)info.VendorID : (pnpVen ?? matchedPnp?.PciVendorId);
+                    uint? resolvedDev = pnpDev ?? matchedPnp?.PciDeviceId;
+
+                    if (isDedicated && matchedPnp is { IsD0: false })
                     {
-                        bool knownAsleep = displayD0States.Any(kv =>
-                            kv.Value.Vendor.Equals("AMD", StringComparison.OrdinalIgnoreCase)
-                            && !kv.Value.IsD0
-                            && (kv.Key.Contains(name, StringComparison.OrdinalIgnoreCase)
-                                || name.Contains(kv.Key, StringComparison.OrdinalIgnoreCase)));
-                        if (knownAsleep)
-                        {
-                            gpus.Add(new ElevatedGpuSensorReading(
-                                Name: name,
-                                Vendor: "AMD",
-                                IsDedicated: true,
-                                WasSkippedAsAsleep: true,
-                                TemperatureC: null,
-                                HotspotTemperatureC: null,
-                                UtilizationPercent: null,
-                                CoreClockMHz: null,
-                                MemoryClockMHz: null,
-                                PowerW: null,
-                                FanSpeedRpm: null,
-                                DataSource: "Windows PnP Power State (Skipped D3 Sleep)"));
-                            continue;
-                        }
+                        gpus.Add(new ElevatedGpuSensorReading(
+                            Name: name,
+                            Vendor: "AMD",
+                            IsDedicated: true,
+                            WasSkippedAsAsleep: true,
+                            TemperatureC: null,
+                            HotspotTemperatureC: null,
+                            UtilizationPercent: null,
+                            CoreClockMHz: null,
+                            MemoryClockMHz: null,
+                            PowerW: null,
+                            FanSpeedRpm: null,
+                            DataSource: "Windows PnP Power State (Skipped D3 Sleep)",
+                            PnpDeviceId: resolvedPnp,
+                            PciBusId: pciBusId ?? matchedPnp.PciBusId,
+                            AdapterUuid: null,
+                            PciVendorId: resolvedVen,
+                            PciDeviceId: resolvedDev));
+                        continue;
                     }
 
                     double? tempC = null;
@@ -171,7 +183,7 @@ internal sealed class AmdAdlProvider : IDisposable
 
                     if (fanRpm.HasValue)
                     {
-                        fans.Add(new ElevatedFanReading(name, "GPU Fan", fanRpm.Value, DataSourceLabel));
+                        fans.Add(new ElevatedFanReading(name, "GPU Fan", fanRpm.Value, DataSourceLabel, IsMeasuredTachometer: true));
                     }
 
                     gpus.Add(new ElevatedGpuSensorReading(
@@ -186,7 +198,12 @@ internal sealed class AmdAdlProvider : IDisposable
                         MemoryClockMHz: memClockMHz,
                         PowerW: powerW,
                         FanSpeedRpm: fanRpm,
-                        DataSource: DataSourceLabel));
+                        DataSource: DataSourceLabel,
+                        PnpDeviceId: resolvedPnp,
+                        PciBusId: pciBusId ?? matchedPnp?.PciBusId,
+                        AdapterUuid: null,
+                        PciVendorId: resolvedVen,
+                        PciDeviceId: resolvedDev));
                 }
             }
             finally
@@ -198,6 +215,42 @@ internal sealed class AmdAdlProvider : IDisposable
         {
             notes.Add($"Official AMD ADL2 query skipped: {ex.Message}");
         }
+    }
+
+    private static AdvancedSensorProvider.DisplayAdapterPowerState? MatchAmdDisplayAdapter(
+        List<AdvancedSensorProvider.DisplayAdapterPowerState> amdAdapters,
+        string? pnpId,
+        string? pciBusId,
+        string adapterName)
+    {
+        if (!string.IsNullOrWhiteSpace(pnpId))
+        {
+            var exact = amdAdapters
+                .Where(a => a.PnpDeviceId.Equals(pnpId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (exact.Count == 1) return exact[0];
+        }
+
+        if (!string.IsNullOrWhiteSpace(pciBusId))
+        {
+            var bdf = amdAdapters
+                .Where(a => !string.IsNullOrWhiteSpace(a.PciBusId)
+                    && a.PciBusId.Equals(pciBusId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (bdf.Count == 1) return bdf[0];
+        }
+
+        if (amdAdapters.Count == 1)
+        {
+            var single = amdAdapters[0];
+            if (single.Name.Contains(adapterName, StringComparison.OrdinalIgnoreCase)
+                || adapterName.Contains(single.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                return single;
+            }
+        }
+
+        return null;
     }
 
     private void TryQueryPmLog(

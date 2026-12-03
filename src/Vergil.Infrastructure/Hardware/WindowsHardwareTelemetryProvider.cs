@@ -143,8 +143,12 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
             () => new ProcessTelemetry(now, 0, 0, Array.Empty<ProcessSample>()),
             ref sensorErrorCount);
 
-        GpuTelemetry? integratedGpu = gpus.FirstOrDefault(g => g.AdapterKind == GpuAdapterKind.Integrated);
-        GpuTelemetry? dedicatedGpu = gpus.FirstOrDefault(g => g.AdapterKind == GpuAdapterKind.Dedicated);
+        var integratedGpus = gpus.Where(g => g.AdapterKind == GpuAdapterKind.Integrated).ToList();
+        var dedicatedGpus = gpus.Where(g => g.AdapterKind == GpuAdapterKind.Dedicated).ToList();
+        // V-19: Only project role-level summary series when a single unambiguous adapter holds that role;
+        // per-adapter series in HistorySamplePoint.GpuTemperaturesByDeviceId always carry every GPU independently.
+        GpuTelemetry? integratedGpu = integratedGpus.Count == 1 ? integratedGpus[0] : null;
+        GpuTelemetry? dedicatedGpu = dedicatedGpus.Count == 1 ? dedicatedGpus[0] : null;
         GpuTelemetry? primaryGpu = gpus.FirstOrDefault(g => g.Temperature.Availability == MetricAvailabilityState.Available)
             ?? dedicatedGpu
             ?? integratedGpu
@@ -163,7 +167,8 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
             dedicatedGpuUtilization: dedicatedGpu?.Utilization,
             integratedGpuName: integratedGpu?.Name,
             dedicatedGpuName: dedicatedGpu?.Name,
-            primaryGpuName: primaryGpu?.Name);
+            primaryGpuName: primaryGpu?.Name,
+            gpus: gpus);
 
         double? uptimeSeconds = QuerySystemUptimeSeconds();
         sw.Stop();

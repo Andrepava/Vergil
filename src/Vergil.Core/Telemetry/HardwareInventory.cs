@@ -55,7 +55,100 @@ public sealed record GpuDeviceInfo(
     string? DriverVersion,
     string? DriverDate,
     bool PassiveMonitoringOnly,
-    string? MonitoringLimitationNote = null);
+    string? MonitoringLimitationNote = null,
+    string? PnpDeviceId = null,
+    string? PciBusId = null,
+    uint? PciVendorId = null,
+    uint? PciDeviceId = null,
+    uint? PciSubsystemId = null,
+    bool HasVerifiedIdentity = false,
+    string? PersistentHardwareId = null);
+
+/// <summary>
+/// Canonical GPU session and verified persistent hardware identity helpers shared across
+/// discovery, live sampling, session history, SQLite persistence, and history queries (V-19 / 011D-R2).
+/// </summary>
+public static class GpuIdentityKey
+{
+    public static bool TryBuildPersistentHardwareId(
+        string? pnpDeviceId,
+        string? pciBusId,
+        uint? pciVendorId,
+        uint? pciDeviceId,
+        string? adapterUuid,
+        out string persistentHardwareId)
+    {
+        string pnpSegment = SanitizeSegment(pnpDeviceId);
+        if (pnpSegment.Length > 0)
+        {
+            persistentHardwareId = $"gpu:pnp:{pnpSegment}";
+            return true;
+        }
+
+        string pciSegment = SanitizeSegment(pciBusId);
+        if (pciSegment.Length > 0)
+        {
+            string pciSuffix = pciVendorId.HasValue && pciDeviceId.HasValue
+                ? $":{pciVendorId.Value:x4}_{pciDeviceId.Value:x4}"
+                : string.Empty;
+            persistentHardwareId = $"gpu:pci:{pciSegment}{pciSuffix}";
+            return true;
+        }
+
+        string uuidSegment = SanitizeSegment(adapterUuid);
+        if (uuidSegment.Length > 0)
+        {
+            persistentHardwareId = $"gpu:uuid:{uuidSegment}";
+            return true;
+        }
+
+        persistentHardwareId = string.Empty;
+        return false;
+    }
+
+    public static string BuildSessionHardwareId(string? luid, int fallbackIndex)
+    {
+        string luidSegment = SanitizeSegment(luid);
+        if (luidSegment.Length > 0)
+        {
+            return $"gpu:session:luid:{luidSegment}";
+        }
+
+        return $"gpu:session:idx:{fallbackIndex}";
+    }
+
+    public static bool IsVerifiedPersistentHardwareId(string? hardwareId)
+    {
+        if (string.IsNullOrWhiteSpace(hardwareId))
+        {
+            return false;
+        }
+
+        string normalized = hardwareId.Trim();
+        return (normalized.StartsWith("gpu:pnp:", StringComparison.OrdinalIgnoreCase) && normalized.Length > "gpu:pnp:".Length)
+            || (normalized.StartsWith("gpu:pci:", StringComparison.OrdinalIgnoreCase) && normalized.Length > "gpu:pci:".Length)
+            || (normalized.StartsWith("gpu:uuid:", StringComparison.OrdinalIgnoreCase) && normalized.Length > "gpu:uuid:".Length);
+    }
+
+    private static string SanitizeSegment(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return string.Empty;
+        }
+
+        var chars = input.Trim().ToLowerInvariant()
+            .Select(c => char.IsLetterOrDigit(c) ? c : '_')
+            .ToArray();
+        string cleaned = new string(chars);
+        while (cleaned.Contains("__", StringComparison.Ordinal))
+        {
+            cleaned = cleaned.Replace("__", "_", StringComparison.Ordinal);
+        }
+
+        return cleaned.Trim('_');
+    }
+}
 
 public sealed record PhysicalDriveInfo(
     string DeviceId,
@@ -84,7 +177,9 @@ public sealed record BatteryInventory(
     string? DeviceId,
     string? Name,
     string? Chemistry,
-    double? DesignCapacityMWh);
+    double? DesignCapacityMWh,
+    bool IsRelativeCapacity = false,
+    int BatteryCount = 0);
 
 public sealed record NetworkAdapterInfo(
     string DeviceId,

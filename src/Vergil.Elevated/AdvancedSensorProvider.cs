@@ -29,6 +29,19 @@ internal sealed class AdvancedSensorProvider : IDisposable
 
     // DEVPKEY_Device_PowerData = {540b947e-8b40-45bc-a8a2-6a0b894cbda2}, pid 30
     private static readonly DevPropKey DevPKeyDevicePowerData = new(new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2"), 30);
+    // DEVPKEY_Device_BusNumber = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 21
+    private static readonly DevPropKey DevPKeyDeviceBusNumber = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 21);
+    // DEVPKEY_Device_Address = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 28 (high 16 bits = PCI device, low 16 bits = PCI function)
+    private static readonly DevPropKey DevPKeyDeviceAddress = new(new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), 28);
+
+    internal sealed record DisplayAdapterPowerState(
+        string Name,
+        string Vendor,
+        string PnpDeviceId,
+        string? PciBusId,
+        uint? PciVendorId,
+        uint? PciDeviceId,
+        bool IsD0);
 
     private readonly object _sync = new();
     private readonly NvidiaNvmlProvider _nvidia = new();
@@ -67,7 +80,7 @@ internal sealed class AdvancedSensorProvider : IDisposable
             //    and Windows PnP D0 power-state checks so sleeping dedicated GPUs remain undisturbed.
             if (allowActiveGpuPolling)
             {
-                Dictionary<string, (string Vendor, bool IsD0)> displayD0States = QueryDisplayDeviceD0States();
+                IReadOnlyList<DisplayAdapterPowerState> displayD0States = QueryDisplayDeviceD0States();
                 _nvidia.Sample(displayD0States, gpus, fans, notes);
                 _amd.Sample(
                     now,
@@ -124,15 +137,23 @@ internal sealed class AdvancedSensorProvider : IDisposable
     {
         try
         {
+            // V-21: Win32_Fan.DesiredSpeed is a requested target speed, NOT a measured tachometer RPM.
+            // Never report DesiredSpeed as measured RPM; emit it solely as an explicitly tagged non-tachometer target.
             using var searcher = new ManagementObjectSearcher("SELECT Name, DesiredSpeed FROM Win32_Fan");
             foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
             {
                 using (obj)
                 {
-                    if (obj["DesiredSpeed"] is ulong rpm && rpm > 0 && rpm <= 20000)
+                    if (obj["DesiredSpeed"] is ulong targetSpeed && targetSpeed > 0 && targetSpeed <= 20000)
                     {
                         string name = obj["Name"]?.ToString()?.Trim() ?? "System Fan";
-                        fans.Add(new ElevatedFanReading("System", name, rpm, "Vergil.Elevated (Windows WMI Win32_Fan)"));
+                        fans.Add(new ElevatedFanReading(
+                            DeviceName: "System",
+                            SensorName: name,
+                            Rpm: 0,
+                            DataSource: "Vergil.Elevated (Windows WMI Win32_Fan.DesiredSpeed Target)",
+                            IsMeasuredTachometer: false,
+                            DesiredSpeedRpm: targetSpeed));
                     }
                 }
             }
@@ -197,9 +218,9 @@ internal sealed class AdvancedSensorProvider : IDisposable
                     if (nvme is not null)
                     {
                         tempC ??= nvme.TemperatureC;
-                        wear ??= nvme.PercentageUsed;
                         poh ??= nvme.PowerOnHours;
-                        readErr ??= nvme.MediaErrors;
+                        // V-11: Preserve typed NVMe CriticalWarning, AvailableSpare, AvailableSpareThreshold,
+                        // PercentageUsed (0..255), and MediaErrors separately — NEVER map MediaErrors to ReadErrorsTotal!
                         source = "Vergil.Elevated (Windows Storage WMI + NVMe SMART IOCTL)";
                     }
 
@@ -213,7 +234,7 @@ internal sealed class AdvancedSensorProvider : IDisposable
                         }
                     }
 
-                    if (tempC.HasValue || wear.HasValue || poh.HasValue || readErr.HasValue || writeErr.HasValue)
+                    if (tempC.HasValue || wear.HasValue || poh.HasValue || readErr.HasValue || writeErr.HasValue || nvme is not null)
                     {
                         byIndex[idx] = new ElevatedStorageSmartReading(
                             DriveIndex: idx,
@@ -222,7 +243,14 @@ internal sealed class AdvancedSensorProvider : IDisposable
                             PowerOnHours: poh,
                             ReadErrorsTotal: readErr,
                             WriteErrorsTotal: writeErr,
-                            DataSource: source);
+                            DataSource: source,
+                            HasNvmeHealthLog: nvme is not null,
+                            NvmeCriticalWarning: nvme?.CriticalWarning,
+                            NvmeAvailableSparePercent: nvme?.AvailableSparePercent,
+                            NvmeAvailableSpareThresholdPercent: nvme?.AvailableSpareThresholdPercent,
+                            NvmePercentageUsed: nvme?.PercentageUsed,
+                            NvmeMediaErrors: nvme?.MediaErrors,
+                            NvmeMediaErrorsApproximate: nvme?.MediaErrorsIsApproximate ?? false);
                     }
                 }
             }
@@ -237,11 +265,18 @@ internal sealed class AdvancedSensorProvider : IDisposable
                 byIndex[0] = new ElevatedStorageSmartReading(
                     DriveIndex: 0,
                     TemperatureC: temp0,
-                    WearPercent: nvme0?.PercentageUsed,
+                    WearPercent: null,
                     PowerOnHours: nvme0?.PowerOnHours,
-                    ReadErrorsTotal: nvme0?.MediaErrors,
+                    ReadErrorsTotal: null,
                     WriteErrorsTotal: null,
-                    DataSource: "Vergil.Elevated (Windows NVMe SMART IOCTL)");
+                    DataSource: "Vergil.Elevated (Windows NVMe SMART IOCTL)",
+                    HasNvmeHealthLog: nvme0 is not null,
+                    NvmeCriticalWarning: nvme0?.CriticalWarning,
+                    NvmeAvailableSparePercent: nvme0?.AvailableSparePercent,
+                    NvmeAvailableSpareThresholdPercent: nvme0?.AvailableSpareThresholdPercent,
+                    NvmePercentageUsed: nvme0?.PercentageUsed,
+                    NvmeMediaErrors: nvme0?.MediaErrors,
+                    NvmeMediaErrorsApproximate: nvme0?.MediaErrorsIsApproximate ?? false);
             }
         }
 
@@ -252,12 +287,22 @@ internal sealed class AdvancedSensorProvider : IDisposable
         double? TemperatureC,
         double? PercentageUsed,
         double? AvailableSparePercent,
+        double? AvailableSpareThresholdPercent,
         double? PowerOnHours,
         double? MediaErrors,
-        byte CriticalWarning);
+        byte CriticalWarning,
+        bool MediaErrorsIsApproximate = false);
 
     /// <summary>
     /// Parses the 512-byte NVME_HEALTH_INFO_LOG structure (Windows SDK shared\nvme.h, Log Page 0x02).
+    /// Per Microsoft / NVMe specification:
+    /// - Byte 0: CriticalWarning bitmask.
+    /// - Bytes 1..2: CompositeTemperature (Kelvin).
+    /// - Byte 3: AvailableSpare (0..100%).
+    /// - Byte 4: AvailableSpareThreshold (0..100%).
+    /// - Byte 5: PercentageUsed (0..255; values > 100 are valid endurance estimates and 255 represents >= 255%).
+    /// - Bytes 128..143: PowerOnHours (128-bit LE).
+    /// - Bytes 160..175: MediaErrors (128-bit LE unrecovered data integrity errors).
     /// </summary>
     internal static NvmeSmartParsed? ParseNvmeHealthInfoLog(ReadOnlySpan<byte> log)
     {
@@ -277,7 +322,10 @@ internal sealed class AdvancedSensorProvider : IDisposable
         }
 
         double? availableSpare = log[3] <= 100 ? log[3] : null;
-        double? percentageUsed = log[5] <= 100 ? log[5] : null;
+        double? availableSpareThreshold = log[4] <= 100 ? log[4] : null;
+        // V-11: Per Microsoft NVME_HEALTH_INFO_LOG documentation, PercentageUsed is a 0..255 byte
+        // where values > 100 (including 255) are valid controller endurance estimates.
+        double? percentageUsed = log[5];
 
         ulong powerOnHoursLow = BitConverter.ToUInt64(log.Slice(128, 8));
         ulong powerOnHoursHigh = BitConverter.ToUInt64(log.Slice(136, 8));
@@ -285,14 +333,39 @@ internal sealed class AdvancedSensorProvider : IDisposable
 
         ulong mediaErrorsLow = BitConverter.ToUInt64(log.Slice(160, 8));
         ulong mediaErrorsHigh = BitConverter.ToUInt64(log.Slice(168, 8));
-        double? mediaErr = mediaErrorsHigh == 0 ? (double)mediaErrorsLow : null;
+        // R3 (V-11): 128-bit MediaErrors converted to IEEE-754 double preserves magnitude and zero/nonzero fault
+        // semantics, but loses exact integer precision above 2^53 (or whenever high 64 bits are nonzero).
+        bool mediaErrorsApproximate = mediaErrorsHigh > 0 || mediaErrorsLow > NvmeHealthTelemetry.MaxExactDoubleInteger;
+        double? mediaErr = mediaErrorsHigh == 0
+            ? (double)mediaErrorsLow
+            : (mediaErrorsHigh * 18446744073709551616.0) + mediaErrorsLow;
 
-        if (!tempC.HasValue && !percentageUsed.HasValue && !poh.HasValue && !mediaErr.HasValue)
+        // Treat an all-zero buffer (no temperature, no spare, no threshold, no wear, no POH, no errors, no critical warning)
+        // as an unpopulated log so empty driver buffers are not misinterpreted as healthy NVMe telemetry.
+        bool anyNonZeroByte = false;
+        for (int i = 0; i < Math.Min(log.Length, 208); i++)
+        {
+            if (log[i] != 0)
+            {
+                anyNonZeroByte = true;
+                break;
+            }
+        }
+
+        if (!anyNonZeroByte)
         {
             return null;
         }
 
-        return new NvmeSmartParsed(tempC, percentageUsed, availableSpare, poh, mediaErr, criticalWarning);
+        return new NvmeSmartParsed(
+            TemperatureC: tempC,
+            PercentageUsed: percentageUsed,
+            AvailableSparePercent: availableSpare,
+            AvailableSpareThresholdPercent: availableSpareThreshold,
+            PowerOnHours: poh,
+            MediaErrors: mediaErr,
+            CriticalWarning: criticalWarning,
+            MediaErrorsIsApproximate: mediaErrorsApproximate);
     }
 
     private static double? DecodeNvmeKelvinToCelsius(ushort kelvin)
@@ -466,9 +539,9 @@ internal sealed class AdvancedSensorProvider : IDisposable
         return null;
     }
 
-    private static Dictionary<string, (string Vendor, bool IsD0)> QueryDisplayDeviceD0States()
+    private static IReadOnlyList<DisplayAdapterPowerState> QueryDisplayDeviceD0States()
     {
-        var result = new Dictionary<string, (string Vendor, bool IsD0)>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<DisplayAdapterPowerState>();
         try
         {
             using var searcher = new ManagementObjectSearcher("SELECT Name, AdapterCompatibility, PNPDeviceID FROM Win32_VideoController");
@@ -482,10 +555,18 @@ internal sealed class AdvancedSensorProvider : IDisposable
                     if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(pnpId)) continue;
 
                     string vendor = InferVendor(name, compat, pnpId);
-                    if (TryGetDeviceIsInD0(pnpId, out bool isD0))
-                    {
-                        result[name] = (vendor, isD0);
-                    }
+                    bool isD0 = TryGetDeviceIsInD0(pnpId, out bool d0) ? d0 : true;
+                    string? pciBusId = TryGetPassivePciBusId(pnpId);
+                    var (pciVen, pciDev) = ParsePciVendorAndDeviceIds(pnpId);
+
+                    result.Add(new DisplayAdapterPowerState(
+                        Name: name,
+                        Vendor: vendor,
+                        PnpDeviceId: pnpId,
+                        PciBusId: pciBusId,
+                        PciVendorId: pciVen,
+                        PciDeviceId: pciDev,
+                        IsD0: isD0));
                 }
             }
         }
@@ -495,6 +576,70 @@ internal sealed class AdvancedSensorProvider : IDisposable
         }
 
         return result;
+    }
+
+    internal static (uint? VendorId, uint? DeviceId) ParsePciVendorAndDeviceIds(string? pnpDeviceId)
+    {
+        if (string.IsNullOrWhiteSpace(pnpDeviceId))
+        {
+            return (null, null);
+        }
+
+        uint? ven = TryParseHexToken(pnpDeviceId, "VEN_");
+        uint? dev = TryParseHexToken(pnpDeviceId, "DEV_");
+        return (ven, dev);
+    }
+
+    private static uint? TryParseHexToken(string input, string prefix)
+    {
+        int idx = input.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0 || idx + prefix.Length + 4 > input.Length)
+        {
+            return null;
+        }
+        ReadOnlySpan<char> slice = input.AsSpan(idx + prefix.Length, 4);
+        return uint.TryParse(slice, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out uint val)
+            ? val
+            : null;
+    }
+
+    private static string? TryGetPassivePciBusId(string pnpDeviceId)
+    {
+        if (CM_Locate_DevNodeW(out uint devInst, pnpDeviceId, 0) != 0)
+        {
+            return null;
+        }
+
+        if (!TryReadDevNodeUInt32(devInst, DevPKeyDeviceBusNumber, out uint bus)
+            || !TryReadDevNodeUInt32(devInst, DevPKeyDeviceAddress, out uint address))
+        {
+            return null;
+        }
+
+        uint device = (address >> 16) & 0xFFFF;
+        uint function = address & 0xFFFF;
+        return $"0000:{bus:x2}:{device:x2}.{function:x1}";
+    }
+
+    private static bool TryReadDevNodeUInt32(uint devInst, DevPropKey key, out uint value)
+    {
+        value = 0;
+        uint propType = 0;
+        uint bufSize = 4;
+        IntPtr buf = Marshal.AllocHGlobal(4);
+        try
+        {
+            if (CM_Get_DevNode_PropertyW(devInst, ref key, out propType, buf, ref bufSize, 0) == 0 && bufSize >= 4)
+            {
+                value = (uint)Marshal.ReadInt32(buf, 0);
+                return true;
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+        return false;
     }
 
     private static string InferVendor(string name, string compat, string pnpId)

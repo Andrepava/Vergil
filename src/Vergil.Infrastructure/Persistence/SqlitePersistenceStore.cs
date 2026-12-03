@@ -1693,20 +1693,29 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             }
 
             var valuesByTick = new Dictionary<long, Dictionary<string, double>>();
+            var gpuTempsByTick = new Dictionary<long, Dictionary<string, double?>>();
+            var gpuUtilsByTick = new Dictionary<long, Dictionary<string, double?>>();
+            var integratedAdapterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var dedicatedAdapterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             using (var valCmd = conn.CreateCommand())
             {
                 valCmd.CommandText = """
-                    SELECT timestamp_ms, sensor_id, value
+                    SELECT timestamp_ms, sensor_id, hardware_id, hardware_role, value
                     FROM telemetry_samples
                     WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
-                      AND sensor_id IN (
-                        'cpu:temperature:primary',
-                        'cpu:utilization:total',
-                        'gpu:integrated:temperature',
-                        'gpu:integrated:utilization',
-                        'gpu:dedicated:temperature',
-                        'gpu:dedicated:utilization',
-                        'memory:utilization'
+                      AND (
+                        sensor_id IN (
+                          'cpu:temperature:primary',
+                          'cpu:utilization:total',
+                          'gpu:integrated:temperature',
+                          'gpu:integrated:utilization',
+                          'gpu:dedicated:temperature',
+                          'gpu:dedicated:utilization',
+                          'memory:utilization'
+                        )
+                        OR sensor_id LIKE 'gpu:adapter:%:temperature'
+                        OR sensor_id LIKE 'gpu:adapter:%:utilization'
                       )
                     ORDER BY timestamp_ms ASC;
                     """;
@@ -1717,7 +1726,42 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 {
                     long tsMs = reader.GetInt64(0);
                     string sid = reader.GetString(1);
-                    double val = reader.GetDouble(2);
+                    string hwId = reader.GetString(2);
+                    string hwRole = reader.GetString(3);
+                    double val = reader.GetDouble(4);
+
+                    if (TryParseGpuAdapterSensorId(sid, out string adapterId, out string metricSuffix))
+                    {
+                        string keyId = !string.IsNullOrWhiteSpace(adapterId) ? adapterId : hwId;
+                        // R1 (V-19): Never project session-local/unverified LUID or index keys from SQLite into cross-session adapter history.
+                        if (!TelemetryPersistenceExtractor.IsVerifiedPersistentGpuHardwareId(keyId))
+                        {
+                            continue;
+                        }
+                        if (hwRole.Equals("IntegratedGpu", StringComparison.OrdinalIgnoreCase)) integratedAdapterIds.Add(keyId);
+                        else if (hwRole.Equals("DedicatedGpu", StringComparison.OrdinalIgnoreCase)) dedicatedAdapterIds.Add(keyId);
+
+                        if (metricSuffix == "temperature")
+                        {
+                            if (!gpuTempsByTick.TryGetValue(tsMs, out var tMap))
+                            {
+                                tMap = new Dictionary<string, double?>(StringComparer.OrdinalIgnoreCase);
+                                gpuTempsByTick[tsMs] = tMap;
+                            }
+                            tMap[keyId] = val;
+                        }
+                        else if (metricSuffix == "utilization")
+                        {
+                            if (!gpuUtilsByTick.TryGetValue(tsMs, out var uMap))
+                            {
+                                uMap = new Dictionary<string, double?>(StringComparer.OrdinalIgnoreCase);
+                                gpuUtilsByTick[tsMs] = uMap;
+                            }
+                            uMap[keyId] = val;
+                        }
+                        continue;
+                    }
+
                     if (!valuesByTick.TryGetValue(tsMs, out var dict))
                     {
                         dict = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -1726,6 +1770,9 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     dict[sid] = val;
                 }
             }
+
+            string? singleIntegratedId = integratedAdapterIds.Count == 1 ? integratedAdapterIds.First() : null;
+            string? singleDedicatedId = dedicatedAdapterIds.Count == 1 ? dedicatedAdapterIds.First() : null;
 
             var result = new List<HistorySamplePoint>(ticks.Count + 8);
             const long gapThresholdMs = 90_000; // > 90s between 30s ticks indicates downtime / restart gap
@@ -1741,16 +1788,23 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 }
 
                 valuesByTick.TryGetValue(tsMs, out var map);
+                gpuTempsByTick.TryGetValue(tsMs, out var tByDevice);
+                gpuUtilsByTick.TryGetValue(tsMs, out var uByDevice);
+
                 double? cpuT = GetOpt(map, "cpu:temperature:primary");
                 double? cpuU = GetOpt(map, "cpu:utilization:total");
-                double? igpuT = GetOpt(map, "gpu:integrated:temperature");
-                double? igpuU = GetOpt(map, "gpu:integrated:utilization");
-                double? dgpuT = GetOpt(map, "gpu:dedicated:temperature");
-                double? dgpuU = GetOpt(map, "gpu:dedicated:utilization");
+                double? igpuT = GetOpt(map, "gpu:integrated:temperature")
+                    ?? (singleIntegratedId is not null && tByDevice is not null && tByDevice.TryGetValue(singleIntegratedId, out double? siT) ? siT : null);
+                double? igpuU = GetOpt(map, "gpu:integrated:utilization")
+                    ?? (singleIntegratedId is not null && uByDevice is not null && uByDevice.TryGetValue(singleIntegratedId, out double? siU) ? siU : null);
+                double? dgpuT = GetOpt(map, "gpu:dedicated:temperature")
+                    ?? (singleDedicatedId is not null && tByDevice is not null && tByDevice.TryGetValue(singleDedicatedId, out double? sdT) ? sdT : null);
+                double? dgpuU = GetOpt(map, "gpu:dedicated:utilization")
+                    ?? (singleDedicatedId is not null && uByDevice is not null && uByDevice.TryGetValue(singleDedicatedId, out double? sdU) ? sdU : null);
                 double? memU = GetOpt(map, "memory:utilization");
 
-                double? primaryGpuT = dgpuT ?? igpuT;
-                double? primaryGpuU = dgpuU ?? igpuU;
+                double? primaryGpuT = dgpuT ?? igpuT ?? tByDevice?.Values.FirstOrDefault(v => v.HasValue);
+                double? primaryGpuU = dgpuU ?? igpuU ?? uByDevice?.Values.FirstOrDefault(v => v.HasValue);
 
                 result.Add(new HistorySamplePoint(
                     Timestamp: DateTimeOffset.FromUnixTimeMilliseconds(tsMs),
@@ -1762,7 +1816,9 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     IntegratedGpuTemperature: igpuT,
                     IntegratedGpuUtilization: igpuU,
                     DedicatedGpuTemperature: dgpuT,
-                    DedicatedGpuUtilization: dgpuU));
+                    DedicatedGpuUtilization: dgpuU,
+                    GpuTemperaturesByDeviceId: tByDevice,
+                    GpuUtilizationsByDeviceId: uByDevice));
             }
 
             return result;
@@ -1804,12 +1860,63 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
             using SqliteConnection conn = OpenConfiguredConnection();
 
-            // 1. Discover latest hardware names per GPU role in this range so labels are always exact.
-            string? igpuName = QueryLatestHardwareName(conn, "IntegratedGpu", cutoffMs, endMs);
-            string? dgpuName = QueryLatestHardwareName(conn, "DedicatedGpu", cutoffMs, endMs);
-            string? primaryGpuName = dgpuName ?? igpuName;
+            // 1. Discover latest tick timestamp in this window for exact V-25 Current semantics.
+            long? latestTickMs = QueryLatestTickTimestampMs(conn, cutoffMs, endMs);
 
-            // 2. Query bucketed tick timestamps (preserving gaps when ticks are missing).
+            // 2. Discover per-adapter GPU identities & legacy role-level history cleanly without cross-attribution (V-19).
+            var gpuNamesByDeviceId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var gpuRolesByDeviceId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (var adapterCmd = conn.CreateCommand())
+            {
+                adapterCmd.CommandText = """
+                    SELECT hardware_id, hardware_name, hardware_role, MAX(timestamp_ms)
+                    FROM telemetry_samples
+                    WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
+                      AND sensor_id LIKE 'gpu:adapter:%'
+                    GROUP BY hardware_id, hardware_role;
+                    """;
+                adapterCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+                adapterCmd.Parameters.AddWithValue("@end", endMs);
+                using var reader = adapterCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    string hwId = reader.GetString(0);
+                    string hwName = reader.GetString(1);
+                    string hwRole = reader.GetString(2);
+                    // R1 (V-19): Only expose verified persistent hardware identities as cross-session per-adapter history.
+                    if (TelemetryPersistenceExtractor.IsVerifiedPersistentGpuHardwareId(hwId))
+                    {
+                        gpuNamesByDeviceId[hwId] = hwName;
+                        gpuRolesByDeviceId[hwId] = hwRole;
+                    }
+                }
+            }
+
+            var integratedAdapterIds = gpuRolesByDeviceId
+                .Where(kv => kv.Value.Equals("IntegratedGpu", StringComparison.OrdinalIgnoreCase))
+                .Select(kv => kv.Key)
+                .ToList();
+            var dedicatedAdapterIds = gpuRolesByDeviceId
+                .Where(kv => kv.Value.Equals("DedicatedGpu", StringComparison.OrdinalIgnoreCase))
+                .Select(kv => kv.Key)
+                .ToList();
+
+            string? singleIntegratedId = integratedAdapterIds.Count == 1 ? integratedAdapterIds[0] : null;
+            string? singleDedicatedId = dedicatedAdapterIds.Count == 1 ? dedicatedAdapterIds[0] : null;
+
+            bool hasLegacyIntegrated = HasSamplesForSensorPrefix(conn, "gpu:integrated:", cutoffMs, endMs);
+            bool hasLegacyDedicated = HasSamplesForSensorPrefix(conn, "gpu:dedicated:", cutoffMs, endMs);
+            bool hasLegacyRoleGpuHistory = hasLegacyIntegrated || hasLegacyDedicated;
+
+            string? igpuName = singleIntegratedId is not null
+                ? gpuNamesByDeviceId[singleIntegratedId]
+                : (hasLegacyIntegrated ? QueryLatestHardwareName(conn, "IntegratedGpu", cutoffMs, endMs) : null);
+            string? dgpuName = singleDedicatedId is not null
+                ? gpuNamesByDeviceId[singleDedicatedId]
+                : (hasLegacyDedicated ? QueryLatestHardwareName(conn, "DedicatedGpu", cutoffMs, endMs) : null);
+            string? primaryGpuName = dgpuName ?? igpuName ?? gpuNamesByDeviceId.Values.FirstOrDefault();
+
+            // 3. Query bucketed tick timestamps (preserving gaps when ticks are missing).
             var bucketList = new List<long>();
             using (var tickCmd = conn.CreateCommand())
             {
@@ -1831,22 +1938,28 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 }
             }
 
-            // 3. Query downsampled averages per bucket per sensor.
+            // 4. Query downsampled averages per bucket per sensor (core + legacy role + per-adapter GPU).
             var byBucket = new Dictionary<long, Dictionary<string, double>>();
+            var gpuTempsByBucket = new Dictionary<long, Dictionary<string, double?>>();
+            var gpuUtilsByBucket = new Dictionary<long, Dictionary<string, double?>>();
             using (var aggCmd = conn.CreateCommand())
             {
                 aggCmd.CommandText = """
                     SELECT (timestamp_ms / @bucketMs) * @bucketMs AS b, sensor_id, AVG(value)
                     FROM telemetry_samples
                     WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
-                      AND sensor_id IN (
-                        'cpu:temperature:primary',
-                        'cpu:utilization:total',
-                        'gpu:integrated:temperature',
-                        'gpu:integrated:utilization',
-                        'gpu:dedicated:temperature',
-                        'gpu:dedicated:utilization',
-                        'memory:utilization'
+                      AND (
+                        sensor_id IN (
+                          'cpu:temperature:primary',
+                          'cpu:utilization:total',
+                          'gpu:integrated:temperature',
+                          'gpu:integrated:utilization',
+                          'gpu:dedicated:temperature',
+                          'gpu:dedicated:utilization',
+                          'memory:utilization'
+                        )
+                        OR sensor_id LIKE 'gpu:adapter:%:temperature'
+                        OR sensor_id LIKE 'gpu:adapter:%:utilization'
                       )
                     GROUP BY b, sensor_id
                     ORDER BY b ASC;
@@ -1860,6 +1973,34 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     long b = reader.GetInt64(0);
                     string sid = reader.GetString(1);
                     double avgVal = Math.Round(reader.GetDouble(2), 2);
+
+                    if (TryParseGpuAdapterSensorId(sid, out string adapterId, out string metricSuffix))
+                    {
+                        if (!TelemetryPersistenceExtractor.IsVerifiedPersistentGpuHardwareId(adapterId))
+                        {
+                            continue;
+                        }
+                        if (metricSuffix == "temperature")
+                        {
+                            if (!gpuTempsByBucket.TryGetValue(b, out var tMap))
+                            {
+                                tMap = new Dictionary<string, double?>(StringComparer.OrdinalIgnoreCase);
+                                gpuTempsByBucket[b] = tMap;
+                            }
+                            tMap[adapterId] = avgVal;
+                        }
+                        else if (metricSuffix == "utilization")
+                        {
+                            if (!gpuUtilsByBucket.TryGetValue(b, out var uMap))
+                            {
+                                uMap = new Dictionary<string, double?>(StringComparer.OrdinalIgnoreCase);
+                                gpuUtilsByBucket[b] = uMap;
+                            }
+                            uMap[adapterId] = avgVal;
+                        }
+                        continue;
+                    }
+
                     if (!byBucket.TryGetValue(b, out var map))
                     {
                         map = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -1869,7 +2010,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 }
             }
 
-            // 4. Build points preserving missing-data gaps whenever buckets jump by > 2 * bucketMs.
+            // 5. Build points preserving missing-data gaps whenever buckets jump by > 2 * bucketMs.
             var points = new List<HistorySamplePoint>(bucketList.Count + 16);
             long gapThreshold = Math.Max(bucketMs * 2, 90_000L);
 
@@ -1883,38 +2024,77 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 }
 
                 byBucket.TryGetValue(b, out var map);
+                gpuTempsByBucket.TryGetValue(b, out var tByDevice);
+                gpuUtilsByBucket.TryGetValue(b, out var uByDevice);
+
                 double? cpuT = GetOpt(map, "cpu:temperature:primary");
                 double? cpuU = GetOpt(map, "cpu:utilization:total");
-                double? igpuT = GetOpt(map, "gpu:integrated:temperature");
-                double? igpuU = GetOpt(map, "gpu:integrated:utilization");
-                double? dgpuT = GetOpt(map, "gpu:dedicated:temperature");
-                double? dgpuU = GetOpt(map, "gpu:dedicated:utilization");
+                double? igpuT = GetOpt(map, "gpu:integrated:temperature")
+                    ?? (singleIntegratedId is not null && tByDevice is not null && tByDevice.TryGetValue(singleIntegratedId, out double? siT) ? siT : null);
+                double? igpuU = GetOpt(map, "gpu:integrated:utilization")
+                    ?? (singleIntegratedId is not null && uByDevice is not null && uByDevice.TryGetValue(singleIntegratedId, out double? siU) ? siU : null);
+                double? dgpuT = GetOpt(map, "gpu:dedicated:temperature")
+                    ?? (singleDedicatedId is not null && tByDevice is not null && tByDevice.TryGetValue(singleDedicatedId, out double? sdT) ? sdT : null);
+                double? dgpuU = GetOpt(map, "gpu:dedicated:utilization")
+                    ?? (singleDedicatedId is not null && uByDevice is not null && uByDevice.TryGetValue(singleDedicatedId, out double? sdU) ? sdU : null);
                 double? memU = GetOpt(map, "memory:utilization");
 
                 points.Add(new HistorySamplePoint(
                     Timestamp: DateTimeOffset.FromUnixTimeMilliseconds(b),
                     CpuTemperature: cpuT,
                     CpuUtilization: cpuU,
-                    PrimaryGpuTemperature: dgpuT ?? igpuT,
-                    PrimaryGpuUtilization: dgpuU ?? igpuU,
+                    PrimaryGpuTemperature: dgpuT ?? igpuT ?? tByDevice?.Values.FirstOrDefault(v => v.HasValue),
+                    PrimaryGpuUtilization: dgpuU ?? igpuU ?? uByDevice?.Values.FirstOrDefault(v => v.HasValue),
                     MemoryUtilization: memU,
                     IntegratedGpuTemperature: igpuT,
                     IntegratedGpuUtilization: igpuU,
                     DedicatedGpuTemperature: dgpuT,
-                    DedicatedGpuUtilization: dgpuU));
+                    DedicatedGpuUtilization: dgpuU,
+                    GpuTemperaturesByDeviceId: tByDevice,
+                    GpuUtilizationsByDeviceId: uByDevice));
             }
 
-            // 5. Compute exact statistics directly over raw valid persisted samples (not distorted by downsampling).
+            // 6. Compute exact statistics directly over raw valid persisted samples (V-19 per-adapter + V-25 latest-tick Current).
             var stats = new Dictionary<string, MetricSessionStats>(StringComparer.Ordinal)
             {
-                ["cpu:temperature"] = QueryExactSensorStats(conn, "cpu:temperature:primary", "cpu:temperature", "°C", "CPU", cutoffMs, endMs),
-                ["cpu:utilization"] = QueryExactSensorStats(conn, "cpu:utilization:total", "cpu:utilization", "%", "CPU", cutoffMs, endMs),
-                ["gpu:integrated:temperature"] = QueryExactSensorStats(conn, "gpu:integrated:temperature", "gpu:integrated:temperature", "°C", igpuName, cutoffMs, endMs),
-                ["gpu:integrated:utilization"] = QueryExactSensorStats(conn, "gpu:integrated:utilization", "gpu:integrated:utilization", "%", igpuName, cutoffMs, endMs),
-                ["gpu:dedicated:temperature"] = QueryExactSensorStats(conn, "gpu:dedicated:temperature", "gpu:dedicated:temperature", "°C", dgpuName, cutoffMs, endMs),
-                ["gpu:dedicated:utilization"] = QueryExactSensorStats(conn, "gpu:dedicated:utilization", "gpu:dedicated:utilization", "%", dgpuName, cutoffMs, endMs),
-                ["memory:utilization"] = QueryExactSensorStats(conn, "memory:utilization", "memory:utilization", "%", "Memory", cutoffMs, endMs)
+                ["cpu:temperature"] = QueryExactSensorStats(conn, "cpu:temperature:primary", "cpu:temperature", "°C", "CPU", cutoffMs, endMs, latestTickMs),
+                ["cpu:utilization"] = QueryExactSensorStats(conn, "cpu:utilization:total", "cpu:utilization", "%", "CPU", cutoffMs, endMs, latestTickMs),
+                ["memory:utilization"] = QueryExactSensorStats(conn, "memory:utilization", "memory:utilization", "%", "Memory", cutoffMs, endMs, latestTickMs)
             };
+
+            foreach (var (deviceId, hwName) in gpuNamesByDeviceId)
+            {
+                string tempKey = TelemetryHistoryTracker.GetGpuAdapterSensorKey(deviceId, "temperature");
+                string utilKey = TelemetryHistoryTracker.GetGpuAdapterSensorKey(deviceId, "utilization");
+                stats[tempKey] = QueryExactSensorStats(conn, tempKey, tempKey, "°C", hwName, cutoffMs, endMs, latestTickMs, hardwareId: deviceId, isLegacyRoleAggregate: false);
+                stats[utilKey] = QueryExactSensorStats(conn, utilKey, utilKey, "%", hwName, cutoffMs, endMs, latestTickMs, hardwareId: deviceId, isLegacyRoleAggregate: false);
+            }
+
+            // Preserve legacy role-level stats strictly as legacy aggregates without assigning them to individual physical devices.
+            // If no legacy rows exist and strictly 1 physical adapter holds a role, expose its stats under the role key for single-GPU summary compatibility.
+            stats["gpu:integrated:temperature"] = hasLegacyIntegrated
+                ? QueryExactSensorStats(conn, "gpu:integrated:temperature", "gpu:integrated:temperature", "°C", igpuName, cutoffMs, endMs, latestTickMs, isLegacyRoleAggregate: true)
+                : (singleIntegratedId is not null
+                    ? stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey(singleIntegratedId, "temperature")] with { SensorKey = "gpu:integrated:temperature" }
+                    : new MetricSessionStats("gpu:integrated:temperature", "°C", null, null, null, null, 0, igpuName));
+
+            stats["gpu:integrated:utilization"] = hasLegacyIntegrated
+                ? QueryExactSensorStats(conn, "gpu:integrated:utilization", "gpu:integrated:utilization", "%", igpuName, cutoffMs, endMs, latestTickMs, isLegacyRoleAggregate: true)
+                : (singleIntegratedId is not null
+                    ? stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey(singleIntegratedId, "utilization")] with { SensorKey = "gpu:integrated:utilization" }
+                    : new MetricSessionStats("gpu:integrated:utilization", "%", null, null, null, null, 0, igpuName));
+
+            stats["gpu:dedicated:temperature"] = hasLegacyDedicated
+                ? QueryExactSensorStats(conn, "gpu:dedicated:temperature", "gpu:dedicated:temperature", "°C", dgpuName, cutoffMs, endMs, latestTickMs, isLegacyRoleAggregate: true)
+                : (singleDedicatedId is not null
+                    ? stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey(singleDedicatedId, "temperature")] with { SensorKey = "gpu:dedicated:temperature" }
+                    : new MetricSessionStats("gpu:dedicated:temperature", "°C", null, null, null, null, 0, dgpuName));
+
+            stats["gpu:dedicated:utilization"] = hasLegacyDedicated
+                ? QueryExactSensorStats(conn, "gpu:dedicated:utilization", "gpu:dedicated:utilization", "%", dgpuName, cutoffMs, endMs, latestTickMs, isLegacyRoleAggregate: true)
+                : (singleDedicatedId is not null
+                    ? stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey(singleDedicatedId, "utilization")] with { SensorKey = "gpu:dedicated:utilization" }
+                    : new MetricSessionStats("gpu:dedicated:utilization", "%", null, null, null, null, 0, dgpuName));
 
             stats["gpu:primary:temperature"] = stats["gpu:dedicated:temperature"].ValidSampleCount > 0
                 ? stats["gpu:dedicated:temperature"] with { SensorKey = "gpu:primary:temperature" }
@@ -1935,7 +2115,9 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 IntegratedGpuName: igpuName,
                 DedicatedGpuName: dgpuName,
                 PrimaryGpuName: primaryGpuName,
-                IsPersisted: true);
+                IsPersisted: true,
+                GpuNamesByDeviceId: gpuNamesByDeviceId,
+                HasLegacyRoleGpuHistory: hasLegacyRoleGpuHistory);
         }
         catch (Exception ex)
         {
@@ -1951,6 +2133,56 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 Stats: new Dictionary<string, MetricSessionStats>(StringComparer.Ordinal),
                 IsPersisted: true);
         }
+    }
+
+    private static bool TryParseGpuAdapterSensorId(string sensorId, out string adapterId, out string metricSuffix)
+    {
+        const string prefix = "gpu:adapter:";
+        adapterId = string.Empty;
+        metricSuffix = string.Empty;
+        if (!sensorId.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        int lastColon = sensorId.LastIndexOf(':');
+        if (lastColon <= prefix.Length || lastColon >= sensorId.Length - 1)
+        {
+            return false;
+        }
+
+        adapterId = sensorId.Substring(prefix.Length, lastColon - prefix.Length);
+        metricSuffix = sensorId[(lastColon + 1)..];
+        return !string.IsNullOrWhiteSpace(adapterId) && !string.IsNullOrWhiteSpace(metricSuffix);
+    }
+
+    private static bool HasSamplesForSensorPrefix(SqliteConnection conn, string sensorPrefix, long cutoffMs, long endMs)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT 1
+            FROM telemetry_samples
+            WHERE sensor_id LIKE @prefix AND timestamp_ms >= @cutoff AND timestamp_ms <= @end
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@prefix", sensorPrefix + "%");
+        cmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+        cmd.Parameters.AddWithValue("@end", endMs);
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    private static long? QueryLatestTickTimestampMs(SqliteConnection conn, long cutoffMs, long endMs)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT MAX(timestamp_ms)
+            FROM telemetry_sample_ticks
+            WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end;
+            """;
+        cmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+        cmd.Parameters.AddWithValue("@end", endMs);
+        object? raw = cmd.ExecuteScalar();
+        return raw is long ts ? ts : null;
     }
 
     private static string? QueryLatestHardwareName(SqliteConnection conn, string hardwareRole, long cutoffMs, long endMs)
@@ -1976,7 +2208,10 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         string unit,
         string? hardwareName,
         long cutoffMs,
-        long endMs)
+        long endMs,
+        long? latestTickMs,
+        string? hardwareId = null,
+        bool isLegacyRoleAggregate = false)
     {
         using var aggCmd = conn.CreateCommand();
         aggCmd.CommandText = """
@@ -2006,14 +2241,16 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
         if (count == 0)
         {
-            return new MetricSessionStats(statsKey, unit, null, null, null, null, 0, hardwareName);
+            return new MetricSessionStats(statsKey, unit, null, null, null, null, 0, hardwareName, hardwareId, isLegacyRoleAggregate, null, null);
         }
 
-        double? current = null;
+        double? lastKnown = null;
+        DateTimeOffset? lastKnownTimestamp = null;
+        long? lastKnownMs = null;
         using (var lastCmd = conn.CreateCommand())
         {
             lastCmd.CommandText = """
-                SELECT value
+                SELECT value, timestamp_ms
                 FROM telemetry_samples
                 WHERE sensor_id = @sid AND timestamp_ms >= @cutoff AND timestamp_ms <= @end
                 ORDER BY timestamp_ms DESC
@@ -2022,14 +2259,41 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             lastCmd.Parameters.AddWithValue("@sid", dbSensorId);
             lastCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
             lastCmd.Parameters.AddWithValue("@end", endMs);
-            object? raw = lastCmd.ExecuteScalar();
-            if (raw is double d && double.IsFinite(d))
+            using var reader = lastCmd.ExecuteReader();
+            if (reader.Read())
             {
-                current = Math.Round(d, 2);
+                double d = reader.GetDouble(0);
+                long tsMs = reader.GetInt64(1);
+                if (double.IsFinite(d))
+                {
+                    lastKnown = Math.Round(d, 2);
+                    lastKnownMs = tsMs;
+                    lastKnownTimestamp = DateTimeOffset.FromUnixTimeMilliseconds(tsMs);
+                }
             }
         }
 
-        return new MetricSessionStats(statsKey, unit, current, min, avg, max, count, hardwareName);
+        // V-25: Current reflects strictly the latest applicable sampling tick in the window.
+        // If newer ticks exist after lastKnownMs without a valid sample for this sensor, Current is null,
+        // while Min/Avg/Max/ValidSampleCount and LastKnownValue + LastKnownTimestampUtc remain preserved.
+        double? current = lastKnown.HasValue
+            && (!latestTickMs.HasValue || (lastKnownMs.HasValue && lastKnownMs.Value >= latestTickMs.Value))
+            ? lastKnown
+            : null;
+
+        return new MetricSessionStats(
+            statsKey,
+            unit,
+            current,
+            min,
+            avg,
+            max,
+            count,
+            hardwareName,
+            hardwareId,
+            isLegacyRoleAggregate,
+            lastKnown,
+            lastKnownTimestamp);
     }
 
     public ActivityLogPageResult QueryActivityEvents(ActivityLogQuery query)

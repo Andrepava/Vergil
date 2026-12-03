@@ -514,7 +514,10 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
                         <td>{attr.name}</td>
                         <td className="font-mono tabular-nums">
                           {attr.availability === 'Available' && attr.value !== null
-                            ? `${formatNumberLocale(attr.value, Number.isInteger(attr.value) ? 0 : 1, locale)}${attr.unit ? ` ${attr.unit}` : ''}`
+                            ? attr.id === 'NVME_MEDIA_ERR' &&
+                              (activeDrive.nvmeHealth?.mediaErrorsIsApproximate || attr.value > 9007199254740992)
+                              ? `~${attr.value.toExponential(4)}`
+                              : `${formatNumberLocale(attr.value, Number.isInteger(attr.value) ? 0 : 1, locale)}${attr.unit ? ` ${attr.unit}` : ''}`
                             : '--'}
                         </td>
                         <td>

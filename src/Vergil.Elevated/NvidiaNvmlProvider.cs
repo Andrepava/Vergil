@@ -16,6 +16,8 @@ internal sealed class NvidiaNvmlProvider : IDisposable
     private const string DataSourceLabel = "Vergil.Elevated (Official NVIDIA NVML / nvml.dll)";
     private const int NvmlSuccess = 0;
     private const uint NvmlTemperatureGpu = 0;
+    private const uint NvmlTemperatureThresholdShutdown = 0;
+    private const uint NvmlTemperatureThresholdSlowdown = 1;
     private const uint NvmlClockGraphics = 0;
     private const uint NvmlClockMem = 2;
 
@@ -24,24 +26,24 @@ internal sealed class NvidiaNvmlProvider : IDisposable
     private bool _dllAvailable;
 
     public void Sample(
-        IReadOnlyDictionary<string, (string Vendor, bool IsD0)> displayD0States,
+        IReadOnlyList<AdvancedSensorProvider.DisplayAdapterPowerState> displayD0States,
         List<ElevatedGpuSensorReading> gpus,
         List<ElevatedFanReading> fans,
         List<string> notes)
     {
         // Determine NVIDIA display adapters known from Windows PnP/WMI before touching nvml.dll.
         var nvidiaAdapters = displayD0States
-            .Where(kv => kv.Value.Vendor.Equals("NVIDIA", StringComparison.OrdinalIgnoreCase))
+            .Where(a => a.Vendor.Equals("NVIDIA", StringComparison.OrdinalIgnoreCase))
             .ToList();
 
         // If Windows PnP reports all NVIDIA GPUs are currently in low-power D3 sleep, skip nvmlInit_v2 completely
         // so we do not wake the dedicated GPU on hybrid laptops.
-        if (nvidiaAdapters.Count > 0 && nvidiaAdapters.All(kv => !kv.Value.IsD0))
+        if (nvidiaAdapters.Count > 0 && nvidiaAdapters.All(a => !a.IsD0))
         {
-            foreach (var (name, _) in nvidiaAdapters)
+            foreach (var adapter in nvidiaAdapters)
             {
                 gpus.Add(new ElevatedGpuSensorReading(
-                    Name: name,
+                    Name: adapter.Name,
                     Vendor: "NVIDIA",
                     IsDedicated: true,
                     WasSkippedAsAsleep: true,
@@ -52,7 +54,12 @@ internal sealed class NvidiaNvmlProvider : IDisposable
                     MemoryClockMHz: null,
                     PowerW: null,
                     FanSpeedRpm: null,
-                    DataSource: "Windows PnP Power State (Skipped D3 Sleep)"));
+                    DataSource: "Windows PnP Power State (Skipped D3 Sleep)",
+                    PnpDeviceId: adapter.PnpDeviceId,
+                    PciBusId: adapter.PciBusId,
+                    AdapterUuid: null,
+                    PciVendorId: adapter.PciVendorId,
+                    PciDeviceId: adapter.PciDeviceId));
             }
             return;
         }
@@ -77,13 +84,14 @@ internal sealed class NvidiaNvmlProvider : IDisposable
                 }
 
                 string name = ReadDeviceName(device, i);
+                var (pciBusId, pciVenId, pciDevId) = TryReadPciInfo(device);
+                string? uuid = TryReadDeviceUuid(device);
 
-                // Double-check per-adapter PnP sleep state if multiple NVIDIA GPUs exist.
-                bool knownAsleep = nvidiaAdapters.Any(kv =>
-                    !kv.Value.IsD0
-                    && (kv.Key.Contains(name, StringComparison.OrdinalIgnoreCase)
-                        || name.Contains(kv.Key, StringComparison.OrdinalIgnoreCase)));
-                if (knownAsleep)
+                // V-19: Match per-adapter PnP power/identity strictly by PCI Bus ID (never colliding on identical names).
+                AdvancedSensorProvider.DisplayAdapterPowerState? matchedPnp = MatchDisplayAdapter(nvidiaAdapters, pciBusId, name);
+                string? pnpDeviceId = matchedPnp?.PnpDeviceId;
+
+                if (matchedPnp is { IsD0: false })
                 {
                     gpus.Add(new ElevatedGpuSensorReading(
                         Name: name,
@@ -97,7 +105,12 @@ internal sealed class NvidiaNvmlProvider : IDisposable
                         MemoryClockMHz: null,
                         PowerW: null,
                         FanSpeedRpm: null,
-                        DataSource: "Windows PnP Power State (Skipped D3 Sleep)"));
+                        DataSource: "Windows PnP Power State (Skipped D3 Sleep)",
+                        PnpDeviceId: pnpDeviceId,
+                        PciBusId: pciBusId ?? matchedPnp.PciBusId,
+                        AdapterUuid: uuid,
+                        PciVendorId: pciVenId ?? matchedPnp.PciVendorId,
+                        PciDeviceId: pciDevId ?? matchedPnp.PciDeviceId));
                     continue;
                 }
 
@@ -107,6 +120,9 @@ internal sealed class NvidiaNvmlProvider : IDisposable
                 {
                     tempC = rawTemp;
                 }
+
+                // V-28: Query device-reported NVML thermal slowdown/shutdown limit when supported by driver.
+                var (criticalTempC, criticalTempSource) = TryReadCriticalTemperatureThreshold(device);
 
                 double? coreClockMHz = null;
                 if (nvmlDeviceGetClockInfo(device, NvmlClockGraphics, out uint rawCore) == NvmlSuccess
@@ -142,7 +158,7 @@ internal sealed class NvidiaNvmlProvider : IDisposable
                 double? fanRpm = TryReadFanRpm(device);
                 if (fanRpm.HasValue)
                 {
-                    fans.Add(new ElevatedFanReading(name, "GPU Fan 0", fanRpm.Value, DataSourceLabel));
+                    fans.Add(new ElevatedFanReading(name, "GPU Fan 0", fanRpm.Value, DataSourceLabel, IsMeasuredTachometer: true));
                 }
 
                 gpus.Add(new ElevatedGpuSensorReading(
@@ -157,13 +173,115 @@ internal sealed class NvidiaNvmlProvider : IDisposable
                     MemoryClockMHz: memClockMHz,
                     PowerW: powerW,
                     FanSpeedRpm: fanRpm,
-                    DataSource: DataSourceLabel));
+                    DataSource: DataSourceLabel,
+                    PnpDeviceId: pnpDeviceId,
+                    PciBusId: pciBusId ?? matchedPnp?.PciBusId,
+                    AdapterUuid: uuid,
+                    PciVendorId: pciVenId ?? matchedPnp?.PciVendorId,
+                    PciDeviceId: pciDevId ?? matchedPnp?.PciDeviceId,
+                    CriticalTemperatureC: criticalTempC,
+                    CriticalTemperatureSource: criticalTempSource));
             }
         }
         catch (Exception ex)
         {
             notes.Add($"Official NVIDIA NVML query skipped: {ex.Message}");
         }
+    }
+
+    private static AdvancedSensorProvider.DisplayAdapterPowerState? MatchDisplayAdapter(
+        List<AdvancedSensorProvider.DisplayAdapterPowerState> nvidiaAdapters,
+        string? pciBusId,
+        string nvmlName)
+    {
+        if (!string.IsNullOrWhiteSpace(pciBusId))
+        {
+            var bdfMatches = nvidiaAdapters
+                .Where(a => !string.IsNullOrWhiteSpace(a.PciBusId)
+                    && a.PciBusId.Equals(pciBusId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (bdfMatches.Count == 1)
+            {
+                return bdfMatches[0];
+            }
+        }
+
+        // Only fall back to name if there is strictly a single NVIDIA adapter in Windows PnP.
+        if (nvidiaAdapters.Count == 1)
+        {
+            var single = nvidiaAdapters[0];
+            if (single.Name.Contains(nvmlName, StringComparison.OrdinalIgnoreCase)
+                || nvmlName.Contains(single.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                return single;
+            }
+        }
+
+        return null;
+    }
+
+    private static (string? PciBusId, uint? PciVendorId, uint? PciDeviceId) TryReadPciInfo(IntPtr device)
+    {
+        try
+        {
+            if (nvmlDeviceGetPciInfo_v3(device, out NvmlPciInfo pci) == NvmlSuccess)
+            {
+                string busId = $"{pci.Domain:x4}:{pci.Bus:x2}:{pci.Device:x2}.0";
+                uint ven = pci.PciDeviceId & 0xFFFFu;
+                uint dev = (pci.PciDeviceId >> 16) & 0xFFFFu;
+                return (busId, ven > 0 ? ven : null, dev > 0 ? dev : null);
+            }
+        }
+        catch
+        {
+            // Older NVML DLLs may not export v3; fall back cleanly.
+        }
+        return (null, null, null);
+    }
+
+    private static string? TryReadDeviceUuid(IntPtr device)
+    {
+        try
+        {
+            byte[] buf = new byte[96];
+            if (nvmlDeviceGetUUID(device, buf, (uint)buf.Length) == NvmlSuccess)
+            {
+                int nul = Array.IndexOf(buf, (byte)0);
+                string decoded = Encoding.ASCII.GetString(buf, 0, nul >= 0 ? nul : buf.Length).Trim();
+                if (!string.IsNullOrWhiteSpace(decoded))
+                {
+                    return decoded;
+                }
+            }
+        }
+        catch
+        {
+            // Optional UUID metadata.
+        }
+        return null;
+    }
+
+    private static (double? TempC, string? Source) TryReadCriticalTemperatureThreshold(IntPtr device)
+    {
+        try
+        {
+            if (nvmlDeviceGetTemperatureThreshold(device, NvmlTemperatureThresholdSlowdown, out uint slowdownC) == NvmlSuccess
+                && slowdownC >= 60 && slowdownC <= 130)
+            {
+                return (slowdownC, "Official NVIDIA NVML (Hardware Slowdown Threshold)");
+            }
+
+            if (nvmlDeviceGetTemperatureThreshold(device, NvmlTemperatureThresholdShutdown, out uint shutdownC) == NvmlSuccess
+                && shutdownC >= 60 && shutdownC <= 130)
+            {
+                return (shutdownC, "Official NVIDIA NVML (Hardware Shutdown Threshold)");
+            }
+        }
+        catch
+        {
+            // Optional device-specific thermal limit.
+        }
+        return (null, null);
     }
 
     private bool EnsureInitialized(List<string> notes)
@@ -266,6 +384,20 @@ internal sealed class NvidiaNvmlProvider : IDisposable
         public uint Speed;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    private struct NvmlPciInfo
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 16)]
+        public string BusIdLegacy;
+        public uint Domain;
+        public uint Bus;
+        public uint Device;
+        public uint PciDeviceId;
+        public uint PciSubSystemId;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string BusId;
+    }
+
     [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int nvmlInit_v2();
@@ -305,4 +437,16 @@ internal sealed class NvidiaNvmlProvider : IDisposable
     [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern int nvmlDeviceGetFanSpeedRPM(IntPtr device, ref NvmlFanSpeedInfo fanSpeed);
+
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int nvmlDeviceGetPciInfo_v3(IntPtr device, out NvmlPciInfo pci);
+
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int nvmlDeviceGetUUID(IntPtr device, [Out] byte[] uuid, uint length);
+
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int nvmlDeviceGetTemperatureThreshold(IntPtr device, uint thresholdType, out uint temp);
 }

@@ -38,7 +38,7 @@ export function CoolingHardwareView({
   snapshot: TelemetrySnapshotEnvelope;
   isAdvancedMode: boolean;
 }) {
-  const { t, language } = useI18n();
+  const { t, language, locale } = useI18n();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const cooling = snapshot.cooling;
   const cap = getCoolingCapabilitySummary(cooling);
@@ -163,6 +163,12 @@ export function CoolingHardwareView({
                 {cap.unsupportedFans.map((fan) => (
                   <div key={fan.metric.sensorId}>
                     <strong>{fan.name}:</strong> {localizeRuntimeText(language, fan.metric.reason ?? fan.metric.dataSource)}
+                    {fan.targetSpeed && fan.targetSpeed.availability === 'Available' && fan.targetSpeed.value !== null && (
+                      <span>
+                        {' '}
+                        ({t('hw.cooling.targetSpeedLabel')}: {formatNumberLocale(Math.round(fan.targetSpeed.value), 0, locale)} {fan.targetSpeed.unit})
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
@@ -273,8 +279,9 @@ export function PowerHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnv
           decimals={1}
           footerText={
             battery.fullChargeCapacity.availability === 'Available' &&
-            battery.designCapacity.availability === 'Available'
-              ? `${formatNumberLocale(Math.round(battery.fullChargeCapacity.value ?? 0), 0, locale)} / ${formatNumberLocale(Math.round(battery.designCapacity.value ?? 0), 0, locale)} mWh`
+            battery.designCapacity.availability === 'Available' &&
+            battery.fullChargeCapacity.unit === battery.designCapacity.unit
+              ? `${formatNumberLocale(Math.round(battery.fullChargeCapacity.value ?? 0), 0, locale)} / ${formatNumberLocale(Math.round(battery.designCapacity.value ?? 0), 0, locale)} ${battery.designCapacity.unit}`
               : shortDataSource(battery.batteryWear.dataSource)
           }
         />
@@ -291,6 +298,14 @@ export function PowerHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnv
           }
         />
       </section>
+
+      {battery.measurementLimitationNote && (
+        <div className="vergil-notice" role="status">
+          <span style={{ color: 'var(--text-secondary)' }}>
+            {localizeRuntimeText(language, battery.measurementLimitationNote)}
+          </span>
+        </div>
+      )}
 
       <section className="vergil-panel">
         <div className="vergil-panel-header">
@@ -322,6 +337,50 @@ export function PowerHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnv
           </div>
         </div>
       </section>
+
+      {battery.devices && (battery.devices.length > 1 || battery.hasIncompleteBatteryCoverage) && (
+        <section className="vergil-panel">
+          <div className="vergil-panel-header">
+            <h3 className="vergil-panel-title">{t('hw.power.devicesTitle')}</h3>
+            <span style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
+              {t('hw.power.devicesSub', { count: battery.detectedBatteryCount ?? battery.devices.length })}
+            </span>
+          </div>
+          <div className="vergil-table-wrap">
+            <table className="vergil-table">
+              <thead>
+                <tr>
+                  <th>{t('hw.power.colBattery')}</th>
+                  <th>{t('common.status')}</th>
+                  <th>{t('hw.power.designCap')}</th>
+                  <th>{t('hw.power.fullCap')}</th>
+                  <th>{t('hw.power.estWear')}</th>
+                  <th>{t('hw.power.rateLabel')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {battery.devices.map((dev) => (
+                  <tr key={dev.deviceId} title={dev.observationFailureReason ?? undefined}>
+                    <td>
+                      <div style={{ fontWeight: 500 }}>{dev.name}</div>
+                      <div style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                        {dev.deviceId}
+                        {dev.chemistry ? ` · ${dev.chemistry}` : ''}
+                        {dev.observationFailed && dev.observationFailureReason ? ` · ${dev.observationFailureReason}` : ''}
+                      </div>
+                    </td>
+                    <td>{dev.observationFailed ? t('common.unavailable') : dev.chargeState}</td>
+                    <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.designCapacity, 0, unitSystem, locale)}</td>
+                    <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.fullChargeCapacity, 0, unitSystem, locale)}</td>
+                    <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.batteryWear, 1, unitSystem, locale)}</td>
+                    <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.powerRate, 1, unitSystem, locale)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </>
   );
 }

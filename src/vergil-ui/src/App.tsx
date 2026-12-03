@@ -6,8 +6,6 @@ import type {
   AppSettingsUpdateRequest,
   DefenderStatus,
   HistoryRange,
-  HistorySamplePoint,
-  MetricSessionStats,
   MonitoringMode,
   MonitoringModeStatus,
   NotificationCenterSnapshot,
@@ -15,6 +13,11 @@ import type {
   SettingsStatePayload,
   TelemetrySnapshotEnvelope
 } from './types/telemetry';
+import {
+  createHistoryRequestCoordinator,
+  createInitialHistoryState,
+  type HistoryViewState
+} from './utils/historyRequestController';
 import {
   clearAllNotifications,
   dismissNotification,
@@ -103,61 +106,6 @@ const EMPTY_NOTIFICATIONS: NotificationCenterSnapshot = {
   items: []
 };
 
-const RANGE_WINDOW_MS: Record<string, number> = {
-  '5m': 5 * 60 * 1000,
-  '15m': 15 * 60 * 1000,
-  '1h': 60 * 60 * 1000
-};
-
-function computeWindowStats(points: HistorySamplePoint[]): Record<string, MetricSessionStats> {
-  const calc = (key: string, unit: string, accessor: (p: HistorySamplePoint) => number | null): MetricSessionStats => {
-    let current: number | null = null;
-    let min = Infinity;
-    let max = -Infinity;
-    let sum = 0;
-    let count = 0;
-
-    for (const p of points) {
-      const v = accessor(p);
-      if (v !== null && Number.isFinite(v)) {
-        current = v;
-        if (v < min) min = v;
-        if (v > max) max = v;
-        sum += v;
-        count++;
-      } else {
-        current = null;
-      }
-    }
-
-    if (count === 0) {
-      return { sensorKey: key, unit, current: null, min: null, avg: null, max: null, validSampleCount: 0 };
-    }
-
-    return {
-      sensorKey: key,
-      unit,
-      current,
-      min,
-      avg: sum / count,
-      max,
-      validSampleCount: count
-    };
-  };
-
-  return {
-    'cpu:temperature': calc('cpu:temperature', '°C', (p) => p.cpuTemperature),
-    'cpu:utilization': calc('cpu:utilization', '%', (p) => p.cpuUtilization),
-    'gpu:primary:temperature': calc('gpu:primary:temperature', '°C', (p) => p.primaryGpuTemperature),
-    'gpu:primary:utilization': calc('gpu:primary:utilization', '%', (p) => p.primaryGpuUtilization),
-    'gpu:integrated:temperature': calc('gpu:integrated:temperature', '°C', (p) => p.integratedGpuTemperature ?? null),
-    'gpu:integrated:utilization': calc('gpu:integrated:utilization', '%', (p) => p.integratedGpuUtilization ?? null),
-    'gpu:dedicated:temperature': calc('gpu:dedicated:temperature', '°C', (p) => p.dedicatedGpuTemperature ?? null),
-    'gpu:dedicated:utilization': calc('gpu:dedicated:utilization', '%', (p) => p.dedicatedGpuUtilization ?? null),
-    'memory:utilization': calc('memory:utilization', '%', (p) => p.memoryUtilization)
-  };
-}
-
 export function App() {
   const hostAvailable = isWebViewHostAvailable();
 
@@ -175,13 +123,7 @@ export function App() {
 
   // Single shared telemetry state across all views (zero duplicate polling)
   const [snapshot, setSnapshot] = useState<TelemetrySnapshotEnvelope | null>(null);
-  const [selectedRange, setSelectedRange] = useState<HistoryRange>('15m');
-  const [historyPoints, setHistoryPoints] = useState<HistorySamplePoint[]>([]);
-  const [isRangeAvailable, setIsRangeAvailable] = useState<boolean>(true);
-  const [rangeUnavailableReason, setRangeUnavailableReason] = useState<string | null>(null);
-  const [rangeStats, setRangeStats] = useState<Record<string, MetricSessionStats>>({});
-  const [historyIntegratedGpuName, setHistoryIntegratedGpuName] = useState<string | null>(null);
-  const [historyDedicatedGpuName, setHistoryDedicatedGpuName] = useState<string | null>(null);
+  const [historyState, setHistoryState] = useState<HistoryViewState>(() => createInitialHistoryState('15m'));
   const [recentEvents, setRecentEvents] = useState<ActivityEventRecord[]>([]);
   const [processes, setProcesses] = useState<ProcessTelemetry | null>(null);
   const [modeStatus, setModeStatus] = useState<MonitoringModeStatus | null>(null);
@@ -189,8 +131,14 @@ export function App() {
   const [defenderStatus, setDefenderStatus] = useState<DefenderStatus | null>(null);
   const [defenderLoading, setDefenderLoading] = useState(false);
 
-  const selectedRangeRef = useRef<HistoryRange>(selectedRange);
-  selectedRangeRef.current = selectedRange;
+  const historyCoordinatorRef = useRef<ReturnType<typeof createHistoryRequestCoordinator> | null>(null);
+  if (!historyCoordinatorRef.current) {
+    historyCoordinatorRef.current = createHistoryRequestCoordinator(
+      (range) => requestTelemetryHistory(range),
+      (next) => setHistoryState(next),
+      '15m'
+    );
+  }
 
   const refreshRecentEvents = useCallback(async () => {
     if (!hostAvailable) return;
@@ -201,19 +149,7 @@ export function App() {
   }, [hostAvailable]);
 
   const loadHistoryRange = useCallback(async (range: HistoryRange) => {
-    const resp = await requestTelemetryHistory(range);
-    if (!resp) {
-      setIsRangeAvailable(true);
-      setRangeUnavailableReason(null);
-      return;
-    }
-
-    setIsRangeAvailable(resp.isAvailable);
-    setRangeUnavailableReason(resp.unavailableReason);
-    setHistoryPoints(resp.points);
-    setRangeStats(resp.stats);
-    setHistoryIntegratedGpuName(resp.integratedGpuName ?? null);
-    setHistoryDedicatedGpuName(resp.dedicatedGpuName ?? null);
+    await historyCoordinatorRef.current!.requestRange(range);
   }, []);
 
   // Single mount-time subscription for metadata, settings, notifications, and live snapshots
@@ -248,29 +184,18 @@ export function App() {
       }
     });
 
-    void loadHistoryRange(selectedRangeRef.current);
+    void loadHistoryRange(historyCoordinatorRef.current!.getState().selectedRange);
     void refreshRecentEvents();
 
     const unsubTelemetry = subscribeTelemetrySnapshots((incoming) => {
       setSnapshot(incoming);
-
-      const range = selectedRangeRef.current;
-      const windowMs = RANGE_WINDOW_MS[range];
-      if (!windowMs || !incoming.latestHistoryPoint) {
-        return;
-      }
-
-      setHistoryPoints((prev) => {
-        const point = incoming.latestHistoryPoint;
-        if (prev.length > 0 && prev[prev.length - 1].timestamp === point.timestamp) {
-          return prev;
+      const liveGpuNames: Record<string, string> = {};
+      for (const g of incoming.gpus ?? []) {
+        if (g.deviceId && g.name) {
+          liveGpuNames[g.deviceId] = g.name;
         }
-        const cutoffMs = new Date(point.timestamp).getTime() - windowMs;
-        const next = [...prev, point].filter((p) => new Date(p.timestamp).getTime() >= cutoffMs);
-        const bounded = next.length > 1800 ? next.slice(next.length - 1800) : next;
-        setRangeStats(computeWindowStats(bounded));
-        return bounded;
-      });
+      }
+      historyCoordinatorRef.current?.ingestLiveSample(incoming.latestHistoryPoint, liveGpuNames);
     });
 
     const unsubNotifications = subscribeNotifications((incoming) => {
@@ -379,12 +304,10 @@ export function App() {
 
   const handleSelectRange = useCallback(
     (range: HistoryRange) => {
-      setSelectedRange(range);
       if (hostAvailable) {
         void loadHistoryRange(range);
       } else {
-        setIsRangeAvailable(true);
-        setRangeUnavailableReason(null);
+        historyCoordinatorRef.current?.resetNoHost(range);
       }
     },
     [hostAvailable, loadHistoryRange]
@@ -480,14 +403,14 @@ export function App() {
             snapshot={snapshot}
             modeStatus={modeStatus}
             hostAvailable={hostAvailable}
-            selectedRange={selectedRange}
+            selectedRange={historyState.selectedRange}
             onSelectRange={handleSelectRange}
-            historyPoints={historyPoints}
-            isRangeAvailable={isRangeAvailable}
-            rangeUnavailableReason={rangeUnavailableReason}
-            rangeStats={rangeStats}
-            historyIntegratedGpuName={historyIntegratedGpuName}
-            historyDedicatedGpuName={historyDedicatedGpuName}
+            historyPoints={historyState.points}
+            isRangeAvailable={historyState.isRangeAvailable}
+            rangeUnavailableReason={historyState.errorMessage ?? historyState.unavailableReason}
+            rangeStats={historyState.stats}
+            historyIntegratedGpuName={historyState.integratedGpuName}
+            historyDedicatedGpuName={historyState.dedicatedGpuName}
             recentEvents={recentEvents}
           />
         )}
@@ -498,12 +421,12 @@ export function App() {
             snapshot={snapshot}
             modeStatus={modeStatus}
             hostAvailable={hostAvailable}
-            selectedRange={selectedRange}
+            selectedRange={historyState.selectedRange}
             onSelectRange={handleSelectRange}
-            historyPoints={historyPoints}
-            isRangeAvailable={isRangeAvailable}
-            rangeUnavailableReason={rangeUnavailableReason}
-            rangeStats={rangeStats}
+            historyPoints={historyState.points}
+            isRangeAvailable={historyState.isRangeAvailable}
+            rangeUnavailableReason={historyState.errorMessage ?? historyState.unavailableReason}
+            rangeStats={historyState.stats}
             processes={processes}
           />
         )}
@@ -551,7 +474,7 @@ export function App() {
             onUpdateSettings={handleUpdateSettings}
             onChangeMonitoringMode={handleChangeMonitoringMode}
             onStorageCleared={() => {
-              void loadHistoryRange(selectedRangeRef.current);
+              void loadHistoryRange(historyCoordinatorRef.current!.getState().selectedRange);
               void refreshRecentEvents();
             }}
           />

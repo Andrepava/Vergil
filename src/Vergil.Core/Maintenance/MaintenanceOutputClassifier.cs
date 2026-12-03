@@ -133,25 +133,53 @@ public static partial class MaintenanceOutputClassifier
             || lower.Contains("impossibile ripristinare alcuni", StringComparison.Ordinal)
             || lower.Contains("einige der dateien konnten nicht repariert werden", StringComparison.Ordinal)
             || lower.Contains("n'a pas pu réparer certains d'entre eux", StringComparison.Ordinal)
-            || lower.Contains("no pudo reparar algunos de ellos", StringComparison.Ordinal);
+            || lower.Contains("no pudo reparar algunos de ellos", StringComparison.Ordinal)
+            || lower.Contains("não conseguiu corrigir alguns deles", StringComparison.Ordinal);
 
         bool repaired =
             lower.Contains("successfully repaired them", StringComparison.Ordinal)
-            || lower.Contains("ripristinati", StringComparison.Ordinal) && !unableToFixSome
-            || lower.Contains("erfolgreich repariert", StringComparison.Ordinal)
-            || lower.Contains("les a correctement réparés", StringComparison.Ordinal)
-            || lower.Contains("los reparó correctamente", StringComparison.Ordinal);
+            || (lower.Contains("ripristinati", StringComparison.Ordinal) && !unableToFixSome)
+            || (lower.Contains("erfolgreich repariert", StringComparison.Ordinal) && !unableToFixSome)
+            || (lower.Contains("les a correctement réparés", StringComparison.Ordinal) && !unableToFixSome)
+            || (lower.Contains("los reparó correctamente", StringComparison.Ordinal) && !unableToFixSome)
+            || (lower.Contains("os reparou com êxito", StringComparison.Ordinal) && !unableToFixSome);
 
         bool clean =
             lower.Contains("did not find any integrity violations", StringComparison.Ordinal)
             || lower.Contains("nessuna violazione di integrit", StringComparison.Ordinal)
             || lower.Contains("keine integritätsverletzungen gefunden", StringComparison.Ordinal)
             || lower.Contains("n'a trouvé aucune violation d'intégrité", StringComparison.Ordinal)
-            || lower.Contains("no encontró ninguna infracción de integridad", StringComparison.Ordinal);
+            || lower.Contains("aucune violation d'intégrité", StringComparison.Ordinal)
+            || lower.Contains("no encontró ninguna infracción de integridad", StringComparison.Ordinal)
+            || lower.Contains("não encontrou nenhuma violação de integridade", StringComparison.Ordinal);
 
         bool couldNotPerform =
             lower.Contains("could not perform the requested operation", StringComparison.Ordinal)
-            || lower.Contains("impossibile eseguire l'operazione richiesta", StringComparison.Ordinal);
+            || lower.Contains("impossibile eseguire l'operazione richiesta", StringComparison.Ordinal)
+            || lower.Contains("konnte den angeforderten vorgang nicht ausführen", StringComparison.Ordinal)
+            || lower.Contains("n'a pas pu exécuter l'opération demandée", StringComparison.Ordinal)
+            || lower.Contains("no pudo realizar la operación solicitada", StringComparison.Ordinal)
+            || lower.Contains("não pôde executar a operação solicitada", StringComparison.Ordinal);
+
+        // V-23: Explicit failure precedence first.
+        if (couldNotPerform || exitCode != 0)
+        {
+            return new ClassifiedMaintenanceOutput(
+                MaintenanceOperationStatus.Failed,
+                RestartRecommended: false,
+                Summary: $"SFC /scannow did not complete cleanly (exit code {exitCode}).",
+                Details: [string.IsNullOrWhiteSpace(text) ? $"SFC exited with code {exitCode}." : Truncate(text, 400)]);
+        }
+
+        // Conflicting clean vs repair/corruption statements -> conservative Inconclusive.
+        if (clean && (unableToFixSome || repaired))
+        {
+            return new ClassifiedMaintenanceOutput(
+                MaintenanceOperationStatus.Inconclusive,
+                RestartRecommended: false,
+                Summary: "SFC /scannow output contained conflicting clean and corruption/repair statements.",
+                Details: ["Review the captured command output excerpt or C:\\Windows\\Logs\\CBS\\CBS.log directly."]);
+        }
 
         if (unableToFixSome)
         {
@@ -177,15 +205,6 @@ public static partial class MaintenanceOutputClassifier
                     "Protected Windows system files were restored. A manual system restart is recommended to ensure all repaired binaries are loaded cleanly.",
                     "Detailed logs are stored in C:\\Windows\\Logs\\CBS\\CBS.log."
                 ]);
-        }
-
-        if (couldNotPerform || exitCode != 0)
-        {
-            return new ClassifiedMaintenanceOutput(
-                MaintenanceOperationStatus.Failed,
-                RestartRecommended: false,
-                Summary: $"SFC /scannow did not complete cleanly (exit code {exitCode}).",
-                Details: [string.IsNullOrWhiteSpace(text) ? $"SFC exited with code {exitCode}." : Truncate(text, 400)]);
         }
 
         if (clean)
