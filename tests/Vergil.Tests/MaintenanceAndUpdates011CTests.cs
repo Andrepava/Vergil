@@ -283,19 +283,23 @@ public sealed class MaintenanceAndUpdates011CTests
             Assert.Equal(unchecked((int)0x80070005), res.ExitCode);
         }
 
-        // 4. E_UNEXPECTED with live post-operation 0 items -> Skipped (confirmed live already empty, never inferred from preview)!
+        // 4. E_UNEXPECTED with live post-operation 0 items -> Inconclusive (NEVER AlreadyEmpty/Skipped or Completed)!
         int seq4 = 0;
-        var alreadyEmptyProvider = new WindowsRecycleBinProvider(
+        var unexpectedThenEmptyProvider = new WindowsRecycleBinProvider(
             queryOverride: () => ++seq4 == 1 ? (0, 3, 2048) : (0, 0, 0),
             emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultUnexpected);
-        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: alreadyEmptyProvider))
+        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: unexpectedThenEmptyProvider))
         {
             MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
             Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, true, prev.RecycleBinPreview!.PreviewId)).Started);
             await WaitForMaintenanceIdleAsync(svc);
 
             MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
-            Assert.Equal(MaintenanceOperationStatus.Skipped, res.Status);
+            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
+            Assert.NotEqual(MaintenanceOperationStatus.Skipped, res.Status);
+            Assert.NotEqual(MaintenanceOperationStatus.Completed, res.Status);
+            Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
+            Assert.False(res.DeletionMetricsAvailable);
             Assert.Equal(0, res.DeletedFileCount);
             Assert.Equal(0, res.DeletedBytes);
         }
@@ -317,6 +321,268 @@ public sealed class MaintenanceAndUpdates011CTests
         using (var throwService = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: throwingProvider))
         {
             Assert.False(throwService.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty).Ok);
+        }
+    }
+
+    [Fact]
+    public async Task Task011F_RecycleBin_EUnexpectedWithVerifiedEmptyPostObservation_IsInconclusiveAndNeverAlreadyEmpty()
+    {
+        string dbPath = CreateTempDbPath("011f-eunexpected-empty.db");
+        try
+        {
+            using var store = new SqlitePersistenceStore(dbPath);
+            int querySeq = 0;
+            var provider = new WindowsRecycleBinProvider(
+                queryOverride: () => ++querySeq == 1 ? (0, 4, 4096) : (0, 0, 0),
+                emptyOverride: (_, _, flags) =>
+                {
+                    Assert.Equal(0u, flags & WindowsRecycleBinProvider.SherbNoConfirmationFlag);
+                    return WindowsRecycleBinProvider.HResultUnexpected;
+                });
+
+            // Direct provider classification check
+            RecycleBinEmptyResult direct = WindowsRecycleBinProvider.ClassifyShellOutcome(
+                emptyHr: WindowsRecycleBinProvider.HResultUnexpected,
+                flagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
+                postQuerySucceeded: true,
+                postItemCount: 0,
+                postSizeBytes: 0,
+                postQueryHr: WindowsRecycleBinProvider.HResultOk);
+
+            Assert.Equal(RecycleBinEmptyDisposition.IndeterminateOrPartial, direct.Disposition);
+            Assert.NotEqual(RecycleBinEmptyDisposition.AlreadyEmpty, direct.Disposition);
+            Assert.NotEqual(RecycleBinEmptyDisposition.Completed, direct.Disposition);
+            Assert.NotEqual(RecycleBinEmptyDisposition.Cancelled, direct.Disposition);
+            Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, direct.HResult);
+            Assert.True(direct.PostQuerySucceeded);
+            Assert.Equal(0, direct.PostItemCount);
+            Assert.Equal(0, direct.PostSizeBytes);
+            Assert.Equal(WindowsRecycleBinProvider.HResultOk, direct.PostQueryHResult);
+            Assert.Contains("0x8000FFFF", direct.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("does not prove", direct.Message, StringComparison.OrdinalIgnoreCase);
+
+            // End-to-end MaintenanceService & activity log check
+            using var svc = new MaintenanceService(
+                new InertElevatedClient(),
+                persistenceStore: store,
+                activitySink: store,
+                recycleBinProvider: provider);
+
+            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+            Assert.True(prev.Ok);
+            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
+            await WaitForMaintenanceIdleAsync(svc);
+
+            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
+            Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
+            Assert.False(res.DeletionMetricsAvailable);
+            Assert.Equal(0, res.DeletedFileCount);
+            Assert.Equal(0, res.DeletedBytes);
+            Assert.Equal(0, res.FailedCount);
+            Assert.Contains("0x8000FFFF", res.Summary, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(res.Details, d => d.Contains("Live post-operation observation: 0 item(s) remaining", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(res.Details, d => d.Contains("0x8000FFFF", StringComparison.OrdinalIgnoreCase));
+
+            await store.FlushAsync();
+            ActivityLogPageResult activity = store.QueryActivityEvents(new ActivityLogQuery(Category: "maintenance", PageSize: 10));
+            Assert.Contains(activity.Items, e =>
+                e.EventType == "maintenance:finished"
+                && e.Result == ActivityResult.Warning
+                && e.Details is not null
+                && e.Details.Contains("DeletedFiles=unavailable", StringComparison.Ordinal)
+                && e.Details.Contains("DeletedBytes=unavailable", StringComparison.Ordinal));
+            Assert.DoesNotContain(activity.Items, e => e.EventType is "maintenance:completed" or "maintenance:skipped");
+        }
+        finally
+        {
+            CleanupDbPath(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task Task011F_RecycleBin_EUnexpectedWithNonEmptyPostObservation_IsFailedAndPreservesEvidence()
+    {
+        int querySeq = 0;
+        var provider = new WindowsRecycleBinProvider(
+            queryOverride: () => ++querySeq == 1 ? (0, 5, 8192) : (0, 5, 8192),
+            emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultUnexpected);
+
+        RecycleBinEmptyResult direct = WindowsRecycleBinProvider.ClassifyShellOutcome(
+            emptyHr: WindowsRecycleBinProvider.HResultUnexpected,
+            flagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
+            postQuerySucceeded: true,
+            postItemCount: 5,
+            postSizeBytes: 8192,
+            postQueryHr: WindowsRecycleBinProvider.HResultOk);
+
+        Assert.Equal(RecycleBinEmptyDisposition.Failed, direct.Disposition);
+        Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, direct.HResult);
+        Assert.True(direct.PostQuerySucceeded);
+        Assert.Equal(5, direct.PostItemCount);
+        Assert.Equal(8192, direct.PostSizeBytes);
+        Assert.Contains("0x8000FFFF", direct.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("5", direct.Message, StringComparison.Ordinal);
+
+        using var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: provider);
+        MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+        Assert.True(prev.Ok);
+        Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
+        await WaitForMaintenanceIdleAsync(svc);
+
+        MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+        Assert.Equal(MaintenanceOperationStatus.Failed, res.Status);
+        Assert.Equal(1, res.FailedCount);
+        Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
+        Assert.False(res.DeletionMetricsAvailable);
+        Assert.Equal(0, res.DeletedFileCount);
+        Assert.Equal(0, res.DeletedBytes);
+        Assert.Contains("0x8000FFFF", res.Summary, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(res.Details, d => d.Contains("Live post-operation observation: 5 item(s) remaining", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Task011F_RecycleBin_EUnexpectedWithUnavailablePostObservation_IsFailedAndPreservesBothHResults()
+    {
+        const int postQueryAccessDenied = unchecked((int)0x80070005);
+        int querySeq = 0;
+        var provider = new WindowsRecycleBinProvider(
+            queryOverride: () => ++querySeq == 1 ? (0, 2, 1024) : (postQueryAccessDenied, 0, 0),
+            emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultUnexpected);
+
+        RecycleBinEmptyResult direct = WindowsRecycleBinProvider.ClassifyShellOutcome(
+            emptyHr: WindowsRecycleBinProvider.HResultUnexpected,
+            flagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
+            postQuerySucceeded: false,
+            postItemCount: null,
+            postSizeBytes: null,
+            postQueryHr: postQueryAccessDenied);
+
+        Assert.Equal(RecycleBinEmptyDisposition.Failed, direct.Disposition);
+        Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, direct.HResult);
+        Assert.False(direct.PostQuerySucceeded);
+        Assert.Null(direct.PostItemCount);
+        Assert.Null(direct.PostSizeBytes);
+        Assert.Equal(postQueryAccessDenied, direct.PostQueryHResult);
+        Assert.Contains("0x8000FFFF", direct.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("0x80070005", direct.Message, StringComparison.OrdinalIgnoreCase);
+
+        using var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: provider);
+        MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+        Assert.True(prev.Ok);
+        Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
+        await WaitForMaintenanceIdleAsync(svc);
+
+        MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+        Assert.Equal(MaintenanceOperationStatus.Failed, res.Status);
+        Assert.Equal(1, res.FailedCount);
+        Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
+        Assert.False(res.DeletionMetricsAvailable);
+        Assert.Equal(0, res.DeletedFileCount);
+        Assert.Equal(0, res.DeletedBytes);
+        Assert.Contains("0x8000FFFF", res.Summary, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("0x80070005", res.Summary, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(res.Details, d => d.Contains("0x80070005", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Task011F_RecycleBin_UnsupportedAlreadyEmptyDisposition_IsClassifiedConservativelyWithoutVerifiedMetrics()
+    {
+        // 1. AlreadyEmpty + S_OK + 0-item post-operation observation only establishes Shell S_OK and final state,
+        // NOT an already-empty initial state -> MUST classify conservatively as Inconclusive with unavailable deletion metrics (NEVER Skipped or Completed).
+        var alreadyEmptyWithOkProvider = new FixedDispositionRecycleBinProvider(
+            previewItems: 0,
+            previewBytes: 0,
+            emptyResult: new RecycleBinEmptyResult(
+                Disposition: RecycleBinEmptyDisposition.AlreadyEmpty,
+                HResult: WindowsRecycleBinProvider.HResultOk,
+                NativeConfirmationRequired: true,
+                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
+                PostQuerySucceeded: true,
+                PostItemCount: 0,
+                PostSizeBytes: 0,
+                PostQueryHResult: WindowsRecycleBinProvider.HResultOk,
+                Message: "Unsupported already-empty claim with S_OK."));
+
+        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: alreadyEmptyWithOkProvider))
+        {
+            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+            Assert.True(prev.Ok);
+            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
+            await WaitForMaintenanceIdleAsync(svc);
+
+            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
+            Assert.NotEqual(MaintenanceOperationStatus.Skipped, res.Status);
+            Assert.NotEqual(MaintenanceOperationStatus.Completed, res.Status);
+            Assert.Equal(WindowsRecycleBinProvider.HResultOk, res.ExitCode);
+            Assert.False(res.DeletionMetricsAvailable);
+            Assert.Equal(0, res.DeletedFileCount);
+            Assert.Equal(0, res.DeletedBytes);
+            Assert.Equal(0, res.FailedCount);
+            Assert.Contains("does not establish", res.Summary, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("0x00000000", res.Summary, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(res.Details, d => d.Contains("does not establish", StringComparison.OrdinalIgnoreCase) || d.Contains("not supported by independent initial-state evidence", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 2. AlreadyEmpty + E_UNEXPECTED + 0-item post-operation observation -> Inconclusive with unavailable deletion metrics.
+        var alreadyEmptyWithUnexpectedProvider = new FixedDispositionRecycleBinProvider(
+            previewItems: 2,
+            previewBytes: 1024,
+            emptyResult: new RecycleBinEmptyResult(
+                Disposition: RecycleBinEmptyDisposition.AlreadyEmpty,
+                HResult: WindowsRecycleBinProvider.HResultUnexpected,
+                NativeConfirmationRequired: true,
+                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
+                PostQuerySucceeded: true,
+                PostItemCount: 0,
+                PostSizeBytes: 0,
+                PostQueryHResult: WindowsRecycleBinProvider.HResultOk,
+                Message: "Unsupported already-empty claim from E_UNEXPECTED."));
+
+        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: alreadyEmptyWithUnexpectedProvider))
+        {
+            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+            Assert.True(prev.Ok);
+            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
+            await WaitForMaintenanceIdleAsync(svc);
+
+            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
+            Assert.NotEqual(MaintenanceOperationStatus.Skipped, res.Status);
+            Assert.False(res.DeletionMetricsAvailable);
+            Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
+            Assert.Contains("0x8000FFFF", res.Summary, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 3. AlreadyEmpty contradicted by nonempty post-operation observation -> Failed with unavailable deletion metrics.
+        var alreadyEmptyWithRemainingItemsProvider = new FixedDispositionRecycleBinProvider(
+            previewItems: 2,
+            previewBytes: 1024,
+            emptyResult: new RecycleBinEmptyResult(
+                Disposition: RecycleBinEmptyDisposition.AlreadyEmpty,
+                HResult: WindowsRecycleBinProvider.HResultOk,
+                NativeConfirmationRequired: true,
+                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
+                PostQuerySucceeded: true,
+                PostItemCount: 3,
+                PostSizeBytes: 2048,
+                PostQueryHResult: WindowsRecycleBinProvider.HResultOk,
+                Message: "Contradicted already-empty claim."));
+
+        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: alreadyEmptyWithRemainingItemsProvider))
+        {
+            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+            Assert.True(prev.Ok);
+            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
+            await WaitForMaintenanceIdleAsync(svc);
+
+            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+            Assert.Equal(MaintenanceOperationStatus.Failed, res.Status);
+            Assert.Equal(1, res.FailedCount);
+            Assert.False(res.DeletionMetricsAvailable);
+            Assert.Equal(0, res.DeletedFileCount);
+            Assert.Equal(0, res.DeletedBytes);
         }
     }
 
@@ -1605,6 +1871,29 @@ public sealed class MaintenanceAndUpdates011CTests
                 Message: "Opened the native Windows Recycle Bin interface. VERGIL did not delete or empty any items.",
                 FollowUpInstructions: "Review live items in Windows Recycle Bin directly.");
         }
+    }
+
+    private sealed class FixedDispositionRecycleBinProvider(
+        long previewItems,
+        long previewBytes,
+        RecycleBinEmptyResult emptyResult) : IRecycleBinProvider
+    {
+        public RecycleBinPreview QueryPreview() =>
+            new(
+                Guid.NewGuid().ToString("N")[..12],
+                DateTimeOffset.UtcNow,
+                previewItems,
+                previewBytes,
+                IsAvailable: true,
+                UnavailableReason: null,
+                IsSnapshotEstimate: true,
+                DirectPurgeWithheld: false,
+                SnapshotDisclaimer: WindowsRecycleBinProvider.DefaultSnapshotDisclaimer);
+
+        public RecycleBinEmptyResult EmptyRecycleBin() => emptyResult;
+
+        public RecycleBinNativeOpenResult OpenNativeRecycleBin() =>
+            new(true, "Opened the native Windows Recycle Bin interface. VERGIL did not delete or empty any items.");
     }
 
     private sealed class InertElevatedClient : IElevatedDiagnosticsClient

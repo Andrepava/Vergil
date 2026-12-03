@@ -264,7 +264,7 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
             if (postQuerySucceeded && postItemCount == 0)
             {
                 return new RecycleBinEmptyResult(
-                    Disposition: RecycleBinEmptyDisposition.AlreadyEmpty,
+                    Disposition: RecycleBinEmptyDisposition.IndeterminateOrPartial,
                     HResult: emptyHr,
                     NativeConfirmationRequired: true,
                     ShellFlagsUsed: flagsUsed,
@@ -272,21 +272,37 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
                     PostItemCount: 0,
                     PostSizeBytes: postSizeBytes ?? 0,
                     PostQueryHResult: postQueryHr,
-                    Message: "The live Windows Recycle Bin was already empty (confirmed by Windows Shell and post-operation check; 0 items remained).",
-                    DiagnosticDetail: "SHEmptyRecycleBinW returned E_UNEXPECTED (0x8000FFFF) and post-operation SHQueryRecycleBinW confirmed 0 items.");
+                    Message: $"Windows Shell returned E_UNEXPECTED (HRESULT {hrHex}) while emptying the Recycle Bin. Independent post-operation inspection observed 0 remaining items, which reflects only the state after execution and does not prove that the Recycle Bin was already empty beforehand or that items were deleted.",
+                    DiagnosticDetail: $"SHEmptyRecycleBinW returned E_UNEXPECTED ({hrHex}); independent post-operation SHQueryRecycleBinW observed 0 remaining items ({postSizeBytes ?? 0} bytes). Cause and timing of the empty state are unverified.");
             }
 
+            if (postQuerySucceeded && postItemCount > 0)
+            {
+                return new RecycleBinEmptyResult(
+                    Disposition: RecycleBinEmptyDisposition.Failed,
+                    HResult: emptyHr,
+                    NativeConfirmationRequired: true,
+                    ShellFlagsUsed: flagsUsed,
+                    PostQuerySucceeded: true,
+                    PostItemCount: postItemCount,
+                    PostSizeBytes: postSizeBytes,
+                    PostQueryHResult: postQueryHr,
+                    Message: $"Windows Shell failed to empty the Recycle Bin (E_UNEXPECTED, HRESULT {hrHex}). Post-operation inspection still observed {postItemCount.Value:N0} item(s) remaining in the Recycle Bin.",
+                    DiagnosticDetail: $"SHEmptyRecycleBinW returned E_UNEXPECTED ({hrHex}); post-operation SHQueryRecycleBinW observed {postItemCount.Value} item(s) ({postSizeBytes ?? 0} bytes).");
+            }
+
+            string postErrHex = postQueryHr.HasValue ? $"0x{unchecked((uint)postQueryHr.Value):X8}" : "unknown";
             return new RecycleBinEmptyResult(
                 Disposition: RecycleBinEmptyDisposition.Failed,
                 HResult: emptyHr,
                 NativeConfirmationRequired: true,
                 ShellFlagsUsed: flagsUsed,
-                PostQuerySucceeded: postQuerySucceeded,
-                PostItemCount: postItemCount,
-                PostSizeBytes: postSizeBytes,
+                PostQuerySucceeded: false,
+                PostItemCount: null,
+                PostSizeBytes: null,
                 PostQueryHResult: postQueryHr,
-                Message: $"Windows Shell failed to empty the Recycle Bin (HRESULT {hrHex}) and post-operation inspection did not confirm an empty bin.",
-                DiagnosticDetail: $"SHEmptyRecycleBinW returned {hrHex}; postQuerySucceeded={postQuerySucceeded}, postItemCount={postItemCount?.ToString() ?? "unavailable"}.");
+                Message: $"Windows Shell failed to empty the Recycle Bin (E_UNEXPECTED, HRESULT {hrHex}), and post-operation Recycle Bin inspection was unavailable (HRESULT {postErrHex}).",
+                DiagnosticDetail: $"SHEmptyRecycleBinW returned E_UNEXPECTED ({hrHex}); post-operation SHQueryRecycleBinW failed ({postErrHex}).");
         }
 
         return new RecycleBinEmptyResult(

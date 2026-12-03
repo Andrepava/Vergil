@@ -735,7 +735,8 @@ public sealed class MaintenanceService : IMaintenanceService
 
         MaintenanceOperationStatus status;
         int failedCount = 0;
-        bool deletionMetricsAvailable = false;
+        string summary = emptyResult.Message;
+        string emptyHrHex = $"0x{unchecked((uint)emptyResult.HResult):X8}";
 
         switch (emptyResult.Disposition)
         {
@@ -745,9 +746,19 @@ public sealed class MaintenanceService : IMaintenanceService
                 break;
 
             case RecycleBinEmptyDisposition.AlreadyEmpty:
-                status = MaintenanceOperationStatus.Skipped;
-                deletionMetricsAvailable = true; // Verified live 0 remaining items + Shell E_UNEXPECTED (never inferred from preview).
-                details.Add("Confirmed already empty via live Windows Shell response and post-operation inspection (not inferred from preview).");
+                if (emptyResult.PostQuerySucceeded && emptyResult.PostItemCount == 0)
+                {
+                    status = MaintenanceOperationStatus.Inconclusive;
+                    summary = $"Windows Shell returned HRESULT {emptyHrHex} and independent post-operation inspection observed 0 remaining items, which does not establish whether the Recycle Bin was already empty before execution or whether items were deleted.";
+                    details.Add("Already-empty disposition is not supported by independent initial-state evidence in the current result contract; the empty post-operation observation reflects only the state after execution.");
+                }
+                else
+                {
+                    status = MaintenanceOperationStatus.Failed;
+                    failedCount = 1;
+                    summary = $"Recycle Bin already-empty classification could not be verified (Shell HRESULT {emptyHrHex}) and post-operation inspection did not observe an empty Recycle Bin.";
+                    details.Add("Already-empty disposition was not supported by post-operation Recycle Bin verification.");
+                }
                 break;
 
             case RecycleBinEmptyDisposition.Cancelled:
@@ -757,7 +768,14 @@ public sealed class MaintenanceService : IMaintenanceService
 
             case RecycleBinEmptyDisposition.IndeterminateOrPartial:
                 status = MaintenanceOperationStatus.Inconclusive;
-                details.Add("Completion could not be verified: native confirmation may have been declined, emptying may have been partial, or live contents may have changed concurrently.");
+                if (emptyResult.HResult == WindowsRecycleBinProvider.HResultUnexpected)
+                {
+                    details.Add("Shell execution returned generic error E_UNEXPECTED (0x8000FFFF); the empty post-operation observation reflects only the state after execution and does not establish whether the Recycle Bin was already empty beforehand or whether deletion occurred.");
+                }
+                else
+                {
+                    details.Add("Completion could not be verified: native confirmation may have been declined, emptying may have been partial, or live contents may have changed concurrently.");
+                }
                 break;
 
             default:
@@ -781,9 +799,9 @@ public sealed class MaintenanceService : IMaintenanceService
             failed: failedCount,
             restartRecommended: false,
             dataSource: "Windows Shell (Shell32 SHEmptyRecycleBinW · Native Confirmation)",
-            summary: emptyResult.Message,
+            summary: summary,
             details: details,
-            deletionMetricsAvailable: deletionMetricsAvailable);
+            deletionMetricsAvailable: false);
     }
 
     private async Task<MaintenanceExecutionResult> ExecuteElevatedServicingAsync(

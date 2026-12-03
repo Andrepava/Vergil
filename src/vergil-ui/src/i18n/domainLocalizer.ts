@@ -340,7 +340,14 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
     'CPU package power (RAPL MSR) requires kernel-level access on Intel processors; VERGIL does not install kernel drivers.': 'La potenza package CPU (RAPL MSR) richiede accesso kernel sui processori Intel; VERGIL non installa driver kernel.',
     'Advanced Monitoring is active, but no driverless vendor API exposed CPU package temperature on this processor (MSR access requires kernel drivers that VERGIL does not install).': 'Il Monitoraggio Avanzato è attivo, ma nessuna API vendor senza driver ha esposto la temperatura package CPU su questo processore (l\'accesso MSR richiede driver kernel che VERGIL non installa).',
     'Advanced Monitoring is active, but no driverless vendor API exposed CPU package power on this processor (MSR access requires kernel drivers that VERGIL does not install).': 'Il Monitoraggio Avanzato è attivo, ma nessuna API vendor senza driver ha esposto la potenza package CPU su questo processore (l\'accesso MSR richiede driver kernel che VERGIL non installa).',
-    'Motherboard Super I/O and embedded controller fan RPM sensors are not exposed by standard Windows user-mode APIs. VERGIL does not install kernel drivers; ACPI platform thermal zones are shown when readable.': 'I sensori RPM delle ventole scheda madre Super I/O ed Embedded Controller non sono esposti dalle API utente standard di Windows. VERGIL non installa driver kernel; le zone termiche ACPI della piattaforma sono mostrate quando leggibili.'
+    'Motherboard Super I/O and embedded controller fan RPM sensors are not exposed by standard Windows user-mode APIs. VERGIL does not install kernel drivers; ACPI platform thermal zones are shown when readable.': 'I sensori RPM delle ventole scheda madre Super I/O ed Embedded Controller non sono esposti dalle API utente standard di Windows. VERGIL non installa driver kernel; le zone termiche ACPI della piattaforma sono mostrate quando leggibili.',
+    'Emptied the live Windows Recycle Bin after native Windows confirmation (post-operation check observed 0 remaining items; exact deleted item count and freed space are unavailable from Windows Shell).': 'Cestino Windows svuotato dopo la conferma nativa di Windows (la verifica post-operazione ha rilevato 0 elementi residui; il conteggio esatto degli elementi eliminati e lo spazio liberato non sono restituiti da Windows Shell).',
+    'Exact deleted item count and recovered space are unavailable because Windows Shell does not report verified per-item deletion measurements.': 'Il conteggio esatto degli elementi eliminati e lo spazio recuperato non sono disponibili perché Windows Shell non restituisce misure verificate per singolo elemento.',
+    'Already-empty disposition is not supported by independent initial-state evidence in the current result contract; the empty post-operation observation reflects only the state after execution.': 'La classificazione come già vuoto non è supportata da prove indipendenti sullo stato iniziale nel contratto di risultato corrente; l\'osservazione post-operazione di Cestino vuoto riflette solo lo stato successivo all\'esecuzione.',
+    'Already-empty disposition was not supported by post-operation Recycle Bin verification.': 'La classificazione come già vuoto non è stata confermata dalla verifica post-operazione del Cestino.',
+    'Operation was cancelled in the native Windows Shell confirmation dialog and is not reported as completed.': 'L\'operazione è stata annullata nella finestra di conferma nativa di Windows Shell e non viene segnalata come completata.',
+    'Shell execution returned generic error E_UNEXPECTED (0x8000FFFF); the empty post-operation observation reflects only the state after execution and does not establish whether the Recycle Bin was already empty beforehand or whether deletion occurred.': 'L\'esecuzione Shell ha restituito l\'errore generico E_UNEXPECTED (0x8000FFFF); l\'osservazione post-operazione di Cestino vuoto riflette solo lo stato successivo all\'esecuzione e non stabilisce se il Cestino fosse già vuoto prima né se sia avvenuta un\'eliminazione.',
+    'Completion could not be verified: native confirmation may have been declined, emptying may have been partial, or live contents may have changed concurrently.': 'Impossibile verificare il completamento: la conferma nativa potrebbe essere stata rifiutata, lo svuotamento potrebbe essere stato parziale o il contenuto live potrebbe essere cambiato contemporaneamente.'
   };
 
   if (exactMap[s]) {
@@ -501,6 +508,60 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
     [
       /^No driverless NVML\/ADL2 vendor sensor provider is available for (.+?) adapters; Windows DXGI\/PDH utilization and memory remain active\.$/i,
       (_, vendor) => `Nessun provider sensori vendor NVML/ADL2 senza driver disponibile per adattatori ${vendor}; utilizzo e memoria Windows DXGI/PDH restano attivi.`
+    ],
+    [
+      /^Recycle Bin emptying was cancelled in the native Windows Shell confirmation dialog \(HRESULT (0x[0-9A-F]+)\)\.(?: Post-operation observation shows ([\d,.]+) item\(s\) currently in the Recycle Bin\.)?$/i,
+      (_, hr, count) =>
+        `Svuotamento del Cestino annullato nella finestra di conferma nativa di Windows Shell (HRESULT ${hr}).` +
+        (count ? ` L'osservazione post-operazione mostra attualmente ${count} elemento/i nel Cestino.` : '')
+    ],
+    [
+      /^Windows Shell returned S_OK, but post-operation inspection still observed ([\d,.]+) item\(s\) in the Recycle Bin\. The native confirmation dialog may have been declined, emptying may have been partial, or new items may have been recycled concurrently\.$/i,
+      (_, count) =>
+        `Windows Shell ha restituito S_OK, ma l'ispezione post-operazione ha rilevato ancora ${count} elemento/i nel Cestino. La finestra di conferma nativa potrebbe essere stata rifiutata, lo svuotamento potrebbe essere stato parziale o nuovi elementi potrebbero essere stati spostati nel Cestino contemporaneamente.`
+    ],
+    [
+      /^Windows Shell returned S_OK, but post-operation Recycle Bin verification failed \(HRESULT ([^)]+)\)\. Completion and deletion measurements could not be verified\.$/i,
+      (_, hr) =>
+        `Windows Shell ha restituito S_OK, ma la verifica post-operazione del Cestino non è riuscita (HRESULT ${hr}). Non è stato possibile verificare il completamento né le misure di eliminazione.`
+    ],
+    [
+      /^Windows Shell returned E_UNEXPECTED \(HRESULT (0x[0-9A-F]+)\) while emptying the Recycle Bin\. Independent post-operation inspection observed 0 remaining items, which reflects only the state after execution and does not prove that the Recycle Bin was already empty beforehand or that items were deleted\.$/i,
+      (_, hr) =>
+        `Windows Shell ha restituito E_UNEXPECTED (HRESULT ${hr}) durante lo svuotamento del Cestino. L'ispezione post-operazione indipendente ha rilevato 0 elementi residui, dato che riflette solo lo stato dopo l'esecuzione e non dimostra che il Cestino fosse già vuoto prima né che siano stati eliminati elementi.`
+    ],
+    [
+      /^Windows Shell failed to empty the Recycle Bin \(E_UNEXPECTED, HRESULT (0x[0-9A-F]+)\)\. Post-operation inspection still observed ([\d,.]+) item\(s\) remaining in the Recycle Bin\.$/i,
+      (_, hr, count) =>
+        `Windows Shell non è riuscito a svuotare il Cestino (E_UNEXPECTED, HRESULT ${hr}). L'ispezione post-operazione ha rilevato ancora ${count} elemento/i nel Cestino.`
+    ],
+    [
+      /^Windows Shell failed to empty the Recycle Bin \(E_UNEXPECTED, HRESULT (0x[0-9A-F]+)\), and post-operation Recycle Bin inspection was unavailable \(HRESULT ([^)]+)\)\.$/i,
+      (_, hr, postHr) =>
+        `Windows Shell non è riuscito a svuotare il Cestino (E_UNEXPECTED, HRESULT ${hr}) e l'ispezione post-operazione del Cestino non è disponibile (HRESULT ${postHr}).`
+    ],
+    [
+      /^Windows Shell failed to empty the Recycle Bin \(HRESULT (0x[0-9A-F]+)\)\.$/i,
+      (_, hr) => `Windows Shell non è riuscito a svuotare il Cestino (HRESULT ${hr}).`
+    ],
+    [
+      /^Windows Shell returned HRESULT (0x[0-9A-F]+) and independent post-operation inspection observed 0 remaining items, which does not establish whether the Recycle Bin was already empty before execution or whether items were deleted\.$/i,
+      (_, hr) =>
+        `Windows Shell ha restituito HRESULT ${hr} e l'ispezione post-operazione indipendente ha rilevato 0 elementi residui, dato che non stabilisce se il Cestino fosse già vuoto prima dell'esecuzione né se siano stati eliminati elementi.`
+    ],
+    [
+      /^Recycle Bin already-empty classification could not be verified \(Shell HRESULT (0x[0-9A-F]+)\) and post-operation inspection did not observe an empty Recycle Bin\.$/i,
+      (_, hr) =>
+        `Impossibile verificare la classificazione del Cestino come già vuoto (HRESULT Shell ${hr}) e l'ispezione post-operazione non ha rilevato un Cestino vuoto.`
+    ],
+    [
+      /^Live post-operation observation: ([\d,.]+) item\(s\) remaining(?: \(([^)]+)\))?\.$/i,
+      (_, count, size) =>
+        `Osservazione live post-operazione: ${count} elemento/i residui${size ? ` (${size})` : ''}.`
+    ],
+    [
+      /^Live post-operation observation unavailable \(HRESULT ([^)]+)\)\.$/i,
+      (_, hr) => `Osservazione live post-operazione non disponibile (HRESULT ${hr}).`
     ]
   ];
 
