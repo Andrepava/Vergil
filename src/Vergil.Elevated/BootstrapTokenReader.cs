@@ -75,8 +75,12 @@ internal static class BootstrapTokenReader
             return new BootstrapTokenReadResult(false, null, BootstrapTokenReadFailure.InvalidPath, "Token path is malformed.");
         }
 
-        if (!fullTokenPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
-            || !fullTokenPath.Contains(@"\VERGIL\ipc\token-", StringComparison.OrdinalIgnoreCase)
+        if (tokenFilePath.Length < 3 || !char.IsAsciiLetter(tokenFilePath[0]) || tokenFilePath[1] != ':'
+            || tokenFilePath[2] != '\\' || tokenFilePath.AsSpan(2).Contains(':')
+            || !string.Equals(tokenFilePath, fullTokenPath, StringComparison.OrdinalIgnoreCase)
+            || !Path.GetFileName(fullTokenPath).StartsWith("token-", StringComparison.OrdinalIgnoreCase)
+            || Path.GetDirectoryName(fullTokenPath)?.EndsWith(@"\VERGIL\ipc", StringComparison.OrdinalIgnoreCase) != true
+            || !fullTokenPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
             || HasReparsePointInParentChain(fullTokenPath))
         {
             return new BootstrapTokenReadResult(false, null, BootstrapTokenReadFailure.InvalidPath, "Token path shape or parent chain failed validation.");

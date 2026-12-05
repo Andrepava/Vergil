@@ -44,10 +44,10 @@ namespace vergil::launcher
 
         constexpr DWORD kMaxBootstrapTokenFileBytes = 128;
 
-        bool GetKnownFolderString(REFKNOWNFOLDERID folderId, std::wstring& out)
+        bool GetKnownFolderString(REFKNOWNFOLDERID folderId, std::wstring& out, HANDLE userToken = nullptr)
         {
             PWSTR raw = nullptr;
-            HRESULT hr = SHGetKnownFolderPath(folderId, KF_FLAG_DONT_VERIFY | KF_FLAG_NO_ALIAS, nullptr, &raw);
+            HRESULT hr = SHGetKnownFolderPath(folderId, KF_FLAG_DONT_VERIFY | KF_FLAG_NO_ALIAS, userToken, &raw);
             if (FAILED(hr) || raw == nullptr || raw[0] == L'\0')
             {
                 if (raw != nullptr)
@@ -70,20 +70,6 @@ namespace vergil::launcher
         bool EqualsIgnoreCase(const std::wstring& a, const std::wstring& b)
         {
             return a.size() == b.size() && _wcsicmp(a.c_str(), b.c_str()) == 0;
-        }
-
-        bool ContainsIgnoreCase(const std::wstring& haystack, const std::wstring& needle)
-        {
-            if (needle.empty() || needle.size() > haystack.size())
-            {
-                return false;
-            }
-
-            auto it = std::search(
-                haystack.begin(), haystack.end(),
-                needle.begin(), needle.end(),
-                [](wchar_t c1, wchar_t c2) { return std::towlower(c1) == std::towlower(c2); });
-            return it != haystack.end();
         }
 
         bool EndsWithIgnoreCase(const std::wstring& value, const std::wstring& suffix)
@@ -134,18 +120,6 @@ namespace vergil::launcher
             return EqualsIgnoreCase(sidStr, kAdministratorsSid)
                 || EqualsIgnoreCase(sidStr, kLocalSystemSid)
                 || EqualsIgnoreCase(sidStr, kTrustedInstallerSid);
-        }
-
-        bool HasForbiddenControlOrQuoteChars(const std::wstring& s)
-        {
-            for (wchar_t c : s)
-            {
-                if (c < 0x20 || c == L'"' || c == L'\'' || c == L'`' || c == L'&' || c == L'|' || c == L';' || c == L'<' || c == L'>')
-                {
-                    return true;
-                }
-            }
-            return false;
         }
 
         bool IsValidPipeName(const std::wstring& pipeName)
@@ -201,34 +175,22 @@ namespace vergil::launcher
 
         bool IsValidCallerSid(const std::wstring& sidStr)
         {
-            if (sidStr.size() < 10 || sidStr.size() > 96 || !StartsWithExact(sidStr, L"S-1-5-"))
-            {
-                return false;
-            }
-            for (wchar_t c : sidStr)
-            {
-                bool ok = (c >= L'0' && c <= L'9') || c == L'S' || c == L'-';
-                if (!ok)
-                {
-                    return false;
-                }
-            }
             PSID parsedSid = nullptr;
             if (!ConvertStringSidToSidW(sidStr.c_str(), &parsedSid))
             {
                 return false;
             }
+            // The desktop sends WindowsIdentity.User.Value. Require that canonical form,
+            // excluding aliases and any trailing text before forwarding the argument.
+            std::wstring canonical;
+            bool valid = SidToString(parsedSid, canonical) && canonical == sidStr;
             LocalFree(parsedSid);
-            return true;
+            return valid;
         }
 
         bool IsValidTokenFilePath(const std::wstring& path)
         {
             if (path.size() < 24 || path.size() > 260)
-            {
-                return false;
-            }
-            if (HasForbiddenControlOrQuoteChars(path))
             {
                 return false;
             }
@@ -238,19 +200,23 @@ namespace vergil::launcher
             {
                 return false;
             }
-            if (path.find(L'/') != std::wstring::npos || path.find(L"..") != std::wstring::npos)
+            // Validate DOS path components before any API can normalize traversal or aliases.
+            for (size_t start = 3; start < path.size(); )
             {
-                return false;
+                size_t end = path.find(L'\\', start);
+                std::wstring component = path.substr(start, end - start);
+                if (component.empty() || component.back() == L'.' || component.back() == L' '
+                    || component.find_first_of(L":/\"<>|?*") != std::wstring::npos
+                    || std::any_of(component.begin(), component.end(), [](wchar_t c) { return c < 32; }))
+                    return false;
+                if (end == std::wstring::npos)
+                {
+                    return EndsWithIgnoreCase(path.substr(0, start), L"\\VERGIL\\ipc\\")
+                        && _wcsnicmp(component.c_str(), L"token-", 6) == 0 && EndsWithIgnoreCase(component, L".tmp");
+                }
+                start = end + 1;
             }
-            if (!ContainsIgnoreCase(path, L"\\VERGIL\\ipc\\token-"))
-            {
-                return false;
-            }
-            if (!EndsWithIgnoreCase(path, L".tmp"))
-            {
-                return false;
-            }
-            return true;
+            return false;
         }
 
         bool IsValidSessionScope(const std::wstring& scope)
@@ -483,6 +449,13 @@ namespace vergil::launcher
         {
             CloseHandle(h);
             error = L"Protected path type or reparse mismatch: " + existingPath;
+            return false;
+        }
+
+        if (!isDirectory && info.nNumberOfLinks != 1)
+        {
+            CloseHandle(h);
+            error = L"Protected file must have exactly one hard link: " + existingPath;
             return false;
         }
 
@@ -837,10 +810,10 @@ namespace vergil::launcher
         ValidatedWorkerArgs& out,
         std::wstring& error)
     {
-        // Expect exact argv layout: argv[0] + 5 key-value pairs = 11 entries.
-        if (argc != 11 || argv == nullptr)
+        // Expect exact argv layout: argv[0] + 6 key-value pairs = 13 entries.
+        if (argc != 13 || argv == nullptr)
         {
-            error = L"Invalid argument count: expected exact 5 IPC bootstrap parameters.";
+            error = L"Invalid argument count: expected exact 6 IPC bootstrap parameters.";
             return false;
         }
 
@@ -848,6 +821,7 @@ namespace vergil::launcher
         bool hasPid = false;
         bool hasSid = false;
         bool hasToken = false;
+        bool hasIdentity = false;
         bool hasScope = false;
 
         for (int i = 1; i < argc; i += 2)
@@ -903,6 +877,19 @@ namespace vergil::launcher
                 out.tokenFilePath = value;
                 hasToken = true;
             }
+            else if (flag == L"--token-id")
+            {
+                if (hasIdentity || value.size() != 25 || value[8] != L':'
+                    || value.substr(0, 8).find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos
+                    || value.substr(9).find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos
+                    || value == L"00000000:0000000000000000")
+                {
+                    error = L"Invalid or duplicate --token-id argument.";
+                    return false;
+                }
+                out.tokenIdentity = value;
+                hasIdentity = true;
+            }
             else if (flag == L"--scope")
             {
                 if (hasScope || !IsValidSessionScope(value))
@@ -920,7 +907,7 @@ namespace vergil::launcher
             }
         }
 
-        if (!hasPipe || !hasPid || !hasSid || !hasToken || !hasScope)
+        if (!hasPipe || !hasPid || !hasSid || !hasToken || !hasIdentity || !hasScope)
         {
             error = L"Missing required IPC bootstrap arguments.";
             return false;
@@ -932,48 +919,50 @@ namespace vergil::launcher
             + L" --caller-pid " + out.callerPid
             + L" --caller-sid " + out.callerSid
             + L" --token-file \"" + out.tokenFilePath + L"\""
-            + L" --scope " + out.scope;
+            + L" --scope " + out.scope + L" --token-id " + out.tokenIdentity;
 
         return true;
     }
 
     std::wstring BuildFinalWorkerCommandLine(
-        const std::wstring& fixedWorkerExe,
         const ValidatedWorkerArgs& args,
-        uint64_t callerCreationTime100ns,
-        const std::wstring& tokenIdentityArg)
+        uint64_t callerCreationTime100ns)
     {
-        return L"\"" + fixedWorkerExe + L"\" "
-            + L"--pipe " + args.pipeName
-            + L" --caller-pid " + args.callerPid
-            + L" --caller-sid " + args.callerSid
-            + L" --token-file \"" + args.tokenFilePath + L"\""
-            + L" --scope " + args.scope
-            + L" --caller-ctime " + std::to_wstring(callerCreationTime100ns)
-            + L" --token-id " + tokenIdentityArg;
+        return args.commandLine + L" --caller-ctime " + std::to_wstring(callerCreationTime100ns);
     }
 
-    bool VerifyAndIdentifyBootstrapTokenFile(
+    bool VerifyBootstrapTokenFile(
         const std::wstring& tokenFilePath,
         const std::wstring& expectedCallerSid,
-        std::wstring& outTokenIdentityArg,
+        const std::wstring& expectedIdentity,
+        const std::wstring& callerLocalAppData,
         std::wstring& error)
     {
-        outTokenIdentityArg.clear();
-        if (!IsValidTokenFilePath(tokenFilePath))
+        if (callerLocalAppData.empty() || !IsValidTokenFilePath(tokenFilePath))
         {
             error = L"Bootstrap token path failed shape validation.";
             return false;
         }
 
-        if (HasReparsePointInPath(tokenFilePath))
+        size_t separator = tokenFilePath.find_last_of(L'\\');
+        std::wstring directory = callerLocalAppData;
+        if (directory.back() != L'\\') directory += L'\\';
+        directory += L"VERGIL\\ipc";
+        if (!EqualsIgnoreCase(tokenFilePath.substr(0, separator), directory))
+        {
+            error = L"Bootstrap token is outside the caller's IPC directory.";
+            return false;
+        }
+        // Open through the authenticated directory spelling, including on case-sensitive directories.
+        std::wstring scopedPath = directory + tokenFilePath.substr(separator);
+        if (HasReparsePointInPath(scopedPath))
         {
             error = L"Bootstrap token path or parent directory contains a reparse point.";
             return false;
         }
 
         HANDLE h = CreateFileW(
-            tokenFilePath.c_str(),
+            scopedPath.c_str(),
             FILE_READ_ATTRIBUTES | READ_CONTROL,
             FILE_SHARE_READ,
             nullptr,
@@ -1034,7 +1023,7 @@ namespace vergil::launcher
         }
 
         std::wstring canonical = StripExtendedPrefix(std::wstring(finalBuf, len));
-        if (!EqualsIgnoreCase(canonical, StripExtendedPrefix(tokenFilePath)))
+        if (!EqualsIgnoreCase(canonical, scopedPath))
         {
             CloseHandle(h);
             error = L"Bootstrap token handle canonical path mismatch.";
@@ -1130,7 +1119,11 @@ namespace vergil::launcher
         uint64_t fileIndex = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
         wchar_t idBuf[32]{};
         swprintf_s(idBuf, std::size(idBuf), L"%08x:%016llx", info.dwVolumeSerialNumber, static_cast<unsigned long long>(fileIndex));
-        outTokenIdentityArg.assign(idBuf);
+        if (!EqualsIgnoreCase(expectedIdentity, idBuf))
+        {
+            error = L"Bootstrap token filesystem identity changed since creation.";
+            return false;
+        }
         return true;
     }
 
@@ -1140,6 +1133,7 @@ namespace vergil::launcher
         const std::wstring& expectedDesktopExePath,
         bool requireTrustedDesktopAcl,
         uint64_t& outCreationTime100ns,
+        std::wstring& callerLocalAppData,
         std::wstring& error)
     {
         outCreationTime100ns = 0;
@@ -1205,7 +1199,7 @@ namespace vergil::launcher
         }
 
         HANDLE hToken = nullptr;
-        if (!OpenProcessToken(hCaller, TOKEN_QUERY, &hToken) || hToken == nullptr)
+        if (!OpenProcessToken(hCaller, TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE, &hToken) || hToken == nullptr)
         {
             CloseHandle(hCaller);
             error = L"Unable to open caller process token.";
@@ -1254,8 +1248,14 @@ namespace vergil::launcher
             return false;
         }
 
+        bool resolved = GetKnownFolderString(FOLDERID_LocalAppData, callerLocalAppData, hToken);
         CloseHandle(hToken);
         CloseHandle(hCaller);
+        if (!resolved)
+        {
+            error = L"Unable to resolve the authenticated caller's Local AppData directory.";
+            return false;
+        }
         outCreationTime100ns = ctime;
         return true;
     }
@@ -1411,36 +1411,34 @@ namespace vergil::launcher
             return res;
         }
 
-        // 4. Fail closed if Job Object assignment fails — NEVER resume an uncontained worker!
-        if (!ops.assignProcessToJob || !ops.assignProcessToJob(job, pi.hProcess))
-        {
+        auto abortStartup = [&](int failureCode, int unconfirmedCode, const wchar_t* failure) {
             res.win32Error = GetLastError();
-            ops.terminateProcess(pi.hProcess, 112);
-            ops.waitForSingleObject(pi.hProcess, 5000);
+            BOOL requested = ops.terminateProcess(pi.hProcess, failureCode);
+            DWORD terminateError = requested ? ERROR_SUCCESS : GetLastError();
+            // The request may fail if the process has already exited. Always check the handle.
+            DWORD wait = ops.waitForSingleObject(pi.hProcess, 5000);
+            DWORD waitError = wait == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
             ops.closeHandle(pi.hThread);
             ops.closeHandle(pi.hProcess);
             ops.closeHandle(job);
-            res.succeeded = false;
-            res.exitCode = 112;
-            res.error = L"Fail-closed: AssignProcessToJobObject failed; suspended worker terminated without resuming.";
+            res.exitCode = wait == WAIT_OBJECT_0 ? failureCode : unconfirmedCode;
+            res.error = failure;
+            if (!requested)
+                res.error += L" TerminateProcess failed with error " + std::to_wstring(terminateError) + L".";
+            if (wait == WAIT_OBJECT_0)
+                res.error += L" Worker exit confirmed.";
+            else
+                res.error += L" Worker termination unconfirmed (wait result " + std::to_wstring(wait)
+                    + L", error " + std::to_wstring(waitError) + L").";
             return res;
-        }
+        };
 
-        // 5. Fail closed if thread resumption fails — terminate and dispose cleanly.
+        if (!ops.assignProcessToJob || !ops.assignProcessToJob(job, pi.hProcess))
+            return abortStartup(112, 117, L"Job assignment failed. Worker never resumed.");
+
         DWORD prevSuspendCount = ops.resumeMainThread ? ops.resumeMainThread(pi.hThread) : static_cast<DWORD>(-1);
         if (prevSuspendCount == static_cast<DWORD>(-1))
-        {
-            res.win32Error = GetLastError();
-            ops.terminateProcess(pi.hProcess, 113);
-            ops.waitForSingleObject(pi.hProcess, 5000);
-            ops.closeHandle(pi.hThread);
-            ops.closeHandle(pi.hProcess);
-            ops.closeHandle(job);
-            res.succeeded = false;
-            res.exitCode = 113;
-            res.error = L"Fail-closed: ResumeThread failed; worker terminated.";
-            return res;
-        }
+            return abortStartup(113, 118, L"Worker thread resumption failed.");
 
         ops.closeHandle(pi.hThread);
 

@@ -711,7 +711,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
             $"Requesting controlled administrative elevation via Vergil.Launcher (scope: {scopeCliToken}) for {purposeLabel}.",
             ActivityResult.Info);
 
-        string args = $"--pipe \"{generatedPipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenArtifact.FilePath}\" --scope {scopeCliToken}";
+        string args = $"--pipe \"{generatedPipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenArtifact.FilePath}\" --token-id {tokenArtifact.Identity.ToCliToken()} --scope {scopeCliToken}";
         ElevatedLaunchResult launch = _launcher.LaunchElevated(trustCheck.ResolvedExecutablePath, args);
 
         if (launch.Outcome == ElevatedLaunchOutcome.DeniedByUser)
@@ -993,6 +993,8 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         114 => "launcher worker wait failed",
         115 => "launcher worker exit code query failed",
         116 => "launcher caller desktop identity verification failed",
+        117 => "launcher job assignment failed, worker never resumed and termination could not be confirmed",
+        118 => "launcher thread resumption failed and worker termination could not be confirmed",
         _ => "unexpected helper exit"
     };
 

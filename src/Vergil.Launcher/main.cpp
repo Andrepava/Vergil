@@ -91,7 +91,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         return 104;
     }
 
-    // 5. Parse and strictly validate the exact 5 IPC bootstrap parameters (--pipe, --caller-pid, --caller-sid, --token-file, --scope).
+    // 5. Parse and strictly validate the exact 6 IPC bootstrap parameters (--pipe, --caller-pid, --caller-sid, --token-file, --token-id, --scope).
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv == nullptr)
@@ -114,6 +114,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     }
 
     // 6. V-13: Verify launching desktop process identity (installed Vergil.Desktop.exe, matching SID, non-elevated, creation time).
+    std::wstring callerLocalAppData;
     uint64_t callerCreationTime100ns = 0;
     if (!vergil::launcher::VerifyCallerProcessIdentity(
             validated.callerPidValue,
@@ -121,17 +122,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
             paths.desktopExe,
             true,
             callerCreationTime100ns,
+            callerLocalAppData,
             error))
     {
         return 116;
     }
 
     // 7. V-04: Handle-bound verification of bootstrap token file (no reparse point, single-link, bounded size, owner/DACL, object identity).
-    std::wstring tokenIdentityArg;
-    if (!vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(
+    if (!vergil::launcher::VerifyBootstrapTokenFile(
             validated.tokenFilePath,
             validated.callerSid,
-            tokenIdentityArg,
+            validated.tokenIdentity,
+            callerLocalAppData,
             error))
     {
         return 107;
@@ -148,10 +150,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         sys32, winDir, pfDir, pf86Dir, progDataDir);
 
     std::wstring finalCmdLine = vergil::launcher::BuildFinalWorkerCommandLine(
-        paths.workerExe,
         validated,
-        callerCreationTime100ns,
-        tokenIdentityArg);
+        callerCreationTime100ns);
 
     // 9. V-15: Fail-closed contained launch inside Kill-On-Job-Close + Breakaway-OK Job Object.
     //    Never resumes an uncontained worker; terminates and cleans up on any containment or resumption failure.

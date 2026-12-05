@@ -2,6 +2,7 @@
 
 #include <aclapi.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -166,14 +167,51 @@ namespace
             L"--caller-pid", L"4242",
             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
+            L"--token-id", L"12345678:0123456789abcdef",
             L"--scope", L"readonly"
         };
-        Expect(vergil::launcher::ValidateAndFormatWorkerArguments(11, validArgv, worker, out, err),
-            "Valid 5-pair IPC arguments with --scope readonly accepted");
+        Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err),
+            "Valid 6-pair IPC arguments with --scope readonly accepted");
         Expect(out.commandLine.find(L"\"" + worker + L"\"") == 0,
             "Rebuilt command line always targets fixed worker executable");
         Expect(out.scope == L"readonly", "Parsed scope matches readonly");
 
+        for (const wchar_t* component : {L"O'Brien", L"R & D", L"Jane..Doe"})
+        {
+            std::wstring path = std::wstring(L"C:\\Users\\") + component + L"\\VERGIL\\ipc\\token-abc.tmp";
+            auto saved = validArgv[8];
+            validArgv[8] = path.c_str();
+            bool accepted = vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err);
+            int count = 0;
+            auto command = vergil::launcher::BuildFinalWorkerCommandLine(out, 42);
+            auto parsed = CommandLineToArgvW(command.c_str(), &count);
+            Expect(accepted && parsed && count == 15 && path == parsed[8] && out.tokenIdentity == parsed[12], "Legitimate token path survives argument round trip");
+            if (parsed) LocalFree(parsed);
+            validArgv[8] = saved;
+        }
+        auto originalPath = validArgv[8];
+        for (const wchar_t* unsafe : {L"C:\\VERGIL\\ipc\\token-a.tmp:s.tmp", L"C:\\VERGIL\\ipc\\token-a\\nested.tmp",
+                L"C:\\VERGIL\\ipc\\token-\"a.tmp", L"\\\\server\\VERGIL\\ipc\\token-a.tmp"})
+        {
+            validArgv[8] = unsafe;
+            Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err), "Unsafe token path rejected");
+        }
+        validArgv[8] = originalPath;
+        auto originalId = validArgv[10];
+        validArgv[10] = L"12345678:0123456789abcdeg";
+        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err), "Malformed creation identity rejected");
+        validArgv[10] = originalId;
+        auto originalSid = validArgv[6];
+        for (const wchar_t* account : {L"S-1-5-21-100-200-300-1001", L"S-1-5-21-400-500-600-1103",
+                L"S-1-12-1-110-220-330-4294967295"})
+        {
+            validArgv[6] = account;
+            Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err)
+                && out.callerSid == account, "Windows account SID accepted and forwarded intact");
+        }
+        validArgv[6] = L"BA";
+        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err), "SDDL alias rejected on caller wire");
+        validArgv[6] = originalSid;
         // Scoped maintenance tokens accepted
         const wchar_t* validMaintArgv[] = {
             L"Vergil.Launcher.exe",
@@ -181,9 +219,10 @@ namespace
             L"--caller-pid", L"4242",
             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
+            L"--token-id", L"12345678:0123456789abcdef",
             L"--scope", L"maint-sfc-scannow"
         };
-        Expect(vergil::launcher::ValidateAndFormatWorkerArguments(11, validMaintArgv, worker, out, err),
+        Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validMaintArgv, worker, out, err),
             "Valid scoped maintenance argument maint-sfc-scannow accepted");
 
         // Reject invalid scope
@@ -193,13 +232,14 @@ namespace
             L"--caller-pid", L"4242",
             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
+            L"--token-id", L"12345678:0123456789abcdef",
             L"--scope", L"full-admin-shell"
         };
-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, badScopeArgv, worker, out, err),
+        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, badScopeArgv, worker, out, err),
             "Unauthorized --scope value rejected");
 
-        // Reject missing --scope (legacy 9-arg call)
-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(9, validArgv, worker, out, err),
+        // Reject missing --scope.
+        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, validArgv, worker, out, err),
             "Missing --scope parameter rejected");
 
         // Reject arbitrary executable flag
@@ -209,9 +249,10 @@ namespace
             L"--caller-pid", L"4242",
             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
+            L"--token-id", L"12345678:0123456789abcdef",
             L"--scope", L"readonly"
         };
-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, badFlagArgv, worker, out, err),
+        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, badFlagArgv, worker, out, err),
             "Unknown --exe flag rejected");
 
         // Reject path traversal in token-file
@@ -221,9 +262,10 @@ namespace
             L"--caller-pid", L"4242",
             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\..\\token-abcdef123456.tmp",
+            L"--token-id", L"12345678:0123456789abcdef",
             L"--scope", L"readonly"
         };
-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, traversalArgv, worker, out, err),
+        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, traversalArgv, worker, out, err),
             "Path traversal in --token-file rejected");
 
         // Reject bad pipe prefix
@@ -233,9 +275,10 @@ namespace
             L"--caller-pid", L"4242",
             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
+            L"--token-id", L"12345678:0123456789abcdef",
             L"--scope", L"readonly"
         };
-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, badPipeArgv, worker, out, err),
+        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, badPipeArgv, worker, out, err),
             "Invalid --pipe prefix rejected");
 
         // Reject malformed SID
@@ -245,9 +288,10 @@ namespace
             L"--caller-pid", L"4242",
             L"--caller-sid", L"S-1-5-INVALID;calc",
             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
+            L"--token-id", L"12345678:0123456789abcdef",
             L"--scope", L"readonly"
         };
-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, badSidArgv, worker, out, err),
+        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, badSidArgv, worker, out, err),
             "Malformed --caller-sid rejected");
     }
 
@@ -265,6 +309,22 @@ namespace
             "Untrusted temp directory rejected by canonical path check");
         Expect(vergil::launcher::HasReparsePointInPath(L"C:\\NonExistentVergilDir_9999\\file.exe"),
             "Non-existent path fails closed in reparse-point check");
+
+        wchar_t dep[MAX_PATH]{};
+        if (GetTempFileNameW(tempDir, L"v13", 0, dep))
+        {
+            Expect(vergil::launcher::VerifyCanonicalPathMatches(dep, dep, false, err), "Single-link dependency accepted");
+            std::wstring alias = std::wstring(dep) + L".alias";
+            bool linked = CreateHardLinkW(alias.c_str(), dep, nullptr) != FALSE;
+            Expect(linked, "Create disposable dependency hard link");
+            if (linked)
+            {
+                Expect(!vergil::launcher::VerifyCanonicalPathMatches(dep, dep, false, err), "Multiply linked dependency rejected");
+                DeleteFileW(alias.c_str());
+            }
+            DeleteFileW(dep);
+        }
+        else Expect(false, "Create disposable dependency");
 
         // Build real Win32 SIDs and DACLs to test unified V-03 policy directly!
         PSID adminSid = nullptr;
@@ -360,10 +420,14 @@ namespace
     {
         wchar_t tempDir[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tempDir);
-        std::wstring sandbox = std::wstring(tempDir) + L"vergil-native-v04-" + std::to_wstring(GetCurrentProcessId());
+        std::wstring sandbox = std::wstring(tempDir) + L"vergil-v04-O'Brien & Ana..Maria-" + std::to_wstring(GetCurrentProcessId());
         std::wstring vergilDir = sandbox + L"\\VERGIL";
         std::wstring ipcDir = vergilDir + L"\\ipc";
-        CreateDirectoryW(sandbox.c_str(), nullptr);
+        if (!CreateDirectoryW(sandbox.c_str(), nullptr))
+        {
+            Expect(false, "Create unique token fixture directory");
+            return;
+        }
         CreateDirectoryW(vergilDir.c_str(), nullptr);
         CreateDirectoryW(ipcDir.c_str(), nullptr);
 
@@ -390,25 +454,49 @@ namespace
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             nullptr, nullptr, lockedDacl, nullptr);
 
-        // 1. Valid 64-byte token file -> passes handle-bound check and outputs <vol:idx> WITHOUT deleting file!
-        {
-            std::ofstream ofs(validTokenFile, std::ios::binary);
-            ofs << "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
-        }
-        std::wstring tokenId, err;
-        Expect(vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(validTokenFile, mySid, tokenId, err),
-            "V-04: Native handle-bound token verification accepts valid protected token");
-        Expect(tokenId.size() == 25 && tokenId[8] == L':',
-            "V-04: Native token identity formatted as <volSerial8>:<fileIndex16>");
+        SECURITY_DESCRIPTOR sd{};
+        InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorDacl(&sd, TRUE, lockedDacl, FALSE);
+        SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+        SECURITY_ATTRIBUTES sa{sizeof(sa), &sd, FALSE};
+        auto createToken = [&](const std::wstring& file, DWORD size) -> std::wstring {
+            HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return {};
+            std::string bytes(size, 'A');
+            DWORD written = 0;
+            BY_HANDLE_FILE_INFORMATION info{};
+            bool ok = WriteFile(h, bytes.data(), size, &written, nullptr) && written == size && GetFileInformationByHandle(h, &info);
+            CloseHandle(h);
+            if (!ok) return {};
+            wchar_t id[26]{};
+            swprintf_s(id, L"%08x:%08x%08x", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+            return id;
+        };
+
+        // Match the identity captured independently on the creation handle.
+        std::wstring tokenId = createToken(validTokenFile, 64), err;
+        Expect(tokenId.size() == 25 && tokenId[8] == L':', "V-04: Creation identity formatted as <volSerial8>:<fileIndex16>");
+        bool verified = vergil::launcher::VerifyBootstrapTokenFile(validTokenFile, mySid, tokenId, sandbox, err);
+        if (!verified) std::fprintf(stderr, "V-04 verification: %ls\n", err.c_str());
+        Expect(verified, "V-04: Native handle-bound token verification accepts valid protected token");
+        Expect(!vergil::launcher::VerifyBootstrapTokenFile(validTokenFile, mySid, L"00000000:0000000000000001", sandbox, err)
+            && err.find(L"identity") != std::wstring::npos, "V-04: Incorrect creation identity rejected");
+        Expect(!vergil::launcher::VerifyBootstrapTokenFile(validTokenFile, mySid, tokenId, sandbox + L"other", err),
+            "V-04: Token outside authenticated caller directory rejected");
+        std::wstring moved = validTokenFile + L".old";
+        Expect(MoveFileW(validTokenFile.c_str(), moved.c_str()) != FALSE, "Move original fixture");
+        auto replacementId = createToken(validTokenFile, 64);
+        Expect(!replacementId.empty() && replacementId != tokenId &&
+            !vergil::launcher::VerifyBootstrapTokenFile(validTokenFile, mySid, tokenId, sandbox, err)
+            && err.find(L"identity") != std::wstring::npos, "V-04: Protected replacement at original path rejected");
+        DeleteFileW(moved.c_str());
         Expect(GetFileAttributesW(validTokenFile.c_str()) != INVALID_FILE_ATTRIBUTES,
             "V-04: Native launcher does NOT delete token file");
 
         // 2. Oversized token file (>128 bytes) -> rejected WITHOUT deleting!
-        {
-            std::ofstream ofs(oversizedTokenFile, std::ios::binary);
-            ofs << std::string(512, 'A');
-        }
-        Expect(!vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(oversizedTokenFile, mySid, tokenId, err),
+        auto oversizedId = createToken(oversizedTokenFile, 512);
+        Expect(!vergil::launcher::VerifyBootstrapTokenFile(oversizedTokenFile, mySid, oversizedId, sandbox, err)
+            && err.find(L"size") != std::wstring::npos,
             "V-04: Native token verification rejects oversized token file");
         Expect(GetFileAttributesW(oversizedTokenFile.c_str()) != INVALID_FILE_ATTRIBUTES,
             "V-04: Native token verification does not delete rejected oversized file");
@@ -421,14 +509,14 @@ namespace
         InitSidExplicitAccess(badEa[1], worldSid, FILE_GENERIC_READ, GRANT_ACCESS, NO_INHERITANCE);
         PACL badDacl = nullptr;
         SetEntriesInAclW(2, badEa, nullptr, &badDacl);
-        SetNamedSecurityInfoW(
-            const_cast<LPWSTR>(validTokenFile.c_str()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            nullptr, nullptr, badDacl, nullptr);
-        Expect(!vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(validTokenFile, mySid, tokenId, err),
+        SetSecurityDescriptorDacl(&sd, TRUE, badDacl, FALSE);
+        std::wstring unsafePath = ipcDir + L"\\token-unsafe.tmp";
+        auto unsafeId = createToken(unsafePath, 64);
+        Expect(!unsafeId.empty() && !vergil::launcher::VerifyBootstrapTokenFile(unsafePath, mySid, unsafeId, sandbox, err)
+            && err.find(L"unauthorized principal") != std::wstring::npos,
             "V-04: Native token verification rejects token readable by Everyone");
 
+        DeleteFileW(unsafePath.c_str());
         if (badDacl) LocalFree(badDacl);
         if (lockedDacl) LocalFree(lockedDacl);
         if (worldSid) LocalFree(worldSid);
@@ -448,23 +536,26 @@ namespace
         wchar_t selfBuf[1024]{};
         DWORD len = GetModuleFileNameW(nullptr, selfBuf, static_cast<DWORD>(std::size(selfBuf)));
         std::wstring selfPath(selfBuf, len);
-        std::wstring mySid, err;
+        std::wstring mySid, err, localAppData;
         GetCurrentUserSidString(mySid);
 
         // Verify current non-elevated test process against its own image path and SID (skipping Program Files ACL check for temp test binary)
         uint64_t ctime = 0;
         bool okSelf = vergil::launcher::VerifyCallerProcessIdentity(
-            GetCurrentProcessId(), mySid, selfPath, false, ctime, err);
+            GetCurrentProcessId(), mySid, selfPath, false, ctime, localAppData, err);
         Expect(okSelf && ctime > 0, "V-13: VerifyCallerProcessIdentity succeeds for matching non-elevated process & SID");
 
         // Mismatched expected desktop image path -> REJECTED!
         Expect(!vergil::launcher::VerifyCallerProcessIdentity(
-            GetCurrentProcessId(), mySid, L"C:\\Program Files\\VERGIL\\Vergil.Desktop.exe", false, ctime, err),
+            GetCurrentProcessId(), mySid, L"C:\\Program Files\\VERGIL\\Vergil.Desktop.exe", false, ctime, localAppData, err),
             "V-13: VerifyCallerProcessIdentity rejects unexpected caller executable image");
 
+        Expect(!vergil::launcher::VerifyCallerProcessIdentity(
+            GetCurrentProcessId(), L"S-1-12-1-110-220-330-4294967295", selfPath, false, ctime, localAppData, err)
+            && err.find(L"SID does not match") != std::wstring::npos, "Well-formed unrelated Entra SID fails live caller comparison");
         // Mismatched SID -> REJECTED!
         Expect(!vergil::launcher::VerifyCallerProcessIdentity(
-            GetCurrentProcessId(), L"S-1-5-21-1111111111-2222222222-3333333333-1009", selfPath, false, ctime, err),
+            GetCurrentProcessId(), L"S-1-5-21-1111111111-2222222222-3333333333-1009", selfPath, false, ctime, localAppData, err),
             "V-13: VerifyCallerProcessIdentity rejects mismatched caller SID");
     }
 
@@ -531,6 +622,32 @@ namespace
             auto res = vergil::launcher::LaunchContainedWorker(dummyWorker, dummyCmd, dummyCwd, emptyEnv, ops);
             Expect(!res.succeeded && res.exitCode == 112 && !resumeCalled && terminateCalled && closedHandles == 3,
                 "V-15: Process assignment failure NEVER resumes worker, terminates process, and closes all handles (exit 112)");
+            for (DWORD wait : {DWORD(WAIT_TIMEOUT), DWORD(WAIT_FAILED), DWORD(WAIT_OBJECT_0)})
+            {
+                for (BOOL terminateOk : {FALSE, TRUE})
+                {
+                    closedHandles = 0;
+                    terminateCalled = false;
+                    bool waited = false;
+                    ops.terminateProcess = [&](HANDLE, UINT) -> BOOL {
+                        terminateCalled = true;
+                        SetLastError(ERROR_ACCESS_DENIED);
+                        return terminateOk;
+                    };
+                    ops.waitForSingleObject = [&](HANDLE, DWORD ms) -> DWORD {
+                        waited = terminateCalled && ms == 5000;
+                        SetLastError(ERROR_INVALID_HANDLE);
+                        return wait;
+                    };
+                    auto failure = vergil::launcher::LaunchContainedWorker(dummyWorker, dummyCmd, dummyCwd, emptyEnv, ops);
+                    bool confirmed = wait == WAIT_OBJECT_0;
+                    Expect(!failure.succeeded && failure.exitCode == (confirmed ? 112 : 117)
+                        && waited && !resumeCalled && closedHandles == 3
+                        && failure.error.find(confirmed ? L"exit confirmed" : L"termination unconfirmed") != std::wstring::npos
+                        && (failure.error.find(L"TerminateProcess failed") != std::wstring::npos) == !terminateOk,
+                        "Assignment failure reports termination request and observed process state independently");
+                }
+            }
         }
 
         // 4. Thread resumption failure -> MUST terminate & close all 3 handles, exit 113

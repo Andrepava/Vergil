@@ -34,6 +34,7 @@ namespace vergil::launcher
         DWORD callerPidValue = 0;
         std::wstring callerSid;
         std::wstring tokenFilePath;
+        std::wstring tokenIdentity;
         std::wstring scope;
         std::wstring commandLine;
     };
@@ -103,7 +104,7 @@ namespace vergil::launcher
     // required self-contained runtime files, and RECURSIVELY every file/subdirectory in Elevated (V-03).
     bool VerifyProtectedDeployment(const ProtectedPaths& paths, const std::wstring& currentExePath, std::wstring& error);
 
-    // Strictly parses and validates the exact 5 IPC bootstrap arguments (--pipe, --caller-pid, --caller-sid, --token-file, --scope).
+    // Strictly parses and validates the exact 6 IPC bootstrap arguments (--pipe, --caller-pid, --caller-sid, --token-file, --token-id, --scope).
     bool ValidateAndFormatWorkerArguments(
         int argc,
         const wchar_t* const* argv,
@@ -113,18 +114,17 @@ namespace vergil::launcher
 
     // Appends launcher-verified caller creation time and token object identity to the final worker command line.
     std::wstring BuildFinalWorkerCommandLine(
-        const std::wstring& fixedWorkerExe,
         const ValidatedWorkerArgs& args,
-        uint64_t callerCreationTime100ns,
-        const std::wstring& tokenIdentityArg);
+        uint64_t callerCreationTime100ns);
 
     // V-04: Opens the bootstrap token file with FILE_FLAG_OPEN_REPARSE_POINT, verifies type, single-link, bounded size,
-    // canonical path, owner SID, and restrictive DACL on THAT SAME HANDLE, and outputs <volSerial8>:<fileIndex16>.
+    // canonical path, owner SID, and restrictive DACL on THAT SAME HANDLE, and checks the creation-time identity.
     // Never deletes the file.
-    bool VerifyAndIdentifyBootstrapTokenFile(
+    bool VerifyBootstrapTokenFile(
         const std::wstring& tokenFilePath,
         const std::wstring& expectedCallerSid,
-        std::wstring& outTokenIdentityArg,
+        const std::wstring& expectedIdentity,
+        const std::wstring& callerLocalAppData,
         std::wstring& error);
 
     // V-13: Verifies that callerPid is a live, non-elevated process executing the expected protected desktop binary
@@ -135,6 +135,7 @@ namespace vergil::launcher
         const std::wstring& expectedDesktopExePath,
         bool requireTrustedDesktopAcl,
         uint64_t& outCreationTime100ns,
+        std::wstring& callerLocalAppData,
         std::wstring& error);
 
     // Builds a sorted UTF-16 double-NUL-terminated allowlisted environment block using only Windows API-derived system paths

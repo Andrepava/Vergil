@@ -245,12 +245,15 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
 
             foreach (string depFile in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
             {
-                if ((File.GetAttributes(depFile) & FileAttributes.ReparsePoint) != 0)
+                using var handle = WindowsFileMetadata.OpenForInspection(depFile);
+                if (handle.IsInvalid || !WindowsFileMetadata.GetFileInformationByHandle(handle, out var info)
+                    || (info.dwFileAttributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0
+                    || info.nNumberOfLinks != 1)
                 {
                     return new TrustedDeploymentCheckResult(
                         false,
                         fullPath,
-                        $"Elevation blocked: deployed file '{Path.GetRelativePath(directory, depFile)}' is a reparse point.");
+                        $"Elevation blocked: deployed file '{Path.GetRelativePath(directory, depFile)}' could not be verified as a single-link regular file.");
                 }
 
                 if (!HasTrustedSecurityDescriptor(depFile, SecurityDescriptorScope.ApplicationOwned, out string? fileDetail))

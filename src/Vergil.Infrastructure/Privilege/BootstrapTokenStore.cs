@@ -6,6 +6,7 @@ using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 using Vergil.Core.Privilege;
+using static Vergil.Infrastructure.Privilege.WindowsFileMetadata;
 
 namespace Vergil.Infrastructure.Privilege;
 
@@ -130,7 +131,7 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
             // Atomic creation with restrictive DACL in place BEFORE writing token bytes.
             IntPtr rawHandle = CreateFileW(
                 tokenPath,
-                GenericWrite | FileReadAttributes,
+                GenericWrite | FileReadAttributes | DeleteAccess,
                 FileShareRead,
                 ref sa,
                 CreateNew,
@@ -145,42 +146,44 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
 
             using var safeHandle = new SafeFileHandle(rawHandle, ownsHandle: true);
 
-            if (GetFileType(safeHandle.DangerousGetHandle()) != FileTypeDisk)
-            {
-                throw new InvalidOperationException("Bootstrap token target resolved to a non-disk object.");
-            }
-
-            if (!GetFileInformationByHandle(safeHandle.DangerousGetHandle(), out ByHandleFileInformation info))
-            {
-                int err = Marshal.GetLastWin32Error();
-                throw new Win32Exception(err, $"Unable to query bootstrap token object identity (Win32 error {err}).");
-            }
-
-            if ((info.dwFileAttributes & (FileAttributeReparsePoint | FileAttributeDirectory)) != 0 || info.nNumberOfLinks != 1)
-            {
-                throw new InvalidOperationException("Bootstrap token creation produced an unexpected filesystem object.");
-            }
-
-            using (var stream = new FileStream(safeHandle, FileAccess.Write, bufferSize: 128, isAsync: false))
-            {
-                stream.Write(tokenBytes, 0, tokenBytes.Length);
-                stream.Flush(flushToDisk: true);
-            }
-
-            ulong fileIndex = ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow;
-            return new BootstrapTokenArtifact(tokenPath, new FileObjectIdentity(info.dwVolumeSerialNumber, fileIndex));
-        }
-        catch
-        {
-            // Never leave an unverified partial artifact behind; wipe token bytes in memory.
-            Array.Clear(tokenBytes, 0, tokenBytes.Length);
-            throw;
+            return CompleteCreation(tokenPath, safeHandle, tokenBytes, InspectCreatedToken,
+                (handle, bytes) => RandomAccess.Write(handle, bytes, 0), RandomAccess.FlushToDisk);
         }
         finally
         {
             Array.Clear(tokenBytes, 0, tokenBytes.Length);
             Marshal.FreeHGlobal(sdPtr);
         }
+    }
+
+    internal static BootstrapTokenArtifact CompleteCreation(string path, SafeFileHandle handle, byte[] bytes,
+        Func<SafeFileHandle, FileObjectIdentity> inspect, Action<SafeFileHandle, byte[]> write, Action<SafeFileHandle> flush)
+    {
+        try
+        {
+            var artifact = new BootstrapTokenArtifact(path, inspect(handle));
+            write(handle, bytes);
+            flush(handle);
+            return artifact;
+        }
+        catch (Exception creationError)
+        {
+            var cleanup = MarkForDeletion(handle);
+            if (!cleanup.Cleaned)
+                throw new IOException($"{creationError.Message} Partial bootstrap token cleanup failed: {cleanup.Error}", creationError);
+            throw;
+        }
+    }
+
+    private static FileObjectIdentity InspectCreatedToken(SafeFileHandle handle)
+    {
+        if (GetFileType(handle.DangerousGetHandle()) != FileTypeDisk)
+            throw new InvalidOperationException("Bootstrap token target resolved to a non-disk object.");
+        if (!GetFileInformationByHandle(handle, out ByHandleFileInformation info))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Unable to query created bootstrap token identity.");
+        if ((info.dwFileAttributes & (FileAttributeReparsePoint | FileAttributeDirectory)) != 0 || info.nNumberOfLinks != 1)
+            throw new InvalidOperationException("Bootstrap token creation produced an unexpected filesystem object.");
+        return new FileObjectIdentity(info.dwVolumeSerialNumber, ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow);
     }
 
     public BootstrapTokenCleanupResult CleanupTokenFile(BootstrapTokenArtifact artifact)
@@ -217,7 +220,7 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
                 return new BootstrapTokenCleanupResult(false, false, "Cleanup refused: target is not a regular disk file.");
             }
 
-            if (!GetFileInformationByHandle(safeHandle.DangerousGetHandle(), out ByHandleFileInformation info))
+            if (!GetFileInformationByHandle(safeHandle, out ByHandleFileInformation info))
             {
                 int err = Marshal.GetLastWin32Error();
                 return new BootstrapTokenCleanupResult(false, false, $"Cleanup refused: unable to query file identity (Win32 error {err}).");
@@ -240,23 +243,20 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
                 return new BootstrapTokenCleanupResult(false, false, "Cleanup refused: filesystem object identity changed since creation.");
             }
 
-            var disposition = new FileDispositionInfo { DeleteFile = true };
-            if (!SetFileInformationByHandle(
-                    safeHandle.DangerousGetHandle(),
-                    FileDispositionInfoClass,
-                    ref disposition,
-                    (uint)Marshal.SizeOf<FileDispositionInfo>()))
-            {
-                int err = Marshal.GetLastWin32Error();
-                return new BootstrapTokenCleanupResult(false, false, $"Handle-bound token deletion failed (Win32 error {err}).");
-            }
-
-            return new BootstrapTokenCleanupResult(true, FileWasMissing: false);
+            return MarkForDeletion(safeHandle);
         }
         catch (Exception ex)
         {
             return new BootstrapTokenCleanupResult(false, false, $"Token cleanup error: {ex.Message}");
         }
+    }
+
+    private static BootstrapTokenCleanupResult MarkForDeletion(SafeFileHandle handle)
+    {
+        var disposition = new FileDispositionInfo { DeleteFile = true };
+        if (!SetFileInformationByHandle(handle, FileDispositionInfoClass, ref disposition, (uint)Marshal.SizeOf<FileDispositionInfo>()))
+            return new(false, false, $"Handle-bound token deletion failed (Win32 error {Marshal.GetLastWin32Error()}).");
+        return new(true, false);
     }
 
     private static void EnsureProtectedTokenDirectory(string directory, SecurityIdentifier userSid)
@@ -350,24 +350,9 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct ByHandleFileInformation
-    {
-        public uint dwFileAttributes;
-        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
-        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
-        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
-        public uint dwVolumeSerialNumber;
-        public uint nFileSizeHigh;
-        public uint nFileSizeLow;
-        public uint nNumberOfLinks;
-        public uint nFileIndexHigh;
-        public uint nFileIndexLow;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     private struct FileDispositionInfo
     {
-        [MarshalAs(UnmanagedType.Bool)]
+        [MarshalAs(UnmanagedType.U1)]
         public bool DeleteFile;
     }
 
@@ -400,13 +385,8 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
     [DllImport("kernel32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetFileInformationByHandle(IntPtr hFile, out ByHandleFileInformation lpFileInformation);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetFileInformationByHandle(
-        IntPtr hFile,
+        SafeFileHandle hFile,
         int fileInformationClass,
         ref FileDispositionInfo lpFileInformation,
         uint dwBufferSize);

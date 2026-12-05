@@ -226,6 +226,9 @@ public sealed class SecurityHardening011ATests
         Assert.False(TrustedPrincipalPolicy.Evaluate(pfSnap, SecurityDescriptorScope.ApplicationOwned, @"C:\Program Files\VERGIL\Elevated").IsTrusted);
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateHardLinkW(string newPath, string existingPath, IntPtr reserved);
+
     [Fact]
     public void V03_TrustedDeploymentValidator_ValidatesFullTree_AndRejectsUnsafeAncestorsDependenciesAndReparsePoints()
     {
@@ -264,6 +267,13 @@ public sealed class SecurityHardening011ATests
             var validator = new TrustedDeploymentValidator(reader, [fakePf]);
             TrustedDeploymentCheckResult validRes = validator.ValidateElevatedExecutable(launcherPath);
             Assert.True(validRes.IsTrusted, validRes.Reason);
+
+            string alias = Path.Combine(outsideDir, "dependency-alias");
+            Assert.True(CreateHardLinkW(alias, depDll, IntPtr.Zero));
+            TrustedDeploymentCheckResult linked = validator.ValidateElevatedExecutable(launcherPath);
+            Assert.False(linked.IsTrusted);
+            Assert.Contains("single-link", linked.Reason);
+            File.Delete(alias);
 
             // 2. Writable privileged dependency (Vergil.Core.dll writable by unrelated user) -> REJECTED
             reader.Overrides[depDll] = new SecurityDescriptorSnapshot(true, TrustedPrincipalPolicy.BuiltinAdministratorsSid, true,
@@ -316,6 +326,97 @@ public sealed class SecurityHardening011ATests
     // =========================================================================
     // V-04 — Secure bootstrap token lifecycle
     // =========================================================================
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+        string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [Theory]
+    [InlineData("metadata", true)]
+    [InlineData("write", true)]
+    [InlineData("flush", true)]
+    [InlineData("flush", false)]
+    public void V04_FailedCreationCleansOnlyTheOwnedHandle(string stage, bool grantDelete)
+    {
+        string owned = Path.Combine(Path.GetTempPath(), $"vergil-013b-{Guid.NewGuid():N}.tmp");
+        string unrelated = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(unrelated, "sentinel");
+            void FailAt(string current)
+            {
+                if (current == stage) throw new IOException($"injected {stage} failure");
+            }
+
+            // The unrelated pathname represents a substitution. Only the original handle grants ownership.
+            using (var handle = CreateFileW(owned, 0x40000000u | (grantDelete ? 0x10000u : 0u),
+                0, IntPtr.Zero, 1, 0x80, IntPtr.Zero))
+            {
+                Assert.False(handle.IsInvalid);
+                var error = Assert.Throws<IOException>(() => WindowsBootstrapTokenStore.CompleteCreation(
+                    unrelated, handle, [0x41],
+                    _ => { FailAt("metadata"); return new FileObjectIdentity(1, 2); },
+                    (h, bytes) => { FailAt("write"); RandomAccess.Write(h, bytes, 0); },
+                    h => { FailAt("flush"); RandomAccess.FlushToDisk(h); }));
+                Assert.Contains($"injected {stage} failure", error.Message);
+                if (!grantDelete)
+                {
+                    Assert.Contains("cleanup failed", error.Message);
+                    Assert.IsType<IOException>(error.InnerException);
+                }
+            }
+            Assert.Equal(!grantDelete, File.Exists(owned));
+            Assert.Equal("sentinel", File.ReadAllText(unrelated));
+        }
+        finally
+        {
+            File.Delete(owned);
+            File.Delete(unrelated);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void V04_WorkerReadsOnlyValidContentFromThePinnedProtectedFile(bool valid)
+    {
+        string sandbox = Directory.CreateTempSubdirectory("vergil-worker-").FullName;
+        try
+        {
+            string ipc = Directory.CreateDirectory(Path.Combine(sandbox, "O'Brien & Ana..Maria", "VERGIL", "ipc")).FullName;
+            string path = Path.Combine(ipc, "token-fixture.tmp");
+            using var user = WindowsIdentity.GetCurrent();
+            SecurityIdentifier sid = user.User!;
+            var security = new FileSecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
+            FileObjectIdentity identity;
+            using (var stream = new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.FullControl,
+                FileShare.None, 4096, FileOptions.None, security))
+            {
+                stream.Write(Encoding.ASCII.GetBytes(valid ? TestSecret : "malformed"));
+                Assert.True(WindowsFileMetadata.GetFileInformationByHandle(stream.SafeFileHandle, out var info));
+                identity = new(info.dwVolumeSerialNumber, ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow);
+            }
+            var result = BootstrapTokenReader.ReadAndValidateToken(path, sid, (identity.VolumeSerialNumber, identity.FileIndex));
+            if (valid)
+            {
+                Assert.True(result.Succeeded, result.Error);
+                Assert.Equal(TestSecret, result.Token);
+            }
+            else
+            {
+                Assert.False(result.Succeeded);
+                Assert.Equal(BootstrapTokenReadFailure.InvalidTokenFormat, result.FailureCode);
+            }
+            Assert.True(new WindowsBootstrapTokenStore(ipc).CleanupTokenFile(new(path, identity)).Cleaned);
+            Assert.False(File.Exists(path));
+        }
+        finally
+        {
+            Directory.Delete(sandbox, recursive: true);
+        }
+    }
 
     [Fact]
     public void V04_BootstrapTokenLifecycle_EnforcesAtomicAclHandleIdentityBoundedReadAndDesktopOnlyCleanup()
@@ -437,6 +538,7 @@ public sealed class SecurityHardening011ATests
             MonitoringModeStatus status = client.SetMode(new MonitoringModeChangeRequest(MonitoringMode.Advanced));
             Assert.Equal(ElevationState.DeniedByUser, status.ElevationState);
             Assert.Equal(1, cleanupFailStore.CleanupCalls);
+            Assert.Contains("--token-id 00000001:0000000000000002", denyLauncher.Arguments);
             Assert.Contains(activitySink.Events, e => e.EventType == "elevation:tokenCleanupFailed");
             // Never record authentication secrets in activity logs
             foreach (var ev in activitySink.Events)
@@ -1157,9 +1259,11 @@ public sealed class SecurityHardening011ATests
     private sealed class CountingFakeLauncher(ElevatedLaunchOutcome outcome) : IElevatedProcessLauncher
     {
         public int Calls { get; private set; }
+        public string Arguments { get; private set; } = "";
         public ElevatedLaunchResult LaunchElevated(string executablePath, string arguments)
         {
             Calls++;
+            Arguments = arguments;
             return new ElevatedLaunchResult(outcome, null, outcome == ElevatedLaunchOutcome.DeniedByUser ? "Denied" : "Failed");
         }
     }

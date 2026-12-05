@@ -137,7 +137,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 "VERGIL",
                 "servicing")
             : servicingLogDirectory;
-        _externalServicingActiveCheck = externalServicingActiveCheck ?? IsExternalWindowsServicingRunning;
+        _externalServicingActiveCheck = externalServicingActiveCheck ?? (() => IsExternalWindowsServicingRunning(Process.GetProcessesByName));
         _ = defenderStatusCheck; // Retained parameter for test/source compatibility; elevated Defender actions are withheld (V-06).
         _directoryProtector = directoryProtector ?? new WindowsServicingOutputDirectoryProtector();
         _applyRestrictiveCaptureFileAcl = applyRestrictiveCaptureFileAcl;
@@ -207,10 +207,21 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                     $"Another elevated operation ('{_activeJob.Operation}') is already running. Wait for it to finish before starting another operation.");
             }
 
-            if (isServicing && _externalServicingActiveCheck())
+            if (isServicing)
             {
-                throw PreExecutionRejectionMarker.Create(
-                    "Another Windows servicing process (sfc.exe or dism.exe) is currently active on this system. Wait for it to complete before starting a new servicing operation.");
+                bool active;
+                try
+                {
+                    active = _externalServicingActiveCheck();
+                }
+                catch (Exception ex)
+                {
+                    throw PreExecutionRejectionMarker.Create(
+                        "Unable to enumerate SFC and DISM processes. No servicing operation was started. Retry when process enumeration is available.", ex);
+                }
+                if (active)
+                    throw PreExecutionRejectionMarker.Create(
+                        "Another Windows servicing process (sfc.exe or dism.exe) is currently active on this system. Wait for it to complete before starting a new servicing operation.");
             }
 
             _activeJob = state;
@@ -980,22 +991,14 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         }
     }
 
-    private static bool IsExternalWindowsServicingRunning()
+    internal static bool IsExternalWindowsServicingRunning(Func<string, Process[]> enumerate)
     {
-        try
+        foreach (string name in new[] { "sfc", "dism" })
         {
-            if (Process.GetProcessesByName("sfc").Length > 0)
-            {
-                return true;
-            }
-            if (Process.GetProcessesByName("dism").Length > 0)
-            {
-                return true;
-            }
-        }
-        catch
-        {
-            // Process enumeration best-effort.
+            Process[] processes = enumerate(name);
+            foreach (Process process in processes)
+                process.Dispose();
+            if (processes.Length > 0) return true;
         }
         return false;
     }

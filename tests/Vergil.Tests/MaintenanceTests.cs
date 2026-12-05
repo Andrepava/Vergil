@@ -305,6 +305,62 @@ public sealed class MaintenanceTests
         }
     }
 
+    [Fact]
+    public void ServicingAdmissionRejectsUnavailableEvidenceAndRetriesWithAnInertChild()
+    {
+        string directory = Directory.CreateTempSubdirectory("vergil-admission-").FullName;
+        bool unavailable = true;
+        int starts = 0;
+        var queries = new List<string>();
+        Process[] Enumerate(string name)
+        {
+            queries.Add(name);
+            if (unavailable && name == "dism") throw new UnauthorizedAccessException("fixture enumeration failed");
+            return [];
+        }
+
+        try
+        {
+            using var runner = new ElevatedDiagnosticRunner(
+                servicingLogDirectory: directory,
+                externalServicingActiveCheck: () => ElevatedDiagnosticRunner.IsExternalWindowsServicingRunning(Enumerate),
+                directoryProtector: new PassThroughFixtureProtector(),
+                detachedStarter: (_, _, cwd, outDir, id) =>
+                {
+                    Interlocked.Increment(ref starts);
+                    return ServicingProcessLauncher.StartForCaptureSharingTest(
+                        Path.Combine(cwd, @"WindowsPowerShell\v1.0\powershell.exe"),
+                        "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 2\"", cwd, outDir, id, requireBreakawayFromJob: false);
+                },
+                applyRestrictiveCaptureFileAcl: false);
+
+            var error = Assert.Throws<InvalidOperationException>(() => runner.StartJob(PrivilegedOperations.MaintSfcScanNow, null));
+            Assert.True(PreExecutionRejectionMarker.IsMarked(error));
+            Assert.IsType<UnauthorizedAccessException>(error.InnerException);
+            Assert.Contains("Retry", error.Message);
+            Assert.Equal(new[] { "sfc", "dism" }, queries);
+            Assert.Equal(0, Volatile.Read(ref starts));
+            Assert.Empty(Directory.GetFiles(directory));
+
+            unavailable = false;
+            var job = runner.StartJob(PrivilegedOperations.MaintSfcScanNow, null);
+            Assert.True(SpinWait.SpinUntil(() => runner.PollJob(job.JobId).DetachedProcessId.HasValue, 5000),
+                runner.PollJob(job.JobId).Error);
+            Assert.Equal(1, Volatile.Read(ref starts));
+            using var child = Process.GetProcessById(runner.PollJob(job.JobId).DetachedProcessId!.Value);
+            IntPtr childHandle = child.Handle;
+            runner.Dispose();
+            Assert.False(child.HasExited);
+            Assert.True(child.WaitForExit(8000));
+            Assert.True(GetExitCodeProcess(childHandle, out uint exitCode));
+            Assert.Equal(0u, exitCode);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     private sealed class PassThroughFixtureProtector : IServicingOutputDirectoryProtector
     {
         public VerifiedServicingDirectory EnsureAndValidateProtectedDirectory(string directory)
@@ -411,7 +467,9 @@ public sealed class MaintenanceTests
                                     STARTUPINFO si = new STARTUPINFO();
                                     si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
                                     PROCESS_INFORMATION pi;
-                                    if (!CreateProcessW(@"C:\Windows\System32\ping.exe", "\"C:\\Windows\\System32\\ping.exe\" -n 5 127.0.0.1", IntPtr.Zero, IntPtr.Zero, false, 0x09000000u, IntPtr.Zero, @"C:\Windows\System32", ref si, out pi))
+                                    string app = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                                    string command = "\"" + app + "\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 3\"";
+                                    if (!CreateProcessW(app, command, IntPtr.Zero, IntPtr.Zero, false, 0x09000000u, IntPtr.Zero, Environment.SystemDirectory, ref si, out pi))
                                         throw new InvalidOperationException("CreateProcessW failed: " + Marshal.GetLastWin32Error());
                                     return pi.dwProcessId;
                                 }

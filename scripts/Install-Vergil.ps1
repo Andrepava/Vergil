@@ -487,7 +487,7 @@ public static class VergilInstallNative
             {
                 throw new InvalidOperationException("Expected regular file but found directory: '" + path + "'.");
             }
-            if (!isDir && info.NumberOfLinks > 1)
+            if (!isDir && info.NumberOfLinks != 1)
             {
                 throw new InvalidOperationException("Unexpected hard-linked file rejected (links=" + info.NumberOfLinks + "): '" + path + "'.");
             }
@@ -604,7 +604,7 @@ public static class VergilInstallNative
             {
                 throw new InvalidOperationException("Expected regular file but found directory: '" + path + "'.");
             }
-            if (!isDir && info.NumberOfLinks > 1)
+            if (!isDir && info.NumberOfLinks != 1)
             {
                 throw new InvalidOperationException("Unexpected hard-linked file rejected (links=" + info.NumberOfLinks + "): '" + path + "'.");
             }
