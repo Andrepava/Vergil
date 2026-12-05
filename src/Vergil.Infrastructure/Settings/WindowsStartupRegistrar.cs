@@ -186,7 +186,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
     {
         rawSnapshot = new StartupRegistryValueSnapshot(null, StartupRegistryValueKind.None);
         StartupEntryOwnership ownership = StartupEntryOwnership.NotPresent;
-        bool isRegistered = false;
+        bool? isRegistered = false;
         bool? registeredStartMinimized = null;
         bool hasUnrelatedEntry = false;
         string? readError = null;
@@ -216,6 +216,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
         }
         catch (Exception ex)
         {
+            isRegistered = null;
             ownership = StartupEntryOwnership.Unreadable;
             readError = ex.Message;
         }
@@ -317,7 +318,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
                 // R-011B-05: Verify actual final registry state after delete; never report success unless verified.
                 StartupRegistrationStatus afterDeleteStatus = BuildStatus(eligible, reason, resolvedPath, out StartupRegistryValueSnapshot afterDeleteSnap);
                 bool deleteVerified = afterDeleteStatus.EntryOwnership == StartupEntryOwnership.NotPresent
-                    && !afterDeleteStatus.IsRegistered;
+                    && afterDeleteStatus.IsRegistered == false;
 
                 if (!deleteVerified)
                 {
@@ -428,7 +429,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
             // R-011B-05: Verify actual final observed registry state matches the intended command line & flags.
             StartupRegistrationStatus afterEnableStatus = BuildStatus(eligible, reason, resolvedPath, out StartupRegistryValueSnapshot afterEnableSnap);
             bool enableVerified = afterEnableStatus.EntryOwnership == StartupEntryOwnership.OwnedByCurrentVergil
-                && afterEnableStatus.IsRegistered
+                && afterEnableStatus.IsRegistered == true
                 && afterEnableStatus.RegisteredStartMinimized == startMinimized
                 && string.Equals(afterEnableSnap.StringValue?.Trim(), commandLine, StringComparison.OrdinalIgnoreCase);
 
@@ -594,7 +595,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
             // R-011B-05 / R-011B-05-R2: Require exact post-compensation verification (string AND value kind)!
             StartupRegistrationStatus afterCompStatus = BuildStatus(eligible, reason, resolvedPath, out StartupRegistryValueSnapshot afterCompSnap);
             bool restorationVerified = valueToRestore is null
-                ? (afterCompStatus.EntryOwnership == StartupEntryOwnership.NotPresent && !afterCompStatus.IsRegistered && afterCompSnap.Kind == StartupRegistryValueKind.None)
+                ? (afterCompStatus.EntryOwnership == StartupEntryOwnership.NotPresent && afterCompStatus.IsRegistered == false && afterCompSnap.Kind == StartupRegistryValueKind.None)
                 : (afterCompStatus.EntryOwnership == StartupEntryOwnership.OwnedByCurrentVergil
                     && string.Equals(afterCompSnap.StringValue, valueToRestore, StringComparison.Ordinal)
                     && afterCompSnap.Kind == effectiveRestoreKind);

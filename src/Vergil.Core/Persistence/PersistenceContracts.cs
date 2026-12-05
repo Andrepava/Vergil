@@ -280,6 +280,9 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
     StorageStatistics GetStorageStatistics();
     ClearDataResult ClearTelemetryHistory();
     ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) => ClearTelemetryHistory();
+    // Admission happens before this method returns its task. The writer owns onCommitted,
+    // including when the caller's deadline expires during an executing clear.
+    Task<ClearDataResult> ClearTelemetryHistoryAsync(TimeSpan? timeout, CancellationToken cancellationToken, Action onCommitted);
     ClearDataResult ClearActivityLog();
     ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) => ClearActivityLog();
     int EnforceRetention(DateTimeOffset? nowUtc = null);

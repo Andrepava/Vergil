@@ -384,7 +384,79 @@ public sealed class PersistenceAndActivityTests : IDisposable
         }
     }
 
-    private sealed class StubTelemetryProvider : IHardwareTelemetryProvider
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ClearHonorsQueueAndSessionBoundary(bool failClear, bool callerLeavesEarly)
+    {
+        using var writerEntered = new ManualResetEventSlim();
+        using var releaseWriter = new ManualResetEventSlim();
+        using var clearEntered = new ManualResetEventSlim();
+        using var releaseClear = new ManualResetEventSlim();
+        bool holdWriter = false;
+        using var store = new SqlitePersistenceStore(CreateDbPath(), 7, 90, 8, 8, 8, beforeOperationHook: op =>
+        {
+            if (op == "write:activity" && holdWriter)
+            {
+                writerEntered.Set();
+                if (!releaseWriter.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            }
+            if (op == "clear:telemetry")
+            {
+                clearEntered.Set();
+                if (!releaseClear.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+                if (failClear) throw new IOException("Injected telemetry DELETE failure");
+            }
+        });
+        DateTimeOffset tick = DateTimeOffset.UtcNow.AddMinutes(-1);
+        using var provider = new StubTelemetryProvider(() => tick = tick.AddSeconds(2));
+        using var monitor = new HardwareMonitoringService(provider, persistenceStore: store, persistenceInterval: TimeSpan.Zero);
+        async Task<long> Sample() => (await monitor.ExecuteSingleCycleAsync(default))!.CapturedAtUtc.ToUnixTimeMilliseconds();
+
+        long persisted = await Sample();
+        await store.FlushAsync();
+        holdWriter = true;
+        store.RecordEvent(new ActivityEventCreateRequest(ActivityCategory.System, ActivitySeverity.Info,
+            "test:hold", "Gate", "", ActivityResult.Info));
+        Assert.True(writerEntered.Wait(TimeSpan.FromSeconds(5)));
+        long queued = await Sample();
+        using var deadline = new CancellationTokenSource();
+        var host = new WebViewHostSecurity(new FoundationMetadataProvider(), monitor, persistenceStore: store);
+        var request = host.ValidateAndParseWebMessage(WebViewHostSecurity.EntryPointUrl,
+            """{"action":"storage:clearData","target":"telemetry","confirmed":true}""");
+        Task<string> clear = Task.Run(() => host.ExecuteValidatedRequest(request, deadline.Token));
+        Assert.True(SpinWait.SpinUntil(() => store.GetControlQueueDiagnosticsForTesting().PendingBoundedControlCount > 0,
+            TimeSpan.FromSeconds(5)));
+        releaseWriter.Set();
+        Assert.True(clearEntered.Wait(TimeSpan.FromSeconds(5)));
+        if (callerLeavesEarly)
+        {
+            deadline.Cancel();
+            using var initial = JsonDocument.Parse(await clear);
+            Assert.False(initial.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal("OutcomeIndeterminate", initial.RootElement.GetProperty("payload").GetProperty("state").GetString());
+        }
+        Assert.Equal(2, monitor.GetHistory("5m").Points.Count);
+        long after = await Sample();
+        releaseClear.Set();
+        if (!callerLeavesEarly)
+        {
+            using var result = JsonDocument.Parse(await clear);
+            Assert.Equal(!failClear, result.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(failClear ? "Failed" : "Committed", result.RootElement.GetProperty("payload").GetProperty("state").GetString());
+        }
+        PersistenceFlushResult flush = await store.TryFlushAsync();
+        Assert.Equal(!failClear, flush.Succeeded);
+        Assert.Equal(failClear ? 1 : 0, flush.FailedWriteCount);
+        Assert.Equal(0, store.DroppedTelemetryBatchCount);
+        long[] expected = failClear ? [persisted, queued, after] : [after];
+        Assert.Equal(expected, monitor.GetHistory("5m").Points.Select(p => p.Timestamp.ToUnixTimeMilliseconds()));
+        Assert.Equal(expected, store.LoadRecentHistoryPoints(TimeSpan.FromHours(1)).Select(p => p.Timestamp.ToUnixTimeMilliseconds()));
+    }
+
+    private sealed class StubTelemetryProvider(Func<DateTimeOffset>? clock = null) : IHardwareTelemetryProvider
     {
         public HardwareInventory DiscoverInventory(CancellationToken cancellationToken) =>
             new(DateTimeOffset.UtcNow, new OsInventory("Windows", "11", "X64", null),
@@ -397,7 +469,7 @@ public sealed class PersistenceAndActivityTests : IDisposable
             HardwareInventory inventory, long sampleSequence, int samplingIntervalMs,
             TelemetryHistoryTracker historyTracker, CancellationToken cancellationToken)
         {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            DateTimeOffset now = clock?.Invoke() ?? DateTimeOffset.UtcNow;
             var util = new TelemetryMetric("cpu:0", "cpu:utilization:total", "Utilization", 15.0, "%", now, "Stub", MetricAvailabilityState.Available);
             var mem = new TelemetryMetric("memory:0", "memory:utilization", "Utilization", 40.0, "%", now, "Stub", MetricAvailabilityState.Available);
             var pt = historyTracker.RecordSample(now, null, util, null, null, mem);

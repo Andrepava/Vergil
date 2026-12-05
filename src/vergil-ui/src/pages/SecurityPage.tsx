@@ -856,7 +856,7 @@ export function SecurityPage({
           </div>
         )}
 
-        {unresolvedWinGetOps.length > 0 && (
+        {(unresolvedWinGetOps.length > 0 || secState?.winGetBacklogReadError) && (
           <div
             className="vergil-notice warning"
             style={{ display: 'flex', flexDirection: 'column', gap: '10px', alignItems: 'stretch' }}
@@ -865,7 +865,9 @@ export function SecurityPage({
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px' }}>
                 <AlertTriangle size={14} color="#D29922" />
                 <span>
-                  {t('security.winget.reconcileBanner')} ({unresolvedWinGetOps.map((u) => `${u.packageId} → ${u.targetVersion}`).join(', ')})
+                  {secState?.winGetBacklogReadError
+                    ? localizeRuntimeText(language, secState.winGetBacklogReadError)
+                    : `${t('security.winget.reconcileBanner')} (${unresolvedWinGetOps.map((u) => `${u.packageId} → ${u.targetVersion}`).join(', ')})`}
                 </span>
               </div>
               <button

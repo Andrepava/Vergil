@@ -1,4 +1,5 @@
 using Vergil.Core.Telemetry;
+using Vergil.Core.Persistence;
 
 namespace Vergil.Core.Contracts;
 
@@ -41,4 +42,7 @@ public interface IHardwareMonitoringService : IAsyncDisposable, IDisposable
     TelemetryHistoryResponse GetHistory(string range);
 
     void ClearSessionHistory();
+
+    Task<ClearDataResult> ClearTelemetryHistoryAsync(IPersistenceStore store, TimeSpan? timeout, CancellationToken cancellationToken) =>
+        store.ClearTelemetryHistoryAsync(timeout, cancellationToken, ClearSessionHistory);
 }

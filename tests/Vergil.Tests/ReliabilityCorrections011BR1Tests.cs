@@ -915,7 +915,7 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
     }
 
     [Fact]
-    public void R011B03_ProductionTeardownPath_ObservesUncleanPersistenceShutdown()
+    public async Task R011B03_ProductionTeardownPath_ObservesUncleanPersistenceShutdown()
     {
         string dbPath = CreateDbPath("r011b03-unclean-teardown.db");
         using var stallGate = new ManualResetEventSlim(false);
@@ -940,19 +940,12 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
         using var bridge = new WebViewBridgeDispatcher(sec, ui, _ => { });
 
         PersistenceShutdownResult? observedUnclean = null;
-        HostServiceTeardownResult teardown = DesktopHostComposition.ExecuteProductionTeardown(
-            bridgeDispatcher: bridge,
-            orderedHostServices: Array.Empty<IDisposable>(),
-            persistenceStore: store,
-            onUncleanPersistenceShutdown: res => observedUnclean = res,
-            bridgeDrainTimeout: TimeSpan.FromMilliseconds(200),
+        await DesktopHostComposition.ExecuteProductionExitAsync(
+            bridge, null, [], store, res => observedUnclean = res,
             persistenceShutdownTimeout: TimeSpan.FromMilliseconds(150));
 
         stallGate.Set();
-
-        Assert.NotNull(teardown.PersistenceShutdown);
-        Assert.False(teardown.PersistenceShutdown!.CleanShutdown);
-        Assert.True(teardown.PersistenceShutdown.TimedOut);
+        Assert.True(observedUnclean?.TimedOut);
         Assert.NotNull(observedUnclean);
         Assert.False(observedUnclean!.CleanShutdown);
     }
@@ -995,31 +988,22 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
 
         Assert.True(handlerEntered.Wait(TimeSpan.FromSeconds(5)));
 
-        // Trigger production teardown with a short bounded drain timeout while provider is STILL stalled!
-        var sw = Stopwatch.StartNew();
-        HostServiceTeardownResult teardown = DesktopHostComposition.ExecuteProductionTeardown(
-            bridgeDispatcher: bridge,
-            orderedHostServices: [trackedService],
-            persistenceStore: store,
-            bridgeDrainTimeout: TimeSpan.FromMilliseconds(150),
-            persistenceShutdownTimeout: TimeSpan.FromSeconds(2));
-        sw.Stop();
-
-        // 1. UI teardown returns promptly (bounded!) and defers disposal instead of disposing under an active handler!
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Teardown took too long: {sw.Elapsed}");
-        Assert.False(teardown.AllBackgroundWorkDrained);
-        Assert.False(teardown.ServicesDisposedImmediately);
-        Assert.True(teardown.DeferredDisposalArmed);
+        PersistenceShutdownResult? exit = null;
+        Task exiting = DesktopHostComposition.ExecuteProductionExitAsync(
+            bridge, null, [trackedService], store, result => exit = result);
+        await Task.Delay(TimeSpan.FromMilliseconds(2150));
+        Assert.False(exiting.IsCompleted);
+        Assert.Null(exit);
         Assert.False(trackedService.IsDisposed);
 
-        // 2. Let the non-cancellable handler finish; it accesses trackedService at exit -> MUST NOT observe disposed state!
         allowHandlerFinish.Set();
-        await inFlight.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.WhenAll(inFlight, exiting).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(exit?.CleanShutdown);
         Assert.False(trackedService.AccessedAfterDispose);
-
-        // 3. Deferred disposal runs automatically once the last active handler exits!
-        Assert.True(serviceDisposedSignal.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(serviceDisposedSignal.IsSet);
         Assert.True(trackedService.IsDisposed);
+        using var reopened = new SqlitePersistenceStore(dbPath);
+        Assert.Contains(reopened.QueryActivityEvents(new ActivityLogQuery()).Items, e => e.EventType == "app:shutdown");
 
         // 4. Late WebView response after disposal MUST be suppressed.
         ui.DrainPosted();
@@ -1027,7 +1011,154 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
     }
 
     [Fact]
-    public void R011B04_BackgroundAwaitingUiCallback_DoesNotDeadlockShutdown_AndQueuedWorkAndLateMutationsNeverStart()
+    public async Task ExitWaitsForAcceptedSelectedCleanupAndDrainsItsActualResult()
+    {
+        string dbPath = CreateDbPath("cleanup-exit.db");
+        using var store = new SqlitePersistenceStore(dbPath);
+        string root = Directory.CreateDirectory(Path.Combine(_tempDir, "cleanup")).FullName;
+        foreach (string name in new[] { "remove.tmp", "changed.tmp", "unselected.tmp" })
+        {
+            string path = Path.Combine(root, name);
+            File.WriteAllText(path, "temporary content");
+            File.SetAttributes(path, FileAttributes.Temporary);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-1));
+        }
+
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        bool hold = false;
+        var engine = new SafeTempCleanupEngine([root], clock: () =>
+        {
+            if (hold)
+            {
+                entered.Set();
+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            }
+            return DateTimeOffset.UtcNow;
+        });
+        using var service = new MaintenanceService(new NeverCalledElevatedClient(),
+            persistenceStore: store, tempCleanupEngine: engine);
+        var preview = service.GeneratePreview(MaintenanceOperationIds.TempFilesCleanup).TempPreview!;
+        var selected = preview.SampleCandidates.Where(c => c.RelativeName != "unselected.tmp").Select(c => c.CandidateId).ToArray();
+        Assert.Equal(2, selected.Length);
+        File.AppendAllText(Path.Combine(root, "changed.tmp"), "changed");
+        var ui = new TestUiThreadDispatcher();
+        var host = new WebViewHostSecurity(new FoundationMetadataProvider(), maintenanceService: service);
+        var responses = new ConcurrentQueue<string>();
+        using var bridge = new WebViewBridgeDispatcher(host, ui, responses.Enqueue);
+        hold = true;
+        await bridge.DispatchAsync(TrustedOrigin, JsonSerializer.Serialize(new
+        {
+            action = "maintenance:execute", operationId = MaintenanceOperationIds.TempFilesCleanup,
+            confirmed = true, previewId = preview.PreviewId, selectedCandidateIds = selected
+        }));
+        ui.DrainPosted();
+        using var response = JsonDocument.Parse(Assert.Single(responses));
+        Assert.True(response.RootElement.GetProperty("ok").GetBoolean());
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        PersistenceShutdownResult? exit = null;
+        Task exiting = DesktopHostComposition.ExecuteProductionExitAsync(bridge, service, [service], store, r => exit = r);
+        try
+        {
+            Assert.Null(exit);
+            Assert.False(exiting.IsCompleted);
+            var rejected = service.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.SfcScanNow, true));
+            Assert.False(rejected.Started);
+            Assert.Contains("shutting down", rejected.Message);
+            Assert.True(store.TryRecordEvent(MakeEvent("before-cleanup-finished")).Succeeded);
+        }
+        finally { release.Set(); }
+        await exiting.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(exit?.CleanShutdown);
+        Assert.False(File.Exists(Path.Combine(root, "remove.tmp")));
+        Assert.True(File.Exists(Path.Combine(root, "unselected.tmp")));
+        Assert.True(File.Exists(Path.Combine(root, "changed.tmp")));
+        using var reopened = new SqlitePersistenceStore(dbPath);
+        var outcome = Assert.Single(reopened.QueryRecentMaintenanceResults(10));
+        Assert.Equal(1, outcome.DeletedFileCount);
+        Assert.Equal(1, outcome.SkippedCount);
+        Assert.Equal(0, outcome.FailedCount);
+    }
+
+    [Fact]
+    public async Task ExitAfterDurableServicingHandoffLeavesUnresolvedRecord()
+    {
+        string dbPath = CreateDbPath("servicing-handoff.db");
+        using var store = new SqlitePersistenceStore(dbPath);
+        var running = new ElevatedDiagnosticJobStatusPayload("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PrivilegedOperations.MaintSfcScanNow,
+            IsCompleted: false, WasCancelled: false, IsServicingOperation: true, ExitCode: null,
+            StdOut: null, StdErr: null, DurationMs: 100, DetachedProcessId: 1234, ProcessCreationTime100ns: 133800000000006789L);
+        using var service = new MaintenanceService(new ScriptedSinglePollClient(running),
+            persistenceStore: store, mutationAuthorizer: new AlwaysAllowAuthorizer(), requireDurableServicingPersistence: true);
+        Assert.True(service.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.SfcScanNow, true)).Started);
+        await WaitUntilAsync(() => store.QueryUnresolvedServicingOperations().Any(row =>
+            row.ReconciliationState == ServicingReconciliationState.RunningDetached), TimeSpan.FromSeconds(5));
+        var ui = new TestUiThreadDispatcher();
+        using var bridge = new WebViewBridgeDispatcher(new WebViewHostSecurity(new FoundationMetadataProvider()), ui, _ => { });
+        PersistenceShutdownResult? exit = null;
+        await DesktopHostComposition.ExecuteProductionExitAsync(bridge, service, [service], store, r => exit = r)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(exit?.CleanShutdown);
+        using var reopened = new SqlitePersistenceStore(dbPath);
+        Assert.Equal(1234, Assert.Single(reopened.QueryUnresolvedServicingOperations()).ProcessId);
+    }
+
+    [Fact]
+    public async Task IdleExitDrainsPendingWritesBeforeSignallingCompletion()
+    {
+        string dbPath = CreateDbPath("idle-exit.db");
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var store = new SqlitePersistenceStore(dbPath, 7, 90, 8, 8, 8, beforeOperationHook: op =>
+        {
+            if (op == "write:activity") { entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); }
+        });
+        Assert.True(store.TryRecordEvent(MakeEvent("idle-pending")).Succeeded);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        var responsive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var app = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
+                var ui = new WpfUiThreadDispatcher(app.Dispatcher);
+                using var bridge = new WebViewBridgeDispatcher(new WebViewHostSecurity(new FoundationMetadataProvider()), ui, _ => { });
+                app.Startup += async (_, _) =>
+                {
+                    try
+                    {
+                        Task exit = DesktopHostComposition.ExecuteProductionExitAsync(bridge, null, [], store,
+                            result => app.Shutdown(result.CleanShutdown ? 0 : 1));
+                        ui.Post(() => responsive.TrySetResult());
+                        await exit;
+                    }
+                    catch (Exception ex)
+                    {
+                        stopped.TrySetException(ex);
+                        app.Shutdown(1);
+                    }
+                };
+                stopped.TrySetResult(app.Run());
+            }
+            catch (Exception ex) { stopped.TrySetException(ex); }
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        try
+        {
+            await responsive.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(TimeSpan.FromMilliseconds(2150));
+            Assert.False(stopped.Task.IsCompleted);
+        }
+        finally { release.Set(); }
+        Assert.Equal(0, await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        using var reopened = new SqlitePersistenceStore(dbPath);
+        Assert.Contains(reopened.QueryActivityEvents(new ActivityLogQuery()).Items, e => e.Title == "idle-pending");
+    }
+
+    [Fact]
+    public async Task R011B04_BackgroundAwaitingUiCallback_DoesNotDeadlockShutdown_AndQueuedWorkAndLateMutationsNeverStart()
     {
         string dbPath = CreateDbPath("r011b04-nodeadlock.db");
         using var store = new SqlitePersistenceStore(dbPath);
@@ -1072,17 +1203,11 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
             TrustedOrigin,
             """{"action":"settings:update","settings":{"language":"it"},"requestId":"m-queued"}"""));
 
-        // 3. Call ShutdownAndDisposeOwnedServices directly ON the UI thread -> MUST NOT deadlock!
-        var sw = Stopwatch.StartNew();
-        HostServiceTeardownResult teardown = blockingUi.RunOnUi(() => bridge.ShutdownAndDisposeOwnedServices(
-            drainTimeout: TimeSpan.FromSeconds(2),
-            disposeOwnedServices: () => null,
-            beforeDrainCancelUi: () => shutdownUiCts.Cancel()));
-        sw.Stop();
-
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Shutdown deadlocked or stalled: {sw.Elapsed}");
-        Assert.True(teardown.AllBackgroundWorkDrained);
-        Assert.True(teardown.ServicesDisposedImmediately);
+        PersistenceShutdownResult? exit = null;
+        Task exiting = blockingUi.RunOnUi(() => DesktopHostComposition.ExecuteProductionExitAsync(
+            bridge, null, [], store, result => exit = result, shutdownUiCts.Cancel));
+        await exiting.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(exit?.CleanShutdown);
 
         // 4. Submit another late mutation after shutdown -> MUST NOT execute!
         _ = bridge.DispatchAsync(
@@ -1154,6 +1279,43 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
         Assert.True(goodDisable.Succeeded);
         Assert.True(goodDisable.FinalStateVerified);
         Assert.False(goodDisable.Status.IsRegistered);
+    }
+
+    [Fact]
+    public void FailedStartupChangesPreservePreferenceWhenRegistryCannotBeRead()
+    {
+        const string root = @"C:\Program Files\VERGIL";
+        string exe = Path.Combine(root, "Vergil.Desktop.exe");
+        var backend = new ScriptedStartupRegistryBackend();
+        var registrar = new WindowsStartupRegistrar(exe, backend, [root], _ => true, _ => false);
+        string file = Path.Combine(_tempDir, "startup.json");
+        var settings = new JsonAppSettingsStore(file);
+        var host = new WebViewHostSecurity(new FoundationMetadataProvider(), settingsStore: settings, startupRegistrar: registrar);
+        JsonDocument SetStartup(bool enable) => JsonDocument.Parse(host.HandleWebMessage(TrustedOrigin,
+            JsonSerializer.Serialize(new { action = "settings:update", settings = new { startWithWindows = enable } })));
+
+        Assert.False(registrar.GetStatus().IsRegistered);
+        using var enabled = SetStartup(true);
+        Assert.True(enabled.RootElement.GetProperty("ok").GetBoolean());
+        Assert.True(registrar.GetStatus().IsRegistered);
+        backend.ThrowOnRead = new UnauthorizedAccessException("Cannot inspect Run key");
+        using var unavailable = SetStartup(false);
+        Assert.False(unavailable.RootElement.GetProperty("ok").GetBoolean());
+        Assert.True(new JsonAppSettingsStore(file).GetCurrent().StartWithWindows);
+        Assert.Null(registrar.GetStatus().IsRegistered);
+        Assert.Equal(0, backend.DeleteCalls);
+        backend.ThrowOnRead = null;
+
+        backend.OnDuringWrite = () => throw new UnauthorizedAccessException("Cannot modify Run key");
+        using var rejected = SetStartup(false);
+        Assert.False(rejected.RootElement.GetProperty("ok").GetBoolean());
+        Assert.True(new JsonAppSettingsStore(file).GetCurrent().StartWithWindows);
+        Assert.True(registrar.GetStatus().IsRegistered);
+        backend.OnDuringWrite = null;
+        using var disabled = SetStartup(false);
+        Assert.True(disabled.RootElement.GetProperty("ok").GetBoolean());
+        Assert.False(registrar.GetStatus().IsRegistered);
+        Assert.False(new JsonAppSettingsStore(file).GetCurrent().StartWithWindows);
     }
 
     [Fact]

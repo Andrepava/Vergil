@@ -52,6 +52,8 @@ public sealed class MaintenanceService : IMaintenanceService
     private IReadOnlyList<string>? _approvedTempRoots;
     private RecycleBinPreview? _latestRecycleBinPreview;
     private bool _disposed;
+    private volatile bool _exitRequested;
+    private Task _acceptedOperation = Task.CompletedTask;
 
     public IReadOnlyList<DetachedServicingReconciliationRecord> GetUnresolvedDetachedOperations()
     {
@@ -247,6 +249,11 @@ public sealed class MaintenanceService : IMaintenanceService
     {
         ArgumentNullException.ThrowIfNull(request);
 
+        if (_exitRequested)
+        {
+            return new MaintenanceExecuteResponse(false, request.OperationId, "Maintenance is shutting down.");
+        }
+
         if (string.IsNullOrWhiteSpace(request.OperationId) || !MaintenanceOperationIds.AllAllowed.Contains(request.OperationId))
         {
             return new MaintenanceExecuteResponse(false, request.OperationId ?? string.Empty, "Maintenance operation is not in the VERGIL allowlist.");
@@ -428,7 +435,7 @@ public sealed class MaintenanceService : IMaintenanceService
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
 
-                if (_progress.IsRunning)
+                if (_exitRequested || _progress.IsRunning)
                 {
                     if (durableIntent is not null)
                     {
@@ -436,7 +443,8 @@ public sealed class MaintenanceService : IMaintenanceService
                         _activeOperationInstanceIds.Remove(durableIntent.OperationInstanceId);
                     }
                     servicingLease?.Dispose();
-                    return new MaintenanceExecuteResponse(false, request.OperationId, "Another maintenance operation is already running.");
+                    return new MaintenanceExecuteResponse(false, request.OperationId, _exitRequested
+                        ? "Maintenance is shutting down." : "Another maintenance operation is already running.");
                 }
 
                 if (request.OperationId == MaintenanceOperationIds.TempFilesCleanup)
@@ -517,6 +525,7 @@ public sealed class MaintenanceService : IMaintenanceService
                     ProgressPercent: def.IsServicingOperation ? null : 0,
                     StatusMessage: $"Starting {def.DisplayName}...",
                     StartedAtUtc: DateTimeOffset.UtcNow);
+                _acceptedOperation = Task.Run(() => RunOperationAsync(def, tempCandidatesSnapshot, tempRootsSnapshot, rbPreviewSnapshot, durableIntent, servicingLease));
             }
         }
         catch
@@ -530,7 +539,6 @@ public sealed class MaintenanceService : IMaintenanceService
             throw;
         }
 
-        _ = Task.Run(() => RunOperationAsync(def, tempCandidatesSnapshot, tempRootsSnapshot, rbPreviewSnapshot, durableIntent, servicingLease));
         return new MaintenanceExecuteResponse(true, def.OperationId, $"Started {def.DisplayName}.");
     }
 
@@ -999,19 +1007,25 @@ public sealed class MaintenanceService : IMaintenanceService
                 ? $"Detached servicing process PID {job.DetachedProcessId} started."
                 : "Worker accepted servicing job; awaiting detached process identity."
         };
-        _ = TryCommitDurableServicingTransition(durableRecord);
+        bool handoffPersisted = TryCommitDurableServicingTransition(durableRecord).Succeeded;
 
         UpdateProgress(null, $"Running {def.DisplayName} (Windows servicing — cannot be force-cancelled)...");
 
         ElevatedDiagnosticJobStatusPayload? finalStatus = null;
         ElevatedDiagnosticJobStatusPayload? lastObservedStatus = null;
         string? pollError = null;
-        bool persistedProcessIdentity = initialIdentityKnown;
+        bool persistedProcessIdentity = initialIdentityKnown && handoffPersisted;
 
         using (startResult.Session)
         {
             while (true)
             {
+                if (_exitRequested && handoffPersisted)
+                {
+                    pollError = "Desktop exiting after durable servicing handoff. Completion requires reconciliation.";
+                    break;
+                }
+
                 bool polled = startResult.Session.TryPollJob(job.JobId, out ElevatedDiagnosticJobStatusPayload? status, out string? err);
 
                 if (!polled || status is null)
@@ -1039,8 +1053,8 @@ public sealed class MaintenanceService : IMaintenanceService
                         IsResolved = false,
                         Reason = $"Detached servicing process PID {status.DetachedProcessId.Value} active."
                     };
-                    _ = TryCommitDurableServicingTransition(durableRecord);
-                    persistedProcessIdentity = true;
+                    persistedProcessIdentity = TryCommitDurableServicingTransition(durableRecord).Succeeded;
+                    handoffPersisted |= persistedProcessIdentity;
                 }
 
                 if (status.PendingReconciliation)
@@ -2287,11 +2301,28 @@ public sealed class MaintenanceService : IMaintenanceService
         StatusMessage: "Ready. Select an operation to preview or review before confirming.",
         StartedAtUtc: null);
 
+    public Task CloseAdmissionAndDrainAsync()
+    {
+        _exitRequested = true;
+        // An admitting handler can hold the state lock while persisting a transition.
+        // Observe its registered task off the UI thread after that critical section.
+        return Task.Run(() =>
+        {
+            lock (_stateLock) { return _acceptedOperation; }
+        });
+    }
+
     public void Dispose()
     {
+        Task accepted;
         lock (_stateLock)
         {
+            _exitRequested = true;
             _disposed = true;
+            accepted = _acceptedOperation;
         }
+
+        // The desktop awaits the same task asynchronously before disposing owned services.
+        accepted.GetAwaiter().GetResult();
     }
 }

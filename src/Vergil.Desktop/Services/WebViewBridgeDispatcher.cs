@@ -85,12 +85,6 @@ public sealed record ValidatedWebMessage(
     string? RequestId,
     string? ImmediateErrorResponseJson = null);
 
-public sealed record HostServiceTeardownResult(
-    bool AllBackgroundWorkDrained,
-    bool ServicesDisposedImmediately,
-    bool DeferredDisposalArmed,
-    PersistenceShutdownResult? PersistenceShutdown);
-
 /// <summary>
 /// Bounded, typed, cancellation-aware bridge request dispatcher for WebView2 messages (V-24 / R-011B-04).
 /// - Validates and parses every incoming message ONCE through WebViewHostSecurity before routing.
@@ -98,9 +92,8 @@ public sealed record HostServiceTeardownResult(
 /// - Routes strictly by validated HostBridgeActionKind (never raw JSON substring matching).
 /// - Bounds concurrent background reads and strictly serializes state-changing mutations.
 /// - Rejects duplicate concurrent non-idempotent mutating requests to prevent duplicate execution.
-/// - Closes admission, cancels queued work and UI callbacks before teardown, drains boundedly, and
-///   defers disposal of underlying services until any active non-cancellable handler exits so active
-///   handlers can NEVER access already-disposed dependencies.
+/// - Closes admission, cancels queued work and UI callbacks before teardown, signals completion when
+///   the last active handler releases its dependencies.
 /// </summary>
 public sealed class WebViewBridgeDispatcher : IDisposable
 {
@@ -116,17 +109,14 @@ public sealed class WebViewBridgeDispatcher : IDisposable
     private readonly int _maxPendingReads;
     private readonly int _maxPendingMutations;
     private readonly CancellationTokenSource _shutdownCts = new();
-    private readonly ManualResetEventSlim _activeExecutionIdle = new(initialState: true);
+    private readonly TaskCompletionSource _handlersDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _sync = new();
     private readonly HashSet<string> _inFlightMutatingKeys = new(StringComparer.Ordinal);
-    private readonly HashSet<Task> _inFlightTasks = new();
 
     private int _pendingReads;
     private int _pendingMutations;
     private int _activeExecutingHandlers;
     private bool _acceptingWork = true;
-    private Action? _deferredServiceDisposal;
-    private int _serviceDisposalExecuted;
     private int _disposed;
 
     public WebViewBridgeDispatcher(
@@ -268,7 +258,7 @@ public sealed class WebViewBridgeDispatcher : IDisposable
                 return Task.CompletedTask;
             }
 
-            return TrackBackgroundTask(RunBackgroundReadAsync(validated));
+            return RunBackgroundReadAsync(validated);
         }
 
         // BackgroundMutating lane: prevent duplicate concurrent execution & bound pending queue.
@@ -307,31 +297,7 @@ public sealed class WebViewBridgeDispatcher : IDisposable
             }
         }
 
-        return TrackBackgroundTask(RunBackgroundMutationAsync(validated, dedupeKey));
-    }
-
-    private Task TrackBackgroundTask(Task task)
-    {
-        lock (_sync)
-        {
-            _inFlightTasks.Add(task);
-        }
-
-        _ = task.ContinueWith(
-            static (completed, state) =>
-            {
-                var self = (WebViewBridgeDispatcher)state!;
-                lock (self._sync)
-                {
-                    self._inFlightTasks.Remove(completed);
-                }
-            },
-            this,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-
-        return task;
+        return RunBackgroundMutationAsync(validated, dedupeKey);
     }
 
     private bool TryEnterActiveExecution()
@@ -344,32 +310,18 @@ public sealed class WebViewBridgeDispatcher : IDisposable
             }
 
             _activeExecutingHandlers++;
-            _activeExecutionIdle.Reset();
             return true;
         }
     }
 
     private void ExitActiveExecution()
     {
-        Action? deferredToRun = null;
         lock (_sync)
         {
-            _activeExecutingHandlers = Math.Max(0, _activeExecutingHandlers - 1);
-            if (_activeExecutingHandlers == 0)
+            if (--_activeExecutingHandlers == 0 && !_acceptingWork)
             {
-                _activeExecutionIdle.Set();
-                if (_deferredServiceDisposal is not null)
-                {
-                    deferredToRun = _deferredServiceDisposal;
-                    _deferredServiceDisposal = null;
-                }
+                _handlersDrained.TrySetResult();
             }
-        }
-
-        if (deferredToRun is not null && Interlocked.Exchange(ref _serviceDisposalExecuted, 1) == 0)
-        {
-            // Run deferred service teardown on a background thread once the last active handler exits.
-            _ = Task.Run(deferredToRun);
         }
     }
 
@@ -509,137 +461,36 @@ public sealed class WebViewBridgeDispatcher : IDisposable
         }
     }
 
-    /// <summary>
-    /// R-011B-04: Safe, bounded, deadlock-free shutdown with ownership-aware service disposal.
-    /// 1. Atomically closes admission so no new request or queued mutation can start.
-    /// 2. Cancels UI callbacks (beforeDrainCancelUi) and queued/cancellable handlers BEFORE waiting,
-    ///    preventing UI-dispatcher deadlocks when a background handler was awaiting a UI dialog.
-    /// 3. Waits up to <paramref name="drainTimeout"/> for currently executing handlers to finish.
-    /// 4. If all active handlers drained, executes <paramref name="disposeOwnedServices"/> immediately;
-    ///    if non-cancellable work is still active, defers disposal until the last active handler exits
-    ///    so running background handlers can NEVER access already-disposed services.
-    /// </summary>
-    public HostServiceTeardownResult ShutdownAndDisposeOwnedServices(
-        TimeSpan drainTimeout,
-        Func<PersistenceShutdownResult?> disposeOwnedServices,
-        Action? beforeDrainCancelUi = null)
+    public async Task CloseAdmissionAndDrainAsync()
     {
-        ArgumentNullException.ThrowIfNull(disposeOwnedServices);
-
         lock (_sync)
         {
             _acceptingWork = false;
-        }
-        Interlocked.Exchange(ref _disposed, 1);
-
-        try { beforeDrainCancelUi?.Invoke(); } catch { }
-        try { _shutdownCts.Cancel(); } catch { }
-
-        TimeSpan effectiveTimeout = drainTimeout < TimeSpan.Zero ? TimeSpan.Zero : drainTimeout;
-        bool drained = _activeExecutionIdle.Wait(effectiveTimeout);
-
-        bool disposeNow = false;
-        lock (_sync)
-        {
+            Interlocked.Exchange(ref _disposed, 1);
             if (_activeExecutingHandlers == 0)
             {
-                drained = true;
-                disposeNow = Interlocked.Exchange(ref _serviceDisposalExecuted, 1) == 0;
-            }
-            else
-            {
-                drained = false;
-                _deferredServiceDisposal = () =>
-                {
-                    try { _ = disposeOwnedServices(); } catch { }
-                };
+                _handlersDrained.TrySetResult();
             }
         }
-
-        if (disposeNow)
-        {
-            PersistenceShutdownResult? persistenceResult = null;
-            try
-            {
-                persistenceResult = disposeOwnedServices();
-            }
-            catch (Exception ex)
-            {
-                Trace.TraceWarning($"[VERGIL] Owned service disposal encountered an error: {ex.Message}");
-            }
-
-            return new HostServiceTeardownResult(
-                AllBackgroundWorkDrained: true,
-                ServicesDisposedImmediately: true,
-                DeferredDisposalArmed: false,
-                PersistenceShutdown: persistenceResult);
-        }
-
-        return new HostServiceTeardownResult(
-            AllBackgroundWorkDrained: drained,
-            ServicesDisposedImmediately: false,
-            DeferredDisposalArmed: true,
-            PersistenceShutdown: null);
+        try { await _shutdownCts.CancelAsync().ConfigureAwait(false); }
+        finally { await _handlersDrained.Task.ConfigureAwait(false); }
     }
 
     public async Task<bool> ShutdownAsync(TimeSpan timeout)
     {
-        lock (_sync)
-        {
-            _acceptingWork = false;
-        }
-        Interlocked.Exchange(ref _disposed, 1);
-        try { _shutdownCts.Cancel(); } catch { }
-
-        Task[] snapshot;
-        lock (_sync)
-        {
-            snapshot = _inFlightTasks.ToArray();
-        }
-
-        if (snapshot.Length == 0)
-        {
-            return true;
-        }
-
         try
         {
-            await Task.WhenAll(snapshot).WaitAsync(timeout).ConfigureAwait(false);
+            await CloseAdmissionAndDrainAsync().WaitAsync(timeout).ConfigureAwait(false);
             return true;
         }
         catch (TimeoutException)
         {
             return false;
         }
-        catch
-        {
-            return true;
-        }
     }
 
-    public void Dispose()
-    {
-        lock (_sync)
-        {
-            _acceptingWork = false;
-        }
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            return;
-        }
+    public void Dispose() => _ = CloseAdmissionAndDrainAsync();
 
-        try { _shutdownCts.Cancel(); } catch { }
-
-        // Bounded non-deadlocking wait on active execution idle signal (never waiting indefinitely on UI thread).
-        try
-        {
-            _activeExecutionIdle.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Bounded shutdown drain; never hang UI teardown indefinitely.
-        }
-    }
 }
 
 /// <summary>
@@ -677,73 +528,60 @@ public static class DesktopHostComposition
             requireDurableServicingPersistence: true);
     }
 
-    public static HostServiceTeardownResult ExecuteProductionTeardown(
+    public static async Task ExecuteProductionExitAsync(
         WebViewBridgeDispatcher bridgeDispatcher,
+        MaintenanceService? maintenanceService,
         IReadOnlyList<IDisposable> orderedHostServices,
         IPersistenceStore persistenceStore,
-        Action? beforeDrainCancelUi = null,
-        Action<PersistenceShutdownResult>? onUncleanPersistenceShutdown = null,
-        TimeSpan? bridgeDrainTimeout = null,
+        Action<PersistenceShutdownResult> finishExit,
+        Action? cancelUi = null,
         TimeSpan? persistenceShutdownTimeout = null)
     {
-        ArgumentNullException.ThrowIfNull(bridgeDispatcher);
-        ArgumentNullException.ThrowIfNull(orderedHostServices);
-        ArgumentNullException.ThrowIfNull(persistenceStore);
+        Task handlers = bridgeDispatcher.CloseAdmissionAndDrainAsync();
+        Task maintenance = maintenanceService?.CloseAdmissionAndDrainAsync() ?? Task.CompletedTask;
+        var errors = new List<string>();
+        try { cancelUi?.Invoke(); }
+        catch (Exception ex) { errors.Add(ex.Message); }
 
-        TimeSpan effectiveBridgeTimeout = bridgeDrainTimeout ?? TimeSpan.FromSeconds(2);
-        TimeSpan effectivePersistenceTimeout = persistenceShutdownTimeout ?? TimeSpan.FromSeconds(2);
+        // The continuation invoking finishExit belongs to the caller's UI context.
+        PersistenceShutdownResult result = await Task.Run(async () =>
+        {
+            try { await Task.WhenAll(handlers, maintenance).ConfigureAwait(false); }
+            catch (Exception ex) { errors.Add(ex.Message); }
 
-        return bridgeDispatcher.ShutdownAndDisposeOwnedServices(
-            effectiveBridgeTimeout,
-            disposeOwnedServices: () =>
+            foreach (IDisposable service in orderedHostServices)
             {
-                foreach (IDisposable service in orderedHostServices)
-                {
-                    try { service.Dispose(); } catch { }
-                }
+                try { service.Dispose(); }
+                catch (Exception ex) { errors.Add(ex.Message); }
+            }
 
-                // R-011B-03: Record shutdown intent without assuming flush completion, then inspect actual
-                // PersistenceShutdownResult rather than discarding unclean shutdown outcomes.
-                PersistenceWriteResult shutdownEventWrite = persistenceStore.TryRecordEvent(new ActivityEventCreateRequest(
-                    ActivityCategory.System,
-                    ActivitySeverity.Info,
-                    "app:shutdown",
-                    "VERGIL shutting down",
-                    "Stopping desktop services and flushing local SQLite storage.",
-                    ActivityResult.Info));
-                if (!shutdownEventWrite.Succeeded)
-                {
-                    Trace.TraceWarning($"[VERGIL] Shutdown activity event could not be queued: {shutdownEventWrite.Error}");
-                }
+            try
+            {
+                PersistenceWriteResult intent = persistenceStore.TryRecordEvent(new ActivityEventCreateRequest(
+                    ActivityCategory.System, ActivitySeverity.Info, "app:shutdown", "VERGIL shutting down",
+                    "Stopping desktop services and flushing local SQLite storage.", ActivityResult.Info));
+                if (!intent.Succeeded) errors.Add(intent.Error ?? "Shutdown event was rejected.");
+            }
+            catch (Exception ex) { errors.Add(ex.Message); }
 
-                PersistenceShutdownResult shutdownResult;
-                try
-                {
-                    shutdownResult = persistenceStore.ShutdownAsync(effectivePersistenceTimeout).GetAwaiter().GetResult();
-                }
-                catch (Exception ex)
-                {
-                    shutdownResult = new PersistenceShutdownResult(
-                        CleanShutdown: false,
-                        TimedOut: false,
-                        FailedWriteCount: 1,
-                        UnflushedReliableCount: 0,
-                        DroppedTelemetryBatches: persistenceStore.DroppedTelemetryBatchCount,
-                        Error: $"Persistence shutdown threw: {ex.Message}");
-                }
+            PersistenceShutdownResult shutdown;
+            try
+            {
+                shutdown = await persistenceStore.ShutdownAsync(persistenceShutdownTimeout ?? Timeout.InfiniteTimeSpan)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                shutdown = new PersistenceShutdownResult(false, false, 1, 0,
+                    persistenceStore.DroppedTelemetryBatchCount, ex.Message);
+            }
 
-                if (!shutdownResult.CleanShutdown)
-                {
-                    Trace.TraceWarning(
-                        $"[VERGIL] Unclean SQLite persistence shutdown: timedOut={shutdownResult.TimedOut}, " +
-                        $"failedWrites={shutdownResult.FailedWriteCount}, unflushedReliable={shutdownResult.UnflushedReliableCount}, " +
-                        $"error={shutdownResult.Error}");
-                    try { onUncleanPersistenceShutdown?.Invoke(shutdownResult); } catch { }
-                }
-
-                try { persistenceStore.Dispose(); } catch { }
-                return shutdownResult;
-            },
-            beforeDrainCancelUi: beforeDrainCancelUi);
+            try { persistenceStore.Dispose(); }
+            catch (Exception ex) { errors.Add(ex.Message); }
+            if (errors.Count == 0) return shutdown;
+            if (shutdown.Error is not null) errors.Add(shutdown.Error);
+            return shutdown with { CleanShutdown = false, Error = string.Join(" | ", errors) };
+        });
+        finishExit(result);
     }
 }

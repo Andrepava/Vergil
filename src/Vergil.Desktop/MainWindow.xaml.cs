@@ -39,7 +39,7 @@ public partial class MainWindow : Window
     private readonly IDefenderStatusProvider _defenderProvider;
     private readonly IHardwareMonitoringService _monitoringService;
     private readonly IDiagnosticsService _diagnosticsService;
-    private readonly IMaintenanceService _maintenanceService;
+    private readonly MaintenanceService _maintenanceService;
     private readonly ISecurityUpdateService _securityUpdateService;
     private readonly IServicingOperationCoordinator _servicingCoordinator;
     private readonly IUiThreadDispatcher _uiDispatcher;
@@ -659,7 +659,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnClosed(object? sender, EventArgs e)
+    private async void OnClosed(object? sender, EventArgs e)
     {
         _isClosing = true;
         _isWebViewReady = false;
@@ -667,38 +667,22 @@ public partial class MainWindow : Window
         _monitoringService.SnapshotUpdated -= OnSnapshotUpdated;
         _notificationService.NotificationsChanged -= OnNotificationsChanged;
 
-        // R-011B-04 & R-011B-03:
-        // 1. Cancel UI callbacks & bridge admission before bounded drain (zero UI-dispatcher deadlock).
-        // 2. Dispose owned services immediately when idle, or defer disposal until active non-cancellable
-        //    handlers exit so running background handlers never access already-disposed services.
-        // 3. Consume PersistenceShutdownResult truthfully instead of discarding unclean shutdowns.
-        HostServiceTeardownResult teardown = DesktopHostComposition.ExecuteProductionTeardown(
-            bridgeDispatcher: _bridgeDispatcher,
-            orderedHostServices:
-            [
-                _securityUpdateService,
-                _maintenanceService,
-                _diagnosticsService,
-                _monitoringService,
-                _modeController
-            ],
-            persistenceStore: _persistenceStore,
-            beforeDrainCancelUi: () =>
+        await DesktopHostComposition.ExecuteProductionExitAsync(
+            _bridgeDispatcher, _maintenanceService,
+            [_securityUpdateService, _maintenanceService, _diagnosticsService, _monitoringService, _modeController],
+            _persistenceStore, result =>
             {
-                try { _windowShutdownCts.Cancel(); } catch { }
-            });
-
-        if (teardown.DeferredDisposalArmed)
-        {
-            System.Diagnostics.Trace.TraceWarning(
-                "[VERGIL] UI teardown completed within bounded timeout while background work remained active; service disposal was deferred until active handlers exit.");
-        }
-
-        _trayController.Dispose();
-        _windowShutdownCts.Dispose();
-        AppWebView.Dispose();
-
-        System.Windows.Application.Current?.Shutdown(0);
+                _trayController.Dispose();
+                _windowShutdownCts.Dispose();
+                AppWebView.Dispose();
+                if (!result.CleanShutdown)
+                {
+                    string message = result.Error ?? "Local storage did not confirm completion of all writes.";
+                    System.Diagnostics.Trace.TraceError(message);
+                    System.Windows.MessageBox.Show(message, "VERGIL shutdown", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                System.Windows.Application.Current?.Shutdown(result.CleanShutdown ? 0 : 1);
+            }, _windowShutdownCts.Cancel);
     }
 
     [DllImport("dwmapi.dll", PreserveSig = true)]

@@ -532,7 +532,7 @@ export async function reconcileSoftwareUpdates(): Promise<SoftwareUpdateReconcil
   }
   return {
     attempted: false,
-    remainingUnresolvedCount: 0,
+    remainingUnresolvedCount: null,
     resolvedCount: 0,
     message: resp?.error ?? 'Unable to reconcile unresolved WinGet updates.'
   };

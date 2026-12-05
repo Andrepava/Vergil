@@ -897,6 +897,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         DirectExecutionWithheld: false);
     private WinGetDiscoveryResult? _latestWinGetDiscovery;
     private SecurityOperationProgress _progress = IdleProgress();
+    private string? _backlogReadError;
     private bool _disposed;
 
     public SecurityUpdateService(
@@ -951,12 +952,12 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         lock (_stateLock)
         {
             bool batchActive = _progress.IsRunning || _activeUpdateInstanceIds.Count > 0;
-            IReadOnlyList<DurableSoftwareUpdateOperationRecord> unresolved = batchActive
+            IReadOnlyList<DurableSoftwareUpdateOperationRecord> unresolved = batchActive || _backlogReadError is not null
                 ? _unresolvedUpdateOperations
                     .Select(r => r with
                     {
                         RecoveryEligible = false,
-                        RecoveryBlockedReason = "Interrupted update lock recovery is unavailable while a WinGet update batch is actively executing."
+                        RecoveryBlockedReason = _backlogReadError ?? "Interrupted update lock recovery is unavailable while a WinGet update batch is actively executing."
                     })
                     .ToList()
                 : _unresolvedUpdateOperations.ToList();
@@ -968,7 +969,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 LatestWinGetDiscovery: _latestWinGetDiscovery,
                 Progress: _progress,
                 RecentResults: _recentResults.ToList(),
-                UnresolvedWinGetOperations: unresolved);
+                UnresolvedWinGetOperations: unresolved,
+                WinGetBacklogReadError: _backlogReadError);
         }
     }
 
@@ -1298,25 +1300,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
     /// Inspects tracked process/descendant identities and probes fresh installed package versions;
     /// never automatically retries updates or forcibly terminates processes.
     /// </summary>
-    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates()
-    {
-        int beforeCount = GetUnresolvedSoftwareUpdateOperations().Count;
+    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates() =>
         ReconcileSoftwareUpdatesInternal(allowPackageProbe: true);
-        int afterCount = GetUnresolvedSoftwareUpdateOperations().Count;
-        int resolved = Math.Max(0, beforeCount - afterCount);
-
-        string message = afterCount == 0
-            ? (resolved > 0
-                ? $"Reconciled and verified {resolved} previously unresolved WinGet update operation(s). Software updates are now available."
-                : "No unresolved WinGet update operations remain.")
-            : $"{afterCount} WinGet update operation(s) remain unresolved (PendingReconciliation or active installer detected). Additional WinGet updates remain blocked until trustworthy terminal evidence is verified.";
-
-        return new SoftwareUpdateReconcileResponse(
-            Attempted: true,
-            RemainingUnresolvedCount: afterCount,
-            ResolvedCount: resolved,
-            Message: message);
-    }
 
     private sealed record RecoveryEligibilityAssessment(
         bool Eligible,
@@ -1405,7 +1390,9 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         using (recoveryLease)
         {
             // Step 1: Fresh backend reconciliation strictly before eligibility evaluation and user authorization.
-            ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
+            var initial = ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
+            if (initial.RemainingUnresolvedCount is null)
+                return new InterruptedUpdateRecoveryResponse(false, false, trimmedId, null, false, false, initial.Message);
 
             DurableSoftwareUpdateOperationRecord? targetRecord;
             lock (_stateLock)
@@ -1509,7 +1496,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
 
             lock (_reconciliationSync)
             {
-                ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
+                var refreshed = ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
+                if (refreshed.RemainingUnresolvedCount is null)
+                    return new InterruptedUpdateRecoveryResponse(false, false, trimmedId, targetRecord.PackageId,
+                        preCheck.RebootEvidenceRequired, preCheck.RebootEvidenceEstablished, refreshed.Message);
 
                 DurableSoftwareUpdateOperationRecord? latestRecord;
                 lock (_stateLock)
@@ -1857,7 +1847,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             UpdatedDescendants: updatedDescendants);
     }
 
-    private void ReconcileSoftwareUpdatesInternal(bool allowPackageProbe)
+    private SoftwareUpdateReconcileResponse ReconcileSoftwareUpdatesInternal(bool allowPackageProbe)
     {
         lock (_reconciliationSync)
         {
@@ -1885,7 +1875,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 }
                 catch (Exception ex)
                 {
-                    Trace.TraceWarning($"[VERGIL] Failed to query unresolved software update records: {ex.Message}");
+                    string error = $"Unable to read unresolved WinGet operations. Reconciliation could not verify the backlog: {ex.Message}";
+                    lock (_stateLock) { _backlogReadError = error; }
+                    Trace.TraceWarning(error);
+                    return new SoftwareUpdateReconcileResponse(true, null, 0, error);
                 }
             }
 
@@ -1911,13 +1904,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 .Select(id => byInstanceId[id])
                 .ToList();
 
-            if (toInspect.Count == 0)
-            {
-                return;
-            }
-
             string? verifiedWinGetExe = null;
-            if (allowPackageProbe)
+            if (allowPackageProbe && toInspect.Count > 0)
             {
                 WinGetTrustedIdentityResult id = _runner.ResolveTrustedWinGetIdentity();
                 if (id.IsTrusted && !string.IsNullOrWhiteSpace(id.VerifiedExecutablePath))
@@ -2170,9 +2158,27 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
 
             lock (_stateLock)
             {
-                _unresolvedUpdateOperations.Clear();
-                _unresolvedUpdateOperations.AddRange(stillUnresolved);
+                if (toInspect.Count > 0)
+                {
+                    _unresolvedUpdateOperations.Clear();
+                    _unresolvedUpdateOperations.AddRange(stillUnresolved);
+                }
+                _backlogReadError = null;
             }
+
+            int afterCount = stillUnresolved.Count;
+            int resolved = toInspect.Count - afterCount;
+            string message = afterCount == 0
+                ? (resolved > 0
+                    ? $"Reconciled and verified {resolved} previously unresolved WinGet update operation(s). Software updates are now available."
+                    : "No unresolved WinGet update operations remain.")
+                : $"{afterCount} WinGet update operation(s) remain unresolved (PendingReconciliation or active installer detected). Additional WinGet updates remain blocked until trustworthy terminal evidence is verified.";
+
+            return new SoftwareUpdateReconcileResponse(
+                Attempted: true,
+                RemainingUnresolvedCount: afterCount,
+                ResolvedCount: resolved,
+                Message: message);
         }
     }
 

@@ -174,6 +174,24 @@ public sealed class TelemetryHistoryTracker
         }
     }
 
+    internal Action CaptureClearBoundary()
+    {
+        LinkedListNode<HistorySamplePoint>? last;
+        lock (_sync) { last = _points.Last; }
+        return () =>
+        {
+            lock (_sync)
+            {
+                // A bounded timeline or a previous clear may already have evicted this point.
+                if (last?.List is null) return;
+                while (_points.First != last) _points.RemoveFirst();
+                _points.RemoveFirst();
+                if (_points.First is { } first) _sessionStartedUtc = first.Value.Timestamp;
+                else Clear();
+            }
+        };
+    }
+
     public HistorySamplePoint RecordSample(
         DateTimeOffset timestamp,
         TelemetryMetric? cpuTemperature,

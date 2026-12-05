@@ -122,7 +122,7 @@ public enum StartupEntryOwnership
 /// Validated startup registration state for the current executable path.
 /// </summary>
 public sealed record StartupRegistrationStatus(
-    bool IsRegistered,
+    bool? IsRegistered,
     bool IsCurrentPathEligible,
     string CurrentExecutablePath,
     string? IneligibleReason = null,

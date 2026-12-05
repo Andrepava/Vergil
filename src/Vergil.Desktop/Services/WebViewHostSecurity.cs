@@ -881,12 +881,9 @@ public sealed class WebViewHostSecurity
 
     private ClearDataResult ClearTelemetryBoth(CancellationToken cancellationToken)
     {
-        ClearDataResult result = _persistenceStore!.ClearTelemetryHistory(timeout: null, cancellationToken);
-        if (result.Cleared)
-        {
-            _monitoringService?.ClearSessionHistory();
-        }
-        return result;
+        return _monitoringService is null
+            ? _persistenceStore!.ClearTelemetryHistory(timeout: null, cancellationToken)
+            : _monitoringService.ClearTelemetryHistoryAsync(_persistenceStore!, null, cancellationToken).GetAwaiter().GetResult();
     }
 
     private string HandleGetDiagnosticsState(string? requestId)
@@ -1375,9 +1372,9 @@ public sealed class WebViewHostSecurity
         SoftwareUpdateReconcileResponse result = _securityUpdateService.ReconcileSoftwareUpdates();
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.ReconcileSoftwareUpdates,
-            Ok: result.Attempted,
+            Ok: result.Attempted && result.RemainingUnresolvedCount.HasValue,
             Payload: result,
-            Error: result.Attempted ? null : result.Message,
+            Error: result.Attempted && result.RemainingUnresolvedCount.HasValue ? null : result.Message,
             RequestId: requestId));
     }
 
@@ -1438,7 +1435,8 @@ public sealed class WebViewHostSecurity
 
         AppSettings current = _settingsStore.GetCurrent();
         StartupRegistrationStatus rawStartupStatus = _startupRegistrar?.GetStatus()
-            ?? new StartupRegistrationStatus(false, false, string.Empty, "Startup registrar is not available.");
+            ?? new StartupRegistrationStatus(null, false, string.Empty, EntryOwnership: StartupEntryOwnership.Unreadable,
+                RegistryReadError: "Startup registrar is not available.");
 
         // V-29: Detect and report discrepancies between persisted settings and live HKCU Run state
         // without silently hiding mismatches or overwriting unrelated registry entries.
@@ -1512,7 +1510,8 @@ public sealed class WebViewHostSecurity
         AppSettings merged = AppSettingsValidator.Merge(previous, update);
         string? startupError = null;
         StartupRegistrationStatus startupStatus = _startupRegistrar?.GetStatus()
-            ?? new StartupRegistrationStatus(false, false, string.Empty, "Startup registrar is not available.");
+            ?? new StartupRegistrationStatus(null, false, string.Empty, EntryOwnership: StartupEntryOwnership.Unreadable,
+                RegistryReadError: "Startup registrar is not available.");
         StartupRegistrationUpdateResult? regResult = null;
 
         bool startupActionRequested = update.StartWithWindows.HasValue
@@ -1522,7 +1521,7 @@ public sealed class WebViewHostSecurity
         {
             if (_startupRegistrar is null)
             {
-                merged = merged with { StartWithWindows = false };
+                merged = merged with { StartWithWindows = previous.StartWithWindows };
                 startupError = "Windows startup registration is unavailable in this host.";
             }
             else
@@ -1532,7 +1531,7 @@ public sealed class WebViewHostSecurity
                 if (!regResult.Succeeded)
                 {
                     // V-29: Never claim activation or persist requested startup state when registration failed.
-                    merged = merged with { StartWithWindows = startupStatus.IsRegistered };
+                    merged = merged with { StartWithWindows = startupStatus.IsRegistered ?? previous.StartWithWindows };
                     startupError = regResult.ErrorMessage ?? "Windows startup registration could not be updated.";
                 }
             }
@@ -1660,7 +1659,7 @@ public sealed class WebViewHostSecurity
             };
         }
 
-        if (settings.StartWithWindows && !rawStatus.IsRegistered)
+        if (settings.StartWithWindows && rawStatus.IsRegistered == false)
         {
             string reason = rawStatus.IsCurrentPathEligible
                 ? "Saved settings have Start with Windows enabled, but no matching VERGIL entry is registered in HKCU Run."
@@ -1672,7 +1671,7 @@ public sealed class WebViewHostSecurity
             };
         }
 
-        if (!settings.StartWithWindows && rawStatus.IsRegistered)
+        if (!settings.StartWithWindows && rawStatus.IsRegistered == true)
         {
             return rawStatus with
             {
@@ -1682,7 +1681,7 @@ public sealed class WebViewHostSecurity
         }
 
         if (settings.StartWithWindows
-            && rawStatus.IsRegistered
+            && rawStatus.IsRegistered == true
             && rawStatus.RegisteredStartMinimized.HasValue
             && rawStatus.RegisteredStartMinimized.Value != settings.StartMinimized)
         {

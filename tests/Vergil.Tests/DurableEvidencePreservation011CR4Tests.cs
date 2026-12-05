@@ -1,3 +1,6 @@
+using System.Text.Json;
+using Vergil.Desktop.Services;
+using Vergil.Infrastructure;
 using System.Diagnostics;
 using System.IO;
 using Microsoft.Data.Sqlite;
@@ -28,6 +31,59 @@ namespace Vergil.Tests;
 public sealed class DurableEvidencePreservation011CR4Tests
 {
     private const string TrustedWinGetExe = @"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0.0_x64__8wekyb3d8bbwe\winget.exe";
+
+    [Fact]
+    public void ReconciliationReportsUnavailableUntilDurableBacklogCanBeReadAgain()
+    {
+        string dbPath = CreateTempDbPath("backlog-read.db");
+        try
+        {
+            using var store = new SqlitePersistenceStore(dbPath);
+            var coordinator = new SoftwareUpdateCoordinator(store);
+            using var service = new SecurityUpdateService(new ActiveDefenderStub(), new InertElevatedClient(),
+                persistenceStore: store, commandRunner: new CountingWinGetCommandRunner(), updateCoordinator: coordinator,
+                processInspector: new StubProcessInspector(pid => new UpdateProcessInspectionResult(
+                    UpdateProcessInspectionStatus.RunningMatchingProcess, pid, ActiveDescendants: [])));
+            var host = new WebViewHostSecurity(new FoundationMetadataProvider(), securityUpdateService: service);
+            JsonDocument Reconcile() => JsonDocument.Parse(host.HandleWebMessage(WebViewHostSecurity.EntryPointUrl,
+                """{"action":"updates:reconcile"}"""));
+            string? ReadBacklogError()
+            {
+                using var state = JsonDocument.Parse(host.HandleWebMessage(WebViewHostSecurity.EntryPointUrl,
+                    """{"action":"security:getState"}"""));
+                return state.RootElement.GetProperty("payload").GetProperty("winGetBacklogReadError").GetString();
+            }
+            using var empty = Reconcile();
+            Assert.True(empty.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(0, empty.RootElement.GetProperty("payload").GetProperty("remainingUnresolvedCount").GetInt32());
+
+            var record = CreateUnresolvedRecord("unseen-record", DateTimeOffset.UtcNow, 74000, 133800000000000000L, null);
+            Assert.True(store.SaveSoftwareUpdateOperationDurable(record).Succeeded);
+            using var conn = new SqliteConnection($"Data Source={dbPath}");
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "ALTER TABLE software_update_operations RENAME TO unavailable_operations";
+            cmd.ExecuteNonQuery();
+            using var unavailable = Reconcile();
+            Assert.False(unavailable.RootElement.GetProperty("ok").GetBoolean());
+            string message = unavailable.RootElement.GetProperty("error").GetString()!;
+            Assert.Contains("Unable to read unresolved WinGet operations", message);
+            Assert.Equal(message, ReadBacklogError());
+            Assert.Equal(JsonValueKind.Null, unavailable.RootElement.GetProperty("payload").GetProperty("remainingUnresolvedCount").ValueKind);
+            Assert.False(coordinator.TryReserveUpdate("blocked", out _, out string? reason));
+            Assert.Contains("Unable to read", reason);
+            Assert.Contains("Unable to read", service.AcknowledgeAndClearInterruptedUpdateLock(record.OperationInstanceId, true).Message);
+
+            cmd.CommandText = "ALTER TABLE unavailable_operations RENAME TO software_update_operations";
+            cmd.ExecuteNonQuery();
+            using var restored = Reconcile();
+            Assert.True(restored.RootElement.GetProperty("ok").GetBoolean());
+            Assert.Equal(1, restored.RootElement.GetProperty("payload").GetProperty("remainingUnresolvedCount").GetInt32());
+            Assert.Null(ReadBacklogError());
+            Assert.Equal(record.OperationInstanceId, Assert.Single(service.GetStateSnapshot().UnresolvedWinGetOperations!).OperationInstanceId);
+        }
+        finally { CleanupDbPath(dbPath); }
+    }
 
     [Fact]
     public void R4_01_ProcessTreeObservationIncomplete_RoundTripsThroughSqlite_AndNonDestructivelyMigratesLegacyV7()
@@ -764,6 +820,8 @@ public sealed class DurableEvidencePreservation011CR4Tests
         public StorageStatistics GetStorageStatistics() => inner.GetStorageStatistics();
         public ClearDataResult ClearTelemetryHistory() => inner.ClearTelemetryHistory();
         public ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) => inner.ClearTelemetryHistory(timeout, cancellationToken);
+        public Task<ClearDataResult> ClearTelemetryHistoryAsync(TimeSpan? timeout, CancellationToken cancellationToken, Action onCommitted) =>
+            inner.ClearTelemetryHistoryAsync(timeout, cancellationToken, onCommitted);
         public ClearDataResult ClearActivityLog() => inner.ClearActivityLog();
         public ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) => inner.ClearActivityLog(timeout, cancellationToken);
         public int EnforceRetention(DateTimeOffset? nowUtc = null) => inner.EnforceRetention(nowUtc);

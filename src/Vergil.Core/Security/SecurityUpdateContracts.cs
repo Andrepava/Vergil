@@ -134,7 +134,7 @@ public sealed record DurableSoftwareUpdateOperationRecord(
 
 public sealed record SoftwareUpdateReconcileResponse(
     bool Attempted,
-    int RemainingUnresolvedCount,
+    int? RemainingUnresolvedCount,
     int ResolvedCount,
     string Message);
 
@@ -246,7 +246,8 @@ public sealed record SecurityAndUpdatesStateSnapshot(
     WinGetDiscoveryResult? LatestWinGetDiscovery,
     SecurityOperationProgress Progress,
     IReadOnlyList<SecurityOperationResult> RecentResults,
-    IReadOnlyList<DurableSoftwareUpdateOperationRecord>? UnresolvedWinGetOperations = null);
+    IReadOnlyList<DurableSoftwareUpdateOperationRecord>? UnresolvedWinGetOperations = null,
+    string? WinGetBacklogReadError = null);
 
 public sealed record SecurityActionStartResponse(
     bool Started,

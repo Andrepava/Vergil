@@ -211,6 +211,21 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
         _historyTracker.Clear();
     }
 
+    public async Task<ClearDataResult> ClearTelemetryHistoryAsync(IPersistenceStore store, TimeSpan? timeout, CancellationToken cancellationToken)
+    {
+        // A sampling cycle appends to session history and then enqueues persistence. Capture
+        // both boundaries between cycles, releasing the gate as soon as the clear is queued.
+        await _sampleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Task<ClearDataResult> pending;
+        try
+        {
+            pending = store.ClearTelemetryHistoryAsync(timeout, cancellationToken, _historyTracker.CaptureClearBoundary());
+        }
+        finally { _sampleGate.Release(); }
+
+        return await pending.ConfigureAwait(false);
+    }
+
     private void TryHydrateHistoryFromPersistence()
     {
         if (_hydratedFromStore || _persistenceStore is null)

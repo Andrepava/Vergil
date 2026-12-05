@@ -57,6 +57,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         public required long Seq { get; set; }
         public required ControlWorkKind Kind { get; init; }
         public TaskCompletionSource<PersistenceFlushResult>? FlushTcs { get; init; }
+        public Action? OnClearCommitted { get; init; }
         public TaskCompletionSource<ClearDataResult>? ClearTcs { get; init; }
         public TaskCompletionSource<PersistenceWriteResult>? DurableWriteTcs { get; init; }
         public TaskCompletionSource<int>? RetentionTcs { get; init; }
@@ -1150,15 +1151,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     }
                     else if (nextWork is TelemetryWorkItem telemetry)
                     {
-                        try
-                        {
-                            _beforeOperationHook?.Invoke("write:telemetry");
-                            WriteTelemetryBatchSync(telemetry.TickTimestampUtc, telemetry.Samples);
-                        }
-                        catch (Exception ex)
-                        {
-                            HandleWriterItemFailure("Telemetry batch write failed", ex, isReliableFailure: false);
-                        }
+                        ProcessTelemetryBatch(telemetry);
                     }
                     else if (nextWork is ControlWorkItem control)
                     {
@@ -1188,6 +1181,19 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         finally
         {
             FailRemainingControlItemsOnExit();
+        }
+    }
+
+    private void ProcessTelemetryBatch(TelemetryWorkItem telemetry)
+    {
+        try
+        {
+            _beforeOperationHook?.Invoke("write:telemetry");
+            WriteTelemetryBatchSync(telemetry.TickTimestampUtc, telemetry.Samples);
+        }
+        catch (Exception ex)
+        {
+            HandleWriterItemFailure("Telemetry batch write failed", ex, isReliableFailure: false);
         }
     }
 
@@ -1353,6 +1359,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             case ControlWorkKind.ClearTelemetry:
             {
                 ClearDataResult res = ExecuteClearTelemetrySync();
+                if (res.Cleared && control.OnClearCommitted is not null)
+                {
+                    try { control.OnClearCommitted(); }
+                    catch (Exception ex)
+                    {
+                        HandleWriterItemFailure("Session history invalidation after committed telemetry clear failed", ex, isReliableFailure: true);
+                        res = res with { Message = $"{res.Message} Session history invalidation failed: {ex.Message}" };
+                    }
+                }
                 PersistenceFailureNotice? failNotice = null;
                 lock (_queueSync)
                 {
@@ -1367,7 +1382,10 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 {
                     NotifyPersistenceFailureNonRecursive(failNotice);
                 }
-                _ = supersededTelemetry;
+                if (!res.Cleared && supersededTelemetry is not null)
+                {
+                    foreach (TelemetryWorkItem batch in supersededTelemetry) ProcessTelemetryBatch(batch);
+                }
                 control.ClearTcs?.TrySetResult(res);
                 return false;
             }
@@ -3536,19 +3554,23 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         ClearTelemetryHistory(DefaultSyncControlTimeout, CancellationToken.None);
 
     public ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) =>
-        EnqueueAndWaitClear(ControlWorkKind.ClearTelemetry, "telemetry", timeout ?? DefaultSyncControlTimeout, cancellationToken);
+        EnqueueAndWaitClearAsync(ControlWorkKind.ClearTelemetry, "telemetry", timeout ?? DefaultSyncControlTimeout, cancellationToken).GetAwaiter().GetResult();
+
+    public Task<ClearDataResult> ClearTelemetryHistoryAsync(TimeSpan? timeout, CancellationToken cancellationToken, Action onCommitted) =>
+        EnqueueAndWaitClearAsync(ControlWorkKind.ClearTelemetry, "telemetry", timeout ?? DefaultSyncControlTimeout, cancellationToken, onCommitted);
 
     public ClearDataResult ClearActivityLog() =>
         ClearActivityLog(DefaultSyncControlTimeout, CancellationToken.None);
 
     public ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) =>
-        EnqueueAndWaitClear(ControlWorkKind.ClearActivity, "activity", timeout ?? DefaultSyncControlTimeout, cancellationToken);
+        EnqueueAndWaitClearAsync(ControlWorkKind.ClearActivity, "activity", timeout ?? DefaultSyncControlTimeout, cancellationToken).GetAwaiter().GetResult();
 
-    private ClearDataResult EnqueueAndWaitClear(
+    private async Task<ClearDataResult> EnqueueAndWaitClearAsync(
         ControlWorkKind kind,
         string target,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? onCommitted = null)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
@@ -3589,6 +3611,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     Seq = seq,
                     Kind = kind,
                     ClearTcs = tcs,
+                    OnClearCommitted = onCommitted,
                     ClearState = ClearOperationState.Queued,
                     CountedInBoundedControl = true
                 };
@@ -3605,7 +3628,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
         try
         {
-            return tcs.Task.WaitAsync(effectiveTimeout, cancellationToken).GetAwaiter().GetResult();
+            return await tcs.Task.WaitAsync(effectiveTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
         {
@@ -4259,7 +4282,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         CancellationToken cancellationToken = default)
     {
         TimeSpan effectiveTimeout = timeout ?? DefaultShutdownTimeout;
-        if (effectiveTimeout <= TimeSpan.Zero)
+        if (effectiveTimeout != Timeout.InfiniteTimeSpan && effectiveTimeout <= TimeSpan.Zero)
         {
             effectiveTimeout = TimeSpan.FromMilliseconds(100);
         }

@@ -1325,6 +1325,8 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
         public StorageStatistics GetStorageStatistics() => _inner.GetStorageStatistics();
         public ClearDataResult ClearTelemetryHistory() => _inner.ClearTelemetryHistory();
         public ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) => _inner.ClearTelemetryHistory(timeout, cancellationToken);
+        public Task<ClearDataResult> ClearTelemetryHistoryAsync(TimeSpan? timeout, CancellationToken cancellationToken, Action onCommitted) =>
+            _inner.ClearTelemetryHistoryAsync(timeout, cancellationToken, onCommitted);
         public ClearDataResult ClearActivityLog() => _inner.ClearActivityLog();
         public ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) => _inner.ClearActivityLog(timeout, cancellationToken);
         public int EnforceRetention(DateTimeOffset? nowUtc = null) => _inner.EnforceRetention(nowUtc);

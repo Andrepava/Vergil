@@ -970,7 +970,7 @@ export interface DurableSoftwareUpdateOperationRecord {
 
 export interface SoftwareUpdateReconcileResponse {
   attempted: boolean;
-  remainingUnresolvedCount: number;
+  remainingUnresolvedCount: number | null;
   resolvedCount: number;
   message: string;
 }
@@ -1000,6 +1000,7 @@ export interface SecurityAndUpdatesStateSnapshot {
   latestWinGetDiscovery?: WinGetDiscoveryResult | null;
   progress: SecurityOperationProgress;
   recentResults: SecurityOperationResult[];
+  winGetBacklogReadError?: string | null;
   unresolvedWinGetOperations?: DurableSoftwareUpdateOperationRecord[];
 }
 
@@ -1056,7 +1057,7 @@ export interface AppSettingsUpdateRequest {
 }
 
 export interface StartupRegistrationStatus {
-  isRegistered: boolean;
+  isRegistered: boolean | null;
   isCurrentPathEligible: boolean;
   currentExecutablePath: string;
   ineligibleReason?: string | null;
