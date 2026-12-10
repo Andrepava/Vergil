@@ -224,7 +224,9 @@ namespace vergil::launcher
             return scope == L"readonly"
                 || scope == L"maint-dism-cleanup"
                 || scope == L"maint-dism-restore"
-                || scope == L"maint-sfc-scannow";
+                || scope == L"maint-sfc-scannow"
+                || scope == L"defender-quick-scan"
+                || scope == L"defender-signature-update";
         }
 
         bool VerifyRecursiveSubtreeDeployment(const std::wstring& rootDir, std::wstring& error)

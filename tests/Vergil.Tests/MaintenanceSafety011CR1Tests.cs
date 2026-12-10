@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using FILETIME = System.Runtime.InteropServices.ComTypes.FILETIME;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
@@ -255,6 +256,75 @@ public sealed class MaintenanceSafety011CR1Tests
     // =========================================================================
     // R-011C-02 — Insufficient WinGet Terminal Evidence & Withholding
     // =========================================================================
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void HistoricalBootstrapper_RetainsSurvivingTree(bool reused, bool partial)
+    {
+        var inspector = new WindowsUpdateProcessInspector(
+            () => new(!partial, [new(30, 20, "setup"), new(40, 30, "worker"), new(50, 20, "later")], partial ? "Enumeration failed" : null),
+            pid => new(true, true, true, pid * 10, null),
+            (pid, _, _) => pid == 20 && reused
+                ? new(UpdateProcessInspectionStatus.PidReusedByDifferentProcess, 450, null, "Reused")
+                : new(UpdateProcessInspectionStatus.ProcessNotFound, null, null, "Exited"));
+        var result = inspector.InspectProcessTree(10, 100, null, [new(20, 200, "bootstrap")]);
+        Assert.Contains(result.ActiveDescendants!, p => p.ProcessId == 30);
+        Assert.Contains(result.ActiveDescendants!, p => p.ProcessId == 40);
+        Assert.Equal(!reused, result.ActiveDescendants!.Any(p => p.ProcessId == 50));
+        Assert.Equal(partial, result.ProcessTreeObservationIncomplete);
+    }
+
+    [Fact]
+    public void R013C01_ExitBetweenNativeObservations_RetainsSurvivingChild()
+    {
+        int parentPid = Environment.ProcessId; // Supplies a valid query handle. Both lifetime observations are controlled.
+        int childPid = parentPid + 1;
+        bool exited = false;
+        bool timesAvailable = true;
+        int terminalTime = 140;
+        bool childPresent = true;
+
+        bool ReadStatus(IntPtr handle, out uint code)
+        {
+            code = exited ? 0u : 259u;
+            exited = true;
+            return true;
+        }
+
+        bool ReadTimes(IntPtr handle, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user)
+        {
+            creation = new() { dwLowDateTime = 100 };
+            // A live timing sample can return a plausible, but undefined, exit time before the child was born.
+            exit = new() { dwLowDateTime = exited ? terminalTime : 110 };
+            exited = true;
+            kernel = user = default;
+            return timesAvailable;
+        }
+
+        var inspector = new WindowsUpdateProcessInspector(
+            snapshotReaderOverride: () => new(true, childPresent ? [new(childPid, parentPid, "installer")] : []),
+            childProbeOverride: _ => new(true, true, true, 120, null),
+            readExitCode: ReadStatus, readProcessTimes: ReadTimes);
+
+        var duringExit = inspector.InspectProcessTree(parentPid, 100, null);
+        Assert.Equal(childPid, Assert.Single(duringExit.ActiveDescendants!).ProcessId);
+        Assert.True(duringExit.HasAnyActiveOrUnverifiableProcess);
+
+        var afterExit = inspector.InspectProcessTree(parentPid, 100, null);
+        Assert.Equal(UpdateProcessInspectionStatus.ConfirmedProcessExited, afterExit.RootStatus);
+        Assert.Equal(childPid, Assert.Single(afterExit.ActiveDescendants!).ProcessId);
+        childPresent = false;
+        Assert.False(inspector.InspectProcessTree(parentPid, 100, null).HasAnyActiveOrUnverifiableProcess);
+
+        terminalTime = 0;
+        Assert.Equal(UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+            inspector.InspectProcessTree(parentPid, 100, null).RootStatus);
+        timesAvailable = false;
+        Assert.Equal(UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+            inspector.InspectProcessTree(parentPid, 100, null).RootStatus);
+    }
 
     [Fact]
     public void R011C02_ProcessSnapshotFailure_AndInaccessibleKnownOrNewlyDiscoveredDescendants_PropagatedAsUncertainty()
@@ -819,6 +889,41 @@ public sealed class MaintenanceSafety011CR1Tests
             try { if (Directory.Exists(junctionPath)) Directory.Delete(junctionPath, recursive: false); } catch { }
             try { Directory.Delete(sandbox, recursive: true); } catch { }
         }
+    }
+
+    [Theory]
+    [InlineData(150)]
+    [InlineData(500)]
+    public async Task CleanupBridge_AdmitsFullReviewedSelection(int count)
+    {
+        string root = Directory.CreateTempSubdirectory("vergil-selection-").FullName;
+        try
+        {
+            for (int i = 0; i < count; ++i)
+                CreateOldFile(root, $"{i}.tmp", "", DateTime.UtcNow.AddDays(-2), FileAttributes.Temporary);
+            using var service = new MaintenanceService(new InertElevatedClient(),
+                tempCleanupEngine: new SafeTempCleanupEngine([root]));
+            var host = new WebViewHostSecurity(new FoundationMetadataProvider(), maintenanceService: service);
+            var preview = service.GeneratePreview(MaintenanceOperationIds.TempFilesCleanup).TempPreview!;
+            string[] ids = preview.SampleCandidates.Select(c => c.CandidateId).ToArray();
+            Assert.Equal(count, ids.Length);
+            bool Submit(string[] selected, string action = "maintenance:execute", string padding = "")
+            {
+                string json = JsonSerializer.Serialize(new { action, operationId = "cleanup:tempFiles", confirmed = true,
+                    previewId = preview.PreviewId, selectedCandidateIds = selected, padding });
+                using var response = JsonDocument.Parse(host.HandleWebMessage(WebViewHostSecurity.EntryPointUrl, json));
+                return response.RootElement.GetProperty("ok").GetBoolean();
+            }
+
+            Assert.False(Submit(ids, "app:getMetadata"));
+            Assert.False(Submit(ids, padding: new string('x', 20000)));
+            Assert.False(Submit(Enumerable.Repeat(ids[0], 501).ToArray()));
+            Assert.False(Submit([ids[0], ids[0]]));
+            Assert.True(Submit(ids));
+            await WaitForMaintenanceIdleAsync(service);
+            Assert.Equal(count, service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.TempFilesCleanup].DeletedFileCount);
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Fact]

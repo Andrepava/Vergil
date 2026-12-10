@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import { localizeRuntimeText } from '../src/i18n/domainLocalizer.ts';
 
 describe('Task 011F — Recycle Bin Outcome Runtime Localization (EN/IT)', () => {
+  it('preserves the unconfirmed S_FALSE disposition and observed count', () => {
+    const message = 'Windows Shell returned S_FALSE. Post-operation inspection observed 0 remaining item(s). The deletion outcome is unconfirmed.';
+    assert.match(localizeRuntimeText('it', message), /S_FALSE.*0.*non confermato/);
+  });
+
   it('localizes E_UNEXPECTED + verified empty post-observation without claiming already empty or deletion', () => {
     const en =
       'Windows Shell returned E_UNEXPECTED (HRESULT 0x8000FFFF) while emptying the Recycle Bin. Independent post-operation inspection observed 0 remaining items, which reflects only the state after execution and does not prove that the Recycle Bin was already empty beforehand or that items were deleted.';

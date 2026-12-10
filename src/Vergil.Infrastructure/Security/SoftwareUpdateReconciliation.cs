@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using FILETIME = System.Runtime.InteropServices.ComTypes.FILETIME;
 using Vergil.Core.Persistence;
 using Vergil.Core.Security;
 
@@ -71,6 +72,10 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
     private readonly Func<ProcessSnapshotReadResult>? _snapshotReaderOverride;
     private readonly Func<int, ChildProcessProbeResult>? _childProbeOverride;
     private readonly Func<int, long, string?, SingleProcessInspectionOutcome>? _singleProcessOverride;
+    internal delegate bool ExitCodeReader(IntPtr handle, out uint code);
+    internal delegate bool ProcessTimesReader(IntPtr handle, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
+    private readonly ExitCodeReader _readExitCode;
+    private readonly ProcessTimesReader _readProcessTimes;
 
     internal sealed record SnapshotProcessEntry(int Pid, int ParentPid, string ExeName);
     internal sealed record ProcessSnapshotReadResult(bool Succeeded, IReadOnlyList<SnapshotProcessEntry> Entries, string? Error = null);
@@ -85,7 +90,8 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         UpdateProcessInspectionStatus Status,
         long? ObservedCreationTime100ns,
         string? ObservedImagePath,
-        string Detail);
+        string Detail,
+        long? ExitTime100ns = null);
 
     public WindowsUpdateProcessInspector()
         : this(null, null, null)
@@ -95,11 +101,15 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
     internal WindowsUpdateProcessInspector(
         Func<ProcessSnapshotReadResult>? snapshotReaderOverride = null,
         Func<int, ChildProcessProbeResult>? childProbeOverride = null,
-        Func<int, long, string?, SingleProcessInspectionOutcome>? singleProcessOverride = null)
+        Func<int, long, string?, SingleProcessInspectionOutcome>? singleProcessOverride = null,
+        ExitCodeReader? readExitCode = null,
+        ProcessTimesReader? readProcessTimes = null)
     {
         _snapshotReaderOverride = snapshotReaderOverride;
         _childProbeOverride = childProbeOverride;
         _singleProcessOverride = singleProcessOverride;
+        _readExitCode = readExitCode ?? GetExitCodeProcess;
+        _readProcessTimes = readProcessTimes ?? GetProcessTimes;
     }
 
     public UpdateProcessInspectionResult InspectProcessTree(
@@ -118,6 +128,7 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         bool observationIncomplete = false;
         var detailParts = new List<string> { rootOutcome.Detail };
 
+        var rootsToWalk = new List<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)>();
         // 1. Re-verify all previously recorded installer descendants (even if the original WinGet PID exited!).
         if (knownDescendants is not null)
         {
@@ -135,6 +146,10 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                     desc.ProcessId,
                     desc.CreationTime100ns,
                     desc.ExecutableName);
+
+                rootsToWalk.Add((desc.ProcessId, desc.CreationTime100ns,
+                    descOutcome.Status == UpdateProcessInspectionStatus.PidReusedByDifferentProcess
+                        ? descOutcome.ObservedCreationTime100ns : descOutcome.ExitTime100ns));
 
                 if (descOutcome.Status == UpdateProcessInspectionStatus.RunningMatchingProcess)
                 {
@@ -156,12 +171,11 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         //    and from any still-active descendants.
         //    When PID reuse is detected, any child created at or after ObservedCreationTime100ns belongs
         //    to the NEW unrelated process, not the original process.
-        var rootsToWalk = new List<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)>();
         if (processId > 0 && expectedCreationTime100ns > 0)
         {
             long? upperBound = rootOutcome.Status == UpdateProcessInspectionStatus.PidReusedByDifferentProcess
                 ? rootOutcome.ObservedCreationTime100ns
-                : null;
+                : rootOutcome.ExitTime100ns;
             rootsToWalk.Add((processId, expectedCreationTime100ns, upperBound));
         }
         else
@@ -170,10 +184,6 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
             detailParts.Add("Root process identity is missing or incomplete; descendant process-tree inspection cannot be completed.");
         }
 
-        foreach (var kvp in activeDescendants.Keys)
-        {
-            rootsToWalk.Add((kvp.Pid, kvp.CreationTime100ns, null));
-        }
 
         if (rootsToWalk.Count > 0)
         {
@@ -329,7 +339,11 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
 
         try
         {
-            if (!GetProcessTimes(hProc, out System.Runtime.InteropServices.ComTypes.FILETIME creation, out _, out _, out _))
+            // lpExitTime is undefined for a live process. Only consume it if this same
+            // handle was already observed terminated before the timing sample.
+            bool statusAvailable = _readExitCode(hProc, out uint exitCode);
+            int statusError = statusAvailable ? 0 : Marshal.GetLastWin32Error();
+            if (!_readProcessTimes(hProc, out var creation, out var exitTime, out _, out _))
             {
                 int err = Marshal.GetLastWin32Error();
                 return new SingleProcessInspectionOutcome(
@@ -349,23 +363,28 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                     $"PID {processId} creation time mismatch (expected {expectedCreationTime100ns}, observed {actualCreationTime100ns}); PID was reused by a different process.");
             }
 
-            if (!GetExitCodeProcess(hProc, out uint exitCode))
+            if (!statusAvailable)
             {
-                int err = Marshal.GetLastWin32Error();
                 return new SingleProcessInspectionOutcome(
                     UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
                     actualCreationTime100ns,
                     null,
-                    $"GetExitCodeProcess failed for PID {processId} (Win32 error {err}).");
+                    $"GetExitCodeProcess failed for PID {processId} (Win32 error {statusError}).");
             }
 
             if (exitCode != StillActive)
             {
+                long exitTime100ns = ((long)exitTime.dwHighDateTime << 32) | (uint)exitTime.dwLowDateTime;
+                if (exitTime100ns < actualCreationTime100ns)
+                    return new SingleProcessInspectionOutcome(UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+                        actualCreationTime100ns, null, $"Exit time for PID {processId} precedes its creation time.");
+
                 return new SingleProcessInspectionOutcome(
                     UpdateProcessInspectionStatus.ConfirmedProcessExited,
                     actualCreationTime100ns,
                     null,
-                    $"Process PID {processId} confirmed exited (exit code {unchecked((int)exitCode)}).");
+                    $"Process PID {processId} confirmed exited (exit code {unchecked((int)exitCode)}).",
+                    exitTime100ns);
             }
 
             string? observedImage = TryQueryFullProcessImageName(hProc);
@@ -411,17 +430,15 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         bool observationIncomplete = false;
         bool hasUnverifiableDescendant = false;
 
+        long snapshotStarted = DateTime.UtcNow.ToFileTimeUtc();
         ProcessSnapshotReadResult snapshot = _snapshotReaderOverride is not null
             ? _snapshotReaderOverride()
             : ReadProcessSnapshotFromWindows();
 
         if (!snapshot.Succeeded)
         {
-            return new DescendantDiscoveryResult(
-                ActiveDescendants: results,
-                ObservationIncomplete: true,
-                HasUnverifiableDescendant: false,
-                Detail: snapshot.Error ?? "Process snapshot enumeration failed; installer descendants could not be observed.");
+            observationIncomplete = true;
+            issues.Add(snapshot.Error ?? "Process snapshot enumeration failed; installer descendants could not be fully observed.");
         }
 
         var childrenByParent = new Dictionary<int, List<(int Pid, string ExeName)>>();
@@ -439,10 +456,10 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         }
 
         var queue = new Queue<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)>();
-        var visitedPids = new HashSet<int>();
+        var visited = new HashSet<(int, long)>();
         foreach (var r in roots)
         {
-            if (r.Pid > 0 && r.MinCreationTime100ns > 0 && visitedPids.Add(r.Pid))
+            if (r.Pid > 0 && r.MinCreationTime100ns > 0 && visited.Add((r.Pid, r.MinCreationTime100ns)))
             {
                 queue.Enqueue(r);
             }
@@ -458,10 +475,6 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
 
             foreach (var (childPid, exeName) in children)
             {
-                if (!visitedPids.Add(childPid))
-                {
-                    continue;
-                }
 
                 ChildProcessProbeResult probe = _childProbeOverride is not null
                     ? _childProbeOverride(childPid)
@@ -469,7 +482,9 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
 
                 if (!probe.Exists)
                 {
-                    // Child already disappeared before OpenProcess -> no longer running.
+                    // Its creation identity and children cannot now be verified.
+                    observationIncomplete = true;
+                    issues.Add($"Candidate descendant PID {childPid} disappeared during inspection.");
                     continue;
                 }
 
@@ -484,11 +499,19 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
 
                 long childCreation100ns = probe.CreationTime100ns.Value;
 
+                if (childCreation100ns > snapshotStarted)
+                {
+                    observationIncomplete = true;
+                    issues.Add($"Candidate descendant PID {childPid} changed during enumeration.");
+                    continue;
+                }
+
                 // Crucial PID-reuse guards:
                 // 1) A genuine descendant cannot have been created BEFORE its parent.
                 // 2) If parent PID was reused at parentMaxCreation100ns, any child created at/after that time belongs to the new unrelated process.
                 if (childCreation100ns < parentMinCreation100ns
-                    || (parentMaxCreation100ns.HasValue && childCreation100ns >= parentMaxCreation100ns.Value))
+                    || (parentMaxCreation100ns.HasValue && childCreation100ns >= parentMaxCreation100ns.Value)
+                    || !visited.Add((childPid, childCreation100ns)))
                 {
                     continue;
                 }
@@ -555,7 +578,10 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                 entry.dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>();
             } while (Process32NextW(snapshot, ref entry));
 
-            return new ProcessSnapshotReadResult(true, entries);
+            int endError = Marshal.GetLastWin32Error();
+            return endError == 18 // ERROR_NO_MORE_FILES
+                ? new ProcessSnapshotReadResult(true, entries)
+                : new ProcessSnapshotReadResult(false, entries, $"Process32NextW failed (Win32 error {endError}).");
         }
         finally
         {

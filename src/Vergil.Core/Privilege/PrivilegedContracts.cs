@@ -32,7 +32,9 @@ public enum ElevatedSessionScope
     ReadOnlyMonitoringAndDiagnostics,
     MaintenanceDismStartComponentCleanup,
     MaintenanceDismRestoreHealth,
-    MaintenanceSfcScanNow
+    MaintenanceSfcScanNow,
+    DefenderQuickScan,
+    DefenderSignatureUpdate
 }
 
 /// <summary>
@@ -127,7 +129,7 @@ public static class PrivilegedOperations
     public const string MaintDismRestoreHealth = "maintenance:dismRestoreHealth";
     public const string MaintSfcScanNow = "maintenance:sfcScanNow";
 
-    // V-06: Elevated Defender operations are explicitly WITHHELD until command-provider provenance is independently verified.
+    // Single-operation scopes for the fixed local Defender WMI methods.
     public const string SecDefenderUpdateSignatures = "security:defenderUpdateSignatures";
     public const string SecDefenderQuickScan = "security:defenderQuickScan";
 
@@ -136,11 +138,10 @@ public static class PrivilegedOperations
     public const string ScopeTokenMaintDismRestore = "maint-dism-restore";
     public const string ScopeTokenMaintSfcScanNow = "maint-sfc-scannow";
 
-    public static readonly IReadOnlySet<string> WithheldOperations = new HashSet<string>(StringComparer.Ordinal)
-    {
-        SecDefenderUpdateSignatures,
-        SecDefenderQuickScan
-    };
+    private const string ScopeTokenDefenderScan = "defender-quick-scan";
+    private const string ScopeTokenDefenderUpdate = "defender-signature-update";
+
+    public static readonly IReadOnlySet<string> WithheldOperations = new HashSet<string>(StringComparer.Ordinal);
 
     public static readonly IReadOnlySet<string> ReadOnlyOperations = new HashSet<string>(StringComparer.Ordinal)
     {
@@ -164,7 +165,9 @@ public static class PrivilegedOperations
     {
         MaintDismStartComponentCleanup,
         MaintDismRestoreHealth,
-        MaintSfcScanNow
+        MaintSfcScanNow,
+        SecDefenderQuickScan,
+        SecDefenderUpdateSignatures
     };
 
     /// <summary>
@@ -188,8 +191,16 @@ public static class PrivilegedOperations
         DiagQueryServicingEvidence,
         MaintDismStartComponentCleanup,
         MaintDismRestoreHealth,
-        MaintSfcScanNow
+        MaintSfcScanNow,
+        SecDefenderQuickScan,
+        SecDefenderUpdateSignatures
     };
+
+    public static bool IsServicingMutation(string? operation) =>
+        operation is MaintDismStartComponentCleanup or MaintDismRestoreHealth or MaintSfcScanNow;
+
+    public static bool IsDefenderMutation(string? operation) =>
+        operation is SecDefenderQuickScan or SecDefenderUpdateSignatures;
 
     public static bool IsMutatingOperation(string? operation) =>
         !string.IsNullOrWhiteSpace(operation) && MutatingOperations.Contains(operation);
@@ -203,6 +214,8 @@ public static class PrivilegedOperations
         ElevatedSessionScope.MaintenanceDismStartComponentCleanup => ScopeTokenMaintDismCleanup,
         ElevatedSessionScope.MaintenanceDismRestoreHealth => ScopeTokenMaintDismRestore,
         ElevatedSessionScope.MaintenanceSfcScanNow => ScopeTokenMaintSfcScanNow,
+        ElevatedSessionScope.DefenderQuickScan => ScopeTokenDefenderScan,
+        ElevatedSessionScope.DefenderSignatureUpdate => ScopeTokenDefenderUpdate,
         _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unknown elevated session scope.")
     };
 
@@ -218,6 +231,12 @@ public static class PrivilegedOperations
                 return true;
             case ScopeTokenMaintDismRestore:
                 scope = ElevatedSessionScope.MaintenanceDismRestoreHealth;
+                return true;
+            case ScopeTokenDefenderScan:
+                scope = ElevatedSessionScope.DefenderQuickScan;
+                return true;
+            case ScopeTokenDefenderUpdate:
+                scope = ElevatedSessionScope.DefenderSignatureUpdate;
                 return true;
             case ScopeTokenMaintSfcScanNow:
                 scope = ElevatedSessionScope.MaintenanceSfcScanNow;
@@ -237,6 +256,12 @@ public static class PrivilegedOperations
                 return true;
             case MaintDismRestoreHealth:
                 scope = ElevatedSessionScope.MaintenanceDismRestoreHealth;
+                return true;
+            case SecDefenderQuickScan:
+                scope = ElevatedSessionScope.DefenderQuickScan;
+                return true;
+            case SecDefenderUpdateSignatures:
+                scope = ElevatedSessionScope.DefenderSignatureUpdate;
                 return true;
             case MaintSfcScanNow:
                 scope = ElevatedSessionScope.MaintenanceSfcScanNow;
@@ -264,6 +289,8 @@ public static class PrivilegedOperations
             ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics => ReadOnlyOperations.Contains(operation),
             ElevatedSessionScope.MaintenanceDismStartComponentCleanup => operation is Ping or Shutdown or GetCapabilities or MaintDismStartComponentCleanup or DiagPollJob or DiagCancelJob,
             ElevatedSessionScope.MaintenanceDismRestoreHealth => operation is Ping or Shutdown or GetCapabilities or MaintDismRestoreHealth or DiagPollJob or DiagCancelJob,
+            ElevatedSessionScope.DefenderQuickScan => operation is Ping or Shutdown or GetCapabilities or SecDefenderQuickScan or DiagPollJob,
+            ElevatedSessionScope.DefenderSignatureUpdate => operation is Ping or Shutdown or GetCapabilities or SecDefenderUpdateSignatures or DiagPollJob,
             ElevatedSessionScope.MaintenanceSfcScanNow => operation is Ping or Shutdown or GetCapabilities or MaintSfcScanNow or DiagPollJob or DiagCancelJob,
             _ => false
         };
@@ -278,6 +305,7 @@ public static class PrivilegedOperations
 /// AuthToken carries a per-request HMAC-SHA256 proof ("hmac256:&lt;hex&gt;") derived from the bootstrap session secret
 /// so the raw secret is never transmitted over the named pipe.
 /// </summary>
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record PrivilegedRequest(
     string Operation,
     string RequestId,
@@ -710,6 +738,9 @@ public static class PrivilegedRequestValidator
                 $"IPC request rejected: operation '{req.Operation}' is outside the authorized session scope '{PrivilegedOperations.ToCliScopeToken(sessionScope.Value)}'.");
         }
 
+        if (PrivilegedOperations.IsDefenderMutation(req.Operation) && (req.AllowActiveGpuPolling || req.IncludeMotherboardFans))
+            return new(false, null, "Unexpected sensor options for a Defender operation.");
+
         // Strict parameter validation for volume-targeted diagnostic operations (single ASCII drive letter A-Z only).
         if (req.Operation is PrivilegedOperations.DiagChkdskReadOnly or PrivilegedOperations.DiagQueryVolumeDirtyBit)
         {
@@ -739,7 +770,7 @@ public static class PrivilegedRequestValidator
         {
             // R-011B-01: Require strict allowlisted mutating operation + valid RequestId; optional 32-hex JobId.
             // Missing correlation identifiers MUST NEVER act as unrestricted wildcards.
-            if (string.IsNullOrWhiteSpace(req.TargetOperation) || !PrivilegedOperations.IsMutatingOperation(req.TargetOperation))
+            if (string.IsNullOrWhiteSpace(req.TargetOperation) || !PrivilegedOperations.IsServicingMutation(req.TargetOperation))
             {
                 return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid or non-servicing targetOperation for evidence query.");
             }

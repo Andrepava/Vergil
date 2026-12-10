@@ -225,6 +225,13 @@ namespace
         Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validMaintArgv, worker, out, err),
             "Valid scoped maintenance argument maint-sfc-scannow accepted");
 
+        for (const wchar_t* scope : { L"defender-quick-scan", L"defender-signature-update" })
+        {
+            validMaintArgv[12] = scope;
+            Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validMaintArgv, worker, out, err),
+                "Operation-specific Defender scope accepted");
+        }
+
         // Reject invalid scope
         const wchar_t* badScopeArgv[] = {
             L"Vergil.Launcher.exe",
@@ -844,8 +851,15 @@ namespace
     }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string(argv[1]) == "--scope-and-containment")
+    {
+        TestArgumentAndScopeValidation();
+        TestV15FailClosedProcessContainment();
+        std::printf("Scope and containment: %d passed, %d failed.\n", g_passed, g_failures);
+        return g_failures == 0 ? 0 : 1;
+    }
     TestFixedExecutableSelection();
     TestCleanChildEnvironment();
     TestArgumentAndScopeValidation();

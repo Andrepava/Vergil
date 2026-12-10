@@ -81,7 +81,8 @@ public sealed record DefenderStatus(
     bool UsedElevatedAccess,
     string? UnavailableReason = null,
     bool SecurityCenterQuerySucceeded = true,
-    bool DefenderProviderQuerySucceeded = true)
+    bool DefenderProviderQuerySucceeded = true,
+    DateTimeOffset? LastQuickScanStartedUtc = null)
 {
     /// <summary>
     /// Official Windows SecurityCenter2 instanceGuid for Microsoft Defender Antivirus.
@@ -332,6 +333,29 @@ public sealed record DefenderStatus(
                 "One or more registered antivirus products reported a missing, malformed, or unsupported Windows Security Center productState; conflicting active protection cannot be excluded.");
         }
 
+        // 6. Defender provider missing or failed.
+        if (!defenderQueryOk || !hasAnyDefenderData)
+        {
+            if (hasActiveThirdPartyAv)
+                return (DefenderProtectionState.UnknownOrContradictory, "Windows Security Center reports an active third-party antivirus. Defender protection could not be verified.");
+            if (hasActiveDefenderProduct)
+            {
+                return (
+                    DefenderProtectionState.UnknownOrContradictory,
+                    "Windows Security Center lists Microsoft Defender as active, but Defender-specific WMI status could not be verified.");
+            }
+
+            return (
+                DefenderProtectionState.Unavailable,
+                "Microsoft Defender status could not be retrieved from Windows WMI.");
+        }
+
+        if (hasActiveDefenderProduct && (hasInactiveDefenderProduct || defenderExplicitlyDisabled || isPassiveMode)
+            || isNotRunningMode && serviceEnabled == true || serviceEnabled == false && antivirusEnabled == true)
+        {
+            return (DefenderProtectionState.UnknownOrContradictory, "Microsoft Defender protection indicators conflict. Refresh security status.");
+        }
+
         // 2. Contradiction between Defender claiming active and an active third-party antivirus -> UnknownOrContradictory.
         if (defenderClaimsActive && hasActiveThirdPartyAv)
         {
@@ -362,6 +386,9 @@ public sealed record DefenderStatus(
                 "Contradictory antivirus status detected: Defender WMI reports active protection while Windows Security Center reports Microsoft Defender as inactive.");
         }
 
+        if (hasUnrecognizedMode || (isPassiveMode && serviceEnabled == false))
+            return (DefenderProtectionState.UnknownOrContradictory, "Defender running mode and protection state could not be verified.");
+
         // 4. Consistent Passive mode.
         if (isPassiveMode)
         {
@@ -375,31 +402,16 @@ public sealed record DefenderStatus(
         // 5. Third-party antivirus actively managing protection (when Defender does NOT claim active).
         if (hasActiveThirdPartyAv)
         {
-            if (!hasAnyDefenderData || defenderExplicitlyDisabled)
+            if (defenderExplicitlyDisabled && securityCenterQuerySucceeded)
             {
                 return (
                     DefenderProtectionState.ReplacedByThirdParty,
-                    "Microsoft Defender is inactive because a third-party antivirus product is actively registered with Windows Security Center.");
+                    "Microsoft Defender reports inactive protection and a third-party antivirus product is actively registered with Windows Security Center.");
             }
 
             return (
                 DefenderProtectionState.UnknownOrContradictory,
                 "A third-party antivirus product is active in Windows Security Center, but Microsoft Defender status flags are incomplete or inconsistent.");
-        }
-
-        // 6. Defender provider missing or failed.
-        if (!defenderQueryOk || !hasAnyDefenderData)
-        {
-            if (hasActiveDefenderProduct)
-            {
-                return (
-                    DefenderProtectionState.UnknownOrContradictory,
-                    "Windows Security Center lists Microsoft Defender as active, but Defender-specific WMI status could not be verified.");
-            }
-
-            return (
-                DefenderProtectionState.Unavailable,
-                "Microsoft Defender status could not be retrieved from Windows WMI.");
         }
 
         // 7. Defender Active ONLY when ALL positive prerequisites are consistent and SecurityCenter2 was verified.

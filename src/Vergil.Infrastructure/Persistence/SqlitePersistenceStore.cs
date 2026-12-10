@@ -14,7 +14,7 @@ namespace Vergil.Infrastructure.Persistence;
 
 /// <summary>
 /// Local SQLite persistence store under %LOCALAPPDATA%\VERGIL\vergil.db.
-/// Implements versioned migrations (through v6), WAL mode, parameterized queries,
+/// Implements versioned migrations (through v8), WAL mode, parameterized queries,
 /// segregated reliability classes (bounded lossy observable telemetry vs. non-evicting reliable
 /// activity/operation records vs. ordered control/flush/clear/shutdown and durable servicing writes),
 /// 7-day telemetry / 90-day activity retention, bounded downsampled history queries with missing-data
@@ -22,7 +22,7 @@ namespace Vergil.Infrastructure.Persistence;
 /// </summary>
 public sealed class SqlitePersistenceStore : IPersistenceStore
 {
-    public const int CurrentSchemaVersion = 7;
+    public const int CurrentSchemaVersion = 8;
     public const int DefaultTelemetryRetentionDays = 7;
     public const int DefaultActivityRetentionDays = 90;
     public const int DefaultTelemetryQueueCapacity = 256;
@@ -430,39 +430,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         if (currentVersion < 3)
         {
             using SqliteTransaction tx = conn.BeginTransaction();
-            using var mig3 = conn.CreateCommand();
-            mig3.Transaction = tx;
-            mig3.CommandText = """
-                CREATE TABLE IF NOT EXISTS maintenance_runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    operation_id TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    display_name TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    started_at_utc TEXT NOT NULL,
-                    completed_at_utc TEXT NOT NULL,
-                    completed_at_ms INTEGER NOT NULL,
-                    duration_ms INTEGER NOT NULL,
-                    used_elevation INTEGER NOT NULL,
-                    exit_code INTEGER NULL,
-                    deleted_file_count INTEGER NOT NULL,
-                    deleted_bytes INTEGER NOT NULL,
-                    skipped_count INTEGER NOT NULL,
-                    failed_count INTEGER NOT NULL,
-                    restart_recommended INTEGER NOT NULL,
-                    data_source TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    details_json TEXT NOT NULL,
-                    raw_output_excerpt TEXT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_maint_completed
-                    ON maintenance_runs (completed_at_ms DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_maint_op_completed
-                    ON maintenance_runs (operation_id, completed_at_ms DESC);
-                """;
-            mig3.ExecuteNonQuery();
+            EnsureMaintenanceRunsTable(conn, tx);
 
             using var recordMig3 = conn.CreateCommand();
             recordMig3.Transaction = tx;
@@ -694,6 +662,24 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             currentVersion = 7;
         }
 
+        if (currentVersion < 8)
+        {
+            using var tx = conn.BeginTransaction();
+            // Some early v7 databases contain only the durable software-update tables.
+            EnsureMaintenanceRunsTable(conn, tx);
+            using var migration = conn.CreateCommand();
+            migration.Transaction = tx;
+            migration.CommandText = """
+                ALTER TABLE maintenance_runs ADD COLUMN deletion_metrics_available INTEGER NULL;
+                INSERT INTO schema_migrations(version, applied_at_utc, description)
+                VALUES (8, @now, 'Preserve maintenance deletion metric availability');
+                """;
+            migration.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToString("O"));
+            migration.ExecuteNonQuery();
+            tx.Commit();
+            currentVersion = 8;
+        }
+
         // Non-destructive column guard for any pre-R3 local v7 database created during 011C development.
         EnsureSoftwareUpdateRecoveryColumns(conn);
 
@@ -701,6 +687,43 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         {
             _schemaVersion = currentVersion;
         }
+    }
+
+    private static void EnsureMaintenanceRunsTable(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var command = conn.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = """
+            CREATE TABLE IF NOT EXISTS maintenance_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                operation_id TEXT NOT NULL,
+                category TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at_utc TEXT NOT NULL,
+                completed_at_utc TEXT NOT NULL,
+                completed_at_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                used_elevation INTEGER NOT NULL,
+                exit_code INTEGER NULL,
+                deleted_file_count INTEGER NOT NULL,
+                deleted_bytes INTEGER NOT NULL,
+                skipped_count INTEGER NOT NULL,
+                failed_count INTEGER NOT NULL,
+                restart_recommended INTEGER NOT NULL,
+                data_source TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                raw_output_excerpt TEXT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_maint_completed
+                ON maintenance_runs (completed_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_maint_op_completed
+                ON maintenance_runs (operation_id, completed_at_ms DESC);
+            """;
+        command.ExecuteNonQuery();
     }
 
     private static void EnsureSoftwareUpdateRecoveryColumns(SqliteConnection conn)
@@ -2598,13 +2621,13 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
                 used_elevation, exit_code, deleted_file_count, deleted_bytes,
                 skipped_count, failed_count, restart_recommended,
-                data_source, summary, details_json, raw_output_excerpt)
+                data_source, summary, details_json, raw_output_excerpt, deletion_metrics_available)
             VALUES (
                 @opId, @cat, @name, @status,
                 @startedUtc, @completedUtc, @completedMs, @durationMs,
                 @usedElev, @exitCode, @delFiles, @delBytes,
                 @skipped, @failed, @restart,
-                @source, @summary, @detailsJson, @rawOut);
+                @source, @summary, @detailsJson, @rawOut, @metrics);
             """;
         cmd.Parameters.AddWithValue("@opId", result.OperationId);
         cmd.Parameters.AddWithValue("@cat", result.Category.ToString());
@@ -2616,6 +2639,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
         cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
         cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
+        cmd.Parameters.AddWithValue("@metrics", result.DeletionMetricsAvailable);
         cmd.Parameters.AddWithValue("@delFiles", result.DeletedFileCount);
         cmd.Parameters.AddWithValue("@delBytes", result.DeletedBytes);
         cmd.Parameters.AddWithValue("@skipped", result.SkippedCount);
@@ -2643,7 +2667,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 SELECT id, operation_id, category, display_name, status,
                        started_at_utc, completed_at_utc, duration_ms, used_elevation,
                        exit_code, deleted_file_count, deleted_bytes, skipped_count, failed_count,
-                       restart_recommended, data_source, summary, details_json, raw_output_excerpt
+                       restart_recommended, data_source, summary, details_json, raw_output_excerpt, deletion_metrics_available
                 FROM maintenance_runs
                 ORDER BY completed_at_ms DESC, id DESC
                 LIMIT @limit;
@@ -2685,7 +2709,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
                 list.Add(new MaintenanceExecutionResult(
                     id, opId, cat, name, status, started, completed, durationMs, usedElev, exitCode,
-                    delFiles, delBytes, skipped, failed, restart, source, summary, details, rawOut));
+                    delFiles, delBytes, skipped, failed, restart, source, summary, details, rawOut,
+                    DeletionMetricsAvailable: reader.IsDBNull(19) ? opId != MaintenanceOperationIds.RecycleBinEmpty : reader.GetBoolean(19)));
             }
             return list;
         }

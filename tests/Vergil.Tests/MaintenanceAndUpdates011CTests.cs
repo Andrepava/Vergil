@@ -200,9 +200,8 @@ public sealed class MaintenanceAndUpdates011CTests
     }
 
     [Theory]
-    [InlineData(WindowsRecycleBinProvider.HResultErrorCancelled)]
-    [InlineData(WindowsRecycleBinProvider.HResultCopyEngineUserCancelled)]
-    [InlineData(WindowsRecycleBinProvider.HResultFalse)]
+    [InlineData(unchecked((int)0x800704C7))]
+    [InlineData(unchecked((int)0x80270000))]
     public async Task V07_RecycleBin_NativeCancellation_NeverReportsCompleted_AndPreservesLiveItems(int cancelHResult)
     {
         long liveItems = 4;
@@ -230,6 +229,18 @@ public sealed class MaintenanceAndUpdates011CTests
         Assert.Equal(cancelHResult, res.ExitCode);
         Assert.False(res.DeletionMetricsAvailable);
         Assert.Equal(4, liveItems);
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(4L)]
+    [InlineData(null)]
+    public void V07_RecycleBin_SFalsePreservesObservedState(long? after)
+    {
+        var result = WindowsRecycleBinProvider.ClassifyShellOutcome(1, 0, after.HasValue, after, null, after.HasValue ? 0 : -1);
+        Assert.Equal(RecycleBinEmptyDisposition.IndeterminateOrPartial, result.Disposition);
+        Assert.Equal(after, result.PostItemCount);
+        Assert.Contains(after.HasValue ? $"{after} remaining" : "unavailable", result.Message);
     }
 
     [Fact]
@@ -657,6 +668,49 @@ public sealed class MaintenanceAndUpdates011CTests
     // V-10 — WinGet Timeout & Durable Update Reconciliation
     // =========================================================================
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InterruptedTracking_IsDurableBeforeRunnerReturns(bool incomplete)
+    {
+        string dbPath = CreateTempDbPath("incremental.db");
+        try
+        {
+            using var store = new SqlitePersistenceStore(dbPath);
+            var child = new TrackedUpdateProcessIdentity(41002, 133000000000001000L, "fixture.exe");
+            DurableSoftwareUpdateOperationRecord? duringRun = null;
+            bool recoveryEligible = true;
+            var runner = new ConfigurableWinGetRunner
+            {
+                NextUpgradeOutcome = _ => new(true, 0, "Successfully installed", "", ProcessId: 41001,
+                    ProcessCreationTime100ns: 133000000000000000L, ActiveDescendants: [child]),
+                DuringTracking = observe =>
+                {
+                    observe([child], incomplete);
+                    using var reopened = new SqlitePersistenceStore(dbPath);
+                    duringRun = reopened.QueryUnresolvedSoftwareUpdateOperations().Single();
+                    // Simulate reopening the interrupted row independently of the active desktop.
+                    using var recovered = new SecurityUpdateService(new ActiveDefenderStub(), new InertElevatedClient(),
+                        persistenceStore: reopened, commandRunner: new ConfigurableWinGetRunner(),
+                        processInspector: new StubProcessInspector());
+                    recoveryEligible = recovered.GetUnresolvedSoftwareUpdateOperations().Single().RecoveryEligible;
+                }
+            };
+            using var service = new SecurityUpdateService(new ActiveDefenderStub(), new InertElevatedClient(),
+                persistenceStore: store, commandRunner: runner);
+            Assert.True(service.DiscoverWinGetUpdates().Succeeded);
+            Assert.True(service.StartWinGetUpdates([new("Contoso.AppA", "winget", "2.0.0"), new("Contoso.AppB", "winget", "3.0.0")], true).Started);
+            await WaitForSecurityIdleAsync(service);
+            Assert.NotNull(duringRun);
+            Assert.Equal(SoftwareUpdateReconciliationState.Running, duringRun.ReconciliationState);
+            Assert.Equal(child, Assert.Single(duringRun.DescendantProcesses));
+            Assert.Equal(incomplete, duringRun.ProcessTreeObservationIncomplete);
+            Assert.False(recoveryEligible);
+            Assert.Equal(1, runner.UpgradeInvocationCount);
+        }
+        finally { CleanupDbPath(dbPath); }
+    }
+
     [Fact]
     public async Task V10_WinGet_ConfirmedLaunchFailure_AndSuccessfulExecution_WithFreshVersionObservation()
     {
@@ -699,6 +753,16 @@ public sealed class MaintenanceAndUpdates011CTests
             Assert.Equal(SecurityOperationStatus.Completed, okRes.Status);
             Assert.Equal(SoftwareUpdateReconciliationState.Completed, okRes.ReconciliationState);
             Assert.Equal("2.0.0", okRes.InstalledVersionAfter);
+
+            runner.NextUpgradeOutcome = _ => new CommandExecutionOutput(true, unchecked((int)0x8A15010A),
+                "Restart required", "", ProcessId: 12345, ProcessCreationTime100ns: 133000000000000000L);
+            Assert.True(service.StartWinGetUpdates([new WinGetSelectedPackageRequest("Contoso.AppA", "winget", "2.0.0")], confirmed: true).Started);
+            await WaitForSecurityIdleAsync(service);
+            var blocked = store.QueryRecentSoftwareUpdateOperations().First();
+            Assert.True(blocked.RestartRequired);
+            Assert.Equal(SoftwareUpdateReconciliationState.Failed, blocked.ReconciliationState);
+            Assert.Contains("0 succeeded", service.GetStateSnapshot().Progress.StatusMessage);
+            Assert.Contains("1 failed", service.GetStateSnapshot().Progress.StatusMessage);
             Assert.Empty(service.GetUnresolvedSoftwareUpdateOperations());
             Assert.Empty(store.QueryUnresolvedSoftwareUpdateOperations());
         }
@@ -1188,7 +1252,7 @@ public sealed class MaintenanceAndUpdates011CTests
     }
 
     [Fact]
-    public async Task V10_SqliteV6ToV7Migration_IsNonDestructive_AndClearActivityAndRetentionPreserveUnresolvedUpdates()
+    public async Task V10_SqliteV6ToV8Migration_IsNonDestructive_AndClearActivityAndRetentionPreserveUnresolvedUpdates()
     {
         string dbPath = CreateTempDbPath("v10-v6-to-v7.db");
         try
@@ -1226,10 +1290,10 @@ public sealed class MaintenanceAndUpdates011CTests
                 ins.ExecuteNonQuery();
             }
 
-            // Open with SqlitePersistenceStore -> non-destructive migration v6 -> v7!
+            // Migrate through both the recovery and maintenance-metric schemas.
             using var store = new SqlitePersistenceStore(dbPath);
             Assert.True(store.IsHealthy, store.LastError);
-            Assert.Equal(7, store.GetStorageStatistics().SchemaVersion);
+            Assert.Equal(8, store.GetStorageStatistics().SchemaVersion);
             Assert.Equal(1, store.QueryActivityEvents(new ActivityLogQuery(Keyword: "Legacy V6 Event", Range: "24h")).TotalCount);
 
             // Persist an old UNRESOLVED update safety record AND an old RESOLVED update record.
@@ -1458,7 +1522,7 @@ public sealed class MaintenanceAndUpdates011CTests
         Assert.False(contradictIdIsDef);
         Assert.Equal(SecurityProductIdentityKind.Unknown, contradictIdKind);
 
-        // 2. Defender active with consistent evidence -> Active & actions enabled (elevated fallback remains withheld!)
+        // 2. Defender active with consistent evidence -> Active and actions enabled.
         var (sActive, _) = DefenderStatus.ClassifyState(true, true, true, "Normal", [verifiedDefenderProduct], securityCenterQuerySucceeded: true);
         Assert.Equal(DefenderProtectionState.Active, sActive);
 
@@ -1467,6 +1531,15 @@ public sealed class MaintenanceAndUpdates011CTests
         Assert.Equal(DefenderProtectionState.Passive, sPassive);
 
         // 4. Active third-party antivirus (Defender inactive) -> ReplacedByThirdParty
+        var (missing, missingSummary) = DefenderStatus.ClassifyState(null, null, null, null, [thirdPartyProduct],
+            securityCenterQuerySucceeded: true, defenderProviderQuerySucceeded: false);
+        Assert.Equal(DefenderProtectionState.UnknownOrContradictory, missing);
+        Assert.Contains("third-party", missingSummary);
+        Assert.Equal(DefenderProtectionState.UnknownOrContradictory,
+            DefenderStatus.ClassifyState(false, false, false, "Not running", [verifiedDefenderProduct]).State);
+        Assert.Equal(DefenderProtectionState.UnknownOrContradictory,
+            DefenderStatus.ClassifyState(true, true, true, "Normal",
+                [verifiedDefenderProduct, verifiedDefenderProduct with { IsEnabled = false }]).State);
         var (sThirdParty, _) = DefenderStatus.ClassifyState(false, false, false, "Not running", [verifiedDefenderProduct with { IsEnabled = false }, thirdPartyProduct], securityCenterQuerySucceeded: true);
         Assert.Equal(DefenderProtectionState.ReplacedByThirdParty, sThirdParty);
 
@@ -1508,6 +1581,18 @@ public sealed class MaintenanceAndUpdates011CTests
         Assert.False(exAvail.CanUpdateSignatures);
         Assert.False(exAvail.CanRunQuickScan);
         Assert.False(exAvail.ElevatedFallbackAvailable);
+
+        throwingSource.ThrowOnSecurityCenter = false;
+        throwingSource.ThrowOnDefender = false;
+        throwingSource.SecurityCenterOutcome = new(true, [thirdPartyProduct]);
+        var missingWithRegistration = monitor.GetDefenderStatus();
+        Assert.Equal(DefenderProtectionState.UnknownOrContradictory, missingWithRegistration.ProtectionState);
+        Assert.Null(missingWithRegistration.RealTimeProtectionEnabled);
+        Assert.False(missingWithRegistration.DefenderProviderQuerySucceeded);
+        Assert.Equal(thirdPartyProduct, Assert.Single(missingWithRegistration.RegisteredProducts));
+        throwingSource.SecurityCenterOutcome = new(true, [verifiedDefenderProduct]);
+        throwingSource.DefenderOutcome = new(true, false, new(true, true, true, true, true, "Normal", "1.0", null, null, null));
+        Assert.True(SecurityUpdateValidator.EvaluateDefenderAvailability(monitor.GetDefenderStatus()).CanRunQuickScan);
 
         // Contradictory live monitor via SecurityUpdateService -> refuses StartDefenderAction!
         var contradictSource = new FakeDefenderWmiSource
@@ -1932,6 +2017,7 @@ public sealed class MaintenanceAndUpdates011CTests
     {
         private int _upgradeCalls;
         public int UpgradeInvocationCount => Volatile.Read(ref _upgradeCalls);
+        public Action<Action<IReadOnlyList<TrackedUpdateProcessIdentity>, bool>>? DuringTracking { get; set; }
         public Func<IReadOnlyList<string>, CommandExecutionOutput>? NextUpgradeOutcome { get; set; }
 
         public string? ResolveWinGetExecutable() => @"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.29.380.0_x64__8wekyb3d8bbwe\winget.exe";
@@ -1944,7 +2030,11 @@ public sealed class MaintenanceAndUpdates011CTests
             string executablePath,
             IReadOnlyList<string> arguments,
             TimeSpan timeout,
-            Action<int, long, DateTimeOffset>? onProcessStarted = null)
+            Action<int, long, DateTimeOffset>? onProcessStarted = null) =>
+            RunProcessWithTracking(executablePath, arguments, timeout, onProcessStarted, null);
+
+        public CommandExecutionOutput RunProcessWithTracking(string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout,
+            Action<int, long, DateTimeOffset>? onProcessStarted, Action<IReadOnlyList<TrackedUpdateProcessIdentity>, bool>? onProcessObservation)
         {
             if (arguments.Count >= 2 && arguments[0] == "upgrade" && arguments[1] == "--disable-interactivity")
             {
@@ -1966,6 +2056,7 @@ public sealed class MaintenanceAndUpdates011CTests
                 if (res.Started && res.ProcessId.HasValue && res.ProcessCreationTime100ns.HasValue)
                 {
                     onProcessStarted?.Invoke(res.ProcessId.Value, res.ProcessCreationTime100ns.Value, DateTimeOffset.UtcNow);
+                    if (onProcessObservation != null) DuringTracking?.Invoke(onProcessObservation);
                 }
                 return res;
             }

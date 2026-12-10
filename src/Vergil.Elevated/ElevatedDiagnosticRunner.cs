@@ -109,6 +109,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         string? StdOutExcerpt,
         string? Error);
 
+    private readonly Func<DefenderStatus> _defenderStatus;
+    private readonly Func<ElevatedDefenderProvider.Method, int> _invokeDefender;
     private readonly object _activeSync = new();
     private readonly ConcurrentDictionary<string, JobState> _jobs = new(StringComparer.Ordinal);
     private readonly string _servicingLogDirectory;
@@ -129,7 +131,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         Func<string, string, string, string, string, ServicingProcessLauncher.DetachedServicingHandle>? detachedStarter = null,
         bool applyRestrictiveCaptureFileAcl = true,
         int maxEvidenceFilesToScan = MaxEvidenceFilesToScan,
-        int maxEvidenceEntriesToInspect = MaxEvidenceEntriesToInspect)
+        int maxEvidenceEntriesToInspect = MaxEvidenceEntriesToInspect,
+        Func<ElevatedDefenderProvider.Method, int>? invokeDefender = null)
     {
         _servicingLogDirectory = string.IsNullOrWhiteSpace(servicingLogDirectory)
             ? Path.Combine(
@@ -138,7 +141,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                 "servicing")
             : servicingLogDirectory;
         _externalServicingActiveCheck = externalServicingActiveCheck ?? (() => IsExternalWindowsServicingRunning(Process.GetProcessesByName));
-        _ = defenderStatusCheck; // Retained parameter for test/source compatibility; elevated Defender actions are withheld (V-06).
+        _defenderStatus = defenderStatusCheck ?? ElevatedDefenderProvider.QueryReadOnly;
+        _invokeDefender = invokeDefender ?? ElevatedDefenderProvider.Invoke;
         _directoryProtector = directoryProtector ?? new WindowsServicingOutputDirectoryProtector();
         _applyRestrictiveCaptureFileAcl = applyRestrictiveCaptureFileAcl;
         _maxEvidenceFilesToScan = Math.Max(1, maxEvidenceFilesToScan);
@@ -156,19 +160,25 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             throw PreExecutionRejectionMarker.Create("Elevated diagnostic runner has been disposed before job acceptance.");
         }
 
-        // V-06: Elevated Defender PowerShell fallback is explicitly withheld until command-provider
-        // provenance is independently verified under Windows integration testing.
-        if (operation is PrivilegedOperations.SecDefenderUpdateSignatures or PrivilegedOperations.SecDefenderQuickScan)
+        DefenderStatus? beforeDefender = null;
+        ElevatedDefenderProvider.Method? defender = null;
+        string? exePath = null;
+        string arguments = "";
+        bool isServicing = false, isUtf16Output = false;
+        if (PrivilegedOperations.IsDefenderMutation(operation))
         {
-            throw PreExecutionRejectionMarker.Create(
-                "Elevated Microsoft Defender actions are withheld in this release because PowerShell command-provider provenance cannot be established solely from fixed executable paths.");
+            if (volumeLetter != null) throw PreExecutionRejectionMarker.Create("Defender operations accept no volume argument.");
+            beforeDefender = _defenderStatus();
+            var availability = SecurityUpdateValidator.EvaluateDefenderAvailability(beforeDefender);
+            if (!availability.ElevatedFallbackAvailable)
+                throw PreExecutionRejectionMarker.Create(availability.DisabledReason ?? "Active Defender protection could not be verified.");
+            defender = ElevatedDefenderProvider.ResolveMethod(operation);
         }
-
-        (string exePath, string arguments, bool isServicing, bool isUtf16Output) = ResolveFixedCommand(operation, volumeLetter);
-
-        if (!File.Exists(exePath))
+        else
         {
-            throw PreExecutionRejectionMarker.Create($"Trusted Windows executable not found in System32: {Path.GetFileName(exePath)}.");
+            (exePath, arguments, isServicing, isUtf16Output) = ResolveFixedCommand(operation, volumeLetter);
+            if (!File.Exists(exePath))
+                throw PreExecutionRejectionMarker.Create($"Trusted Windows executable not found in System32: {Path.GetFileName(exePath)}.");
         }
 
         // V-05 / R-011A-01: Atomically provision and validate the servicing directory BEFORE allocating or starting any servicing process,
@@ -252,9 +262,12 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
                     Error: null));
         }
 
-        _ = Task.Run(() => isServicing
-            ? ExecuteDetachedServicingJobAsync(state, exePath, arguments)
-            : ExecuteContainedJobAsync(state, exePath, arguments));
+        if (defender is not null)
+            _ = Task.Run(() => ExecuteDefenderMethod(state, defender, beforeDefender!));
+        else
+            _ = Task.Run(() => isServicing
+                ? ExecuteDetachedServicingJobAsync(state, exePath!, arguments)
+                : ExecuteContainedJobAsync(state, exePath!, arguments));
 
         // Job is accepted/queued; detached servicing process creation is confirmed separately once StartDetached returns a PID.
         return new ElevatedDiagnosticJobStartPayload(
@@ -264,6 +277,29 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
             startedAt,
             DetachedProcessStarted: false,
             DetachedProcessId: null);
+    }
+
+    private void ExecuteDefenderMethod(JobState state, ElevatedDefenderProvider.Method method, DefenderStatus before)
+    {
+        int? result = null;
+        string? error = null;
+        try
+        {
+            result = _invokeDefender(method);
+            if (result == 0 && !SecurityUpdateValidator.HasDefenderCompletionEvidence(method.ScanType.HasValue,
+                before, _defenderStatus(), state.StartedAtUtc))
+                error = method.ScanType.HasValue
+                    ? "Defender accepted Quick Scan. A new scan completion time could not be verified."
+                    : "Defender returned success. No new signature version or update timestamp was observed. Definitions may already be current.";
+        }
+        catch (Exception ex) { error = ex.Message; }
+        lock (state.Sync)
+        {
+            state.ExitCode = result;
+            state.Error = error;
+            state.DurationMs = (long)(DateTimeOffset.UtcNow - state.StartedAtUtc).TotalMilliseconds;
+            state.IsCompleted = true;
+        }
     }
 
     public ElevatedDiagnosticJobStatusPayload PollJob(string jobId)
@@ -327,7 +363,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
         string targetRequestId,
         string? jobId)
     {
-        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsMutatingOperation(targetOperation))
+        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsServicingMutation(targetOperation))
         {
             return new ElevatedServicingEvidencePayload(
                 Found: false,
@@ -664,12 +700,6 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
 
             case PrivilegedOperations.MaintSfcScanNow:
                 return (Path.Combine(sys32, "sfc.exe"), "/scannow", true, true);
-
-            // V-06: Elevated Defender PowerShell commands are withheld until command provenance is verified.
-            case PrivilegedOperations.SecDefenderUpdateSignatures:
-            case PrivilegedOperations.SecDefenderQuickScan:
-                throw new InvalidOperationException(
-                    "Elevated Microsoft Defender actions are withheld in this release because PowerShell command-provider provenance is not independently verified.");
 
             default:
                 throw new InvalidOperationException($"Privileged operation '{operation}' is not allowlisted.");

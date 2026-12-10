@@ -257,8 +257,22 @@ public static partial class SecurityUpdateValidator
 {
     public const int MaxPackagesPerBatch = 20;
 
-    public const string ElevatedDefenderWithheldReason =
-        "Elevated Microsoft Defender fallback is intentionally withheld in this release because PowerShell command-provider provenance is not independently verified. Standard-user execution is attempted when Defender is active; run administrative scans or updates directly in Windows Security if standard-user access is denied.";
+    public static bool HasDefenderCompletionEvidence(bool quickScan, DefenderStatus before, DefenderStatus after,
+        DateTimeOffset started)
+    {
+        if (!after.DefenderProviderQuerySucceeded) return false;
+        DateTimeOffset? previous = quickScan ? before.LastQuickScanUtc : before.SignatureLastUpdatedUtc;
+        DateTimeOffset? current = quickScan ? after.LastQuickScanUtc : after.SignatureLastUpdatedUtc;
+        // Defender timestamps may have only second precision.
+        bool fresh = current >= started.AddSeconds(-1) && current <= after.CapturedAtUtc.AddSeconds(1)
+            && (previous is null || current > previous);
+        if (quickScan)
+            return fresh && after.LastQuickScanStartedUtc >= started.AddSeconds(-1)
+                && after.LastQuickScanStartedUtc <= current
+                && after.LastQuickScanStartedUtc != before.LastQuickScanStartedUtc;
+        return fresh || (!string.IsNullOrEmpty(before.SignatureVersion)
+            && !string.IsNullOrEmpty(after.SignatureVersion) && after.SignatureVersion != before.SignatureVersion);
+    }
 
     public static DefenderActionAvailability EvaluateDefenderAvailability(DefenderStatus? status)
     {
@@ -268,7 +282,7 @@ public static partial class SecurityUpdateValidator
                 false, false,
                 "Refresh Microsoft Defender status first before running security actions.",
                 ElevatedFallbackAvailable: false,
-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
+                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying.");
         }
 
         if (status.ProtectionState == DefenderProtectionState.Active)
@@ -285,7 +299,10 @@ public static partial class SecurityUpdateValidator
                 && status.ServiceEnabled == true
                 && status.AntivirusEnabled == true
                 && status.RealTimeProtectionEnabled == true
-                && !hasContradictoryProduct;
+                && !hasContradictoryProduct
+                && DefenderStatus.ClassifyState(status.ServiceEnabled, status.AntivirusEnabled,
+                    status.RealTimeProtectionEnabled, status.RunningMode, status.RegisteredProducts,
+                    status.SecurityCenterQuerySucceeded, status.DefenderProviderQuerySucceeded).State == DefenderProtectionState.Active;
 
             if (!prerequisitesEstablished)
             {
@@ -293,13 +310,11 @@ public static partial class SecurityUpdateValidator
                     false, false,
                     "Disabled: Microsoft Defender prerequisites could not be positively verified. Use native Windows Security directly for manual scans or definition updates.",
                     ElevatedFallbackAvailable: false,
-                    ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
+                    ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying.");
             }
 
             return new DefenderActionAvailability(
-                true, true, null,
-                ElevatedFallbackAvailable: false,
-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
+                true, true, null, ElevatedFallbackAvailable: true);
         }
 
         return status.ProtectionState switch
@@ -308,27 +323,27 @@ public static partial class SecurityUpdateValidator
                 false, false,
                 "Disabled: a third-party antivirus product is actively managing system protection. VERGIL never enables Microsoft Defender or modifies third-party antivirus settings.",
                 ElevatedFallbackAvailable: false,
-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
+                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying."),
             DefenderProtectionState.Passive => new DefenderActionAvailability(
                 false, false,
                 "Disabled: Microsoft Defender is running in passive mode alongside another security product. VERGIL never alters Defender mode or policies.",
                 ElevatedFallbackAvailable: false,
-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
+                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying."),
             DefenderProtectionState.Disabled => new DefenderActionAvailability(
                 false, false,
                 "Disabled: Microsoft Defender real-time protection is currently turned off. VERGIL never enables Defender automatically; open native Windows Security if you want to inspect settings.",
                 ElevatedFallbackAvailable: false,
-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
+                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying."),
             DefenderProtectionState.UnknownOrContradictory => new DefenderActionAvailability(
                 false, false,
                 "Disabled: antivirus status is uncertain or contradictory between Windows providers. Open native Windows Security directly to verify protection status and run actions manually.",
                 ElevatedFallbackAvailable: false,
-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
+                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying."),
             _ => new DefenderActionAvailability(
                 false, false,
                 status.UnavailableReason ?? "Disabled: Microsoft Defender status is currently unavailable. Open native Windows Security directly if needed.",
                 ElevatedFallbackAvailable: false,
-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason)
+                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying.")
         };
     }
 
@@ -364,6 +379,22 @@ public static partial class SecurityUpdateValidator
     public static bool IsApprovedSource(string? source) =>
         !string.IsNullOrWhiteSpace(source)
         && SecurityActionIds.ApprovedWinGetSources.Contains(source.Trim());
+
+    public static string? ValidateSelectedBatch(IReadOnlyList<WinGetSelectedPackageRequest>? packages)
+    {
+        if (packages is null || packages.Count == 0 || packages.Count > MaxPackagesPerBatch)
+            return $"Select between 1 and {MaxPackagesPerBatch} packages to update.";
+
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var package in packages)
+        {
+            string? error = ValidateSelectedPackage(package);
+            if (error is not null) return error;
+            if (!ids.Add(package.PackageId.Trim()))
+                return $"Select only one source and target version for package '{package.PackageId}'.";
+        }
+        return null;
+    }
 
     public static string? ValidateSelectedPackage(WinGetSelectedPackageRequest? pkg)
     {

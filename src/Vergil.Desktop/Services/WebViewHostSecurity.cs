@@ -12,6 +12,7 @@ using Vergil.Core.Privilege;
 using Vergil.Core.Security;
 using Vergil.Core.Settings;
 using Vergil.Core.Telemetry;
+using Vergil.Infrastructure.Maintenance;
 
 namespace Vergil.Desktop.Services;
 
@@ -26,6 +27,10 @@ public sealed class WebViewHostSecurity
     public const string EntryPointUrl = "https://app.vergil.local/index.html";
 
     public const int MaxIncomingMessageBytes = 4096;
+    // Each volume/file-index ID uses 25 ASCII characters plus quotes and a separator.
+    private const int BytesPerCleanupSelection = 28;
+    private const int MaxCleanupMessageBytes = MaxIncomingMessageBytes
+        + SafeTempCleanupEngine.MaxReviewableCandidatesPerRun * BytesPerCleanupSelection;
     public const int MaxRequestsPerWindow = 40;
     public static readonly TimeSpan RateLimitWindow = TimeSpan.FromSeconds(10);
 
@@ -167,7 +172,8 @@ public sealed class WebViewHostSecurity
                     Error: "Message rejected: untrusted origin.")));
         }
 
-        if (string.IsNullOrWhiteSpace(rawJson) || Encoding.UTF8.GetByteCount(rawJson) > MaxIncomingMessageBytes)
+        int bytes = rawJson is null || rawJson.Length > MaxCleanupMessageBytes ? int.MaxValue : Encoding.UTF8.GetByteCount(rawJson);
+        if (bytes > MaxCleanupMessageBytes || string.IsNullOrWhiteSpace(rawJson))
         {
             return new ValidatedWebMessage(
                 IsValid: false,
@@ -225,6 +231,17 @@ public sealed class WebViewHostSecurity
                     Ok: false,
                     Error: "Action rejected: unsupported or unauthorized host action.",
                     RequestId: SanitizeRequestId(request?.RequestId))));
+        }
+
+        if (bytes > MaxIncomingMessageBytes &&
+            (actionKind != HostBridgeActionKind.ExecuteMaintenanceOperation ||
+             request.OperationId != MaintenanceOperationIds.TempFilesCleanup ||
+             request.SelectedCandidateIds is not { Count: > 0 and <= SafeTempCleanupEngine.MaxReviewableCandidatesPerRun } ids ||
+             bytes > MaxIncomingMessageBytes + ids.Count * BytesPerCleanupSelection ||
+             !ids.All(SafeTempCleanupEngine.IsValidCandidateId)))
+        {
+            return new(false, default, null, null, BuildBusyErrorResponse(request.Action, request.RequestId,
+                "Message rejected: payload exceeds the allowed size for this action."));
         }
 
         string? requestId = SanitizeRequestId(request.RequestId);
@@ -1327,29 +1344,17 @@ public sealed class WebViewHostSecurity
                 RequestId: requestId));
         }
 
-        if (packages is null || packages.Count == 0 || packages.Count > SecurityUpdateValidator.MaxPackagesPerBatch)
+        string? validationError = SecurityUpdateValidator.ValidateSelectedBatch(packages);
+        if (validationError is not null)
         {
             return SerializeResponse(new HostBridgeResponse(
                 Action: HostBridgeActions.ExecuteWinGetUpdates,
                 Ok: false,
-                Error: $"WinGet update rejected: select between 1 and {SecurityUpdateValidator.MaxPackagesPerBatch} packages.",
+                Error: $"WinGet update rejected: {validationError}",
                 RequestId: requestId));
         }
 
-        foreach (WinGetSelectedPackageRequest pkg in packages)
-        {
-            string? err = SecurityUpdateValidator.ValidateSelectedPackage(pkg);
-            if (err is not null)
-            {
-                return SerializeResponse(new HostBridgeResponse(
-                    Action: HostBridgeActions.ExecuteWinGetUpdates,
-                    Ok: false,
-                    Error: $"WinGet update rejected: {err}",
-                    RequestId: requestId));
-            }
-        }
-
-        SecurityActionStartResponse resp = _securityUpdateService.StartWinGetUpdates(packages, confirmed: true);
+        SecurityActionStartResponse resp = _securityUpdateService.StartWinGetUpdates(packages!, confirmed: true);
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.ExecuteWinGetUpdates,
             Ok: resp.Started,

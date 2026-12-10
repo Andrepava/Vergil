@@ -1,16 +1,41 @@
 using System.Management;
 using Vergil.Core.Security;
+using Vergil.Core.Privilege;
 
 namespace Vergil.Elevated;
 
 /// <summary>
-/// Strictly read-only Microsoft Defender & SecurityCenter2 query executed inside Vergil.Elevated
-/// only when standard-user WMI access is denied (V-18).
+/// Local Microsoft Defender WMI operations and read-only SecurityCenter2 observations.
 /// Uses supported SecurityCenter2 product identity fields (instanceGuid, signed executable paths)
 /// rather than display-name substrings, and evaluates contradictory/incomplete status conservatively.
 /// </summary>
 internal static class ElevatedDefenderProvider
 {
+    internal sealed record Method(string ClassName, string MethodName, byte? ScanType);
+
+    internal static Method ResolveMethod(string operation) => operation switch
+    {
+        PrivilegedOperations.SecDefenderQuickScan => new("MSFT_MpScan", "Start", 1),
+        PrivilegedOperations.SecDefenderUpdateSignatures => new("MSFT_MpSignature", "Update", null),
+        _ => throw PreExecutionRejectionMarker.Create("Unsupported Defender operation.")
+    };
+
+    internal static int Invoke(Method method)
+    {
+        // OS-managed local provider. Omit ScanPath and UpdateSource, preserving Windows policy.
+        var scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Defender");
+        using var provider = new ManagementClass(scope, new ManagementPath(method.ClassName), null);
+        using var input = provider.GetMethodParameters(method.MethodName);
+        if (method.ScanType.HasValue) input["ScanType"] = method.ScanType.Value;
+        using var result = provider.InvokeMethod(method.MethodName, input, null);
+        return result?["ReturnValue"] switch
+        {
+            uint value => unchecked((int)value),
+            int value => value,
+            _ => throw new InvalidOperationException("Defender returned no recognized method result.")
+        };
+    }
+
     public static DefenderStatus QueryReadOnly()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -23,7 +48,7 @@ internal static class ElevatedDefenderProvider
 
             using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(
                 "SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, " +
-                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
+                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanStartTime, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
                 "FROM MSFT_MpComputerStatus"));
 
             foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
@@ -66,6 +91,7 @@ internal static class ElevatedDefenderProvider
                         TamperProtected: tamper,
                         SignatureVersion: string.IsNullOrWhiteSpace(sigVer) ? null : sigVer,
                         SignatureLastUpdatedUtc: sigUpdated,
+                        LastQuickScanStartedUtc: ParseCimDate(obj["QuickScanStartTime"]?.ToString()),
                         LastQuickScanUtc: lastQuick,
                         LastFullScanUtc: lastFull,
                         RegisteredProducts: registered,

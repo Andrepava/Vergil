@@ -70,6 +70,12 @@ public interface ISecurityCommandRunner
         TimeSpan timeout,
         Action<int, long, DateTimeOffset>? onProcessStarted = null) =>
         RunProcess(executablePath, arguments, timeout);
+
+    CommandExecutionOutput RunProcessWithTracking(
+        string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout,
+        Action<int, long, DateTimeOffset>? onProcessStarted,
+        Action<IReadOnlyList<TrackedUpdateProcessIdentity>, bool>? onProcessObservation) =>
+        RunProcessWithTracking(executablePath, arguments, timeout, onProcessStarted);
 }
 
 internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
@@ -364,7 +370,13 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
         string executablePath,
         IReadOnlyList<string> arguments,
         TimeSpan timeout,
-        Action<int, long, DateTimeOffset>? onProcessStarted = null)
+        Action<int, long, DateTimeOffset>? onProcessStarted = null) =>
+        RunProcessWithTracking(executablePath, arguments, timeout, onProcessStarted, null);
+
+    public CommandExecutionOutput RunProcessWithTracking(
+        string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout,
+        Action<int, long, DateTimeOffset>? onProcessStarted,
+        Action<IReadOnlyList<TrackedUpdateProcessIdentity>, bool>? onProcessObservation)
     {
         // Stage A: Strictly pre-dispatch validation & trust verification.
         // Any failure or exception here occurs BEFORE Process.Start and is a confirmed pre-dispatch launch failure.
@@ -488,6 +500,17 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
         bool outputObservationFailed = false;
         var observationIssues = new List<string>();
 
+        void Sample()
+        {
+            int before = observedDescendants.Count;
+            bool incompleteBefore = processTreeObservationIncomplete || hasUnverifiableDescendant;
+            SampleDescendantsInto(pid!.Value, creation100ns!.Value, observedDescendants, ref hasUnverifiableDescendant,
+                ref processTreeObservationIncomplete, observationIssues);
+            bool incomplete = processTreeObservationIncomplete || hasUnverifiableDescendant;
+            if (before != observedDescendants.Count || incompleteBefore != incomplete)
+                onProcessObservation?.Invoke(observedDescendants.Values.ToArray(), incomplete);
+        }
+
         using (proc)
         {
             try
@@ -526,6 +549,8 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
                     observationIssues.Add($"Exception capturing process creation time for PID {pid.Value}: {ex.Message}");
                 }
 
+                if (processTreeObservationIncomplete) onProcessObservation?.Invoke([], true);
+
                 if (creation100ns.HasValue && creationUtc.HasValue && onProcessStarted is not null)
                 {
                     try
@@ -535,13 +560,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
                     catch (Exception cbEx)
                     {
                         // R-011C-01: Propagate process-start callback failure explicitly without killing the process!
-                        SampleDescendantsInto(
-                            pid.Value,
-                            creation100ns.Value,
-                            observedDescendants,
-                            ref hasUnverifiableDescendant,
-                            ref processTreeObservationIncomplete,
-                            observationIssues);
+                        Sample();
                         observationIssues.Add($"Process-start callback failed after PID {pid.Value} started: {cbEx.Message}");
                         return new CommandExecutionOutput(
                             Started: true,
@@ -590,13 +609,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
 
                     if (pid.HasValue && creation100ns.HasValue)
                     {
-                        SampleDescendantsInto(
-                            pid.Value,
-                            creation100ns.Value,
-                            observedDescendants,
-                            ref hasUnverifiableDescendant,
-                            ref processTreeObservationIncomplete,
-                            observationIssues);
+                        Sample();
                     }
                 }
 
@@ -605,13 +618,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
                     // Mandatory safety guardrail (V-10): NEVER forcibly terminate WinGet or its installer descendants!
                     if (pid.HasValue && creation100ns.HasValue)
                     {
-                        SampleDescendantsInto(
-                            pid.Value,
-                            creation100ns.Value,
-                            observedDescendants,
-                            ref hasUnverifiableDescendant,
-                            ref processTreeObservationIncomplete,
-                            observationIssues);
+                        Sample();
                     }
                     else
                     {
@@ -663,7 +670,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
                         observationIssues.Add(postExitTree.Detail ?? "Unverifiable descendant detected after launcher exit.");
                     }
 
-                    if (postExitTree.ProcessTreeObservationIncomplete)
+                    if (postExitTree.ProcessTreeObservationIncomplete || postExitTree.RootStatus == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable)
                     {
                         processTreeObservationIncomplete = true;
                         observationIssues.Add(postExitTree.Detail ?? "Post-exit process-tree inspection was incomplete.");
@@ -674,6 +681,9 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
                     processTreeObservationIncomplete = true;
                     observationIssues.Add("Post-exit descendant inspection could not run because root process creation time was not captured.");
                 }
+
+                if (stillActiveDescendants.Count > 0 || processTreeObservationIncomplete || hasUnverifiableDescendant)
+                    onProcessObservation?.Invoke(stillActiveDescendants.Values.ToArray(), processTreeObservationIncomplete || hasUnverifiableDescendant);
 
                 // R-011C-02: Bounded stream drain preserving any timeout or read failure explicitly!
                 var (stdout, stdoutFailed, stdoutErr) = WaitStreamBounded(outTask, _postExitStreamDrainWindow, "stdout");
@@ -720,13 +730,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
                 {
                     try
                     {
-                        SampleDescendantsInto(
-                            pid.Value,
-                            creation100ns.Value,
-                            observedDescendants,
-                            ref hasUnverifiableDescendant,
-                            ref processTreeObservationIncomplete,
-                            observationIssues);
+                        Sample();
                     }
                     catch
                     {
@@ -769,8 +773,8 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
         ref bool processTreeObservationIncomplete,
         List<string> observationIssues)
     {
-        DescendantDiscoveryResult discovered = _processInspector.DiscoverActiveDescendants(rootPid, rootCreation100ns);
-        foreach (TrackedUpdateProcessIdentity child in discovered.ActiveDescendants)
+        var discovered = _processInspector.InspectProcessTree(rootPid, rootCreation100ns, null, observedDescendants.Values.ToArray());
+        foreach (TrackedUpdateProcessIdentity child in discovered.ActiveDescendants ?? [])
         {
             observedDescendants[(child.ProcessId, child.CreationTime100ns)] = child;
         }
@@ -778,7 +782,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
         {
             hasUnverifiableDescendant = true;
         }
-        if (discovered.ObservationIncomplete)
+        if (discovered.ProcessTreeObservationIncomplete || discovered.RootStatus == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable)
         {
             processTreeObservationIncomplete = true;
         }
@@ -896,6 +900,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         false, null, null, Array.Empty<string>(), "Not probed yet.",
         DirectExecutionWithheld: false);
     private WinGetDiscoveryResult? _latestWinGetDiscovery;
+    private Task _defenderTask = Task.CompletedTask;
     private SecurityOperationProgress _progress = IdleProgress();
     private string? _backlogReadError;
     private bool _disposed;
@@ -962,9 +967,14 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     .ToList()
                 : _unresolvedUpdateOperations.ToList();
 
+            var defenderAvailability = SecurityUpdateValidator.EvaluateDefenderAvailability(_latestDefenderStatus);
+            if (defenderAvailability.ElevatedFallbackAvailable && _mutationAuthorizer is null)
+                defenderAvailability = defenderAvailability with { ElevatedFallbackAvailable = false,
+                    ElevatedFallbackUnavailableReason = "Native desktop authorization is unavailable." };
+
             return new SecurityAndUpdatesStateSnapshot(
                 DefenderStatus: _latestDefenderStatus,
-                DefenderAvailability: SecurityUpdateValidator.EvaluateDefenderAvailability(_latestDefenderStatus),
+                DefenderAvailability: defenderAvailability,
                 WinGetCapability: _winGetCapability,
                 LatestWinGetDiscovery: _latestWinGetDiscovery,
                 Progress: _progress,
@@ -1159,9 +1169,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 ProgressPercent: null,
                 StatusMessage: $"Starting {label}...",
                 StartedAtUtc: DateTimeOffset.UtcNow);
+            _defenderTask = Task.Run(() => ExecuteDefenderActionAsync(actionId, kind, label, liveStatus));
         }
-
-        _ = Task.Run(() => ExecuteDefenderActionAsync(actionId, kind, label));
         return new SecurityActionStartResponse(true, $"Started {label}.");
     }
 
@@ -1174,9 +1183,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             return new SecurityActionStartResponse(false, "Explicit user confirmation is required before installing software updates.");
         }
 
-        if (packages is null || packages.Count == 0 || packages.Count > SecurityUpdateValidator.MaxPackagesPerBatch)
+        string? selectionError = SecurityUpdateValidator.ValidateSelectedBatch(packages);
+        if (selectionError is not null)
         {
-            return new SecurityActionStartResponse(false, $"Select between 1 and {SecurityUpdateValidator.MaxPackagesPerBatch} packages to update.");
+            return new SecurityActionStartResponse(false, selectionError);
         }
 
         // V-10: Block incompatible WinGet updates whenever an earlier operation remains unresolved.
@@ -1219,33 +1229,23 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
 
         // Revalidate every selected package strictly against both format rules and the reviewed discovery snapshot.
         var validatedBatch = new List<WinGetAvailableUpdate>();
-        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
         foreach (WinGetSelectedPackageRequest req in packages)
         {
-            string? validationError = SecurityUpdateValidator.ValidateSelectedPackage(req);
-            if (validationError is not null)
-            {
-                return new SecurityActionStartResponse(false, validationError);
-            }
-
-            if (!seenIds.Add(req.PackageId.Trim()))
-            {
-                continue;
-            }
-
-            WinGetAvailableUpdate? discovered = latestDiscovery.Updates.FirstOrDefault(u =>
+            var matches = latestDiscovery.Updates.Where(u =>
                 u.PackageId.Equals(req.PackageId.Trim(), StringComparison.OrdinalIgnoreCase)
                 && u.Source.Equals(req.Source.Trim(), StringComparison.OrdinalIgnoreCase)
-                && u.AvailableVersion.Equals(req.TargetVersion.Trim(), StringComparison.Ordinal));
+                && u.AvailableVersion.Equals(req.TargetVersion.Trim(), StringComparison.Ordinal)).Take(2).ToArray();
 
-            if (discovered is null)
+            if (matches.Length > 1)
+                return new(false, $"Multiple discovered entries match '{req.PackageId}' from '{req.Source}' at {req.TargetVersion}. Refresh updates.");
+            if (matches.Length == 0)
             {
                 return new SecurityActionStartResponse(
                     false,
                     $"Package '{req.PackageId}' ({req.TargetVersion} from '{req.Source}') does not match the reviewed update list. Refresh updates and try again.");
             }
 
+            var discovered = matches[0];
             if (discovered.IsAmbiguous)
             {
                 return new SecurityActionStartResponse(
@@ -1273,6 +1273,11 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
 
         lock (_stateLock)
         {
+            if (!ReferenceEquals(_latestWinGetDiscovery, latestDiscovery))
+            {
+                updateLease?.Dispose();
+                return new(false, "The discovery results changed. Review the current update list and retry.");
+            }
             if (_disposed || _progress.IsRunning)
             {
                 updateLease?.Dispose();
@@ -1686,6 +1691,11 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         }
     }
 
+    // A persisted dispatch/running row without an owning runner has no final process sample.
+    private static bool HasInterruptedObservation(DurableSoftwareUpdateOperationRecord record) =>
+        record.ProcessTreeObservationIncomplete || record.ReconciliationState is
+            SoftwareUpdateReconciliationState.Dispatching or SoftwareUpdateReconciliationState.Running;
+
     private RecoveryEligibilityAssessment EvaluateRecoveryEligibility(
         DurableSoftwareUpdateOperationRecord record,
         WindowsBootSessionInfo currentBoot)
@@ -1773,7 +1783,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             !record.ProcessId.HasValue
             || !record.ProcessCreationTime100ns.HasValue
             || record.DescendantEvidenceCorrupted
-            || record.ProcessTreeObservationIncomplete;
+            || HasInterruptedObservation(record);
 
         if (activeProcessConfirmed)
         {
@@ -1963,15 +1973,15 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 // Case 2: Inspect recorded WinGet process identity (PID + creation time + image) AND preserve all known descendants.
                 IReadOnlyList<TrackedUpdateProcessIdentity> updatedDescendants = record.DescendantProcesses ?? Array.Empty<TrackedUpdateProcessIdentity>();
                 bool activeProcessConfirmed = false;
-                bool processStateUnverifiable = record.DescendantEvidenceCorrupted || record.ProcessTreeObservationIncomplete;
-                bool liveSnapshotIncomplete = record.ProcessTreeObservationIncomplete;
+                bool liveSnapshotIncomplete = HasInterruptedObservation(record);
+                bool processStateUnverifiable = record.DescendantEvidenceCorrupted || liveSnapshotIncomplete;
                 var inspectionNotes = new List<string>();
 
                 if (record.DescendantEvidenceCorrupted)
                 {
                     inspectionNotes.Add("Persisted descendant process evidence was unreadable or corrupted and cannot be treated as empty.");
                 }
-                if (record.ProcessTreeObservationIncomplete)
+                if (liveSnapshotIncomplete)
                 {
                     inspectionNotes.Add("Previous process-tree observation was incomplete; detached or inaccessible installer descendants cannot be excluded.");
                 }
@@ -2060,9 +2070,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         UpdatedAtUtc = now,
                         DescendantProcesses = updatedDescendants,
                         ProcessTreeObservationIncomplete = liveSnapshotIncomplete,
-                        ReconciliationState = record.ReconciliationState == SoftwareUpdateReconciliationState.TimedOutPendingReconciliation
-                            ? SoftwareUpdateReconciliationState.TimedOutPendingReconciliation
-                            : SoftwareUpdateReconciliationState.Running,
+                        ReconciliationState = record.ReconciliationState,
                         IsResolved = false,
                         Reason = $"Active WinGet or installer descendant process still running; updates remain blocked. {inspectionNote}",
                         RecoveryEligible = false,
@@ -2182,7 +2190,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         }
     }
 
-    private async Task ExecuteDefenderActionAsync(string actionId, SecurityOperationKind kind, string label)
+    private async Task ExecuteDefenderActionAsync(string actionId, SecurityOperationKind kind, string label, DefenderStatus before)
     {
         DateTimeOffset started = DateTimeOffset.UtcNow;
         var sw = Stopwatch.StartNew();
@@ -2192,54 +2200,59 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             ? "Update-MpSignature"
             : "Start-MpScan -ScanType QuickScan";
 
-        bool usedElevation = false;
-        int? exitCode = null;
         string stdOut = string.Empty;
         string stdErr = string.Empty;
-        bool accessDenied = false;
+        DefenderOutcome outcome;
 
         try
         {
             UpdateProgress(0, 1, null, $"Running {fixedCommand} (standard user)...");
             CommandExecutionOutput stdResult = _runner.RunProcess(
                 psExe,
-                ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", fixedCommand],
+                ["-NoProfile", "-NonInteractive", "-Command", fixedCommand + " -ErrorAction Stop"],
                 TimeSpan.FromMinutes(15));
 
-            exitCode = stdResult.ExitCode;
             stdOut = stdResult.StdOut;
             stdErr = stdResult.StdErr;
 
-            if (!stdResult.Started || !string.IsNullOrWhiteSpace(stdResult.LaunchError))
+            if (stdResult.TimedOut || stdResult.LaunchUncertain || stdResult.CommunicationFailed || stdResult.OutputObservationFailed)
             {
-                stdErr = string.IsNullOrWhiteSpace(stdErr) ? (stdResult.LaunchError ?? "Execution error") : stdErr;
+                outcome = new(SecurityOperationStatus.Inconclusive, $"{label}: completion could not be verified.",
+                    [stdResult.LaunchError ?? "Defender command observation was interrupted."], null);
             }
-            else if (stdResult.ExitCode != 0 && WinGetOutputParser.LooksLikeAccessDenied(stdResult.ExitCode, stdResult.StdOut, stdResult.StdErr))
+            else if (!stdResult.Started || !string.IsNullOrWhiteSpace(stdResult.LaunchError))
             {
-                // V-06: Elevated Defender PowerShell fallback is explicitly withheld until command-provider
-                // provenance is independently verified under Windows integration testing.
-                accessDenied = true;
-                stdErr = SecurityUpdateValidator.ElevatedDefenderWithheldReason;
+                outcome = new(SecurityOperationStatus.Failed, $"{label}: {stdResult.LaunchError ?? "Command could not be started."}", [], null);
+            }
+            else if (stdResult.ExitCode != 0 && WinGetOutputParser.LooksLikeAccessDenied(stdResult.ExitCode, stdOut, stdErr))
+            {
+                outcome = await RunElevatedDefenderAsync(kind, label).ConfigureAwait(false);
+            }
+            else
+            {
+                var direct = WinGetOutputParser.ClassifyDefenderCommandResult(label, stdResult.ExitCode, stdOut, stdErr, false);
+                outcome = new(direct.Status, direct.Summary, direct.Details, stdResult.ExitCode);
             }
         }
         catch (Exception ex)
         {
-            exitCode = -1;
-            stdErr = ex.Message;
+            outcome = new(SecurityOperationStatus.Inconclusive, $"{label}: execution could not be verified.", [ex.Message], null);
         }
 
         sw.Stop();
         DateTimeOffset completed = DateTimeOffset.UtcNow;
-
-        // Refresh Defender status after completion so UI reflects fresh signatures/scan timestamp.
         DefenderStatus refreshed = RefreshDefenderStatus();
-
-        var (status, summary, details) = WinGetOutputParser.ClassifyDefenderCommandResult(
-            label,
-            exitCode ?? -1,
-            stdOut,
-            stdErr,
-            accessDenied);
+        bool usedElevation = outcome.Elevated;
+        int? exitCode = outcome.Code;
+        var (status, summary, details, _, _) = outcome;
+        if (!usedElevation && status == SecurityOperationStatus.Completed &&
+            !SecurityUpdateValidator.HasDefenderCompletionEvidence(kind == SecurityOperationKind.DefenderQuickScan, before, refreshed, started))
+        {
+            status = SecurityOperationStatus.Inconclusive;
+            summary = kind == SecurityOperationKind.DefenderQuickScan
+                ? "Defender returned success. A new Quick Scan completion time could not be verified."
+                : "Defender returned success. No new signature version or update timestamp was observed. Definitions may already be current.";
+        }
 
         var detailList = details.ToList();
         if (!string.IsNullOrWhiteSpace(refreshed.SignatureVersion))
@@ -2261,7 +2274,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             verTarget: null,
             verAfter: refreshed.SignatureVersion,
             restartRequired: false,
-            dataSource: usedElevation ? $"Vergil.Elevated ({fixedCommand})" : $"Windows PowerShell ({fixedCommand})",
+            dataSource: usedElevation ? "Vergil.Elevated (local Microsoft Defender WMI provider)" : $"Windows PowerShell ({fixedCommand})",
             summary: summary,
             details: detailList,
             rawOutput: CombineOutput(stdOut, stdErr));
@@ -2280,6 +2293,55 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 StatusMessage: summary,
                 StartedAtUtc: _progress.StartedAtUtc);
         }
+    }
+
+    private sealed record DefenderOutcome(SecurityOperationStatus Status, string Summary, IReadOnlyList<string> Details,
+        int? Code, bool Elevated = false);
+
+    private async Task<DefenderOutcome> RunElevatedDefenderAsync(SecurityOperationKind kind, string label)
+    {
+        bool scan = kind == SecurityOperationKind.DefenderQuickScan;
+        string operation = scan ? PrivilegedOperations.SecDefenderQuickScan : PrivilegedOperations.SecDefenderUpdateSignatures;
+        string method = scan ? "MSFT_MpScan.Start (QuickScan)" : "MSFT_MpSignature.Update";
+        if (_mutationAuthorizer is null)
+            return new(SecurityOperationStatus.Unavailable, $"{label}: access denied and native authorization is unavailable.",
+                ["Reopen the desktop application and refresh Defender status before retrying."], null);
+        if (!_mutationAuthorizer.ConfirmPrivilegedMutation(operation, label, method,
+            scan ? "Runs a Microsoft Defender Quick Scan." : "Checks for and applies security intelligence using the configured update sources."))
+            return new(SecurityOperationStatus.Skipped, $"{label}: native authorization was not granted.", [], null);
+
+        UpdateProgress(0, 1, null, $"Requesting operation-specific elevation for {label}...");
+        var start = _elevatedClient.StartScopedMutatingOperation(operation);
+        using var session = start.Session;
+        if (start.Outcome == PrivilegedOperationStartOutcome.NotStarted)
+            return new(SecurityOperationStatus.Unavailable, $"{label} did not start. {start.Error}", [], null);
+        if (start.Outcome != PrivilegedOperationStartOutcome.Started || session == null || start.Payload == null ||
+            start.Payload.Operation != operation || !PrivilegedOperations.TryGetRequiredScopeForOperation(operation, out var scope) ||
+            session.Scope != scope)
+            return new(SecurityOperationStatus.Inconclusive, $"{label}: elevated dispatch could not be verified.",
+                [start.Error ?? "Check Defender activity before retrying."], null);
+
+        string jobId = start.Payload.JobId;
+        UpdateProgress(0, 1, null, $"Waiting for Microsoft Defender ({method})...");
+        var wait = Stopwatch.StartNew();
+        while (wait.Elapsed < TimeSpan.FromMinutes(15))
+        {
+            if (!session.TryPollJob(jobId, out var job, out var error) || job?.JobId != jobId || job.Operation != operation)
+                return new(SecurityOperationStatus.Inconclusive, $"{label}: elevated completion could not be verified.",
+                    [error ?? "No correlated job response."], null, true);
+            if (job.IsCompleted)
+            {
+                if (job.ExitCode is null || job.WasCancelled || job.PendingReconciliation || (job.ExitCode == 0 && job.Error != null))
+                    return new(SecurityOperationStatus.Inconclusive, job.Error ?? $"{label}: completion unverified.", [], job.ExitCode, true);
+                if (job.ExitCode != 0)
+                    return new(SecurityOperationStatus.Failed, $"{label}: Defender returned 0x{job.ExitCode:X8}.",
+                        [job.Error ?? "Review Defender activity and organization policy."], job.ExitCode, true);
+                return new(SecurityOperationStatus.Completed, $"{label} completed.", ["Defender status supplied fresh completion evidence."], 0, true);
+            }
+            await Task.Delay(500).ConfigureAwait(false);
+        }
+        return new(SecurityOperationStatus.Inconclusive, $"{label}: completion was not observed within the wait window.",
+            ["Check Defender activity before retrying."], null, true);
     }
 
     private void ExecuteWinGetBatchAsync(
@@ -2460,13 +2522,28 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                                     ReconciliationState = SoftwareUpdateReconciliationState.Running,
                                     Reason = $"WinGet process PID {pid} started."
                                 };
-                                PersistenceWriteResult runPersist = TryCommitDurableUpdateTransition(currentRecord);
-                                if (_requireDurableUpdatePersistence && !runPersist.Succeeded)
+                                PersistRunning();
+                            },
+                            onProcessObservation: (children, incomplete) =>
+                            {
+                                currentRecord = currentRecord with
                                 {
-                                    runningPersistFailed = true;
-                                    runningPersistError = runPersist.Error ?? "Failed to persist durable Running state after WinGet process start.";
-                                }
+                                    UpdatedAtUtc = DateTimeOffset.UtcNow,
+                                    DescendantProcesses = MergeDescendants(currentRecord.DescendantProcesses, children),
+                                    ProcessTreeObservationIncomplete = currentRecord.ProcessTreeObservationIncomplete || incomplete
+                                };
+                                PersistRunning();
                             });
+
+                        void PersistRunning()
+                        {
+                            PersistenceWriteResult runPersist = TryCommitDurableUpdateTransition(currentRecord);
+                            if (_requireDurableUpdatePersistence && !runPersist.Succeeded)
+                            {
+                                runningPersistFailed = true;
+                                runningPersistError = runPersist.Error ?? "Failed to persist durable Running state after WinGet process start.";
+                            }
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -2656,7 +2733,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     // Branch 4: Active installer descendant(s), unverifiable descendant(s), or incomplete process-tree observation -> STOP BATCH IMMEDIATELY!
                     if ((output.ActiveDescendants is { Count: > 0 })
                         || output.HasUnverifiableDescendant
-                        || output.ProcessTreeObservationIncomplete)
+                        || currentRecord.ProcessTreeObservationIncomplete)
                     {
                         string descSummary = output.ActiveDescendants is { Count: > 0 }
                             ? string.Join(", ", output.ActiveDescendants.Select(d => $"{d.ExecutableName ?? "installer"} (PID {d.ProcessId})"))
@@ -2850,7 +2927,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 }
 
                 int okCount = batchResults.Count(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired);
-                int restartCount = batchResults.Count(r => r.RestartRequired);
+                int restartCount = batchResults.Count(r => r.Status == SecurityOperationStatus.RestartRequired);
                 int failCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Failed);
                 int skipCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Skipped);
                 int inconclusiveCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Inconclusive);
@@ -3341,9 +3418,13 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
 
     public void Dispose()
     {
+        Task acceptedDefender;
         lock (_stateLock)
         {
             _disposed = true;
+            acceptedDefender = _defenderTask;
         }
+        // Production exit disposes services on a background thread before draining SQLite.
+        acceptedDefender.GetAwaiter().GetResult();
     }
 }

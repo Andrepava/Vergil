@@ -490,10 +490,9 @@ public sealed class MaintenanceService : IMaintenanceService
                                 $"Temporary-file cleanup rejected: candidate '{rawId}' does not match the current reviewed preview.");
                         }
 
-                        if (seenIds.Add(approvedCand.CandidateId))
-                        {
-                            selectedList.Add(approvedCand);
-                        }
+                        if (!seenIds.Add(approvedCand.CandidateId))
+                            return new(false, request.OperationId, "Temporary-file cleanup rejected: duplicate candidate identifier.");
+                        selectedList.Add(approvedCand);
                     }
 
                     tempCandidatesSnapshot = selectedList;

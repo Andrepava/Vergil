@@ -313,7 +313,7 @@ public sealed class ElevatedServicingEvidenceProvider : IServicingReconciliation
         }
 
         if (string.IsNullOrWhiteSpace(record.PrivilegedOperation)
-            || !PrivilegedOperations.IsMutatingOperation(record.PrivilegedOperation))
+            || !PrivilegedOperations.IsServicingMutation(record.PrivilegedOperation))
         {
             return null;
         }

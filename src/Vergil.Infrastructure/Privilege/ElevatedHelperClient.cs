@@ -454,7 +454,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         payload = null;
         error = null;
 
-        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsMutatingOperation(targetOperation))
+        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsServicingMutation(targetOperation))
         {
             error = "Rejected servicing evidence query: targetOperation is not an allowlisted servicing mutation.";
             return false;
@@ -557,7 +557,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
         }
 
         if (!LaunchScopedProcessSession(
-                purposeLabel: $"Windows Servicing ({operation})",
+                purposeLabel: PrivilegedOperations.IsDefenderMutation(operation) ? $"Microsoft Defender ({operation})" : $"Windows Servicing ({operation})",
                 scope: requiredScope,
                 out Process? scopedProc,
                 out string? pipeName,

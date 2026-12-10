@@ -193,8 +193,7 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
         string hrHex = $"0x{unchecked((uint)emptyHr):X8}";
 
         if (emptyHr == HResultErrorCancelled
-            || emptyHr == HResultCopyEngineUserCancelled
-            || emptyHr == HResultFalse)
+            || emptyHr == HResultCopyEngineUserCancelled)
         {
             string postNote = postQuerySucceeded && postItemCount.HasValue
                 ? $" Post-operation observation shows {postItemCount.Value:N0} item(s) currently in the Recycle Bin."
@@ -211,6 +210,16 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
                 PostQueryHResult: postQueryHr,
                 Message: $"Recycle Bin emptying was cancelled in the native Windows Shell confirmation dialog (HRESULT {hrHex}).{postNote}",
                 DiagnosticDetail: $"SHEmptyRecycleBinW returned cancellation HRESULT {hrHex}.");
+        }
+
+        if (emptyHr == HResultFalse)
+        {
+            string observation = postQuerySucceeded && postItemCount.HasValue
+                ? $"Post-operation inspection observed {postItemCount.Value:N0} remaining item(s)."
+                : "Post-operation inspection was unavailable.";
+            return new(RecycleBinEmptyDisposition.IndeterminateOrPartial, emptyHr, true, flagsUsed,
+                postQuerySucceeded, postItemCount, postSizeBytes, postQueryHr,
+                $"Windows Shell returned S_FALSE. {observation} The deletion outcome is unconfirmed.");
         }
 
         if (emptyHr == HResultOk)

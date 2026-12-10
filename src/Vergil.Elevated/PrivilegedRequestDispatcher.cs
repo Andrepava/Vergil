@@ -221,6 +221,8 @@ internal sealed class PrivilegedRequestDispatcher
                 case PrivilegedOperations.DiagQueryVolumeDirtyBit:
                 case PrivilegedOperations.MaintDismStartComponentCleanup:
                 case PrivilegedOperations.MaintDismRestoreHealth:
+                case PrivilegedOperations.SecDefenderQuickScan:
+                case PrivilegedOperations.SecDefenderUpdateSignatures:
                 case PrivilegedOperations.MaintSfcScanNow:
                 {
                     ElevatedDiagnosticJobStartPayload startPayload = _handlers.StartDiagnosticJob(req.Operation, req.VolumeLetter, req.RequestId);

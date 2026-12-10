@@ -684,45 +684,63 @@ public sealed class SecurityHardening011ATests
     }
 
     // =========================================================================
-    // V-06 — Establish Defender command provenance (Feature Withheld)
+    // V-06 — Establish Defender command provenance
     // =========================================================================
 
-    [Fact]
-    public void V06_ElevatedDefenderOperations_AreWithheldAtBackendAndAccuratelyReportedInCapabilities()
+    [Theory]
+    [InlineData(PrivilegedOperations.SecDefenderQuickScan, ElevatedSessionScope.DefenderQuickScan, "MSFT_MpScan", "Start", 1)]
+    [InlineData(PrivilegedOperations.SecDefenderUpdateSignatures, ElevatedSessionScope.DefenderSignatureUpdate, "MSFT_MpSignature", "Update", null)]
+    public async Task V06_DefenderWorker_BindsFixedLocalMethodAndRequiresCompletionEvidence(
+        string op, ElevatedSessionScope scope, string className, string methodName, int? scanType)
     {
-        // 1. Capability reporting: AllowedOperations excludes withheld Defender ops
-        Assert.DoesNotContain(PrivilegedOperations.SecDefenderUpdateSignatures, PrivilegedOperations.AllowedOperations);
-        Assert.DoesNotContain(PrivilegedOperations.SecDefenderQuickScan, PrivilegedOperations.AllowedOperations);
-        Assert.Contains(PrivilegedOperations.SecDefenderUpdateSignatures, PrivilegedOperations.WithheldOperations);
-        Assert.Contains(PrivilegedOperations.SecDefenderQuickScan, PrivilegedOperations.WithheldOperations);
-
-        // 2. DefenderActionAvailability explicitly reports ElevatedFallbackAvailable = false
-        var activeDefender = new DefenderStatus(
-            DateTimeOffset.UtcNow, DefenderProtectionState.Active, "Active", "Normal",
-            true, true, true, true, true, "1.0", DateTimeOffset.UtcNow, null, null,
+        Assert.Contains(op, PrivilegedOperations.AllowedOperations);
+        Assert.DoesNotContain(op, PrivilegedOperations.WithheldOperations);
+        var before = new DefenderStatus(DateTimeOffset.UtcNow, DefenderProtectionState.Active, "Active", "Normal",
+            true, true, true, true, true, "1.0", DateTimeOffset.UtcNow.AddDays(-1), null, null,
             [new RegisteredAntivirusProduct("Windows Defender", true, true, true)], "Fixture", false);
-        DefenderActionAvailability avail = SecurityUpdateValidator.EvaluateDefenderAvailability(activeDefender);
-        Assert.False(avail.ElevatedFallbackAvailable);
-        Assert.Contains("withheld", avail.ElevatedFallbackUnavailableReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.True(SecurityUpdateValidator.EvaluateDefenderAvailability(before).ElevatedFallbackAvailable);
+        string signed = JsonSerializer.Serialize(PrivilegedIpcAuthenticator.CreateSignedRequest(TestSecret, op, "def-1"),
+            PrivilegedJson.SerializerOptions);
+        foreach (var other in Enum.GetValues<ElevatedSessionScope>())
+            Assert.Equal(other == scope, PrivilegedRequestValidator.Validate(signed, TestSecret, other).IsValid);
+        var handlers = new RecordingOperationHandlers();
+        var dispatcher = new PrivilegedRequestDispatcher(TestSecret, 4231, handlers, scope);
+        using var accepted = JsonDocument.Parse(dispatcher.HandleRawMessage(signed, 4231));
+        Assert.True(accepted.RootElement.GetProperty("ok").GetBoolean());
+        using var duplicate = JsonDocument.Parse(dispatcher.HandleRawMessage(signed, 4231));
+        Assert.False(duplicate.RootElement.GetProperty("ok").GetBoolean());
+        Assert.Equal(1, handlers.StartCalls);
+        Assert.False(PrivilegedRequestValidator.Validate(signed.Insert(1, "\"command\":\"ignored\","), TestSecret, scope).IsValid);
 
-        // 3. PrivilegedRequestValidator rejects signed elevated Defender requests
-        foreach (string op in new[] { PrivilegedOperations.SecDefenderUpdateSignatures, PrivilegedOperations.SecDefenderQuickScan })
-        {
-            string signed = JsonSerializer.Serialize(
-                PrivilegedIpcAuthenticator.CreateSignedRequest(TestSecret, op, "def-1"),
-                PrivilegedJson.SerializerOptions);
-            PrivilegedValidationResult res = PrivilegedRequestValidator.Validate(signed, TestSecret);
-            Assert.False(res.IsValid);
-            Assert.Contains("withheld", res.Error ?? string.Empty, StringComparison.OrdinalIgnoreCase);
-        }
-
-        // 4. ElevatedDiagnosticRunner rejects both StartJob and ResolveFixedCommand
+        bool executed = false;
+        int returnCode = 0;
+        bool fresh = false;
         using var runner = new ElevatedDiagnosticRunner(
-            servicingLogDirectory: Path.Combine(Path.GetTempPath(), $"vergil-v06-{Guid.NewGuid():N}"),
-            directoryProtector: new PassThroughProtector());
-        Assert.Throws<InvalidOperationException>(() => runner.StartJob(PrivilegedOperations.SecDefenderUpdateSignatures, null));
-        Assert.Throws<InvalidOperationException>(() => runner.StartJob(PrivilegedOperations.SecDefenderQuickScan, null));
-        Assert.Throws<InvalidOperationException>(() => ElevatedDiagnosticRunner.ResolveFixedCommand(PrivilegedOperations.SecDefenderUpdateSignatures, null));
+            defenderStatusCheck: () => executed && fresh
+                ? before with { CapturedAtUtc = DateTimeOffset.UtcNow, LastQuickScanStartedUtc = DateTimeOffset.UtcNow, LastQuickScanUtc = DateTimeOffset.UtcNow, SignatureVersion = "1.1" }
+                : before,
+            invokeDefender: method =>
+            {
+                Assert.Equal(className, method.ClassName);
+                Assert.Equal(methodName, method.MethodName);
+                Assert.Equal(scanType, (int?)method.ScanType);
+                executed = true;
+                return returnCode;
+            });
+        Assert.Throws<InvalidOperationException>(() => runner.StartJob(op, "C:"));
+        Assert.Throws<InvalidOperationException>(() => ElevatedDiagnosticRunner.ResolveFixedCommand(op, null));
+        foreach (var scenario in new[] { (Code: 0, Fresh: false), (Code: 5, Fresh: false), (Code: 0, Fresh: true) })
+        {
+            executed = false;
+            (returnCode, fresh) = scenario;
+            var job = runner.StartJob(op, null);
+            ElevatedDiagnosticJobStatusPayload result;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!(result = runner.PollJob(job.JobId)).IsCompleted) await Task.Delay(10, timeout.Token);
+            Assert.True(executed);
+            Assert.Equal(returnCode, result.ExitCode);
+            Assert.Equal(returnCode == 0 && !fresh, result.Error != null);
+        }
 
         // 5. Read-only Defender status & standard monitoring operations remain allowed in ReadOnly scope!
         Assert.True(PrivilegedOperations.IsAllowedInScope(PrivilegedOperations.GetDefenderStatus, ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics));

@@ -473,7 +473,13 @@ public sealed class PersistenceAndServicing011BTests : IDisposable
             cmd.ExecuteNonQuery();
 
             using var ins = conn.CreateCommand();
-            ins.CommandText = "INSERT INTO activity_events (timestamp_utc, timestamp_ms, category, severity, event_type, title, description, result) VALUES (@ts, @ms, 'System', 'Info', 'legacy:v5', 'Legacy V5 Event', 'Must survive migration', 'Success');";
+            ins.CommandText = """
+                INSERT INTO activity_events (timestamp_utc,timestamp_ms,category,severity,event_type,title,description,result)
+                VALUES (@ts,@ms,'System','Info','legacy:v5','Legacy V5 Event','Must survive migration','Success');
+                INSERT INTO maintenance_runs VALUES
+                (1,'cleanup:recycleBin','Cleanup','Recycle Bin','Completed',@ts,@ts,@ms,10,0,0,0,0,0,0,0,'Shell','Completed','[]',NULL),
+                (2,'cleanup:tempFiles','Cleanup','Temp files','Completed',@ts,@ts,@ms,10,0,0,1,123,0,0,0,'Temp','Completed','[]',NULL);
+                """;
             ins.Parameters.AddWithValue("@ts", now.ToString("O"));
             ins.Parameters.AddWithValue("@ms", now.ToUnixTimeMilliseconds());
             ins.ExecuteNonQuery();
@@ -486,6 +492,11 @@ public sealed class PersistenceAndServicing011BTests : IDisposable
 
         ActivityLogPageResult events = migrated.QueryActivityEvents(new ActivityLogQuery(Keyword: "Legacy V5 Event", Range: "24h"));
         Assert.Equal(1, events.TotalCount);
+        var historical = migrated.QueryRecentMaintenanceResults();
+        Assert.False(Assert.Single(historical, r => r.OperationId == "cleanup:recycleBin").DeletionMetricsAvailable);
+        var measured = Assert.Single(historical, r => r.OperationId == "cleanup:tempFiles");
+        Assert.True(measured.DeletionMetricsAvailable);
+        Assert.Equal(123, measured.DeletedBytes);
         Assert.Empty(migrated.QueryUnresolvedServicingOperations());
     }
 

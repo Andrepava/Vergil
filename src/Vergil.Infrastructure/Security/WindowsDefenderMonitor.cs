@@ -15,7 +15,8 @@ public sealed record DefenderWmiComputerStatusSnapshot(
     string? SignatureVersion,
     DateTimeOffset? SignatureLastUpdatedUtc,
     DateTimeOffset? LastQuickScanUtc,
-    DateTimeOffset? LastFullScanUtc);
+    DateTimeOffset? LastFullScanUtc,
+    DateTimeOffset? LastQuickScanStartedUtc = null);
 
 public sealed record DefenderWmiQueryOutcome(
     bool Succeeded,
@@ -82,7 +83,7 @@ internal sealed class WindowsDefenderWmiDataSource : IDefenderWmiDataSource
 
             using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(
                 "SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, " +
-                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
+                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanStartTime, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
                 "FROM MSFT_MpComputerStatus"));
 
             foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
@@ -98,6 +99,7 @@ internal sealed class WindowsDefenderWmiDataSource : IDefenderWmiDataSource
                         RunningMode: obj["AMRunningMode"]?.ToString()?.Trim(),
                         SignatureVersion: obj["AntivirusSignatureVersion"]?.ToString()?.Trim(),
                         SignatureLastUpdatedUtc: ParseCimDate(obj["AntivirusSignatureLastUpdated"]?.ToString()),
+                        LastQuickScanStartedUtc: ParseCimDate(obj["QuickScanStartTime"]?.ToString()),
                         LastQuickScanUtc: ParseCimDate(obj["QuickScanEndTime"]?.ToString()),
                         LastFullScanUtc: ParseCimDate(obj["FullScanEndTime"]?.ToString()));
                     return new DefenderWmiQueryOutcome(true, false, snapshot);
@@ -269,6 +271,7 @@ public sealed class WindowsDefenderMonitor : IDefenderStatusProvider
                 TamperProtected: snap.TamperProtected,
                 SignatureVersion: string.IsNullOrWhiteSpace(snap.SignatureVersion) ? null : snap.SignatureVersion,
                 SignatureLastUpdatedUtc: snap.SignatureLastUpdatedUtc,
+                LastQuickScanStartedUtc: snap.LastQuickScanStartedUtc,
                 LastQuickScanUtc: snap.LastQuickScanUtc,
                 LastFullScanUtc: snap.LastFullScanUtc,
                 RegisteredProducts: registered,
@@ -289,7 +292,12 @@ public sealed class WindowsDefenderMonitor : IDefenderStatusProvider
                 DefenderStatus? elevated = _modeController?.TryQueryElevatedDefenderStatus();
                 if (elevated is not null)
                 {
-                    return elevated;
+                    if (!scOutcome.Succeeded) return elevated;
+                    var products = registered.Concat(elevated.RegisteredProducts).Distinct().ToArray();
+                    var (state, summary) = DefenderStatus.ClassifyState(elevated.ServiceEnabled, elevated.AntivirusEnabled,
+                        elevated.RealTimeProtectionEnabled, elevated.RunningMode, products, true, elevated.DefenderProviderQuerySucceeded);
+                    return elevated with { ProtectionState = state, Summary = summary, RegisteredProducts = products,
+                        SecurityCenterQuerySucceeded = true, DataSource = elevated.DataSource + " + standard-user SecurityCenter2" };
                 }
             }
             catch

@@ -22,7 +22,7 @@ namespace Vergil.Tests;
 /// <summary>
 /// Targeted regression suite for Task 011C-R3 — Interrupted Update Recovery.
 /// Uses isolated temporary SQLite databases, injected process/boot-session/confirmation providers,
-/// and inert ping.exe processes. Performs zero real software updates, forced process terminations,
+/// and inert findstr.exe processes. Performs zero real software updates, forced process terminations,
 /// or system reboots.
 /// </summary>
 public sealed class InterruptedUpdateRecovery011CR3Tests
@@ -153,7 +153,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
     }
 
     // =========================================================================
-    // 2 & 13. Recovery rejected while original WinGet process (inert ping.exe) is active;
+    // 2 & 13. Recovery rejected while original WinGet process (inert findstr.exe) is active;
     //         process is NEVER forcibly terminated.
     // =========================================================================
 
@@ -164,7 +164,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
         Process? inertRoot = null;
         try
         {
-            inertRoot = StartInertPingProcess();
+            inertRoot = StartInertInputReader();
             var realInspector = new WindowsUpdateProcessInspector();
             long creation100ns = inertRoot.StartTime.ToFileTimeUtc();
             DateTimeOffset creationUtc = DateTimeOffset.FromFileTime(creation100ns).ToUniversalTime();
@@ -178,7 +178,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
                 processId: inertRoot.Id,
                 creation100ns: creation100ns,
                 bootId: 100,
-                expectedExecutablePath: Path.Combine(Environment.SystemDirectory, "ping.exe"));
+                expectedExecutablePath: Path.Combine(Environment.SystemDirectory, "findstr.exe"));
             Assert.True(store.SaveSoftwareUpdateOperationDurable(unresolved).Succeeded);
 
             var authorizer = new RecordingMutationAuthorizer(approveRecovery: true);
@@ -209,7 +209,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
     }
 
     // =========================================================================
-    // 3 & 13. Recovery rejected while tracked installer descendant (inert ping.exe) is active;
+    // 3 & 13. Recovery rejected while tracked installer descendant (inert findstr.exe) is active;
     //         descendant is NEVER forcibly terminated.
     // =========================================================================
 
@@ -220,7 +220,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
         Process? inertChild = null;
         try
         {
-            inertChild = StartInertPingProcess();
+            inertChild = StartInertInputReader();
             var realInspector = new WindowsUpdateProcessInspector();
             long childCreation100ns = inertChild.StartTime.ToFileTimeUtc();
             DateTimeOffset childCreationUtc = DateTimeOffset.FromFileTime(childCreation100ns).ToUniversalTime();
@@ -228,8 +228,8 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
             var trackedChild = new TrackedUpdateProcessIdentity(
                 ProcessId: inertChild.Id,
                 CreationTime100ns: childCreation100ns,
-                ExecutableName: "ping.exe",
-                ImagePath: Path.Combine(Environment.SystemDirectory, "ping.exe"));
+                ExecutableName: "findstr.exe",
+                ImagePath: Path.Combine(Environment.SystemDirectory, "findstr.exe"));
 
             using var store = new SqlitePersistenceStore(dbPath);
             var unresolved = CreateUnresolvedRecord(
@@ -988,20 +988,19 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
         Assert.Equal(1, cmd.ExecuteNonQuery());
     }
 
-    private static Process StartInertPingProcess()
+    private static Process StartInertInputReader()
     {
         var psi = new ProcessStartInfo
         {
-            FileName = Path.Combine(Environment.SystemDirectory, "ping.exe"),
+            FileName = Path.Combine(Environment.SystemDirectory, "findstr.exe"),
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        psi.ArgumentList.Add("-n");
-        psi.ArgumentList.Add("15");
-        psi.ArgumentList.Add("127.0.0.1");
-        Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start inert ping.exe.");
+        psi.ArgumentList.Add("fixture"); // Wait for input until the fixture releases the pipe.
+        Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start inert findstr.exe.");
         return proc;
     }
 

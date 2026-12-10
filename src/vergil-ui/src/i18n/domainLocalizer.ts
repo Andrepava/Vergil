@@ -516,6 +516,10 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
         (count ? ` L'osservazione post-operazione mostra attualmente ${count} elemento/i nel Cestino.` : '')
     ],
     [
+      /^Windows Shell returned S_FALSE\. Post-operation inspection (?:observed ([\d,.]+) remaining item\(s\)|was unavailable)\. The deletion outcome is unconfirmed\.$/i,
+      (_, count) => `Windows Shell ha restituito S_FALSE. ${count ? `Elementi residui osservati: ${count}.` : 'Verifica successiva non disponibile.'} Esito dello svuotamento non confermato.`
+    ],
+    [
       /^Windows Shell returned S_OK, but post-operation inspection still observed ([\d,.]+) item\(s\) in the Recycle Bin\. The native confirmation dialog may have been declined, emptying may have been partial, or new items may have been recycled concurrently\.$/i,
       (_, count) =>
         `Windows Shell ha restituito S_OK, ma l'ispezione post-operazione ha rilevato ancora ${count} elemento/i nel Cestino. La finestra di conferma nativa potrebbe essere stata rifiutata, lo svuotamento potrebbe essere stato parziale o nuovi elementi potrebbero essere stati spostati nel Cestino contemporaneamente.`

@@ -17,6 +17,7 @@ import type {
   SecurityOperationStatus,
   WinGetAvailableUpdate
 } from '../types/telemetry';
+import { candidateKey, selectedUpdates } from '../utils/winGetSelection';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
@@ -114,7 +115,7 @@ export function SecurityPage({
   const [defenderConfirmed, setDefenderConfirmed] = useState(false);
 
   // Explicit WinGet package selection & confirmation state (zero preselected!)
-  const [selectedPkgIds, setSelectedPkgIds] = useState<string[]>([]);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [reviewingWinGet, setReviewingWinGet] = useState(false);
   const [winGetConfirmed, setWinGetConfirmed] = useState(false);
   const [recoveringOpId, setRecoveringOpId] = useState<string | null>(null);
@@ -266,8 +267,8 @@ export function SecurityPage({
   };
 
   const selectedPackages: WinGetAvailableUpdate[] = useMemo(
-    () => selectableUpdates.filter((u) => selectedPkgIds.includes(u.packageId)),
-    [selectableUpdates, selectedPkgIds]
+    () => selectedUpdates(selectableUpdates, selectedKeys),
+    [selectableUpdates, selectedKeys]
   );
 
   const handleDiscoverUpdates = async () => {
@@ -275,7 +276,7 @@ export function SecurityPage({
     setDiscovering(true);
     setBanner(null);
     setWinGetInlineFeedback(null);
-    setSelectedPkgIds([]);
+    setSelectedKeys([]);
     setReviewingWinGet(false);
     setWinGetConfirmed(false);
     try {
@@ -295,13 +296,13 @@ export function SecurityPage({
     }
   };
 
-  const togglePackage = (packageId: string) => {
+  const togglePackage = (key: string) => {
     if (isRunning) return;
     setWinGetConfirmed(false);
     setWinGetInlineFeedback(null);
-    setSelectedPkgIds((prev) => {
-      if (prev.includes(packageId)) {
-        return prev.filter((id) => id !== packageId);
+    setSelectedKeys((prev) => {
+      if (prev.includes(key)) {
+        return prev.filter((id) => id !== key);
       }
       if (prev.length >= MAX_WINGET_BATCH) {
         const msg = t('security.winget.batchLimit', { max: MAX_WINGET_BATCH });
@@ -309,7 +310,7 @@ export function SecurityPage({
         setWinGetInlineFeedback({ text: msg, tone: 'warning' });
         return prev;
       }
-      return [...prev, packageId];
+      return [...prev, key];
     });
   };
 
@@ -317,8 +318,8 @@ export function SecurityPage({
     if (isRunning) return;
     setWinGetConfirmed(false);
     setWinGetInlineFeedback(null);
-    const capped = selectableUpdates.slice(0, MAX_WINGET_BATCH).map((u) => u.packageId);
-    setSelectedPkgIds(capped);
+    const capped = selectableUpdates.slice(0, MAX_WINGET_BATCH).map(candidateKey);
+    setSelectedKeys(capped);
     if (selectableUpdates.length > MAX_WINGET_BATCH) {
       const msg = t('security.winget.batchCapped', { max: MAX_WINGET_BATCH });
       setBanner({ text: msg, tone: 'accent' });
@@ -367,7 +368,7 @@ export function SecurityPage({
         wasRunningRef.current = true;
         setReviewingWinGet(false);
         setWinGetConfirmed(false);
-        setSelectedPkgIds([]);
+        setSelectedKeys([]);
         setBanner({ text: localizedMsg, tone: 'accent' });
         setWinGetInlineFeedback({ text: localizedMsg, tone: 'accent' });
         await refreshSecState();
@@ -815,14 +816,14 @@ export function SecurityPage({
                   type="button"
                   className="vergil-btn vergil-btn-secondary"
                   style={{ height: '28px', fontSize: '12px' }}
-                  disabled={selectedPkgIds.length === 0 || isRunning}
+                  disabled={selectedKeys.length === 0 || isRunning}
                   onClick={() => {
-                    setSelectedPkgIds([]);
+                    setSelectedKeys([]);
                     setReviewingWinGet(false);
                     setWinGetConfirmed(false);
                   }}
                 >
-                  {t('common.clear')} ({selectedPkgIds.length})
+                  {t('common.clear')} ({selectedKeys.length})
                 </button>
                 <button
                   type="button"
@@ -1082,7 +1083,7 @@ export function SecurityPage({
                 </thead>
                 <tbody>
                   {selectedPackages.map((p) => (
-                    <tr key={p.packageId}>
+                    <tr key={candidateKey(p)}>
                       <td style={{ fontWeight: 500 }}>{p.name}</td>
                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>{p.packageId}</td>
                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>
@@ -1167,13 +1168,13 @@ export function SecurityPage({
                 </tr>
               ) : (
                 updates.map((u) => {
-                  const checked = selectedPkgIds.includes(u.packageId);
+                  const checked = selectedKeys.includes(candidateKey(u));
                   const manualCmd = !u.isAmbiguous
                     ? `winget upgrade --id ${u.packageId} --exact --source ${u.source} --version ${u.availableVersion}`
                     : '';
                   return (
                     <tr
-                      key={`${u.packageId}-${u.source}`}
+                      key={candidateKey(u)}
                       style={{ opacity: u.isAmbiguous ? 0.65 : 1 }}
                     >
                       {!winGetDirectWithheld && (
@@ -1183,7 +1184,7 @@ export function SecurityPage({
                             checked={checked}
                             disabled={isRunning || u.isAmbiguous}
                             title={u.ambiguityReason ? localizeRuntimeText(language, u.ambiguityReason) : `${t('security.winget.colSelect')} ${u.packageId}`}
-                            onChange={() => togglePackage(u.packageId)}
+                            onChange={() => togglePackage(candidateKey(u))}
                           />
                         </td>
                       )}

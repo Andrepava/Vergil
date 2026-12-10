@@ -613,18 +613,22 @@ public sealed class MaintenanceTests
                 Assert.Equal(SqlitePersistenceStore.CurrentSchemaVersion, store.GetStorageStatistics().SchemaVersion);
 
                 store.RecordMaintenanceResult(sample);
+                store.RecordMaintenanceResult(sample with { OperationId = MaintenanceOperationIds.RecycleBinEmpty,
+                    DeletedFileCount = 0, DeletedBytes = 0, DeletionMetricsAvailable = false });
                 await store.FlushAsync();
             }
 
             using (var reopened = new SqlitePersistenceStore(dbPath))
             {
                 IReadOnlyList<MaintenanceExecutionResult> rows = reopened.QueryRecentMaintenanceResults(10);
-                Assert.Single(rows);
-                Assert.Equal(MaintenanceOperationIds.TempFilesCleanup, rows[0].OperationId);
-                Assert.Equal(MaintenanceOperationStatus.PartiallyCompleted, rows[0].Status);
-                Assert.Equal(12, rows[0].DeletedFileCount);
-                Assert.Equal(524_288, rows[0].DeletedBytes);
-                Assert.Equal(2, rows[0].SkippedCount);
+                Assert.Equal(2, rows.Count);
+                Assert.False(Assert.Single(rows, r => r.OperationId == MaintenanceOperationIds.RecycleBinEmpty).DeletionMetricsAvailable);
+                var measured = Assert.Single(rows, r => r.OperationId == MaintenanceOperationIds.TempFilesCleanup);
+                Assert.True(measured.DeletionMetricsAvailable);
+                Assert.Equal(MaintenanceOperationStatus.PartiallyCompleted, measured.Status);
+                Assert.Equal(12, measured.DeletedFileCount);
+                Assert.Equal(524_288, measured.DeletedBytes);
+                Assert.Equal(2, measured.SkippedCount);
             }
         }
         finally

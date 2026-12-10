@@ -655,7 +655,16 @@ internal sealed class WindowsAuthenticodeSignatureVerifier : IWinGetSignatureVer
 {
     private static readonly Guid WinTrustActionGenericVerifyV2 = new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
     private const uint CertERevoked = 0x800B010Cu;
-    private const uint TrustECertRevoked = 0x800B010Cu;
+    private const uint CryptERevoked = 0x80092010u;
+
+    // Windows SDK winerror.h. Called only after baseline Authenticode validation succeeds.
+    internal static WinGetSignatureValidationStatus ClassifyCachedTrust(uint status) => status switch
+    {
+        0 => WinGetSignatureValidationStatus.ValidWithCachedRevocation,
+        0x80092013u or 0x80092012u or 0x800B010Eu => WinGetSignatureValidationStatus.ValidOfflineOnly,
+        CertERevoked or CryptERevoked => WinGetSignatureValidationStatus.Revoked,
+        _ => WinGetSignatureValidationStatus.InvalidOrUntrusted
+    };
 
     public WinGetSignatureInspectionResult VerifyExecutableSignature(string executablePath)
     {
@@ -679,10 +688,11 @@ internal sealed class WindowsAuthenticodeSignatureVerifier : IWinGetSignatureVer
 
             // 2. Cached local revocation check (never blocks on online network I/O, and explicitly distinguishes offline vs cached revocation).
             uint cachedRevokeStatus = RunWinVerifyTrust(executablePath, checkCachedRevocation: true);
-            if (cachedRevokeStatus is CertERevoked or TrustECertRevoked)
+            var sigStatus = ClassifyCachedTrust(cachedRevokeStatus);
+            if (sigStatus is WinGetSignatureValidationStatus.Revoked or WinGetSignatureValidationStatus.InvalidOrUntrusted)
             {
                 return new WinGetSignatureInspectionResult(
-                    Status: WinGetSignatureValidationStatus.Revoked,
+                    Status: sigStatus,
                     IsMicrosoftPublisherVerified: false,
                     SignerCommonName: null,
                     SignerOrganization: null,
@@ -690,12 +700,8 @@ internal sealed class WindowsAuthenticodeSignatureVerifier : IWinGetSignatureVer
                     IssuerCommonName: null,
                     IssuerOrganization: null,
                     RevocationCheckedOnline: false,
-                    Detail: $"WinVerifyTrust reported certificate revocation (0x{cachedRevokeStatus:X8}).");
+                    Detail: $"WinVerifyTrust cached trust check failed (0x{cachedRevokeStatus:X8}).");
             }
-
-            WinGetSignatureValidationStatus sigStatus = cachedRevokeStatus == 0
-                ? WinGetSignatureValidationStatus.ValidWithCachedRevocation
-                : WinGetSignatureValidationStatus.ValidOfflineOnly;
 
             // 3. Extract signer certificate and validate structured X.500 RDN attributes (NO substring matching!).
 #pragma warning disable SYSLIB0057 // X509CertificateLoader does not parse PE Authenticode signatures; WinVerifyTrust verified trust above.

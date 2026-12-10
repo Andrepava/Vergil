@@ -34,16 +34,15 @@ public static partial class WinGetOutputParser
 {
     // Documented Windows Package Manager (AppInstallerErrors.h) & Windows Installer exit codes
     public const int ExitUpdateNotApplicable = unchecked((int)0x8A15002B);
-    public const int ExitRebootRequiredForInstall = unchecked((int)0x8A150039);
-    public const int ExitRebootRequiredToFinish = unchecked((int)0x8A15003A);
+    public const int ExitRebootRequiredForInstall = unchecked((int)0x8A15010A);
+    public const int ExitRebootRequiredToFinish = unchecked((int)0x8A150109);
     public const int ExitNoApplicationsFound = unchecked((int)0x8A150014);
-    public const int ExitPackageInUse = unchecked((int)0x8A150010);
-    public const int ExitInstallInProgress = unchecked((int)0x8A150011);
-    public const int ExitSourceAgreementsNotAccepted = unchecked((int)0x8A15004E);
-    public const int ExitPinnedByManifest = unchecked((int)0x8A150048);
-    public const int ExitPackagePinned1 = unchecked((int)0x8A150061);
-    public const int ExitPackagePinned2 = unchecked((int)0x8A150062);
-    public const int ExitInstallerCancelled = unchecked((int)0x8A150101);
+    public const int ExitPackageInUse = unchecked((int)0x8A150101);
+    public const int ExitInstallInProgress = unchecked((int)0x8A150102);
+    public const int ExitSourceAgreementsNotAccepted = unchecked((int)0x8A150046);
+    public const int ExitPackagePinned = unchecked((int)0x8A150068);
+    public const int ExitRebootInitiated = unchecked((int)0x8A15010B);
+    public const int ExitInstallerCancelled = unchecked((int)0x8A15010C);
     public const int ExitMsiUserExit = 1602;
     public const int ExitMsiRebootInitiated = 1641;
     public const int ExitMsiRebootRequired = 3010;
@@ -335,12 +334,30 @@ public static partial class WinGetOutputParser
         string text = CleanTerminalOutput(Combine(rawStdOut, rawStdErr));
         string lower = text.ToLowerInvariant();
 
-        if (exitCode is ExitRebootRequiredForInstall or ExitRebootRequiredToFinish or ExitMsiRebootRequired or ExitMsiRebootInitiated)
+        if (exitCode == ExitRebootRequiredForInstall)
+        {
+            return new(SecurityOperationStatus.Failed, true, $"{packageId} requires a restart before installation can proceed.",
+                ["Restart Windows manually before retrying this update."]);
+        }
+
+        string? failure = unchecked((uint)exitCode) switch
+        {
+            0x8A150039 => "The REST source returned invalid data.",
+            0x8A15003A or 0x8A15010F or 0x8A15001B or 0x8A15001C => "Installation was blocked by policy.",
+            0x8A150011 => "Installer integrity verification failed (hash mismatch).",
+            _ => null
+        };
+        if (failure is not null)
+        {
+            return new(SecurityOperationStatus.Failed, false, $"{packageId}: {failure}", [$"WinGet exit code: 0x{exitCode:X8}"]);
+        }
+
+        if (exitCode is ExitRebootInitiated or ExitRebootRequiredToFinish or ExitMsiRebootRequired or ExitMsiRebootInitiated)
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.RestartRequired,
                 RestartRequired: true,
-                Summary: $"{packageId} ({targetVersion}) installed, but Windows requires a manual restart to finish.",
+                Summary: $"{packageId} ({targetVersion}) requires a restart to finish installation.",
                 Details: ["Restart Windows manually when convenient (VERGIL never restarts automatically)."]);
         }
 
@@ -353,7 +370,7 @@ public static partial class WinGetOutputParser
                 Details: [$"WinGet exit code: 0x{unchecked((uint)exitCode):X8}"]);
         }
 
-        if (exitCode is ExitPinnedByManifest or ExitPackagePinned1 or ExitPackagePinned2)
+        if (exitCode is ExitPackagePinned)
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Skipped,
@@ -380,7 +397,7 @@ public static partial class WinGetOutputParser
                 Details: ["Close the running application manually and retry the update."]);
         }
 
-        if (exitCode == ExitInstallInProgress)
+        if (exitCode is ExitInstallInProgress or 1618)
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Failed,
@@ -403,7 +420,7 @@ public static partial class WinGetOutputParser
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Failed,
                 RestartRequired: false,
-                Summary: $"WinGet upgrade of {packageId} failed (exit code 0x{unchecked((uint)exitCode):X8}).",
+                Summary: $"WinGet reported an unsuccessful upgrade of {packageId} (exit code 0x{unchecked((uint)exitCode):X8}).",
                 Details: [string.IsNullOrWhiteSpace(text) ? $"WinGet exited with code {exitCode}." : Truncate(text, 400)]);
         }
 
@@ -467,8 +484,8 @@ public static partial class WinGetOutputParser
         {
             return (
                 SecurityOperationStatus.Unavailable,
-                $"{operationLabel} requires administrative privileges (elevation unavailable or declined).",
-                ["Approve the UAC prompt via Vergil.Launcher to run this Microsoft Defender action."]);
+                $"{operationLabel} was denied access.",
+                [string.IsNullOrWhiteSpace(text) ? "Refresh Defender status and review access or organization policy before retrying." : Truncate(text, 400)]);
         }
 
         if (exitCode != 0)
@@ -501,7 +518,7 @@ public static partial class WinGetOutputParser
     public static bool LooksLikeAccessDenied(int exitCode, string? stdOut, string? stdErr)
     {
         string lower = Combine(stdOut, stdErr).ToLowerInvariant();
-        return exitCode == 5
+        return exitCode is 5 or unchecked((int)0x80070005) or unchecked((int)0x80041003)
             || lower.Contains("0x80041003", StringComparison.Ordinal)
             || lower.Contains("0x80070005", StringComparison.Ordinal)
             || lower.Contains("access denied", StringComparison.Ordinal)
