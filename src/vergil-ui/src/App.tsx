@@ -409,8 +409,6 @@ export function App() {
             isRangeAvailable={historyState.isRangeAvailable}
             rangeUnavailableReason={historyState.errorMessage ?? historyState.unavailableReason}
             rangeStats={historyState.stats}
-            historyIntegratedGpuName={historyState.integratedGpuName}
-            historyDedicatedGpuName={historyState.dedicatedGpuName}
             recentEvents={recentEvents}
           />
         )}

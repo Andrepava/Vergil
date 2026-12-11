@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Messaging;
+using Vergil.Core.Maintenance;
 using Vergil.Core.Persistence;
 using Vergil.Core.Privilege;
 using Vergil.Core.Security;
@@ -64,6 +65,77 @@ public sealed class DiagnosticsTests
         PrivilegedValidationResult res = PrivilegedRequestValidator.Validate(raw, ValidToken);
         Assert.False(res.IsValid);
         Assert.Contains("not allowlisted", res.Error ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(2, 0, "", false, 0)] // confirmed missing
+    [InlineData(0, 7, "\0", false, 0)]
+    [InlineData(0, 7, "\0\0", false, 0)]
+    [InlineData(0, 7, "source\0destination\0\0", false, 2)]
+    // MoveFileExW specifies source\0\0 for deletion. Also exercise the extra REG_MULTI_SZ sequence terminator.
+    [InlineData(0, 7, "delete\0\0", false, 1)]
+    [InlineData(0, 7, "delete\0\0\0", false, 1)]
+    [InlineData(0, 7, "source\0destination\0delete\0\0", false, 3)]
+    [InlineData(0, 7, "source\0destination\0delete\0\0\0", false, 3)]
+    [InlineData(0, 7, "first\0\0second\0\0", false, 2)]
+    [InlineData(0, 7, "first\0\0second\0\0\0", false, 2)]
+    [InlineData(0, 7, "delete\0\0source\0destination\0\0", false, 3)]
+    [InlineData(0, 7, "delete\0\0source\0", true, 0)] // final source lacks a destination
+    [InlineData(0, 1, "\0", true, 0)] // REG_SZ
+    [InlineData(0, 7, "", true, 0)]
+    [InlineData(0, 7, "source\0destination", true, 0)]
+    [InlineData(0, 7, "\0destination\0\0", true, 0)]
+    [InlineData(5, 0, "", true, 0)] // access denied
+    [InlineData(234, 7, "", true, 0)] // value changed size during read
+    public void PendingRestart_FileRenameProviderStatusAndRawData(int status, int kind, string data, bool failed, int count)
+    {
+        var (item, observedCount) = DiagnosticsService.ClassifyPendingFileRenames(status,
+            (Microsoft.Win32.RegistryValueKind)kind, System.Text.Encoding.Unicode.GetBytes(data));
+        Assert.Equal(count, observedCount);
+        Assert.Equal(failed ? DiagnosticsService.RegistryIndicatorState.ObservationFailed : count > 0
+            ? DiagnosticsService.RegistryIndicatorState.ObservedPresent : DiagnosticsService.RegistryIndicatorState.ObservedAbsent, item.State);
+        var absent = new DiagnosticsService.RegistryIndicatorObservation("Clear", DiagnosticsService.RegistryIndicatorState.ObservedAbsent);
+        var observations = new DiagnosticsService.PendingRestartObservation(absent, absent, absent, absent, item, observedCount);
+        var (result, summary, findings) = DiagnosticsService.EvaluatePendingRestartObservation(observations);
+        Assert.Equal(failed ? DiagnosticCheckStatus.Inconclusive : DiagnosticCheckStatus.Passed, result);
+        if (count > 0)
+            Assert.Contains(findings, f => f.Severity == "Info" && f.Detail.Contains($"{count} path entry/entries"));
+        if (failed)
+        {
+            Assert.Contains("could not be observed", summary);
+            Assert.Contains(findings, f => f.Detail.Contains(item.Error!));
+        }
+        var pending = absent with { State = DiagnosticsService.RegistryIndicatorState.ObservedPresent };
+        Assert.Equal(DiagnosticCheckStatus.FindingsDetected,
+            DiagnosticsService.EvaluatePendingRestartObservation(observations with { WindowsUpdateRebootRequired = pending }).Status);
+    }
+
+    [Fact]
+    public void PendingRestart_BrokenUtf16IsUnreadable()
+    {
+        foreach (byte[] bytes in new byte[][] { [0], [0, 0xd8, 0, 0, 0, 0] })
+            Assert.Equal(DiagnosticsService.RegistryIndicatorState.ObservationFailed,
+                DiagnosticsService.ClassifyPendingFileRenames(0, Microsoft.Win32.RegistryValueKind.MultiString, bytes).Item1.State);
+    }
+
+    // Outcome sentences transcribed from the en-US and it-IT sfc.exe.mui resources, 10.0.26100.7019.
+    [Theory]
+    [InlineData("Windows Resource Protection did not find any integrity violations.", DiagnosticCheckStatus.Passed, MaintenanceOperationStatus.Completed)]
+    [InlineData("Windows Resource Protection did not find any integrity violations but cannot\r\nguarantee the integrity of the system because component metadata is corrupt.", DiagnosticCheckStatus.Inconclusive, MaintenanceOperationStatus.Inconclusive)]
+    [InlineData("Protezione risorse di Windows non ha trovato violazioni di integrità, ma non può\ngarantire l'integrità del sistema perché i metadati del componente sono danneggiati.", DiagnosticCheckStatus.Inconclusive, MaintenanceOperationStatus.Inconclusive)]
+    [InlineData("Protezione risorse di Windows: nessuna violazione di integrità trovata.", DiagnosticCheckStatus.Passed, MaintenanceOperationStatus.Completed)]
+    [InlineData("Protezione risorse di Windows: sono state rilevate violazioni dell'integrità.", DiagnosticCheckStatus.FindingsDetected, MaintenanceOperationStatus.Inconclusive)]
+    [InlineData("Protezione risorse di Windows: file danneggiati trovati e ripristinati.", DiagnosticCheckStatus.FindingsDetected, MaintenanceOperationStatus.Completed)]
+    [InlineData("È stato ripristinato il numero massimo di file consentito. Per ripristinare i file danneggiati\nrimanenti, eseguire di nuovo sfc.", DiagnosticCheckStatus.FindingsDetected, MaintenanceOperationStatus.PartiallyCompleted)]
+    [InlineData("Protezione risorse di Windows: non è stato possibile ripristinare alcuni dei file danneggiati trovati.", DiagnosticCheckStatus.FindingsDetected, MaintenanceOperationStatus.PartiallyCompleted)]
+    [InlineData("Windows Resource Protection did not find any integrity violations.\nWindows Resource Protection found integrity violations.", DiagnosticCheckStatus.Inconclusive, MaintenanceOperationStatus.Inconclusive)]
+    [InlineData("Windows Resource Protection could not start the repair service.", DiagnosticCheckStatus.Failed, MaintenanceOperationStatus.Failed)]
+    [InlineData("Protezione risorse di Windows: impossibile avviare il servizio di ripristino.", DiagnosticCheckStatus.Failed, MaintenanceOperationStatus.Failed)]
+    [InlineData("Verification 80% complete", DiagnosticCheckStatus.Inconclusive, MaintenanceOperationStatus.Inconclusive)]
+    public void SfcEvidenceAcrossBothOperations(string output, DiagnosticCheckStatus diagnostic, MaintenanceOperationStatus maintenance)
+    {
+        Assert.Equal(diagnostic, DiagnosticOutputClassifier.ClassifySfcVerifyOnly(0, output, null).Status);
+        Assert.Equal(maintenance, MaintenanceOutputClassifier.ClassifySfcScanNow(0, output, null).Status);
     }
 
     [Fact]

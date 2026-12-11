@@ -24,7 +24,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
 import { localizeActivityEvent } from '../i18n/eventLocalizer';
 import { shouldShowTemperatureChart } from '../utils/sensorCapabilities';
-import { resolveRangeMetricStats } from '../utils/historyRequestController';
+import { getGpuAdapterSensorKey, isVerifiedPersistentGpuId, resolveRangeMetricStats } from '../utils/historyRequestController';
 import {
   formatDurationSeconds,
   formatFrequency,
@@ -46,8 +46,6 @@ interface DashboardPageProps {
   isRangeAvailable: boolean;
   rangeUnavailableReason?: string | null;
   rangeStats: Record<string, MetricSessionStats>;
-  historyIntegratedGpuName?: string | null;
-  historyDedicatedGpuName?: string | null;
   recentEvents: ActivityEventRecord[];
 }
 
@@ -62,8 +60,6 @@ export function DashboardPage({
   isRangeAvailable,
   rangeUnavailableReason,
   rangeStats,
-  historyIntegratedGpuName,
-  historyDedicatedGpuName,
   recentEvents
 }: DashboardPageProps) {
   const { t, language, locale, unitSystem } = useI18n();
@@ -83,71 +79,55 @@ export function DashboardPage({
   const battery = snapshot?.battery ?? null;
 
   const cpuTempStats = resolveRangeMetricStats(rangeStats, 'cpu:temperature', isRangeAvailable);
-  const igpuTempStats = resolveRangeMetricStats(rangeStats, 'gpu:integrated:temperature', isRangeAvailable);
-  const dgpuTempStats = resolveRangeMetricStats(rangeStats, 'gpu:dedicated:temperature', isRangeAvailable);
+  const hasCpuTemp = isRangeAvailable && historyPoints.some(p => p.cpuTemperature != null);
+  const chartSeries = [];
+  if (shouldShowTemperatureChart(snapshot?.cpu.temperature, hasCpuTemp)) {
+    chartSeries.push({
+      key: 'cpuTemp', label: 'CPU', color: '#58A6FF', stats: cpuTempStats,
+      accessor: (p: HistorySamplePoint) => p.cpuTemperature
+    });
+  }
 
-  const hasCpuTemp = isRangeAvailable && historyPoints.some((p) => p.cpuTemperature !== null);
-  const hasDgpuTemp = isRangeAvailable && historyPoints.some((p) => (p.dedicatedGpuTemperature ?? null) !== null);
-  const hasIgpuTemp = isRangeAvailable && historyPoints.some((p) => (p.integratedGpuTemperature ?? null) !== null);
+  // Each legend entry and its range statistics use the same history key.
+  const colors = ['#D29922', '#3FB950', '#BC8CFF', '#F778BA'];
+  const gpuKeys = new Set<string>();
+  if (isRangeAvailable) {
+    for (const point of historyPoints) {
+      for (const [id, value] of Object.entries(point.gpuTemperaturesByDeviceId ?? {})) {
+        if (value != null) gpuKeys.add(getGpuAdapterSensorKey(id, 'temperature'));
+      }
+    }
+    for (const key of ['gpu:integrated:temperature', 'gpu:dedicated:temperature']) {
+      const stats = resolveRangeMetricStats(rangeStats, key, true);
+      if (stats?.isLegacyRoleAggregate) gpuKeys.add(key);
+    }
+  }
 
-  const igpuName = integratedGpu?.name ?? historyIntegratedGpuName ?? igpuTempStats?.hardwareName ?? t('hw.gpu.kindIntegrated');
-  const dgpuName = dedicatedGpu?.name ?? historyDedicatedGpuName ?? dgpuTempStats?.hardwareName ?? t('hw.gpu.kindDedicated');
-
-  const primaryTempStats = hasCpuTemp
-    ? cpuTempStats
-    : hasDgpuTemp
-      ? dgpuTempStats
-      : hasIgpuTemp
-        ? igpuTempStats
-        : cpuTempStats ?? dgpuTempStats ?? igpuTempStats;
-
-  const primaryTempStatsLabel = hasCpuTemp
-    ? snapshot?.inventory.cpu.name ?? 'CPU'
-    : hasDgpuTemp
-      ? `dGPU (${dgpuName})`
-      : hasIgpuTemp
-        ? `iGPU (${igpuName})`
-        : undefined;
-
-  const cpuTempSupported = shouldShowTemperatureChart(snapshot?.cpu.temperature, hasCpuTemp);
-  const igpuTempSupported = Boolean(integratedGpu || hasIgpuTemp) && shouldShowTemperatureChart(integratedGpu?.temperature, hasIgpuTemp);
-  const dgpuTempSupported = Boolean(dedicatedGpu || hasDgpuTemp) && shouldShowTemperatureChart(dedicatedGpu?.temperature, hasDgpuTemp);
-
-  const chartSeries = [
-    ...(cpuTempSupported
-      ? [
-          {
-            key: 'cpuTemp',
-            label: snapshot?.cpu.primaryTemperatureSource
-              ? `CPU (${snapshot.cpu.primaryTemperatureSource})`
-              : 'CPU',
-            color: '#58A6FF',
-            accessor: (p: HistorySamplePoint) => p.cpuTemperature
-          }
-        ]
-      : []),
-    ...(igpuTempSupported
-      ? [
-          {
-            key: 'igpuTemp',
-            label: `iGPU (${igpuName})`,
-            color: '#3FB950',
-            accessor: (p: HistorySamplePoint) => p.integratedGpuTemperature ?? null
-          }
-        ]
-      : []),
-    ...(dgpuTempSupported
-      ? [
-          {
-            key: 'dgpuTemp',
-            label: `dGPU (${dgpuName})`,
-            color: '#D29922',
-            accessor: (p: HistorySamplePoint) => p.dedicatedGpuTemperature ?? null
-          }
-        ]
-      : [])
-  ];
-  const showDashboardTempChart = !snapshot || chartSeries.length > 0;
+  for (const [index, key] of [...gpuKeys].sort().entries()) {
+    const stats = resolveRangeMetricStats(rangeStats, key, isRangeAvailable);
+    const id = key.startsWith('gpu:adapter:') ? key.slice('gpu:adapter:'.length, -':temperature'.length) : null;
+    const role = key === 'gpu:integrated:temperature' || id === 'unverified-history:role:integrated' ? 'iGPU' : 'dGPU';
+    const name = stats?.hardwareName ?? id ?? role;
+    let label = name;
+    if (!id || id.startsWith('unverified-history:role:')) {
+      label = t('dashboard.legacyRoleHistory', { role });
+    } else if (id.startsWith('unverified-history:')) {
+      label = t('dashboard.unverifiedHistory', { name: name.replace(/^Unverified historical series \((.*)\)$/, '$1') });
+    } else if (!isVerifiedPersistentGpuId(id)) {
+      label = t('dashboard.sessionGpuHistory', { name });
+    }
+    if (id && [...gpuKeys].some(other => other !== key && rangeStats[other]?.hardwareName === name)) {
+      label += ` (#${index + 1})`;
+    }
+    chartSeries.push({
+      key, label, stats, color: colors[index % colors.length],
+      accessor: (p: HistorySamplePoint) => id !== null ? p.gpuTemperaturesByDeviceId?.[id] ?? null
+        : role === 'iGPU' ? p.integratedGpuTemperature ?? null : p.dedicatedGpuTemperature ?? null
+    });
+  }
+  const primary = chartSeries.find(series => series.stats && historyPoints.some(p => series.accessor(p) != null));
+  const showDashboardTempChart = !snapshot || chartSeries.length > 0
+    || snapshot.gpus.some(gpu => shouldShowTemperatureChart(gpu.temperature, false));
 
   // Derive GPU acquisition mode strictly from actual per-adapter telemetry & active vendor polling state.
   const anyActiveVendorGpu = Boolean(snapshot?.gpus.some((g) => !g.passiveMonitoringOnly));
@@ -410,8 +390,8 @@ export function DashboardPage({
           isRangeAvailable={isRangeAvailable}
           unavailableReason={rangeUnavailableReason}
           series={chartSeries}
-          primaryStats={primaryTempStats}
-          primaryStatsLabel={primaryTempStatsLabel}
+          primaryStats={primary?.stats}
+          primaryStatsLabel={primary?.label}
           unit="°C"
           emptyDataMessage={tempEmptyReason}
         />

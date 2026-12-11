@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { translateMessage } from '../src/i18n/translations.ts';
 import {
   computeWindowStats,
   createHistoryRequestCoordinator,
@@ -663,4 +664,15 @@ it('displays the state reported for each pack while the system is charging', () 
     'hw.power.packCharging', 'hw.power.packDischarging', 'hw.power.packIdle', 'common.unknown'
   ]);
   assert.equal(batteryPackStatusLabel({ observationFailed: true, chargeState: 'Unknown' }), 'common.unavailable');
+});
+
+
+it('renders NVMe threshold evidence with a measurement only when supplied in English and Italian', () => {
+  for (const language of ['en', 'it'] as const) {
+    const bitOnly = translateMessage(language, 'notif.nvmeTemperature.controller', { device: 'Fixture' });
+    assert.match(bitOnly, /NVMe/);
+    assert.match(bitOnly, /Fixture/);
+    assert.doesNotMatch(bitOnly, /°C|overheat|surriscald/i);
+    assert.match(translateMessage(language, 'notif.nvmeTemperature.measured', { device: 'Fixture', value: '65' }), /65 °C/);
+  }
 });

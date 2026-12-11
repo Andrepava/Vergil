@@ -3,8 +3,10 @@ using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
 using System.IO;
 using System.Management;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using Vergil.Core.Contracts;
 using Vergil.Core.Diagnostics;
 using Vergil.Core.Notifications;
@@ -626,8 +628,8 @@ public sealed class DiagnosticsService : IDiagnosticsService
         {
             using RegistryKey? activeKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName", writable: false);
             using RegistryKey? pendingKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName", writable: false);
-            string? activeName = activeKey?.GetValue("ComputerName")?.ToString();
-            string? pendingName = pendingKey?.GetValue("ComputerName")?.ToString();
+            string? activeName = activeKey?.GetValue("ComputerName") as string;
+            string? pendingName = pendingKey?.GetValue("ComputerName") as string;
             if (activeKey is null || pendingKey is null || string.IsNullOrWhiteSpace(activeName) || string.IsNullOrWhiteSpace(pendingName))
             {
                 renameObs = new RegistryIndicatorObservation(
@@ -667,19 +669,9 @@ public sealed class DiagnosticsService : IDiagnosticsService
                     RegistryIndicatorState.ObservationFailed,
                     Error: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager key could not be opened.");
             }
-            else if (smKey.GetValue("PendingFileRenameOperations") is string[] ops)
-            {
-                pendingRenameCount = ops.Count(s => !string.IsNullOrWhiteSpace(s));
-                pfroObs = pendingRenameCount > 0
-                    ? new RegistryIndicatorObservation(
-                        "Session Manager PendingFileRenameOperations",
-                        RegistryIndicatorState.ObservedPresent,
-                        $"{pendingRenameCount} path entry/entries queued for rename/delete on next boot.")
-                    : new RegistryIndicatorObservation("Session Manager PendingFileRenameOperations", RegistryIndicatorState.ObservedAbsent);
-            }
             else
             {
-                pfroObs = new RegistryIndicatorObservation("Session Manager PendingFileRenameOperations", RegistryIndicatorState.ObservedAbsent);
+                (pfroObs, pendingRenameCount) = ReadPendingFileRenames(smKey.Handle);
             }
         }
         catch (Exception ex)
@@ -691,6 +683,67 @@ public sealed class DiagnosticsService : IDiagnosticsService
         }
 
         return new PendingRestartObservation(cbsPending, cbsInProgress, wuRequired, renameObs, pfroObs, pendingRenameCount);
+    }
+
+    // RegQueryValueEx returns the original type, byte count and status. RegistryKey.GetValue
+    // normalizes ill-terminated string data, losing the distinction between malformed and empty.
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int RegQueryValueExW(SafeRegistryHandle key, string name, IntPtr reserved,
+        out RegistryValueKind type, [Out] byte[]? data, ref uint size);
+
+    private static (RegistryIndicatorObservation, int) ReadPendingFileRenames(SafeRegistryHandle key)
+    {
+        const string name = "PendingFileRenameOperations";
+        uint size = 0;
+        int status = RegQueryValueExW(key, name, IntPtr.Zero, out var type, null, ref size);
+        if (status != 0 || type != RegistryValueKind.MultiString || size == 0)
+            return ClassifyPendingFileRenames(status, type, []);
+
+        var data = new byte[size];
+        status = RegQueryValueExW(key, name, IntPtr.Zero, out type, data, ref size);
+        return ClassifyPendingFileRenames(status, type, status == 0 ? data.AsSpan(0, checked((int)size)) : []);
+    }
+
+    internal static (RegistryIndicatorObservation, int) ClassifyPendingFileRenames(
+        int status, RegistryValueKind type, ReadOnlySpan<byte> data)
+    {
+        const string name = "Session Manager PendingFileRenameOperations";
+        static (RegistryIndicatorObservation, int) Failed(string error) =>
+            (new(name, RegistryIndicatorState.ObservationFailed, Error: error), 0);
+        if (status == 2) // ERROR_FILE_NOT_FOUND querying the value in an already opened key
+            return (new(name, RegistryIndicatorState.ObservedAbsent, "Registry value absent."), 0);
+        if (status != 0)
+            return Failed($"Registry value query failed (Windows error {status}).");
+        if (type != RegistryValueKind.MultiString)
+            return Failed("Unexpected registry value type. Expected REG_MULTI_SZ.");
+
+        const string malformed = "Malformed REG_MULTI_SZ rename/delete data.";
+        if (data.IsEmpty || data.Length % 2 != 0) return Failed(malformed);
+        string text;
+        try { text = new UnicodeEncoding(false, false, true).GetString(data); }
+        catch (DecoderFallbackException) { return Failed(malformed); }
+        if (text is "\0" or "\0\0")
+            return (new(name, RegistryIndicatorState.ObservedAbsent, "Empty REG_MULTI_SZ."), 0);
+        if (!text.EndsWith("\0\0", StringComparison.Ordinal)) return Failed(malformed);
+
+        // MoveFileEx encodes source/destination pairs, including an empty destination for deletion.
+        // Consume pairs before interpreting a final NUL so an embedded deletion cannot truncate the list.
+        int pathCount = 0;
+        int offset = 0;
+        while (offset < text.Length - 1)
+        {
+            int sourceEnd = text.IndexOf('\0', offset);
+            if (sourceEnd < offset || text.AsSpan(offset, sourceEnd - offset).IsWhiteSpace()) return Failed(malformed);
+            int destinationStart = sourceEnd + 1;
+            int destinationEnd = text.IndexOf('\0', destinationStart);
+            if (destinationEnd < 0) return Failed(malformed);
+            if (destinationEnd > destinationStart && text.AsSpan(destinationStart, destinationEnd - destinationStart).IsWhiteSpace())
+                return Failed(malformed);
+            pathCount += destinationEnd == destinationStart ? 1 : 2;
+            offset = destinationEnd + 1;
+        }
+        return (new(name, RegistryIndicatorState.ObservedPresent, $"{pathCount} queued path entries."), pathCount);
     }
 
     /// <summary>
@@ -1037,9 +1090,11 @@ public sealed class DiagnosticsService : IDiagnosticsService
                     : $"Windows OS Health: {osHealth} (OS indicator only — full SMART telemetry unavailable)"
             };
 
-            if (drive.Temperature.Availability == MetricAvailabilityState.Available && drive.Temperature.Value.HasValue)
+            bool hasTemperature = drive.Temperature.Availability == MetricAvailabilityState.Available
+                && drive.Temperature.Value is > 0 and <= 150;
+            if (hasTemperature)
             {
-                details.Add($"Temp: {drive.Temperature.Value.Value:F0} °C ({drive.Temperature.DataSource})");
+                details.Add($"Temp: {drive.Temperature.Value:F0} °C ({drive.Temperature.DataSource})");
                 if (drive.Temperature.DataSource.Contains("Elevated", StringComparison.OrdinalIgnoreCase)
                     || drive.Temperature.DataSource.Contains("IOCTL", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1239,12 +1294,11 @@ public sealed class DiagnosticsService : IDiagnosticsService
             // configured storage temperature threshold, without classifying the drive as failed or critical
             // unless a verified controller-reported thermal warning (e.g. NVMe CriticalWarning 0x02) is present.
             if (!nvmeTempCritical
-                && drive.Temperature.Availability == MetricAvailabilityState.Available
-                && drive.Temperature.Value.HasValue
-                && drive.Temperature.Value.Value >= advisoryTempThresholdC)
+                && hasTemperature
+                && drive.Temperature.Value >= advisoryTempThresholdC)
             {
                 driveTempAdvisory = true;
-                details.Add($"Temperature advisory: {drive.Temperature.Value.Value:F0} °C meets or exceeds configured indicative threshold ({advisoryTempThresholdC} °C; indicative advisory only, not a verified device-specific failure limit)");
+                details.Add($"Temperature advisory: {drive.Temperature.Value:F0} °C meets or exceeds configured indicative threshold ({advisoryTempThresholdC} °C; indicative advisory only, not a verified device-specific failure limit)");
             }
 
             if (drive.SmartAvailability != MetricAvailabilityState.Available && !string.IsNullOrWhiteSpace(drive.SmartAvailabilityReason))
@@ -1303,7 +1357,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
     {
         var flags = new List<string>();
         if ((cw & 0x01) != 0) flags.Add("Available spare below threshold");
-        if ((cw & 0x02) != 0) flags.Add("Temperature exceeded critical threshold");
+        if ((cw & 0x02) != 0) flags.Add("Controller-reported temperature threshold condition (over or under temperature)");
         if ((cw & 0x04) != 0) flags.Add("NVM subsystem reliability degraded");
         if ((cw & 0x08) != 0) flags.Add("Media in read-only mode");
         if ((cw & 0x10) != 0) flags.Add("Volatile memory backup device failed");

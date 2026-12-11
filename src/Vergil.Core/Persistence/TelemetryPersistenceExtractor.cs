@@ -100,10 +100,13 @@ public static class TelemetryPersistenceExtractor
                 }
                 if (nvme.MediaErrorsAvailability == MetricAvailabilityState.Available && nvme.MediaErrors.HasValue && double.IsFinite(nvme.MediaErrors.Value) && nvme.MediaErrors.Value >= 0)
                 {
+                    // Preserve acquisition precision in the stored display unit. Older plain "errors" rows
+                    // carry no precision declaration, including values rounded down to exactly 2^53.
+                    bool approximate = nvme.MediaErrorsIsApproximate || nvme.MediaErrors.Value > NvmeHealthTelemetry.MaxExactDoubleInteger;
                     samples.Add(new PersistedTelemetrySample(
                         ts, hwId, drive.Model, "Storage",
                         $"disk:{drive.DriveIndex}:nvme:mediaErrors", "NvmeMediaErrors",
-                        nvme.MediaErrors.Value, "errors", nvme.DataSource));
+                        nvme.MediaErrors.Value, approximate ? "errors (approximate)" : "errors (exact)", nvme.DataSource));
                 }
             }
         }

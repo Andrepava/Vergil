@@ -179,7 +179,7 @@ export function TemperatureHistoryChart({
             <StatusBadge
               label={
                 hasAnyValidPoints
-                  ? t('common.samplesCount', { count: formatNumberLocale(validSampleCount, 0, locale) })
+                  ? t(primaryStats ? 'common.samplesCount' : 'chart.plottedValues', { count: formatNumberLocale(validSampleCount, 0, locale) })
                   : t('common.unavailable')
               }
               tone={hasAnyValidPoints ? 'normal' : 'neutral'}

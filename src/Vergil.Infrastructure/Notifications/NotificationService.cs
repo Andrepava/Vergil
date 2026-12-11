@@ -139,11 +139,9 @@ public sealed class NotificationService : INotificationService
 
                     if (_settings.SsdTempEnabled)
                     {
-                        // NVMe CriticalWarning bit 1 (0x02): controller reports temperature exceeded critical threshold.
-                        bool nvmeControllerTempCritical = disk.NvmeHealth is not null
-                            && disk.NvmeHealth.CriticalWarningAvailability == MetricAvailabilityState.Available
-                            && disk.NvmeHealth.CriticalWarning.HasValue
-                            && (disk.NvmeHealth.CriticalWarning.Value & 0x02) != 0;
+                        // NVMe CriticalWarning bit 1 covers either an over- or under-temperature threshold.
+                        bool? controllerWarning = disk.NvmeHealth is { CriticalWarningAvailability: MetricAvailabilityState.Available,
+                            CriticalWarning: byte warning } ? (warning & 0x02) != 0 : null;
 
                         changed |= EvaluateThermalMetricLocked(
                             key: $"thermal:ssd:{disk.DeviceId}",
@@ -156,10 +154,8 @@ public sealed class NotificationService : INotificationService
                             now: now,
                             verifiedCriticalLimitC: null,
                             verifiedCriticalLimitSource: null,
-                            deviceReportedCriticalThermal: nvmeControllerTempCritical,
-                            deviceReportedCriticalReason: nvmeControllerTempCritical
-                                ? "NVMe controller reported CriticalWarning temperature threshold bit (0x02)"
-                                : null);
+                            deviceReportedCriticalThermal: controllerWarning,
+                            isNvmeThreshold: true);
                     }
 
                     if (_settings.SmartWarningsEnabled)
@@ -382,11 +378,13 @@ public sealed class NotificationService : INotificationService
         DateTimeOffset now,
         double? verifiedCriticalLimitC = null,
         string? verifiedCriticalLimitSource = null,
-        bool deviceReportedCriticalThermal = false,
-        string? deviceReportedCriticalReason = null)
+        bool? deviceReportedCriticalThermal = false,
+        string? deviceReportedCriticalReason = null,
+        bool isNvmeThreshold = false)
     {
         // Strictly ignore unavailable, unsupported, access-denied, stale, or physically invalid sensor values.
-        if (!IsValidTemperatureMetric(metric, out double tempC))
+        bool hasTemperature = IsValidTemperatureMetric(metric, out double tempC);
+        if (!hasTemperature && !(isNvmeThreshold && deviceReportedCriticalThermal.HasValue))
         {
             return false;
         }
@@ -397,8 +395,8 @@ public sealed class NotificationService : INotificationService
             && verifiedCriticalLimitC.Value <= 150.0;
 
         bool exceedsVerifiedDeviceLimit = hasVerifiedLimit && tempC >= verifiedCriticalLimitC!.Value;
-        bool isVerifiedHardwareCritical = deviceReportedCriticalThermal || exceedsVerifiedDeviceLimit;
-        bool exceedsUserThreshold = tempC >= thresholdC;
+        bool isVerifiedHardwareCritical = deviceReportedCriticalThermal == true || exceedsVerifiedDeviceLimit;
+        bool exceedsUserThreshold = hasTemperature && tempC >= thresholdC;
 
         bool changed = false;
 
@@ -422,26 +420,37 @@ public sealed class NotificationService : INotificationService
                 }
 
                 double rounded = Math.Round(tempC, 1);
-                string limitDetail = exceedsVerifiedDeviceLimit
-                    ? $"{Math.Round(verifiedCriticalLimitC!.Value, 1):0.0} °C ({verifiedCriticalLimitSource ?? "device-reported thermal limit"})"
-                    : (deviceReportedCriticalReason ?? "verified device thermal warning");
+                var parameters = new Dictionary<string, string>(StringComparer.Ordinal) { ["device"] = deviceLabel };
+                if (hasTemperature)
+                    parameters["value"] = rounded.ToString("0.0", CultureInfo.InvariantCulture);
 
-                var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+                string criticalMessageKey;
+                string criticalMessage;
+                if (isNvmeThreshold)
                 {
-                    ["device"] = deviceLabel,
-                    ["value"] = rounded.ToString("0.0", CultureInfo.InvariantCulture),
-                    ["limit"] = limitDetail
-                };
+                    criticalMessageKey = hasTemperature ? "notif.nvmeTemperature.measured" : "notif.nvmeTemperature.controller";
+                    criticalMessage = $"{deviceLabel}: the NVMe controller reports a temperature threshold condition."
+                        + (hasTemperature ? $" Measured temperature: {rounded:0.0} °C." : "");
+                }
+                else
+                {
+                    string limitDetail = exceedsVerifiedDeviceLimit
+                        ? $"{Math.Round(verifiedCriticalLimitC!.Value, 1):0.0} °C ({verifiedCriticalLimitSource ?? "device-reported thermal limit"})"
+                        : (deviceReportedCriticalReason ?? "verified device thermal warning");
+                    parameters["limit"] = limitDetail;
+                    criticalMessageKey = "notif.thermalHardwareCritical.message";
+                    criticalMessage = $"{deviceLabel} reached {rounded:0.0} °C and triggered a verified device thermal condition: {limitDetail}.";
+                }
 
                 AddNotificationLocked(
                     notificationKey: criticalKey,
                     titleKey: "notif.thermalHardwareCritical.title",
-                    messageKey: "notif.thermalHardwareCritical.message",
+                    messageKey: criticalMessageKey,
                     parameters: parameters,
                     category: NotificationCategory.Thermal,
                     severity: NotificationSeverity.Critical,
                     title: $"{deviceLabel}: device-reported critical thermal condition",
-                    message: $"{deviceLabel} reached {rounded:0.0} °C and triggered a verified device thermal condition: {limitDetail}.",
+                    message: criticalMessage,
                     createdAtUtc: now,
                     recordActivity: true);
                 changed = true;
@@ -450,7 +459,7 @@ public sealed class NotificationService : INotificationService
         else if (criticalState.IsActive)
         {
             bool belowVerifiedLimitHysteresis = !hasVerifiedLimit || tempC <= verifiedCriticalLimitC!.Value - ThermalHysteresisC;
-            if (!deviceReportedCriticalThermal && belowVerifiedLimitHysteresis)
+            if (deviceReportedCriticalThermal == false && belowVerifiedLimitHysteresis)
             {
                 criticalState.IsActive = false;
             }
@@ -487,7 +496,7 @@ public sealed class NotificationService : INotificationService
                 changed = true;
             }
         }
-        else if (state.IsActive && tempC <= thresholdC - ThermalHysteresisC)
+        else if (hasTemperature && state.IsActive && tempC <= thresholdC - ThermalHysteresisC)
         {
             state.IsActive = false;
         }

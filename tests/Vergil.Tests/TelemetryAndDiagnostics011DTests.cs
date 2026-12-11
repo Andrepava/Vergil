@@ -346,9 +346,105 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
     }
 
     [Fact]
+    public async Task DashboardGpuHistory_ReopenedMixedBucketsKeepSeparateRawSamplePopulations()
+    {
+        const string id = "gpu:pnp:fixture_a";
+        const string roleKey = "gpu:dedicated:temperature";
+        string adapterKey = TelemetryHistoryTracker.GetGpuAdapterSensorKey(id, "temperature");
+        long bucket = DateTimeOffset.UtcNow.AddMinutes(-25).ToUnixTimeSeconds() / 300 * 300;
+        DateTimeOffset start = DateTimeOffset.FromUnixTimeSeconds(bucket);
+        string path = CreateDbPath("mixed-history.db");
+        using (var store = new SqlitePersistenceStore(path))
+        {
+            foreach (var (minute, legacy, verified) in new (int, double?, double?)[]
+                     { (0, 40, null), (5, 50, 70), (6, 60, 80), (10, null, 90) })
+            {
+                var ts = start.AddMinutes(minute);
+                var rows = new List<PersistedTelemetrySample>();
+                if (legacy.HasValue) rows.Add(new(ts, "old-role", "Legacy", "DedicatedGpu", roleKey, "Temperature", legacy.Value, "°C", "fixture"));
+                if (verified.HasValue) rows.Add(new(ts, id, "Adapter A", "DedicatedGpu", adapterKey, "Temperature", verified.Value, "°C", "fixture"));
+                store.EnqueueTelemetryBatch(ts, rows);
+            }
+            await store.FlushAsync();
+        }
+
+        using var reopened = new SqlitePersistenceStore(path);
+        var hist = reopened.QueryPersistedHistory("24h");
+        Assert.True(hist.IsAvailable);
+        Assert.Equal(new double?[] { 40, 55, null }, hist.Points.Select(p => p.DedicatedGpuTemperature));
+        Assert.Equal(new double?[] { null, 75, 90 }, hist.Points.Select(p => p.GpuTemperaturesByDeviceId?.GetValueOrDefault(id)));
+        Assert.Equal(hist.Points.Select(p => p.DedicatedGpuTemperature), hist.Points.Select(p => p.PrimaryGpuTemperature));
+        Assert.Equal(50d, hist.Stats["gpu:primary:temperature"].Avg);
+        var legacyStats = hist.Stats[roleKey];
+        Assert.True(legacyStats.IsLegacyRoleAggregate);
+        Assert.Equal((3, 40d, 50d, 60d), (legacyStats.ValidSampleCount, legacyStats.Min, legacyStats.Avg, legacyStats.Max));
+        var adapterStats = hist.Stats[adapterKey];
+        Assert.Equal((3, 70d, 80d, 90d), (adapterStats.ValidSampleCount, adapterStats.Min, adapterStats.Avg, adapterStats.Max));
+        var tracker = new TelemetryHistoryTracker();
+        var metadata = reopened.QueryPersistedHistory("1h");
+        tracker.HydrateFromPersistedPoints(reopened.LoadRecentHistoryPoints(TimeSpan.FromHours(1)),
+            metadata.IntegratedGpuName, metadata.DedicatedGpuName, metadata.PrimaryGpuName, metadata.GpuNamesByDeviceId);
+        var session = tracker.QueryRange("1h");
+        Assert.Equal(50d, session.Stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey("unverified-history:role:dedicated", "temperature")].Avg);
+        Assert.Equal(80d, session.Stats[adapterKey].Avg);
+
+        const string replacementId = "gpu:pnp:fixture_b";
+        const string legacyId = "unverified-history:role:dedicated";
+        var replacement = BuildGpuTelemetry(replacementId, "Adapter B", GpuAdapterKind.Dedicated, 45, 50,
+            start.AddMinutes(11), @"PCI\FIXTURE_B", "0000:01:00.0");
+        foreach (var (minute, value) in new (int, double?)[] { (11, 45), (12, 47), (13, null), (14, 55) })
+        {
+            var ts = start.AddMinutes(minute);
+            replacement = replacement with
+            {
+                Temperature = replacement.Temperature with
+                {
+                    Timestamp = ts, Value = value,
+                    Availability = value.HasValue ? MetricAvailabilityState.Available : MetricAvailabilityState.TemporarilyUnavailable
+                }
+            };
+            tracker.RecordSample(ts, null, null, replacement.Temperature, null, null,
+                dedicatedGpuTemperature: replacement.Temperature, dedicatedGpuName: replacement.Name,
+                primaryGpuName: replacement.Name, gpus: [replacement]);
+        }
+
+        var liveRange = tracker.QueryRange("1h");
+        Assert.True(liveRange.IsAvailable);
+        Assert.False(liveRange.IsPersisted);
+        Assert.False(liveRange.Stats[roleKey].IsLegacyRoleAggregate);
+        Assert.Equal("Adapter A", liveRange.Stats[adapterKey].HardwareName);
+        string replacementKey = TelemetryHistoryTracker.GetGpuAdapterSensorKey(replacementId, "temperature");
+        Assert.Equal("Adapter B", liveRange.Stats[replacementKey].HardwareName);
+
+        void CheckSeries(string seriesId, double?[] expected)
+        {
+            Assert.Equal(expected, liveRange.Points.Select(p => p.GpuTemperaturesByDeviceId?.GetValueOrDefault(seriesId)));
+            var values = expected.OfType<double>().ToArray();
+            var stats = liveRange.Stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey(seriesId, "temperature")];
+            Assert.Equal((values.Length, values.Min(), Math.Round(values.Average(), 2), values.Max(), expected[^1]),
+                (stats.ValidSampleCount, stats.Min, stats.Avg, stats.Max, stats.Current));
+        }
+        CheckSeries(legacyId,      [40, null, 50, 60, null, null, null, null, null, null]);
+        CheckSeries(id,            [null, null, 70, 80, null, 90, null, null, null, null]);
+        CheckSeries(replacementId, [null, null, null, null, null, null, 45, 47, null, 55]);
+
+        // The rendered integration test supplies a fresh temporary file for this actual session response.
+        if (Environment.GetEnvironmentVariable("VERGIL_TEST_DASHBOARD_HISTORY") is { Length: > 0 } output)
+        {
+            var options = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+            options.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
+            using var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write);
+            System.Text.Json.JsonSerializer.Serialize(file, new
+            {
+                history = liveRange, snapshot = BuildBaseSnapshot(start.AddMinutes(14), gpus: [replacement])
+            }, options);
+        }
+    }
+
+    [Fact]
     public async Task V19_IndependentSessionAndPersistedHistories_DeviceReplacement_AndLegacyPreservation()
     {
-        DateTimeOffset t1 = new(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+        DateTimeOffset t1 = DateTimeOffset.UtcNow.AddMinutes(-45);
         DateTimeOffset t2 = t1.AddMinutes(5);
         DateTimeOffset t3 = t1.AddMinutes(10);
 
@@ -999,6 +1095,96 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
         Assert.False(completeSingleTel.HasIncompleteBatteryCoverage);
         var (singlePassedVerdict, _, _) = DiagnosticsService.EvaluateBatteryHealth(completeSingleTel, singleInv);
         Assert.Equal(DiagnosticCheckStatus.Passed, singlePassedVerdict);
+    }
+
+    [Fact]
+    public async Task NvmePrecision_SqliteReopenPreservesRawBoundaryAndLegacyUnqualifiedRows()
+    {
+        var ts = DateTimeOffset.UtcNow.AddMinutes(-10);
+        var info = new PhysicalDriveInfo("disk:0", 0, "Test drive", "SSD", "NVMe", 1000000, "NVMe");
+        string path = CreateDbPath("precision.db");
+        const ulong boundary = 1UL << 53;
+        using (var store = new SqlitePersistenceStore(path))
+        {
+            foreach (ulong count in new[] { 7UL, boundary, boundary + 1 })
+            {
+                var parsed = AdvancedSensorProvider.ParseNvmeHealthInfoLog(BuildNvmeHealthLog(mediaErrorsLow: count))!;
+                Assert.Equal(count > boundary, parsed.MediaErrorsIsApproximate);
+                var drive = BuildDrive(info, ts, ToElevatedReading(0, parsed));
+                var rows = TelemetryPersistenceExtractor.ExtractValidatedSamples(BuildBaseSnapshot(ts, drives: [drive]));
+                var row = Assert.Single(rows, r => r.MetricType == "NvmeMediaErrors");
+                Assert.Equal(count > boundary ? "errors (approximate)" : "errors (exact)", row.Unit);
+                store.EnqueueTelemetryBatch(ts, rows);
+                ts = ts.AddMinutes(1);
+            }
+            store.EnqueueTelemetryBatch(ts, [new(ts, "fixture", "Legacy", "Storage", "disk:0:nvme:mediaErrors",
+                "NvmeMediaErrors", boundary, "errors", "Legacy NVMe")]);
+            await store.FlushAsync();
+        }
+
+        using var reopened = new SqlitePersistenceStore(path);
+        Assert.True(reopened.IsHealthy, reopened.LastError);
+        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Mode=ReadOnly");
+        conn.Open();
+        using var query = conn.CreateCommand();
+        query.CommandText = "SELECT value, unit FROM telemetry_samples WHERE metric_type='NvmeMediaErrors' ORDER BY timestamp_ms";
+        using var reader = query.ExecuteReader();
+        var rowsRead = new List<(double, string)>();
+        while (reader.Read()) rowsRead.Add((reader.GetDouble(0), reader.GetString(1)));
+        Assert.Equal(new (double, string)[] { (7, "errors (exact)"), (boundary, "errors (exact)"),
+            (boundary, "errors (approximate)"), (boundary, "errors") }, rowsRead);
+    }
+
+    [Fact]
+    public void NvmeThermalPolicy_BitOnlyRecoveryCooldownAndIndependentSettings()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var info = new PhysicalDriveInfo("disk:0", 0, "Test drive", "SSD", "NVMe", 1000000, "NVMe");
+        PhysicalDriveTelemetry Drive(byte flags, ushort kelvin) => BuildDrive(info, now, ToElevatedReading(0,
+            AdvancedSensorProvider.ParseNvmeHealthInfoLog(BuildNvmeHealthLog(criticalWarning: flags, compositeKelvin: kelvin))!));
+        var settings = NotificationSettings.Default with { SsdTempEnabled = true, SmartWarningsEnabled = false,
+            SsdTempThresholdC = 60, CooldownSeconds = 300 };
+        var service = new NotificationService(settings, clock: () => now);
+        var clear = Drive(0, 0);
+        var bit = Drive(2, 0);
+        void Observe(PhysicalDriveTelemetry drive) => service.EvaluateTelemetry(BuildBaseSnapshot(now, drives: [drive]));
+        Observe(clear);
+        Observe(clear with { Temperature = clear.Temperature with { Availability = MetricAvailabilityState.Available, Value = double.NaN } });
+        Assert.Empty(service.GetSnapshot().Items);
+        Observe(bit);
+        var alert = Assert.Single(service.GetSnapshot().Items);
+        Assert.Equal(NotificationCategory.Thermal, alert.Category);
+        Assert.Equal("notif.nvmeTemperature.controller", alert.MessageKey);
+        Assert.False(alert.Parameters.ContainsKey("value"));
+        Assert.DoesNotContain("°C", alert.Message);
+        var diagnosis = RunSingleSyncDiagnostic(CreateDiagnosticsServiceWithSnapshot(BuildBaseSnapshot(now, drives: [bit])), DiagnosticCheckIds.StorageHealthSmart);
+        Assert.Contains(diagnosis.Findings, f => f.Detail.Contains("over or under temperature"));
+        now = now.AddSeconds(400);
+        Observe(bit with { NvmeHealth = null });
+        Observe(bit);
+        Assert.Single(service.GetSnapshot().Items);
+        Observe(clear);
+        Observe(Drive(2, 340));
+        Assert.Equal("notif.nvmeTemperature.measured", service.GetSnapshot().Items[0].MessageKey);
+        Assert.True(service.GetSnapshot().Items[0].Parameters.ContainsKey("value"));
+        Observe(clear);
+        Observe(bit);
+        Assert.Equal(2, service.GetSnapshot().Items.Count);
+
+        var thermal = new NotificationService(settings, clock: () => now);
+        void Numeric(ushort kelvin) => thermal.EvaluateTelemetry(BuildBaseSnapshot(now, drives: [Drive(0, kelvin)]));
+        Numeric(340);
+        now = now.AddSeconds(400);
+        Numeric(331); // 58 C: within the hysteresis band.
+        Numeric(340);
+        Assert.Single(thermal.GetSnapshot().Items);
+        Numeric(325);
+        Numeric(340);
+        Assert.Equal(2, thermal.GetSnapshot().Items.Count);
+
+        var smartOnly = new NotificationService(settings with { SsdTempEnabled = false, SmartWarningsEnabled = true }, clock: () => now);
+        smartOnly.EvaluateTelemetry(BuildBaseSnapshot(now, drives: [Drive(4, 340)]));
+        Assert.Equal(NotificationCategory.Storage, Assert.Single(smartOnly.GetSnapshot().Items).Category);
     }
 
     [Fact]
