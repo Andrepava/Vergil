@@ -105,7 +105,7 @@ export function HardwarePage({
   }));
 
   const visibleTabs = snapshot
-    ? localizedTabs.filter((tab) => tab.id !== 'power' || hasBattery || activeTab === 'power')
+    ? localizedTabs.filter((tab) => tab.id !== 'power' || hasBattery || snapshot.battery.presenceUnknown || activeTab === 'power')
     : localizedTabs;
 
   return (

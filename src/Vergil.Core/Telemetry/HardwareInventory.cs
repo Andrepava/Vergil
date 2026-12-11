@@ -62,7 +62,8 @@ public sealed record GpuDeviceInfo(
     uint? PciDeviceId = null,
     uint? PciSubsystemId = null,
     bool HasVerifiedIdentity = false,
-    string? PersistentHardwareId = null);
+    string? PersistentHardwareId = null,
+    bool IdentityConflict = false);
 
 /// <summary>
 /// Canonical GPU session and verified persistent hardware identity helpers shared across
@@ -104,6 +105,13 @@ public static class GpuIdentityKey
 
         persistentHardwareId = string.Empty;
         return false;
+    }
+
+    public static IEnumerable<string> IdentityClaims(string? pnp, string? bus, string? uuid = null)
+    {
+        if (TryBuildPersistentHardwareId(pnp, null, null, null, null, out var pnpKey)) yield return pnpKey;
+        if (TryBuildPersistentHardwareId(null, bus, null, null, null, out var busKey)) yield return busKey;
+        if (TryBuildPersistentHardwareId(null, null, null, null, uuid, out var uuidKey)) yield return uuidKey;
     }
 
     public static string BuildSessionHardwareId(string? luid, int fallbackIndex)
@@ -179,7 +187,8 @@ public sealed record BatteryInventory(
     string? Chemistry,
     double? DesignCapacityMWh,
     bool IsRelativeCapacity = false,
-    int BatteryCount = 0);
+    int BatteryCount = 0,
+    bool PresenceUnknown = false);
 
 public sealed record NetworkAdapterInfo(
     string DeviceId,

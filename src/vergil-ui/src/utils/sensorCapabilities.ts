@@ -1,4 +1,4 @@
-import type { CoolingTelemetry, CpuTelemetry, GpuTelemetry, TelemetryMetric } from '../types/telemetry';
+import type { BatteryDeviceTelemetry, CoolingTelemetry, CpuTelemetry, GpuTelemetry, PhysicalDriveTelemetry, TelemetryMetric } from '../types/telemetry';
 
 /**
  * Capability-aware hardware rendering rules.
@@ -131,4 +131,22 @@ export function getCoolingCapabilitySummary(cooling: CoolingTelemetry) {
     supportedFans,
     unsupportedFans
   };
+}
+
+export function storageEvidence(drive: Pick<PhysicalDriveTelemetry, 'windowsHealthStatus' | 'nvmeHealth' | 'isNvme'>) {
+  return {
+    windowsStatus: drive.windowsHealthStatus ?? null,
+    controllerStatus: drive.nvmeHealth ? (drive.nvmeHealth.isPartialCoverage ? 'partial' : 'available')
+      : drive.isNvme ? 'unavailable' : null
+  } as const;
+}
+
+export function batteryPackStatusLabel(pack: Pick<BatteryDeviceTelemetry, 'observationFailed' | 'chargeState'>) {
+  if (pack.observationFailed) return 'common.unavailable';
+  switch (pack.chargeState) {
+    case 'Charging': return 'hw.power.packCharging';
+    case 'Discharging': return 'hw.power.packDischarging';
+    case 'Idle': return 'hw.power.packIdle';
+    default: return 'common.unknown';
+  }
 }

@@ -161,35 +161,13 @@ internal sealed class GpuMonitor
         bool isHybridGpuSystem = hasIntegrated && hasDedicated;
 
         var gpus = new List<GpuDeviceInfo>(discovered.Count);
-        var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < discovered.Count; i++)
         {
             var g = discovered[i];
             string note = BuildLimitationNote(g.Kind, isHybridGpuSystem);
 
-            string? verifiedPersistentId = null;
-            bool hasVerified = false;
-            string stableId;
-
-            if (GpuIdentityKey.TryBuildPersistentHardwareId(g.PnpDeviceId, g.PciBusId, g.PciVendorId, g.PciDeviceId, adapterUuid: null, out string candidatePersistent)
-                && usedIds.Add(candidatePersistent))
-            {
-                stableId = candidatePersistent;
-                verifiedPersistentId = candidatePersistent;
-                hasVerified = true;
-            }
-            else
-            {
-                stableId = GpuIdentityKey.BuildSessionHardwareId(g.Luid, i);
-                if (!usedIds.Add(stableId))
-                {
-                    stableId = $"{stableId}:{i}";
-                    usedIds.Add(stableId);
-                }
-            }
-
             gpus.Add(new GpuDeviceInfo(
-                DeviceId: stableId,
+                DeviceId: GpuIdentityKey.BuildSessionHardwareId(g.Luid, i),
                 Name: g.Name,
                 Vendor: g.Vendor,
                 AdapterKind: g.Kind,
@@ -204,12 +182,34 @@ internal sealed class GpuMonitor
                 PciBusId: g.PciBusId,
                 PciVendorId: g.PciVendorId,
                 PciDeviceId: g.PciDeviceId,
-                PciSubsystemId: g.PciSubsystemId,
-                HasVerifiedIdentity: hasVerified,
-                PersistentHardwareId: verifiedPersistentId));
+                PciSubsystemId: g.PciSubsystemId));
         }
 
-        return (gpus, isHybridGpuSystem);
+        lock (_identitySync) _sessionVerifiedPersistentIds.Clear();
+        return (AssignInventoryIdentities(gpus), isHybridGpuSystem);
+    }
+
+    internal static IReadOnlyList<GpuDeviceInfo> AssignInventoryIdentities(IReadOnlyList<GpuDeviceInfo> candidates)
+    {
+        var duplicates = candidates.SelectMany(g => GpuIdentityKey.IdentityClaims(g.PnpDeviceId, g.PciBusId))
+            .GroupBy(key => key).Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet();
+        return candidates.Select((gpu, index) =>
+        {
+            bool conflict = GpuIdentityKey.IdentityClaims(gpu.PnpDeviceId, gpu.PciBusId).Any(duplicates.Contains);
+            string? persistent = GpuIdentityKey.TryBuildPersistentHardwareId(gpu.PnpDeviceId, gpu.PciBusId,
+                gpu.PciVendorId, gpu.PciDeviceId, null, out var key) && !conflict ? key : null;
+            bool uniqueLuid = gpu.Luid is not null && candidates.Count(other =>
+                string.Equals(other.Luid, gpu.Luid, StringComparison.OrdinalIgnoreCase)) == 1;
+            return gpu with
+            {
+                DeviceId = persistent ?? (uniqueLuid ? GpuIdentityKey.BuildSessionHardwareId(gpu.Luid, index)
+                    : $"gpu:session:instance:{Guid.NewGuid():N}"),
+                Luid = uniqueLuid ? gpu.Luid : null,
+                HasVerifiedIdentity = persistent is not null,
+                PersistentHardwareId = persistent,
+                IdentityConflict = conflict
+            };
+        }).ToArray();
     }
 
     internal static string BuildStableDeviceId(
@@ -421,6 +421,10 @@ internal sealed class GpuMonitor
                 ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:fan", "FanSpeed", elev.FanSpeedRpm, "RPM", timestamp, elev.DataSource, 0, 20000, fanMissingState, fanReason)
                 : BuildUnavailableVendorMetric(gpu, "fan", "FanSpeed", "RPM", timestamp, fanMissingState, fanReason);
 
+            if (ambiguityNote is not null)
+            {
+                lock (_identitySync) _sessionVerifiedPersistentIds.Remove(gpu.DeviceId);
+            }
             var (persistentHardwareId, resolvedPnp, resolvedPciBus, resolvedUuid) = ResolveCanonicalPersistentIdentity(gpu, elev, inventory);
             bool hasVerifiedPersistentId = !string.IsNullOrWhiteSpace(persistentHardwareId);
 
@@ -464,8 +468,10 @@ internal sealed class GpuMonitor
         string? resolvedPciBus = gpu.PciBusId ?? elev?.PciBusId;
         string? resolvedUuid = elev?.AdapterUuid;
 
+        if (gpu.IdentityConflict) return (null, resolvedPnp, resolvedPciBus, null);
+
         // 1. Inventory already established a verified persistent hardware identity at discovery: keep it canonical.
-        if (GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.PersistentHardwareId))
+        if (gpu.HasVerifiedIdentity && GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.PersistentHardwareId))
         {
             return (gpu.PersistentHardwareId!.Trim().ToLowerInvariant(), resolvedPnp, resolvedPciBus, resolvedUuid);
         }
@@ -473,11 +479,6 @@ internal sealed class GpuMonitor
         if (gpu.HasVerifiedIdentity && GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.DeviceId))
         {
             return (gpu.DeviceId.Trim().ToLowerInvariant(), resolvedPnp, resolvedPciBus, resolvedUuid);
-        }
-
-        if (GpuIdentityKey.TryBuildPersistentHardwareId(gpu.PnpDeviceId, gpu.PciBusId, gpu.PciVendorId, gpu.PciDeviceId, adapterUuid: null, out string invPersistent))
-        {
-            return (invPersistent, resolvedPnp, resolvedPciBus, resolvedUuid);
         }
 
         // 2. Session-local inventory adapter enriched mid-session by a reliably matched elevated provider reading:
@@ -509,6 +510,12 @@ internal sealed class GpuMonitor
                     // unless an upgrade from lower-priority key shouldn't split persisted history; keep first verified key.
                     if (_sessionVerifiedPersistentIds.TryGetValue(gpu.DeviceId, out var existing))
                     {
+                        if (Different(existing.PnpDeviceId, resolvedPnp) || Different(existing.PciBusId, resolvedPciBus)
+                            || Different(existing.AdapterUuid, resolvedUuid))
+                        {
+                            _sessionVerifiedPersistentIds.Remove(gpu.DeviceId);
+                            return (null, resolvedPnp, resolvedPciBus, resolvedUuid);
+                        }
                         return (
                             existing.PersistentId,
                             resolvedPnp ?? existing.PnpDeviceId,
@@ -551,6 +558,26 @@ internal sealed class GpuMonitor
             return (null, null);
         }
 
+        if (gpu.IdentityConflict)
+            return (null, "Conflicting inventory identity. Vendor readings cannot be attributed to this adapter.");
+
+        var (match, note) = FindElevatedCandidate(readings, gpu, allInventory);
+        if (match is null) return (null, note);
+        var claims = GpuIdentityKey.IdentityClaims(match.PnpDeviceId, match.PciBusId, match.AdapterUuid).ToHashSet();
+        if (HasContradictingHardwareId(gpu, match)
+            || allInventory.Any(other => !ReferenceEquals(other, gpu) &&
+                (GpuIdentityKey.IdentityClaims(other.PnpDeviceId, other.PciBusId).Any(claims.Contains)
+                 || ReferenceEquals(FindElevatedCandidate(readings, other, allInventory).Match, match)))
+            || readings.Any(other => !ReferenceEquals(other, match) &&
+                GpuIdentityKey.IdentityClaims(other.PnpDeviceId, other.PciBusId, other.AdapterUuid).Any(claims.Contains)))
+            return (null, "Conflicting provider identity. Vendor readings cannot be attributed to this adapter.");
+
+        return (match, null);
+    }
+
+    private static (ElevatedGpuSensorReading? Match, string? AmbiguityNote) FindElevatedCandidate(
+        IReadOnlyList<ElevatedGpuSensorReading> readings, GpuDeviceInfo gpu, IReadOnlyList<GpuDeviceInfo> allInventory)
+    {
         // Tier 1: Exact PnP Device Instance ID match
         if (!string.IsNullOrWhiteSpace(gpu.PnpDeviceId))
         {
@@ -650,6 +677,9 @@ internal sealed class GpuMonitor
         return (null, null);
     }
 
+    private static bool Different(string? first, string? second) =>
+        first is not null && second is not null && !string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
+
     private static bool HasContradictingHardwareId(GpuDeviceInfo gpu, ElevatedGpuSensorReading reading)
     {
         if (!string.IsNullOrWhiteSpace(gpu.PnpDeviceId)
@@ -666,7 +696,8 @@ internal sealed class GpuMonitor
             return true;
         }
 
-        return false;
+        return (gpu.PciVendorId.HasValue && reading.PciVendorId.HasValue && gpu.PciVendorId != reading.PciVendorId)
+            || (gpu.PciDeviceId.HasValue && reading.PciDeviceId.HasValue && gpu.PciDeviceId != reading.PciDeviceId);
     }
 
     private static TelemetryMetric BuildUnavailableVendorMetric(
@@ -961,7 +992,8 @@ internal sealed class GpuMonitor
                 && w.PciDeviceId == current.PciDeviceId).ToList();
             if (dxgiCount == 1 && wmiMatches.Count == 1)
             {
-                return wmiMatches[0];
+                var match = wmiMatches[0];
+                return current.PciSubsystemId.HasValue && match.PciSubsystemId.HasValue && current.PciSubsystemId != match.PciSubsystemId ? null : match;
             }
             if (dxgiCount > 1 || wmiMatches.Count > 1)
             {
@@ -985,7 +1017,11 @@ internal sealed class GpuMonitor
             || current.Name.Contains(w.Name, StringComparison.OrdinalIgnoreCase)).ToList();
         if (dxgiNameCount == 1 && wmiNameMatches.Count == 1)
         {
-            return wmiNameMatches[0];
+            var match = wmiNameMatches[0];
+            if ((current.PciVendorId.HasValue && match.PciVendorId.HasValue && current.PciVendorId != match.PciVendorId)
+                || (current.PciDeviceId.HasValue && match.PciDeviceId.HasValue && current.PciDeviceId != match.PciDeviceId))
+                return null;
+            return match;
         }
 
         return null;

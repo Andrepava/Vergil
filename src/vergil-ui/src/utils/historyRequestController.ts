@@ -57,16 +57,12 @@ export function resolveGpuVerifiedPersistentId(
   gpu: GpuTelemetry,
   inv?: GpuDeviceInfo | null
 ): string | null {
-  if (isVerifiedPersistentGpuId(gpu.persistentHardwareId)) {
-    return gpu.persistentHardwareId!.trim().toLowerCase();
-  }
-  if (isVerifiedPersistentGpuId(inv?.persistentHardwareId)) {
-    return inv!.persistentHardwareId!.trim().toLowerCase();
-  }
-  if ((gpu.hasVerifiedPersistentIdentity || inv?.hasVerifiedIdentity) && isVerifiedPersistentGpuId(gpu.deviceId)) {
-    return gpu.deviceId.trim().toLowerCase();
-  }
-  return null;
+  if (!inv || inv.deviceId !== gpu.deviceId || inv.identityConflict) return null;
+  const discovered = inv.hasVerifiedIdentity ? inv.persistentHardwareId ?? inv.deviceId : null;
+  const sampled = gpu.hasVerifiedPersistentIdentity ? gpu.persistentHardwareId ?? gpu.deviceId : null;
+  if (discovered && sampled && discovered !== sampled) return null;
+  const key = sampled ?? discovered;
+  return isVerifiedPersistentGpuId(key) ? key!.trim().toLowerCase() : null;
 }
 
 /**
@@ -107,16 +103,17 @@ export function resolveSelectedGpuBinding(
   isRangeAvailable = true,
   sessionStats?: Record<string, MetricSessionStats>
 ) {
-  const selectedIdx = selectedDeviceId ? gpus.findIndex((g) => g.deviceId === selectedDeviceId) : 0;
-  const effectiveIdx = selectedIdx >= 0 ? selectedIdx : 0;
-  const gpu = gpus[effectiveIdx];
-  const inv =
-    invList.find((i) => i.deviceId === gpu.deviceId) ??
-    (gpu.pnpDeviceId ? invList.find((i) => i.pnpDeviceId === gpu.pnpDeviceId) : undefined) ??
-    (gpu.pciBusId ? invList.find((i) => i.pciBusId === gpu.pciBusId) : undefined) ??
-    invList[effectiveIdx] ??
-    invList[0];
-
+  const matches = gpus.filter(gpu => {
+    const inv = invList.find(item => item.deviceId === gpu.deviceId);
+    return selectedDeviceId !== null && (isVerifiedPersistentGpuId(selectedDeviceId)
+      ? resolveGpuVerifiedPersistentId(gpu, inv) === selectedDeviceId
+      : gpu.deviceId === selectedDeviceId);
+  });
+  if (matches.length !== 1) return null;
+  const gpu = matches[0];
+  const inventories = invList.filter(item => item.deviceId === gpu.deviceId);
+  if (inventories.length !== 1) return null;
+  const inv = inventories[0];
   const verifiedPersistentId = resolveGpuVerifiedPersistentId(gpu, inv);
   const hasVerifiedPersistentIdentity = verifiedPersistentId !== null;
   const persistedRange = isPersistedHistoryRange(selectedRange);

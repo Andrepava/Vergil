@@ -1651,7 +1651,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 pHwId.Value = s.HardwareId;
                 pHwName.Value = s.HardwareName;
                 pHwRole.Value = s.HardwareRole;
-                pSensorId.Value = s.SensorId;
+                // Pre-013D rows lack whole-inventory identity verification. Keep their stored keys intact.
+                pSensorId.Value = VerifiedStorageSensorId(s.SensorId);
                 pMetricType.Value = s.MetricType;
                 pVal.Value = s.Value;
                 pUnit.Value = s.Unit;
@@ -1757,6 +1758,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                         )
                         OR sensor_id LIKE 'gpu:adapter:%:temperature'
                         OR sensor_id LIKE 'gpu:adapter:%:utilization'
+                        OR sensor_id LIKE 'gpu:verified-adapter:%:temperature'
+                        OR sensor_id LIKE 'gpu:verified-adapter:%:utilization'
                       )
                     ORDER BY timestamp_ms ASC;
                     """;
@@ -1779,7 +1782,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                         {
                             continue;
                         }
-                        if (hwRole.Equals("IntegratedGpu", StringComparison.OrdinalIgnoreCase)) integratedAdapterIds.Add(keyId);
+                        if (sid.StartsWith("gpu:adapter:", StringComparison.Ordinal)) keyId = LegacyGpuSeriesPrefix + keyId;
+                        else if (hwRole.Equals("IntegratedGpu", StringComparison.OrdinalIgnoreCase)) integratedAdapterIds.Add(keyId);
                         else if (hwRole.Equals("DedicatedGpu", StringComparison.OrdinalIgnoreCase)) dedicatedAdapterIds.Add(keyId);
 
                         if (metricSuffix == "temperature")
@@ -1910,11 +1914,11 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             using (var adapterCmd = conn.CreateCommand())
             {
                 adapterCmd.CommandText = """
-                    SELECT hardware_id, hardware_name, hardware_role, MAX(timestamp_ms)
+                    SELECT hardware_id, hardware_name, hardware_role, sensor_id LIKE 'gpu:adapter:%' AS legacy, MAX(timestamp_ms)
                     FROM telemetry_samples
                     WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
-                      AND sensor_id LIKE 'gpu:adapter:%'
-                    GROUP BY hardware_id, hardware_role;
+                      AND (sensor_id LIKE 'gpu:verified-adapter:%' OR sensor_id LIKE 'gpu:adapter:%')
+                    GROUP BY hardware_id, hardware_role, legacy;
                     """;
                 adapterCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
                 adapterCmd.Parameters.AddWithValue("@end", endMs);
@@ -1927,8 +1931,13 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     // R1 (V-19): Only expose verified persistent hardware identities as cross-session per-adapter history.
                     if (TelemetryPersistenceExtractor.IsVerifiedPersistentGpuHardwareId(hwId))
                     {
-                        gpuNamesByDeviceId[hwId] = hwName;
-                        gpuRolesByDeviceId[hwId] = hwRole;
+                        if (reader.GetBoolean(3))
+                            gpuNamesByDeviceId[LegacyGpuSeriesPrefix + hwId] = $"Unverified historical series ({hwName})";
+                        else
+                        {
+                            gpuNamesByDeviceId[hwId] = hwName;
+                            gpuRolesByDeviceId[hwId] = hwRole;
+                        }
                     }
                 }
             }
@@ -2001,6 +2010,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                         )
                         OR sensor_id LIKE 'gpu:adapter:%:temperature'
                         OR sensor_id LIKE 'gpu:adapter:%:utilization'
+                        OR sensor_id LIKE 'gpu:verified-adapter:%:temperature'
+                        OR sensor_id LIKE 'gpu:verified-adapter:%:utilization'
                       )
                     GROUP BY b, sensor_id
                     ORDER BY b ASC;
@@ -2021,6 +2032,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                         {
                             continue;
                         }
+                        if (sid.StartsWith("gpu:adapter:", StringComparison.Ordinal)) adapterId = LegacyGpuSeriesPrefix + adapterId;
                         if (metricSuffix == "temperature")
                         {
                             if (!gpuTempsByBucket.TryGetValue(b, out var tMap))
@@ -2176,9 +2188,17 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         }
     }
 
+    private const string LegacyGpuSeriesPrefix = "unverified-history:";
+
+    private static string VerifiedStorageSensorId(string sensorId) =>
+        sensorId.StartsWith("gpu:adapter:", StringComparison.Ordinal)
+            ? "gpu:verified-adapter:" + sensorId["gpu:adapter:".Length..]
+            : sensorId;
+
     private static bool TryParseGpuAdapterSensorId(string sensorId, out string adapterId, out string metricSuffix)
     {
-        const string prefix = "gpu:adapter:";
+        string prefix = sensorId.StartsWith("gpu:verified-adapter:", StringComparison.Ordinal)
+            ? "gpu:verified-adapter:" : "gpu:adapter:";
         adapterId = string.Empty;
         metricSuffix = string.Empty;
         if (!sensorId.StartsWith(prefix, StringComparison.Ordinal))
@@ -2254,13 +2274,16 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         string? hardwareId = null,
         bool isLegacyRoleAggregate = false)
     {
+        string storageSensorId = hardwareId?.StartsWith(LegacyGpuSeriesPrefix, StringComparison.Ordinal) == true
+            ? dbSensorId.Replace("gpu:adapter:" + LegacyGpuSeriesPrefix, "gpu:adapter:", StringComparison.Ordinal)
+            : VerifiedStorageSensorId(dbSensorId);
         using var aggCmd = conn.CreateCommand();
         aggCmd.CommandText = """
             SELECT COUNT(*), MIN(value), AVG(value), MAX(value)
             FROM telemetry_samples
             WHERE sensor_id = @sid AND timestamp_ms >= @cutoff AND timestamp_ms <= @end;
             """;
-        aggCmd.Parameters.AddWithValue("@sid", dbSensorId);
+        aggCmd.Parameters.AddWithValue("@sid", storageSensorId);
         aggCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
         aggCmd.Parameters.AddWithValue("@end", endMs);
 
@@ -2297,7 +2320,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 ORDER BY timestamp_ms DESC
                 LIMIT 1;
                 """;
-            lastCmd.Parameters.AddWithValue("@sid", dbSensorId);
+            lastCmd.Parameters.AddWithValue("@sid", storageSensorId);
             lastCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
             lastCmd.Parameters.AddWithValue("@end", endMs);
             using var reader = lastCmd.ExecuteReader();

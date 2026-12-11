@@ -29,7 +29,9 @@ internal sealed class BatteryMonitor
         double? CycleCount,
         double? PowerRateW,
         bool HasUnknownOrUnsupportedRate,
-        uint PowerState);
+        uint? PowerState,
+        bool UnitsKnown = true,
+        string Source = BatteryIoctlSource);
 
     internal sealed record BatteryObservationFailure(
         string DeviceId,
@@ -48,132 +50,163 @@ internal sealed class BatteryMonitor
         bool EnumerationIncomplete,
         string? EnumerationFailureReason,
         IReadOnlyList<BatteryIoctlReading> ObservedDevices,
-        IReadOnlyList<BatteryObservationFailure> FailedDevices)
+        IReadOnlyList<BatteryObservationFailure> FailedDevices,
+        bool WmiPopulationUnverified = false,
+        bool WmiStaticPopulationComplete = false)
     {
         public bool HasIncompleteCoverage =>
-            EnumerationIncomplete
+            EnumerationIncomplete || WmiPopulationUnverified
             || FailedDevices.Count > 0
             || DetectedInterfaceCount > ObservedDevices.Count;
     }
 
-    public BatteryInventory DiscoverInventory()
+    private static readonly BatteryEnumerationSnapshot EmptyEnumeration = new(0, false, null, [], []);
+    private static readonly TimeSpan MetadataInterval = TimeSpan.FromSeconds(30);
+    private DateTimeOffset _nextUnknownProbe;
+    private BatteryMetadata? _metadata;
+    private int _knownWin32Count;
+    private DateTimeOffset _metadataReadAt;
+    private readonly Func<BatteryEnumerationSnapshot> _readInterfaces;
+    private readonly Func<BatteryEnumerationSnapshot> _readWmi;
+    private readonly Func<(bool Ok, NativeMethods.SystemPowerStatus Status)> _readPower;
+
+    internal sealed record BatteryMetadata(int Count, string? Name, string? Chemistry, double? DesignMWh, bool EnumerationComplete = true);
+    private readonly Func<BatteryMetadata> _readMetadata;
+
+    internal BatteryMonitor(Func<(bool, NativeMethods.SystemPowerStatus)>? readPower = null,
+        Func<BatteryEnumerationSnapshot>? readInterfaces = null, Func<BatteryEnumerationSnapshot>? readWmi = null,
+        Func<BatteryMetadata>? readMetadata = null)
     {
-        bool hasBattery = false;
-        if (NativeMethods.GetSystemPowerStatus(out var status))
-        {
-            // BatteryFlag == 128 means no system battery; 255 means unknown status.
-            hasBattery = (status.BatteryFlag & 128) == 0 && status.BatteryFlag != 255;
-        }
-
-        string? name = null;
-        string? chemistry = null;
-        double? designMWh = null;
-        bool isRelative = false;
-        int batteryCount = 0;
-
-        if (hasBattery)
-        {
-            BatteryEnumerationSnapshot enumeration = QueryAllBatteryIoctls();
-            IReadOnlyList<BatteryIoctlReading> ioctls = enumeration.ObservedDevices;
-            batteryCount = Math.Max(enumeration.DetectedInterfaceCount, ioctls.Count + enumeration.FailedDevices.Count);
-
-            if (!enumeration.HasIncompleteCoverage && ioctls.Count == 1)
-            {
-                var single = ioctls[0];
-                isRelative = single.IsCapacityRelative;
-                // V-20: Only populate DesignCapacityMWh when BATTERY_CAPACITY_RELATIVE is NOT set!
-                designMWh = !single.IsCapacityRelative ? single.DesignCapacityRaw : null;
-                chemistry = DecodeIoctlChemistry(single.Chemistry);
-            }
-            else if (ioctls.Count >= 1)
-            {
-                isRelative = ioctls.Any(b => b.IsCapacityRelative);
-                // R2: Only sum design capacity when enumeration is complete and all detected packs are absolute mWh.
-                if (!enumeration.HasIncompleteCoverage && !isRelative && ioctls.All(b => b.DesignCapacityRaw.HasValue))
-                {
-                    designMWh = ioctls.Sum(b => b.DesignCapacityRaw!.Value);
-                }
-                chemistry = DecodeIoctlChemistry(ioctls.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.Chemistry))?.Chemistry);
-            }
-
-            try
-            {
-                using var searcher = new ManagementObjectSearcher("SELECT Name, Chemistry, DesignCapacity FROM Win32_Battery");
-                int wmiCount = 0;
-                foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
-                {
-                    using (obj)
-                    {
-                        wmiCount++;
-                        name ??= obj["Name"]?.ToString()?.Trim();
-                        if (string.IsNullOrWhiteSpace(chemistry) && obj["Chemistry"] is ushort chemCode)
-                        {
-                            string decoded = DecodeWmiChemistry(chemCode);
-                            if (decoded != "Unknown")
-                            {
-                                chemistry = decoded;
-                            }
-                        }
-                        if (!designMWh.HasValue && !isRelative && !enumeration.HasIncompleteCoverage && ioctls.Count == 0 && obj["DesignCapacity"] is uint dc && dc > 0)
-                        {
-                            designMWh = dc;
-                        }
-                    }
-                }
-                batteryCount = Math.Max(batteryCount, wmiCount);
-            }
-            catch
-            {
-                // Optional WMI metadata.
-            }
-        }
-
-        return new BatteryInventory(
-            HasBattery: hasBattery,
-            DeviceId: hasBattery ? DeviceId : null,
-            Name: name,
-            Chemistry: chemistry,
-            DesignCapacityMWh: designMWh,
-            IsRelativeCapacity: isRelative,
-            BatteryCount: hasBattery ? Math.Max(1, batteryCount) : 0);
+        _readPower = readPower ?? (() => (NativeMethods.GetSystemPowerStatus(out var status), status));
+        _readInterfaces = readInterfaces ?? QueryAllBatteryIoctls;
+        _readWmi = readWmi ?? ReadWmiBatteries;
+        _readMetadata = readMetadata ?? ReadBatteryMetadata;
     }
 
-    public BatteryTelemetry Sample(BatteryInventory inventory, DateTimeOffset timestamp)
+    private static bool? Presence(bool ok, byte flag) =>
+        !ok || flag == 255 ? null : flag == 128 ? false : (flag & ~15) == 0 ? true : null;
+
+    public BatteryInventory DiscoverInventory()
     {
-        bool powerOk = NativeMethods.GetSystemPowerStatus(out var status);
-        if (!inventory.HasBattery)
+        var (ok, status) = _readPower();
+        bool? present = Presence(ok, status.BatteryFlag);
+        var now = DateTimeOffset.UtcNow;
+        _metadata = null;
+        _knownWin32Count = 0;
+        _nextUnknownProbe = DateTimeOffset.MinValue;
+        return AcquireInventory(present, 0, now, out _);
+    }
+
+    private BatteryEnumerationSnapshot ReadPacks()
+    {
+        var native = _readInterfaces();
+        return native.DetectedInterfaceCount == 0 && !native.HasIncompleteCoverage ? _readWmi() : native;
+    }
+
+    private BatteryInventory AcquireInventory(bool? presence, int previousCount, DateTimeOffset now,
+        out BatteryEnumerationSnapshot enumeration)
+    {
+        if (presence == false)
         {
-            return BuildTelemetry(inventory, powerOk, status, Array.Empty<BatteryIoctlReading>(), timestamp);
+            _metadata = null;
+            _knownWin32Count = 0;
+            _nextUnknownProbe = DateTimeOffset.MinValue;
+            enumeration = EmptyEnumeration;
+            return new(false, null, null, null, null);
         }
 
-        BatteryEnumerationSnapshot enumeration = QueryAllBatteryIoctls();
-        double? wmiDesign = null;
-        double? wmiFull = null;
-        double? wmiCycles = null;
-        double? wmiRateW = null;
-
-        // Only query fallback root\WMI single-battery classes when zero interfaces were detected and
-        // enumeration did not fail on a multi-battery system (never mixing unattributed WMI values with partial IOCTLs).
-        if (enumeration.DetectedInterfaceCount == 0
-            && !enumeration.HasIncompleteCoverage
-            && inventory.BatteryCount <= 1
-            && !inventory.IsRelativeCapacity)
+        enumeration = ReadPacks();
+        bool refresh = _metadata is null || now - _metadataReadAt >= MetadataInterval;
+        if (refresh)
         {
-            wmiDesign = QueryRootWmiUInt("BatteryStaticData", "DesignedCapacity");
-            wmiFull = QueryRootWmiUInt("BatteryFullChargedCapacity", "FullChargedCapacity");
-            wmiCycles = QueryRootWmiUInt("BatteryCycleCount", "CycleCount");
-            var (wmiChargeMw, wmiDischargeMw) = QueryRootWmiBatteryRates();
-            if (wmiChargeMw.HasValue && wmiChargeMw.Value > 0)
+            _metadata = _readMetadata();
+            _knownWin32Count = _metadata.EnumerationComplete ? _metadata.Count : Math.Max(_knownWin32Count, _metadata.Count);
+            _metadataReadAt = now;
+        }
+        var metadata = _metadata!;
+        var packs = enumeration.ObservedDevices;
+        if (packs.Count > 0) presence = true;
+        _nextUnknownProbe = presence is null ? now + MetadataInterval : DateTimeOffset.MinValue;
+        if (metadata.Count > 0) presence = true;
+
+        // A fresh Win32 census can corroborate the population after a WMI query fails.
+        // Between censuses require a completed static-data sweep identifying every observed pack too.
+        bool populationCorroborated = metadata.EnumerationComplete && metadata.Count > 0 && metadata.Count == packs.Count
+            && (refresh || (packs.Count >= previousCount && enumeration.WmiStaticPopulationComplete));
+        if (enumeration.WmiPopulationUnverified && populationCorroborated)
+            enumeration = enumeration with { WmiPopulationUnverified = false };
+
+        int count = Math.Max(_knownWin32Count, Math.Max(enumeration.DetectedInterfaceCount,
+            packs.Count + enumeration.FailedDevices.Count));
+        if (enumeration.HasIncompleteCoverage || (packs.Count == 0 && metadata.Count == 0))
+            count = Math.Max(count, previousCount);
+
+        return BuildInventory(presence, count, enumeration, metadata, refresh);
+    }
+
+    private static BatteryInventory BuildInventory(bool? presence, int count,
+        BatteryEnumerationSnapshot enumeration, BatteryMetadata metadata, bool freshMetadata)
+    {
+        var packs = enumeration.ObservedDevices;
+        bool singleMetadata = metadata.EnumerationComplete && metadata.Count == 1 && count == 1;
+        double? design = singleMetadata && (packs.Count == 0 || freshMetadata || !enumeration.HasIncompleteCoverage)
+            ? metadata.DesignMWh : null;
+        if (packs.Count > 0 && !enumeration.HasIncompleteCoverage && packs.Count == count
+            && packs.All(p => p.UnitsKnown && !p.IsCapacityRelative && p.DesignCapacityRaw is > 0 and <= 1_000_000))
+            design = packs.Sum(p => p.DesignCapacityRaw!.Value);
+
+        bool relative = packs.Any(p => p.IsCapacityRelative);
+        return new BatteryInventory(
+            HasBattery: presence == true,
+            DeviceId: presence == true ? DeviceId : null,
+            Name: singleMetadata ? metadata.Name : null,
+            Chemistry: DecodeIoctlChemistry(packs.FirstOrDefault(p => p.Chemistry is not null)?.Chemistry)
+                ?? (singleMetadata ? metadata.Chemistry : null),
+            DesignCapacityMWh: relative ? null : design,
+            IsRelativeCapacity: relative,
+            BatteryCount: presence == true ? Math.Max(1, count) : count,
+            PresenceUnknown: presence is null);
+    }
+
+    private static BatteryMetadata ReadBatteryMetadata()
+    {
+        int count = 0;
+        try
+        {
+            using var searcher = new ManagementObjectSearcher("SELECT Name, Chemistry, DesignCapacity FROM Win32_Battery");
+            using var rows = searcher.Get();
+            string? name = null, chemistry = null;
+            double? design = null;
+            foreach (ManagementObject row in rows.OfType<ManagementObject>())
             {
-                wmiRateW = wmiChargeMw.Value / 1000.0;
+                using (row)
+                {
+                    count++;
+                    name = row["Name"] as string;
+                    chemistry = row["Chemistry"] is ushort code ? DecodeWmiChemistry(code) : null;
+                    design = row["DesignCapacity"] is uint capacity and > 0 and <= 1_000_000 ? capacity : null;
+                }
             }
-            else if (wmiDischargeMw.HasValue && wmiDischargeMw.Value > 0)
-            {
-                wmiRateW = -(wmiDischargeMw.Value / 1000.0);
-            }
+            return count == 1 ? new(count, name, chemistry, design) : new(count, null, null, null);
+        }
+        catch (ManagementException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (COMException) { }
+        return new(count, null, null, null, EnumerationComplete: false);
+    }
+
+    public BatteryTelemetry Sample(BatteryInventory inventory, DateTimeOffset timestamp, out BatteryInventory current)
+    {
+        var (ok, status) = _readPower();
+        bool? present = Presence(ok, status.BatteryFlag);
+        if (present is null && timestamp < _nextUnknownProbe)
+        {
+            current = inventory.HasBattery || inventory.PresenceUnknown ? inventory : inventory with { PresenceUnknown = true };
+            return BuildTelemetry(current, ok, status, EmptyEnumeration, timestamp);
         }
 
-        return BuildTelemetry(inventory, powerOk, status, enumeration, timestamp, wmiDesign, wmiFull, wmiCycles, wmiRateW);
+        current = AcquireInventory(present, inventory.BatteryCount, timestamp, out var enumeration);
+        return BuildTelemetry(current, ok, status, enumeration, timestamp);
     }
 
     internal static BatteryTelemetry BuildTelemetry(
@@ -181,11 +214,7 @@ internal sealed class BatteryMonitor
         bool powerOk,
         NativeMethods.SystemPowerStatus status,
         IReadOnlyList<BatteryIoctlReading> ioctlDevices,
-        DateTimeOffset timestamp,
-        double? wmiFallbackDesignMWh = null,
-        double? wmiFallbackFullMWh = null,
-        double? wmiFallbackCycles = null,
-        double? wmiFallbackPowerRateW = null) =>
+        DateTimeOffset timestamp) =>
         BuildTelemetry(
             inventory,
             powerOk,
@@ -196,11 +225,7 @@ internal sealed class BatteryMonitor
                 EnumerationFailureReason: null,
                 ObservedDevices: ioctlDevices,
                 FailedDevices: Array.Empty<BatteryObservationFailure>()),
-            timestamp,
-            wmiFallbackDesignMWh,
-            wmiFallbackFullMWh,
-            wmiFallbackCycles,
-            wmiFallbackPowerRateW);
+            timestamp);
 
     /// <summary>
     /// V-20 &amp; R2: Deterministic battery telemetry builder honoring BATTERY_CAPACITY_RELATIVE, unknown-value sentinels,
@@ -212,11 +237,7 @@ internal sealed class BatteryMonitor
         bool powerOk,
         NativeMethods.SystemPowerStatus status,
         BatteryEnumerationSnapshot enumeration,
-        DateTimeOffset timestamp,
-        double? wmiFallbackDesignMWh = null,
-        double? wmiFallbackFullMWh = null,
-        double? wmiFallbackCycles = null,
-        double? wmiFallbackPowerRateW = null)
+        DateTimeOffset timestamp)
     {
         string acStatus = powerOk
             ? status.ACLineStatus switch
@@ -229,30 +250,34 @@ internal sealed class BatteryMonitor
 
         if (!inventory.HasBattery)
         {
-            const string desktopReason = "No compatible battery hardware detected (desktop or AC-only system).";
+            string desktopReason = inventory.PresenceUnknown ? "Battery presence is currently unknown."
+                : "No compatible battery hardware detected (desktop or AC-only system).";
+            var availability = inventory.PresenceUnknown ? MetricAvailabilityState.TemporarilyUnavailable : MetricAvailabilityState.Unsupported;
             return new BatteryTelemetry(
                 HasBattery: false,
                 AcAdapterStatus: acStatus,
-                ChargeState: "NotPresent",
-                ChargePercent: TelemetryMetric.Unavailable(DeviceId, "battery:charge", "BatteryCharge", "%", timestamp, PowerStatusSource, MetricAvailabilityState.Unsupported, desktopReason),
-                DesignCapacity: TelemetryMetric.Unavailable(DeviceId, "battery:capacity:design", "BatteryCapacity", "mWh", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
-                FullChargeCapacity: TelemetryMetric.Unavailable(DeviceId, "battery:capacity:full", "BatteryCapacity", "mWh", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
-                BatteryWear: TelemetryMetric.Unavailable(DeviceId, "battery:wear", "BatteryWear", "%", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
-                ChargeCycles: TelemetryMetric.Unavailable(DeviceId, "battery:cycles", "BatteryCycles", "cycles", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
-                EstimatedRemainingTime: TelemetryMetric.Unavailable(DeviceId, "battery:remainingTime", "BatteryRemainingTime", "s", timestamp, PowerStatusSource, MetricAvailabilityState.Unsupported, desktopReason),
-                PowerRate: TelemetryMetric.Unavailable(DeviceId, "battery:power", "Power", "W", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
+                ChargeState: inventory.PresenceUnknown ? "Unknown" : "NotPresent",
+                ChargePercent: TelemetryMetric.FromReading(DeviceId, "battery:charge", "BatteryCharge",
+                    inventory.PresenceUnknown && powerOk && status.BatteryLifePercent <= 100 ? status.BatteryLifePercent : null,
+                    "%", timestamp, PowerStatusSource, 0, 100, availability, desktopReason),
+                DesignCapacity: TelemetryMetric.Unavailable(DeviceId, "battery:capacity:design", "BatteryCapacity", "mWh", timestamp, BatteryIoctlSource, availability, desktopReason),
+                FullChargeCapacity: TelemetryMetric.Unavailable(DeviceId, "battery:capacity:full", "BatteryCapacity", "mWh", timestamp, BatteryIoctlSource, availability, desktopReason),
+                BatteryWear: TelemetryMetric.Unavailable(DeviceId, "battery:wear", "BatteryWear", "%", timestamp, BatteryIoctlSource, availability, desktopReason),
+                ChargeCycles: TelemetryMetric.Unavailable(DeviceId, "battery:cycles", "BatteryCycles", "cycles", timestamp, BatteryIoctlSource, availability, desktopReason),
+                EstimatedRemainingTime: TelemetryMetric.Unavailable(DeviceId, "battery:remainingTime", "BatteryRemainingTime", "s", timestamp, PowerStatusSource, availability, desktopReason),
+                PowerRate: TelemetryMetric.Unavailable(DeviceId, "battery:power", "Power", "W", timestamp, BatteryIoctlSource, availability, desktopReason),
                 IsRelativeCapacity: false,
                 MeasurementLimitationNote: null,
                 Devices: Array.Empty<BatteryDeviceTelemetry>(),
                 DetectedBatteryCount: 0,
                 ObservedBatteryCount: 0,
-                HasIncompleteBatteryCoverage: false);
+                HasIncompleteBatteryCoverage: false, PresenceUnknown: inventory.PresenceUnknown);
         }
 
         IReadOnlyList<BatteryIoctlReading> ioctlDevices = enumeration.ObservedDevices;
         int detectedCount = Math.Max(
             Math.Max(enumeration.DetectedInterfaceCount, ioctlDevices.Count + enumeration.FailedDevices.Count),
-            inventory.BatteryCount > 1 ? inventory.BatteryCount : 0);
+            inventory.BatteryCount);
         int observedCount = ioctlDevices.Count;
         bool hasIncompleteCoverage = enumeration.HasIncompleteCoverage
             || (detectedCount > 0 && detectedCount > observedCount);
@@ -262,8 +287,8 @@ internal sealed class BatteryMonitor
         var deviceTelemetries = new List<BatteryDeviceTelemetry>(ioctlDevices.Count + enumeration.FailedDevices.Count);
         foreach (BatteryIoctlReading dev in ioctlDevices)
         {
-            string capUnit = dev.IsCapacityRelative ? "relative" : "mWh";
-            double maxCapValid = dev.IsCapacityRelative ? 100_000_000 : 1_000_000;
+            string capUnit = !dev.UnitsKnown ? "unknown" : dev.IsCapacityRelative ? "relative" : "mWh";
+            double maxCapValid = !dev.UnitsKnown ? uint.MaxValue - 1d : dev.IsCapacityRelative ? 100_000_000 : 1_000_000;
 
             double? devChargePct = ComputeCompatibleRatioPercent(
                 numerator: dev.RemainingCapacityRaw,
@@ -283,16 +308,16 @@ internal sealed class BatteryMonitor
                 denominatorDeviceId: dev.DeviceId,
                 isWearRatio: true);
 
-            string devChargeState = DetermineChargeState(powerOk, status, devChargePct, dev.PowerState);
-            string rateMissingReason = dev.IsCapacityRelative
+            string devChargeState = PackChargeState(dev.PowerState);
+            string rateMissingReason = !dev.UnitsKnown ? "Capacity and rate units are unknown." : dev.IsCapacityRelative
                 ? "Battery firmware reports relative capacity units (BATTERY_CAPACITY_RELATIVE); absolute power rate (W) is unsupported."
                 : (dev.HasUnknownOrUnsupportedRate
-                    ? "Battery firmware reported BATTERY_UNKNOWN_RATE (0x80000000); instantaneous power rate is unavailable."
+                    ? "The provider did not report a supported instantaneous power rate."
                     : "Instantaneous battery charge/discharge power is not exposed.");
 
             var devPowerMetric = dev.IsCapacityRelative || !dev.PowerRateW.HasValue
-                ? TelemetryMetric.Unavailable(dev.DeviceId, $"{dev.DeviceId}:power", "Power", "W", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, rateMissingReason)
-                : TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:power", "Power", dev.PowerRateW, "W", timestamp, BatteryIoctlSource, -500, 500, MetricAvailabilityState.Unsupported, rateMissingReason);
+                ? TelemetryMetric.Unavailable(dev.DeviceId, $"{dev.DeviceId}:power", "Power", "W", timestamp, dev.Source, MetricAvailabilityState.Unsupported, rateMissingReason)
+                : TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:power", "Power", dev.PowerRateW, "W", timestamp, dev.Source, -500, 500, MetricAvailabilityState.Unsupported, rateMissingReason);
 
             deviceTelemetries.Add(new BatteryDeviceTelemetry(
                 DeviceId: dev.DeviceId,
@@ -301,11 +326,11 @@ internal sealed class BatteryMonitor
                 IsRelativeCapacity: dev.IsCapacityRelative,
                 CapacityUnit: capUnit,
                 ChargeState: devChargeState,
-                ChargePercent: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:charge", "BatteryCharge", devChargePct, "%", timestamp, BatteryIoctlSource, 0, 100, MetricAvailabilityState.Unsupported, "Remaining and full-charge capacities are required to compute per-battery charge percentage."),
-                DesignCapacity: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:capacity:design", "BatteryCapacity", dev.DesignCapacityRaw, capUnit, timestamp, BatteryIoctlSource, 1, maxCapValid, MetricAvailabilityState.Unsupported, "Design capacity is not exposed by battery firmware."),
-                FullChargeCapacity: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:capacity:full", "BatteryCapacity", dev.FullChargeCapacityRaw, capUnit, timestamp, BatteryIoctlSource, 1, maxCapValid, MetricAvailabilityState.Unsupported, "Full charge capacity is not exposed by battery firmware."),
-                BatteryWear: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:wear", "BatteryWear", devWearPct, "%", timestamp, BatteryIoctlSource, 0, 100, MetricAvailabilityState.Unsupported, "Battery wear requires compatible design and full charge capacity readings from the same battery."),
-                ChargeCycles: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:cycles", "BatteryCycles", dev.CycleCount, "cycles", timestamp, BatteryIoctlSource, 1, 100_000, MetricAvailabilityState.Unsupported, "Battery cycle count is not exposed by ACPI firmware."),
+                ChargePercent: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:charge", "BatteryCharge", devChargePct, "%", timestamp, dev.Source, 0, 100, MetricAvailabilityState.Unsupported, "Remaining and full-charge capacities are required to compute per-battery charge percentage."),
+                DesignCapacity: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:capacity:design", "BatteryCapacity", dev.DesignCapacityRaw, capUnit, timestamp, dev.Source, 1, maxCapValid, MetricAvailabilityState.Unsupported, "Design capacity is not exposed by battery firmware."),
+                FullChargeCapacity: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:capacity:full", "BatteryCapacity", dev.FullChargeCapacityRaw, capUnit, timestamp, dev.Source, 1, maxCapValid, MetricAvailabilityState.Unsupported, "Full charge capacity is not exposed by battery firmware."),
+                BatteryWear: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:wear", "BatteryWear", devWearPct, "%", timestamp, dev.Source, 0, 100, MetricAvailabilityState.Unsupported, "Battery wear requires compatible design and full charge capacity readings from the same battery."),
+                ChargeCycles: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:cycles", "BatteryCycles", dev.CycleCount, "cycles", timestamp, dev.Source, 1, 100_000, MetricAvailabilityState.Unsupported, "Battery cycle count is not exposed by ACPI firmware."),
                 PowerRate: devPowerMetric,
                 ObservationFailed: false,
                 ObservationFailureReason: null));
@@ -340,7 +365,7 @@ internal sealed class BatteryMonitor
         else if (!hasIncompleteCoverage && observedCount == 1 && deviceTelemetries[0].ChargePercent.Availability == MetricAvailabilityState.Available)
         {
             systemChargePct = deviceTelemetries[0].ChargePercent.Value;
-            chargeSource = BatteryIoctlSource;
+            chargeSource = deviceTelemetries[0].ChargePercent.DataSource;
         }
 
         double? remainingSec = null;
@@ -349,18 +374,11 @@ internal sealed class BatteryMonitor
             remainingSec = status.BatteryLifeTime;
         }
 
-        uint? summaryPowerState = (!hasIncompleteCoverage && ioctlDevices.Count == 1) ? ioctlDevices[0].PowerState : null;
-        if (ioctlDevices.Count > 1 || (hasIncompleteCoverage && ioctlDevices.Count >= 1))
-        {
-            if (ioctlDevices.Any(d => (d.PowerState & NativeMethods.BatteryCharging) != 0))
-            {
-                summaryPowerState = NativeMethods.BatteryCharging;
-            }
-            else if (ioctlDevices.Any(d => (d.PowerState & NativeMethods.BatteryDischarging) != 0))
-            {
-                summaryPowerState = NativeMethods.BatteryDischarging;
-            }
-        }
+        // A complete set of agreeing pack observations can supply a fallback when Windows
+        // does not report a system charge state. A mixed or partial set cannot.
+        var packStates = deviceTelemetries.Select(d => d.ChargeState).Distinct().ToArray();
+        uint? summaryPowerState = !hasIncompleteCoverage && packStates.Length == 1
+            ? ioctlDevices[0].PowerState : null;
         string chargeState = DetermineChargeState(powerOk, status, systemChargePct, summaryPowerState);
 
         bool isRelativeSummary = false;
@@ -382,10 +400,17 @@ internal sealed class BatteryMonitor
         {
             // R2: Partial multi-battery or incomplete enumeration coverage MUST NEVER emit subset aggregates
             // as if they were complete system-wide capacity, wear, cycle, or power totals.
+            if (detectedCount == 1 && inventory.DesignCapacityMWh.HasValue)
+            {
+                // Refreshed inventory may independently establish a single Win32 battery's design.
+                summaryDesign = inventory.DesignCapacityMWh;
+                capSource = BatteryWmiSource;
+            }
             isRelativeSummary = ioctlDevices.Any(d => d.IsCapacityRelative);
             summaryCapUnit = isRelativeSummary ? "relative" : "mWh";
             summaryMissingState = MetricAvailabilityState.TemporarilyUnavailable;
             string detail = enumeration.EnumerationFailureReason
+                ?? (enumeration.WmiPopulationUnverified ? "A battery WMI query failed before pack coverage was established." : null)
                 ?? $"Observed {observedCount} of {Math.Max(detectedCount, observedCount + enumeration.FailedDevices.Count)} detected battery pack(s); {enumeration.FailedDevices.Count} pack(s) could not be queried.";
             capUnavailableReason = $"Partial battery observation coverage ({detail}): aggregate system capacity is withheld so an observed subset is not presented as complete.";
             wearUnavailableReason = $"Partial battery observation coverage ({detail}): aggregate system wear is withheld; inspect individual observed packs below.";
@@ -395,6 +420,8 @@ internal sealed class BatteryMonitor
         else if (observedCount == 1)
         {
             BatteryDeviceTelemetry single = deviceTelemetries[0];
+            capSource = single.DesignCapacity.DataSource;
+            powerSource = single.PowerRate.DataSource;
             isRelativeSummary = single.IsRelativeCapacity;
             summaryCapUnit = single.CapacityUnit;
             summaryDesign = single.DesignCapacity.Value;
@@ -414,27 +441,24 @@ internal sealed class BatteryMonitor
         else if (observedCount > 1)
         {
             var observedTelemetries = deviceTelemetries.Where(d => !d.ObservationFailed).ToList();
+            capSource = observedTelemetries[0].DesignCapacity.DataSource;
+            powerSource = observedTelemetries[0].PowerRate.DataSource;
             bool anyRelative = observedTelemetries.Any(d => d.IsRelativeCapacity);
             isRelativeSummary = anyRelative;
-            bool allAbsoluteWithCapacities = !anyRelative
-                && observedTelemetries.All(d =>
-                    d.DesignCapacity.Availability == MetricAvailabilityState.Available
-                    && d.FullChargeCapacity.Availability == MetricAvailabilityState.Available);
-
-            if (allAbsoluteWithCapacities)
+            bool allAbsolute = observedTelemetries.All(d => d.CapacityUnit == "mWh");
+            if (allAbsolute)
             {
-                summaryCapUnit = "mWh";
-                summaryDesign = observedTelemetries.Sum(d => d.DesignCapacity.Value!.Value);
-                summaryFull = observedTelemetries.Sum(d => d.FullChargeCapacity.Value!.Value);
-                summaryWear = ComputeCompatibleRatioPercent(
-                    summaryFull, "mWh", "system:aggregate",
-                    summaryDesign, "mWh", "system:aggregate",
-                    isWearRatio: true);
-                limitationNote = $"Multiple batteries detected ({observedTelemetries.Count}); aggregate absolute capacities (mWh) combine compatible packs alongside individual per-battery readings and system-wide power status.";
+                if (observedTelemetries.All(d => d.DesignCapacity.Availability == MetricAvailabilityState.Available))
+                    summaryDesign = observedTelemetries.Sum(d => d.DesignCapacity.Value!.Value);
+                if (observedTelemetries.All(d => d.FullChargeCapacity.Availability == MetricAvailabilityState.Available))
+                    summaryFull = observedTelemetries.Sum(d => d.FullChargeCapacity.Value!.Value);
+                summaryWear = ComputeCompatibleRatioPercent(summaryFull, "mWh", "system:aggregate",
+                    summaryDesign, "mWh", "system:aggregate", isWearRatio: true);
+                limitationNote = $"Multiple batteries detected ({observedTelemetries.Count}); totals require a compatible reading from every pack.";
             }
             else
             {
-                summaryCapUnit = anyRelative ? "relative" : "mWh";
+                summaryCapUnit = anyRelative ? "relative" : "unknown";
                 wearUnavailableReason = "Multiple batteries have relative or incomplete capacity measurements; aggregate capacity and wear cannot combine incompatible operands. Inspect individual battery details.";
                 limitationNote = $"Multiple batteries detected ({observedTelemetries.Count}) with relative or incomplete capacity metadata; incompatible pack measurements are kept strictly separate while system-wide charge and AC status remain active.";
             }
@@ -450,17 +474,10 @@ internal sealed class BatteryMonitor
         }
         else
         {
-            // Zero IOCTL batteries detected and enumeration was not incomplete: use WMI fallback only for single-battery absolute systems.
+            // Win32_Battery.DesignCapacity has documented mWh units. It is an independent
+            // inventory observation and cannot be an operand for wear from another provider.
             capSource = BatteryWmiSource;
-            powerSource = BatteryWmiSource;
-            summaryDesign = !inventory.IsRelativeCapacity ? (wmiFallbackDesignMWh ?? inventory.DesignCapacityMWh) : null;
-            summaryFull = !inventory.IsRelativeCapacity ? wmiFallbackFullMWh : null;
-            summaryWear = ComputeCompatibleRatioPercent(
-                summaryFull, "mWh", DeviceId,
-                summaryDesign, "mWh", DeviceId,
-                isWearRatio: true);
-            summaryCycles = wmiFallbackCycles;
-            summaryPowerW = wmiFallbackPowerRateW;
+            summaryDesign = inventory.DesignCapacityMWh;
             if (inventory.BatteryCount > 1)
             {
                 hasIncompleteCoverage = true;
@@ -468,7 +485,7 @@ internal sealed class BatteryMonitor
             }
         }
 
-        double maxSummaryCapValid = isRelativeSummary ? 100_000_000 : 1_000_000;
+        double maxSummaryCapValid = summaryCapUnit == "unknown" ? uint.MaxValue - 1d : isRelativeSummary ? 100_000_000 : 1_000_000;
 
         return new BatteryTelemetry(
             HasBattery: true,
@@ -525,6 +542,11 @@ internal sealed class BatteryMonitor
             return null;
         }
 
+        double maxCapacity = numeratorUnit == "relative" ? 100_000_000 : 1_000_000;
+        if (numeratorUnit is not ("relative" or "mWh") || numerator > maxCapacity || denominator > maxCapacity
+            || (isWearRatio && numerator <= 0) || (!isWearRatio && numerator > denominator))
+            return null;
+
         double ratio = numerator.Value / denominator.Value;
         double pct = isWearRatio
             ? (1.0 - ratio) * 100.0
@@ -555,15 +577,16 @@ internal sealed class BatteryMonitor
 
         if (hasInfo)
         {
-            if (bi.DesignedCapacity > 0 && bi.DesignedCapacity != NativeMethods.BatteryUnknownCapacity)
+            uint maxCapacity = isRelative ? 100_000_000u : 1_000_000u;
+            if (bi.DesignedCapacity > 0 && bi.DesignedCapacity <= maxCapacity)
             {
                 designRaw = bi.DesignedCapacity;
             }
-            if (bi.FullChargedCapacity > 0 && bi.FullChargedCapacity != NativeMethods.BatteryUnknownCapacity)
+            if (bi.FullChargedCapacity > 0 && bi.FullChargedCapacity <= maxCapacity)
             {
                 fullRaw = bi.FullChargedCapacity;
             }
-            if (bi.CycleCount > 0)
+            if (bi.CycleCount is > 0 and < uint.MaxValue)
             {
                 cycles = bi.CycleCount;
             }
@@ -576,12 +599,12 @@ internal sealed class BatteryMonitor
         double? remRaw = null;
         double? rateW = null;
         bool unknownRate = false;
-        uint powerState = 0;
+        uint? powerState = null;
 
         if (hasStatus)
         {
             powerState = bs.PowerState;
-            if (bs.Capacity != NativeMethods.BatteryUnknownCapacity)
+            if (hasInfo && bs.Capacity != NativeMethods.BatteryUnknownCapacity)
             {
                 remRaw = bs.Capacity;
             }
@@ -613,7 +636,19 @@ internal sealed class BatteryMonitor
             CycleCount: cycles,
             PowerRateW: rateW,
             HasUnknownOrUnsupportedRate: unknownRate,
-            PowerState: powerState);
+            PowerState: powerState, UnitsKnown: hasInfo);
+    }
+
+    private static string PackChargeState(uint? state)
+    {
+        if (state is null || (state.Value & ~0x0Fu) != 0) return "Unknown";
+        return (state.Value & (NativeMethods.BatteryCharging | NativeMethods.BatteryDischarging)) switch
+        {
+            NativeMethods.BatteryCharging => "Charging",
+            NativeMethods.BatteryDischarging => "Discharging",
+            0 => "Idle",
+            _ => "Unknown"
+        };
     }
 
     internal static string DetermineChargeState(
@@ -622,33 +657,14 @@ internal sealed class BatteryMonitor
         double? chargePct,
         uint? ioctlPowerState)
     {
-        if (ioctlPowerState.HasValue)
+        if (Presence(powerOk, status.BatteryFlag) == true)
         {
-            if ((ioctlPowerState.Value & NativeMethods.BatteryCharging) != 0) return "Charging";
-            if ((ioctlPowerState.Value & NativeMethods.BatteryDischarging) != 0) return "Discharging";
+            if ((status.BatteryFlag & 8) != 0) return "Charging";
+            if (status.ACLineStatus == 0) return "Discharging";
+            if (status.ACLineStatus == 1) return chargePct >= 99 ? "Full" : "Not Charging";
         }
 
-        if (!powerOk)
-        {
-            return "Unknown";
-        }
-
-        if ((status.BatteryFlag & 8) != 0)
-        {
-            return "Charging";
-        }
-
-        if (status.ACLineStatus == 0)
-        {
-            return "Discharging";
-        }
-
-        if (status.ACLineStatus == 1)
-        {
-            return chargePct >= 99 ? "Full" : "Not Charging";
-        }
-
-        return "Unknown";
+        return PackChargeState(ioctlPowerState);
     }
 
     /// <summary>
@@ -824,8 +840,8 @@ internal sealed class BatteryMonitor
                                     4,
                                     pOut,
                                     4,
-                                    out _,
-                                    IntPtr.Zero))
+                                    out uint tagBytes,
+                                    IntPtr.Zero) || tagBytes != 4)
                             {
                                 int tagErr = Marshal.GetLastWin32Error();
                                 return new BatteryInterfaceProbeOutcome(true, false, null, null, $"IOCTL_BATTERY_QUERY_TAG failed (Win32 error {tagErr}).");
@@ -852,8 +868,8 @@ internal sealed class BatteryMonitor
                                 (uint)Marshal.SizeOf<NativeMethods.BatteryQueryInformation>(),
                                 pOut,
                                 (uint)Marshal.SizeOf<NativeMethods.BatteryInformation>(),
-                                out _,
-                                IntPtr.Zero);
+                                out uint infoBytes,
+                                IntPtr.Zero) && infoBytes == Marshal.SizeOf<NativeMethods.BatteryInformation>();
                             if (hasInfo)
                             {
                                 bi = Marshal.PtrToStructure<NativeMethods.BatteryInformation>(pOut);
@@ -870,8 +886,8 @@ internal sealed class BatteryMonitor
                                 (uint)Marshal.SizeOf<NativeMethods.BatteryWaitStatus>(),
                                 pOut,
                                 (uint)Marshal.SizeOf<NativeMethods.BatteryStatus>(),
-                                out _,
-                                IntPtr.Zero);
+                                out uint statusBytes,
+                                IntPtr.Zero) && statusBytes == Marshal.SizeOf<NativeMethods.BatteryStatus>();
                             if (hasStatus)
                             {
                                 bs = Marshal.PtrToStructure<NativeMethods.BatteryStatus>(pOut);
@@ -910,53 +926,128 @@ internal sealed class BatteryMonitor
         }
     }
 
-    private static double? QueryRootWmiUInt(string className, string propertyName)
+    internal sealed record WmiBatteryRow(string Class, string? Instance, uint? Tag, uint? Capabilities = null,
+        uint? Capacity = null, uint? Cycles = null, uint? ChargeRate = null, uint? DischargeRate = null,
+        uint? PowerState = null);
+
+    private static BatteryEnumerationSnapshot ReadWmiBatteries()
     {
-        try
-        {
-            var scope = new ManagementScope(@"\\.\root\WMI");
-            scope.Connect();
-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery($"SELECT {propertyName} FROM {className}"));
-            foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
-            {
-                using (obj)
-                {
-                    object? raw = obj[propertyName];
-                    if (raw is uint u && u > 0) return u;
-                    if (raw is int i && i > 0) return i;
-                    if (raw is ulong ul && ul > 0) return ul;
-                }
-            }
-        }
-        catch
-        {
-            // Root\WMI battery classes may be unavailable under standard user privileges.
-        }
-        return null;
+        var scope = new ManagementScope(@"\\.\root\WMI");
+        return ReadWmiBatteries((name, properties) => ReadWmiRows(scope, name, properties));
     }
 
-    private static (double? ChargeMw, double? DischargeMw) QueryRootWmiBatteryRates()
+    internal static BatteryEnumerationSnapshot ReadWmiBatteries(Func<string, string, IEnumerable<WmiBatteryRow>> queryRows)
     {
-        try
+        var rows = new List<WmiBatteryRow>();
+        bool queryFailed = false;
+        bool staticQueryComplete = false;
+        foreach (var (name, properties) in new[] {
+            ("BatteryStaticData", "Capabilities, DesignedCapacity"),
+            ("BatteryFullChargedCapacity", "FullChargedCapacity"),
+            ("BatteryCycleCount", "CycleCount"),
+            ("BatteryStatus", "RemainingCapacity, ChargeRate, DischargeRate, Charging, Discharging")
+        })
         {
-            var scope = new ManagementScope(@"\\.\root\WMI");
-            scope.Connect();
-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT ChargeRate, DischargeRate FROM BatteryStatus"));
-            foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
+            int initialCount = rows.Count;
+            try
             {
-                using (obj)
+                rows.AddRange(queryRows(name, properties));
+                if (name == "BatteryStaticData") staticQueryComplete = true;
+            }
+            catch (ManagementException ex) when (rows.Count == initialCount
+                && ex.ErrorCode is ManagementStatus.InvalidClass or ManagementStatus.NotSupported)
+            {
+                // An unsupported class supplies no metric. Other classes can still enumerate the packs.
+            }
+            catch (ManagementException) { queryFailed = true; }
+            catch (UnauthorizedAccessException) { queryFailed = true; }
+            catch (COMException) { queryFailed = true; }
+        }
+        return JoinWmiBatteries(rows, queryFailed, staticQueryComplete);
+    }
+
+    private static IEnumerable<WmiBatteryRow> ReadWmiRows(ManagementScope scope, string name, string properties)
+    {
+        using var query = new ManagementObjectSearcher(scope,
+            new ObjectQuery($"SELECT InstanceName, Tag, Active, {properties} FROM {name}"));
+        using var result = query.Get();
+        foreach (ManagementObject row in result.OfType<ManagementObject>())
+        {
+            using (row)
+            {
+                if (row["Active"] is false) continue;
+                string? id = row["InstanceName"] as string;
+                object? Optional(string key)
                 {
-                    double? charge = obj["ChargeRate"] is int c && c > 0 ? c : (obj["ChargeRate"] is uint cu && cu > 0 ? cu : null);
-                    double? discharge = obj["DischargeRate"] is int d && d > 0 ? d : (obj["DischargeRate"] is uint du && du > 0 ? du : null);
-                    return (charge, discharge);
+                    try { return row[key]; }
+                    catch (ManagementException ex) when (ex.ErrorCode == ManagementStatus.NotFound) { return null; }
                 }
+                uint? Field(string key) => Optional(key) switch { uint u => u, int i when i >= 0 => (uint)i, _ => null };
+                uint? tag = Field("Tag");
+                yield return name switch
+                {
+                    "BatteryStaticData" => new(name, id, tag, Field("Capabilities"), Field("DesignedCapacity")),
+                    "BatteryFullChargedCapacity" => new(name, id, tag, Capacity: Field("FullChargedCapacity")),
+                    "BatteryCycleCount" => new(name, id, tag, Cycles: Field("CycleCount")),
+                    _ => new(name, id, tag, Capacity: Field("RemainingCapacity"), ChargeRate: Field("ChargeRate"),
+                        DischargeRate: Field("DischargeRate"), PowerState:
+                            WmiPackPowerState(Optional("Charging") as bool?, Optional("Discharging") as bool?))
+                };
             }
         }
-        catch
+    }
+
+    internal static uint? WmiPackPowerState(bool? charging, bool? discharging)
+    {
+        if (charging == true || discharging == true)
+            return (charging == true ? NativeMethods.BatteryCharging : 0)
+                | (discharging == true ? NativeMethods.BatteryDischarging : 0);
+        return charging == false && discharging == false ? 0u : null;
+    }
+
+    internal static BatteryEnumerationSnapshot JoinWmiBatteries(IReadOnlyList<WmiBatteryRow> rows,
+        bool queryFailed = false, bool staticPopulationComplete = false)
+    {
+        var packs = new List<BatteryIoctlReading>();
+        bool incomplete = rows.Any(r => string.IsNullOrWhiteSpace(r.Instance) || r.Tag is null or 0);
+        var groups = rows.Where(r => !string.IsNullOrWhiteSpace(r.Instance))
+            .GroupBy(r => r.Instance!, StringComparer.OrdinalIgnoreCase).OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
+        int count = 0;
+        foreach (var group in groups)
         {
-            // Optional WMI rate.
+            count++;
+            if (group.Any(r => r.Tag is null or 0) || group.Select(r => r.Tag).Distinct().Count() != 1)
+            {
+                incomplete = true;
+                continue;
+            }
+            WmiBatteryRow? Unique(string name)
+            {
+                var matches = group.Where(r => r.Class == name).ToArray();
+                return matches.Length == 1 ? matches[0] : null;
+            }
+            var info = Unique("BatteryStaticData");
+            staticPopulationComplete &= info is not null;
+            var status = Unique("BatteryStatus");
+            bool known = info?.Capabilities is uint capabilities && capabilities != uint.MaxValue;
+            bool relative = known && (info!.Capabilities & NativeMethods.BatteryCapacityRelative) != 0;
+            static uint? Capacity(uint? value) => value < uint.MaxValue ? value : null;
+            double? watts = null;
+            if (known && !relative && status is not null)
+            {
+                uint? charge = status.ChargeRate, discharge = status.DischargeRate;
+                if (charge is > 0 and < int.MaxValue && discharge is null or 0) watts = charge / 1000d;
+                if (discharge is > 0 and < int.MaxValue && charge is null or 0) watts = -discharge / 1000d;
+                if (charge == 0 && discharge == 0) watts = 0;
+            }
+            // Instance names and tags remain inside acquisition. Only a display ordinal leaves this method.
+            packs.Add(new BatteryIoctlReading($"battery:wmi:{count}", $"Battery #{count}", null,
+                info?.Capabilities ?? 0, relative, Capacity(info?.Capacity), Capacity(Unique("BatteryFullChargedCapacity")?.Capacity),
+                Capacity(status?.Capacity), Unique("BatteryCycleCount")?.Cycles, watts, !watts.HasValue,
+                status?.PowerState, known, BatteryWmiSource));
         }
-        return (null, null);
+        return new(count, incomplete, incomplete ? "Battery WMI instance identity was unavailable or inconsistent." : null,
+            packs, [], WmiPopulationUnverified: queryFailed, WmiStaticPopulationComplete: staticPopulationComplete);
     }
 
     private static string? DecodeIoctlChemistry(string? raw)

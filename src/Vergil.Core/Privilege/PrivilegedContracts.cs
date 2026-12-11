@@ -435,7 +435,9 @@ public sealed record ElevatedStorageSmartReading(
     double? NvmeAvailableSpareThresholdPercent = null,
     double? NvmePercentageUsed = null,
     double? NvmeMediaErrors = null,
-    bool NvmeMediaErrorsApproximate = false);
+    bool NvmeMediaErrorsApproximate = false,
+    string? TemperatureSource = null,
+    string? PowerOnHoursSource = null);
 
 public sealed record ElevatedFanReading(
     string DeviceName,

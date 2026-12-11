@@ -112,7 +112,9 @@ public sealed record PhysicalDriveTelemetry(
     TelemetryMetric TotalDataRead,
     TelemetryMetric TotalDataWritten,
     IReadOnlyList<SmartAttributeTelemetry> SmartAttributes,
-    NvmeHealthTelemetry? NvmeHealth = null);
+    NvmeHealthTelemetry? NvmeHealth = null,
+    string? WindowsHealthStatus = null,
+    bool IsNvme = false);
 
 public sealed record LogicalVolumeTelemetry(
     string VolumeId,
@@ -172,7 +174,8 @@ public sealed record BatteryTelemetry(
     IReadOnlyList<BatteryDeviceTelemetry>? Devices = null,
     int DetectedBatteryCount = 0,
     int ObservedBatteryCount = 0,
-    bool HasIncompleteBatteryCoverage = false);
+    bool HasIncompleteBatteryCoverage = false,
+    bool PresenceUnknown = false);
 
 public sealed record NetworkInterfaceTelemetry(
     string DeviceId,

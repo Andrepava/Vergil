@@ -31,14 +31,17 @@ public static class TelemetryPersistenceExtractor
         // (PnP Device Instance ID, PCI Bus+ID, or vendor Adapter UUID) is established.
         // Adapters identified only by session-local LUID, enumeration index, name, or role retain independent
         // live monitoring and in-memory session history without risking false cross-session attribution.
-        foreach (GpuTelemetry gpu in snapshot.Gpus)
+        var inventory = snapshot.Inventory.Gpus.ToLookup(g => g.DeviceId, StringComparer.OrdinalIgnoreCase);
+        var owners = snapshot.Gpus.Select(gpu =>
         {
-            GpuDeviceInfo? inv = snapshot.Inventory.Gpus.FirstOrDefault(g => g.DeviceId.Equals(gpu.DeviceId, StringComparison.OrdinalIgnoreCase));
-            if (!TryBuildVerifiedPersistentGpuHardwareId(gpu, inv, out string stableHwId))
-            {
-                continue;
-            }
-
+            var matches = inventory[gpu.DeviceId];
+            var inv = matches.Count() == 1 ? matches.First() : null;
+            return (Gpu: gpu, Id: TryBuildVerifiedPersistentGpuHardwareId(gpu, inv, out var key) ? key : null);
+        }).Where(candidate => candidate.Id is not null).ToLookup(candidate => candidate.Id!);
+        foreach (var group in owners.Where(group => group.Count() == 1))
+        {
+            var gpu = group.First().Gpu;
+            string stableHwId = group.Key;
             string roleLabel = gpu.AdapterKind switch
             {
                 GpuAdapterKind.Integrated => "IntegratedGpu",
@@ -235,35 +238,16 @@ public static class TelemetryPersistenceExtractor
         GpuDeviceInfo? inv,
         out string persistentHardwareId)
     {
-        // 1. Prefer the canonical persistent hardware identity assigned by GpuMonitor / inventory.
-        if (GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.PersistentHardwareId))
-        {
-            persistentHardwareId = gpu.PersistentHardwareId!.Trim().ToLowerInvariant();
-            return true;
-        }
-
-        if (GpuIdentityKey.IsVerifiedPersistentHardwareId(inv?.PersistentHardwareId))
-        {
-            persistentHardwareId = inv!.PersistentHardwareId!.Trim().ToLowerInvariant();
-            return true;
-        }
-
-        // 2. Accept an already-canonical verified persistent DeviceId explicitly marked verified.
-        if ((gpu.HasVerifiedPersistentIdentity || inv?.HasVerifiedIdentity == true)
-            && GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.DeviceId))
-        {
-            persistentHardwareId = gpu.DeviceId.Trim().ToLowerInvariant();
-            return true;
-        }
-
-        // 3. Fallback solely to the shared canonical GpuIdentityKey builder (no independent key formatting).
-        return GpuIdentityKey.TryBuildPersistentHardwareId(
-            pnpDeviceId: !string.IsNullOrWhiteSpace(gpu.PnpDeviceId) ? gpu.PnpDeviceId : inv?.PnpDeviceId,
-            pciBusId: !string.IsNullOrWhiteSpace(gpu.PciBusId) ? gpu.PciBusId : inv?.PciBusId,
-            pciVendorId: inv?.PciVendorId,
-            pciDeviceId: inv?.PciDeviceId,
-            adapterUuid: !string.IsNullOrWhiteSpace(gpu.AdapterUuid) ? gpu.AdapterUuid : null,
-            out persistentHardwareId);
+        persistentHardwareId = string.Empty;
+        if (inv is null || inv.IdentityConflict || inv.DeviceId != gpu.DeviceId) return false;
+        string? discovered = inv.HasVerifiedIdentity ? inv.PersistentHardwareId ?? inv.DeviceId : null;
+        string? sampled = gpu.HasVerifiedPersistentIdentity ? gpu.PersistentHardwareId ?? gpu.DeviceId : null;
+        if (discovered is not null && sampled is not null &&
+            !string.Equals(discovered, sampled, StringComparison.OrdinalIgnoreCase)) return false;
+        string? accepted = sampled ?? discovered;
+        if (!GpuIdentityKey.IsVerifiedPersistentHardwareId(accepted)) return false;
+        persistentHardwareId = accepted!.Trim().ToLowerInvariant();
+        return true;
     }
 
     public static bool IsVerifiedPersistentGpuHardwareId(string? hardwareId) =>

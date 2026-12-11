@@ -120,8 +120,9 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
             () => new CoolingTelemetry(Array.Empty<CoolingSensorTelemetry>(), Array.Empty<CoolingSensorTelemetry>(), "Cooling sensor read failed."),
             ref sensorErrorCount);
 
+        var batteryInventory = inventory.Battery;
         BatteryTelemetry battery = SafeCollect(
-            () => _batteryMonitor.Sample(inventory.Battery, now),
+            () => _batteryMonitor.Sample(inventory.Battery, now, out batteryInventory),
             () => new BatteryTelemetry(
                 inventory.Battery.HasBattery, "Unknown", "Unknown",
                 TelemetryMetric.Unavailable("battery:0", "battery:charge", "BatteryCharge", "%", now, "BatteryMonitor", MetricAvailabilityState.Error),
@@ -130,8 +131,10 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
                 TelemetryMetric.Unavailable("battery:0", "battery:wear", "BatteryWear", "%", now, "BatteryMonitor", MetricAvailabilityState.Error),
                 TelemetryMetric.Unavailable("battery:0", "battery:cycles", "BatteryCycles", "cycles", now, "BatteryMonitor", MetricAvailabilityState.Error),
                 TelemetryMetric.Unavailable("battery:0", "battery:remainingTime", "BatteryRemainingTime", "s", now, "BatteryMonitor", MetricAvailabilityState.Error),
-                TelemetryMetric.Unavailable("battery:0", "battery:power", "Power", "W", now, "BatteryMonitor", MetricAvailabilityState.Error)),
+                TelemetryMetric.Unavailable("battery:0", "battery:power", "Power", "W", now, "BatteryMonitor", MetricAvailabilityState.Error),
+                PresenceUnknown: !inventory.Battery.HasBattery),
             ref sensorErrorCount);
+        inventory = inventory with { Battery = batteryInventory };
 
         NetworkTelemetry network = SafeCollect(
             () => _networkMonitor.Sample(now, ref sensorErrorCount),

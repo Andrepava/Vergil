@@ -8,7 +8,7 @@ import {
   resolveRangeMetricStats,
   resolveSelectedGpuBinding
 } from '../src/utils/historyRequestController.ts';
-import { getCoolingCapabilitySummary, getGpuCapabilitySummary } from '../src/utils/sensorCapabilities.ts';
+import { batteryPackStatusLabel, getCoolingCapabilitySummary, getGpuCapabilitySummary, storageEvidence } from '../src/utils/sensorCapabilities.ts';
 import type {
   CoolingTelemetry,
   GpuDeviceInfo,
@@ -381,6 +381,11 @@ describe('Task 011D-R1 R1 — Frontend GPU Selection Identity Consistency', () =
     assert.equal(bindB.hasVerifiedPersistentIdentity, false);
     assert.equal(bindB.adapterTempAccessor(pts[0]), 48);
     assert.equal(bindB.adapterTempStats?.current, 48);
+    assert.equal(resolveSelectedGpuBinding([gpus[0]], invList, idA, pts, stats), null);
+    assert.equal(resolveSelectedGpuBinding(gpus, [invList[1]], idA, pts, stats), null);
+    assert.equal(resolveSelectedGpuBinding(gpus, [{ ...invList[0], identityConflict: true }], idA, pts, stats), null);
+    // A range response contains all adapters. The accessor retains the identity captured for this series.
+    assert.equal(bindA.adapterTempAccessor(makePoint(pts[0].timestamp, 55, { [idB]: 48 })), null);
   });
 
   it('011D-R2 R1: uses stable session deviceId on session ranges and canonical persistentHardwareId on persisted ranges', () => {
@@ -640,4 +645,22 @@ describe('Task 011D-R2 R2 — Selected-Range Statistics Isolation', () => {
     assert.equal(cpu24h?.current, null);
     assert.equal(cpu24h?.lastKnownValue, 47);
   });
+});
+
+it('displays the Windows status independently of NVMe log coverage', () => {
+  assert.deepEqual(storageEvidence({ windowsHealthStatus: 'Healthy', isNvme: true }), {
+    windowsStatus: 'Healthy', controllerStatus: 'unavailable'
+  });
+  assert.deepEqual(storageEvidence({ windowsHealthStatus: null, nvmeHealth: { isPartialCoverage: true } as any }), {
+    windowsStatus: null, controllerStatus: 'partial'
+  });
+  assert.equal(storageEvidence({ windowsHealthStatus: 'Warning', isNvme: false }).controllerStatus, null);
+});
+
+it('displays the state reported for each pack while the system is charging', () => {
+  const battery = { chargeState: 'Charging', devices: ['Charging', 'Discharging', 'Idle', 'Unknown'].map(chargeState => ({ chargeState })) };
+  assert.deepEqual(battery.devices.map(batteryPackStatusLabel), [
+    'hw.power.packCharging', 'hw.power.packDischarging', 'hw.power.packIdle', 'common.unknown'
+  ]);
+  assert.equal(batteryPackStatusLabel({ observationFailed: true, chargeState: 'Unknown' }), 'common.unavailable');
 });

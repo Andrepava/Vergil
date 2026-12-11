@@ -244,12 +244,19 @@ internal sealed class StorageMonitor
         double? writeMiBs,
         DateTimeOffset timestamp)
     {
-        double? tempVal = elevSmart?.TemperatureC ?? wmiTempC;
+        bool useElevatedTemperature = elevSmart?.TemperatureC is >= 1 and <= 120;
+        double? tempVal = useElevatedTemperature ? elevSmart!.TemperatureC : wmiTempC;
         double? pohVal = elevSmart?.PowerOnHours ?? wmiPowerOnHours;
         double? rErrVal = elevSmart?.ReadErrorsTotal ?? wmiReadErrorsTotal;
         double? wErrVal = elevSmart?.WriteErrorsTotal ?? wmiWriteErrorsTotal;
         string smartSource = elevSmart is not null ? elevSmart.DataSource : ReliabilityWmiSource;
 
+        bool isNvme = drive.BusType?.Equals("NVMe", StringComparison.OrdinalIgnoreCase) == true
+            || drive.InterfaceType.Equals("NVMe", StringComparison.OrdinalIgnoreCase)
+            || drive.MediaType.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || elevSmart?.HasNvmeHealthLog == true;
+        const string nvmeSource = "Windows NVMe SMART / Health Information Log";
+        string temperatureSource = useElevatedTemperature ? elevSmart!.TemperatureSource ?? smartSource : ReliabilityWmiSource;
+        string hoursSource = elevSmart?.PowerOnHours is null ? ReliabilityWmiSource : elevSmart.PowerOnHoursSource ?? smartSource;
         MetricAvailabilityState smartMissingState = smartAccessDenied
             ? MetricAvailabilityState.AccessDenied
             : MetricAvailabilityState.Unsupported;
@@ -265,16 +272,16 @@ internal sealed class StorageMonitor
             MetricAvailabilityState cwAvail = elevSmart.NvmeCriticalWarning.HasValue
                 ? MetricAvailabilityState.Available
                 : MetricAvailabilityState.Unsupported;
-            MetricAvailabilityState spareAvail = elevSmart.NvmeAvailableSparePercent.HasValue
+            MetricAvailabilityState spareAvail = elevSmart.NvmeAvailableSparePercent is >= 0 and <= 100
                 ? MetricAvailabilityState.Available
                 : MetricAvailabilityState.Unsupported;
-            MetricAvailabilityState spareThrAvail = elevSmart.NvmeAvailableSpareThresholdPercent.HasValue
+            MetricAvailabilityState spareThrAvail = elevSmart.NvmeAvailableSpareThresholdPercent is >= 0 and <= 100
                 ? MetricAvailabilityState.Available
                 : MetricAvailabilityState.Unsupported;
-            MetricAvailabilityState usedAvail = elevSmart.NvmePercentageUsed.HasValue
+            MetricAvailabilityState usedAvail = elevSmart.NvmePercentageUsed is >= 0 and <= 255
                 ? MetricAvailabilityState.Available
                 : MetricAvailabilityState.Unsupported;
-            MetricAvailabilityState mediaErrAvail = elevSmart.NvmeMediaErrors.HasValue
+            MetricAvailabilityState mediaErrAvail = elevSmart.NvmeMediaErrors is >= 0 and <= double.MaxValue
                 ? MetricAvailabilityState.Available
                 : MetricAvailabilityState.Unsupported;
 
@@ -299,7 +306,7 @@ internal sealed class StorageMonitor
                 PercentageUsedAvailability: usedAvail,
                 MediaErrors: elevSmart.NvmeMediaErrors,
                 MediaErrorsAvailability: mediaErrAvail,
-                DataSource: smartSource,
+                DataSource: nvmeSource,
                 IsPartialCoverage: partial,
                 CoverageNote: partial ? $"Unavailable NVMe health field(s): {string.Join(", ", missingFields)}." : null,
                 MediaErrorsIsApproximate: mediaErrorsApprox);
@@ -312,7 +319,7 @@ internal sealed class StorageMonitor
             tempVal,
             "°C",
             timestamp,
-            smartSource,
+            temperatureSource,
             minValid: 1,
             maxValid: 120,
             missingState: smartMissingState,
@@ -320,7 +327,9 @@ internal sealed class StorageMonitor
 
         // Endurance-based remaining life: clamp [0..100] when PercentageUsed exceeds 100 (e.g. 120, 255)
         // while keeping full PercentageUsed value preserved in NvmeHealth and SMART attributes.
-        double? wearVal = elevSmart?.NvmePercentageUsed ?? elevSmart?.WearPercent ?? wmiWearPercent;
+        bool useNvmeWear = nvmeHealth?.PercentageUsedAvailability == MetricAvailabilityState.Available;
+        double? wearVal = useNvmeWear ? nvmeHealth!.PercentageUsed : elevSmart?.WearPercent is >= 0 and <= 100
+            ? elevSmart.WearPercent : wmiWearPercent;
         double? remainingLife = wearVal is double wear && wear >= 0 && wear <= 255
             ? Math.Clamp(100.0 - wear, 0.0, 100.0)
             : null;
@@ -332,7 +341,7 @@ internal sealed class StorageMonitor
             remainingLife,
             "%",
             timestamp,
-            smartSource,
+            useNvmeWear ? nvmeSource : ReliabilityWmiSource,
             minValid: 0,
             maxValid: 100,
             missingState: smartMissingState,
@@ -391,6 +400,9 @@ internal sealed class StorageMonitor
             }
         }
 
+        if (isNvme && (nvmeHealth is null || nvmeHealth.IsPartialCoverage) && healthSummary == "Healthy")
+            healthSummary = "Partial Coverage";
+
         var hoursMetric = TelemetryMetric.FromReading(
             drive.DeviceId,
             $"{drive.DeviceId}:operatingHours",
@@ -398,7 +410,7 @@ internal sealed class StorageMonitor
             pohVal,
             "h",
             timestamp,
-            smartSource,
+            hoursSource,
             minValid: 0,
             maxValid: 1_000_000,
             missingState: smartMissingState,
@@ -449,9 +461,9 @@ internal sealed class StorageMonitor
             "Lifetime host writes require raw NVMe/SMART controller access.");
 
         var smartAttrs = new List<SmartAttributeTelemetry>();
-        if (tempVal.HasValue)
+        if (tempMetric.Availability == MetricAvailabilityState.Available && tempVal.HasValue)
         {
-            smartAttrs.Add(new SmartAttributeTelemetry("TEMP", "Drive Temperature", Math.Round(tempVal.Value, 1), "°C", smartSource, MetricAvailabilityState.Available));
+            smartAttrs.Add(new SmartAttributeTelemetry("TEMP", "Drive Temperature", Math.Round(tempVal.Value, 1), "°C", temperatureSource, MetricAvailabilityState.Available));
         }
 
         if (nvmeHealth is not null)
@@ -463,7 +475,7 @@ internal sealed class StorageMonitor
                     "NVMe Critical Warning",
                     nvmeHealth.CriticalWarning.Value,
                     "",
-                    smartSource,
+                    nvmeSource,
                     MetricAvailabilityState.Available,
                     nvmeHealth.CriticalWarning.Value != 0 ? $"Bitmask 0x{nvmeHealth.CriticalWarning.Value:X2}" : null));
             }
@@ -474,7 +486,7 @@ internal sealed class StorageMonitor
                     "NVMe Available Spare",
                     Math.Round(nvmeHealth.AvailableSparePercent.Value, 1),
                     "%",
-                    smartSource,
+                    nvmeSource,
                     MetricAvailabilityState.Available,
                     nvmeHealth.AvailableSpareThresholdPercent.HasValue
                         ? $"Controller threshold: {nvmeHealth.AvailableSpareThresholdPercent.Value:0}%"
@@ -487,7 +499,7 @@ internal sealed class StorageMonitor
                     "NVMe Available Spare Threshold",
                     Math.Round(nvmeHealth.AvailableSpareThresholdPercent.Value, 1),
                     "%",
-                    smartSource,
+                    nvmeSource,
                     MetricAvailabilityState.Available));
             }
             if (nvmeHealth.PercentageUsedAvailability == MetricAvailabilityState.Available && nvmeHealth.PercentageUsed.HasValue)
@@ -497,7 +509,7 @@ internal sealed class StorageMonitor
                     "NVMe Percentage Used",
                     Math.Round(nvmeHealth.PercentageUsed.Value, 0),
                     "%",
-                    smartSource,
+                    nvmeSource,
                     MetricAvailabilityState.Available,
                     nvmeHealth.PercentageUsed.Value >= 100
                         ? "Endurance consumption estimate reached/exceeded (does not alone confirm device failure)"
@@ -513,27 +525,27 @@ internal sealed class StorageMonitor
                     "NVMe Media Errors",
                     nvmeHealth.MediaErrors.Value,
                     "",
-                    smartSource,
+                    nvmeSource,
                     MetricAvailabilityState.Available,
                     mediaReason));
             }
         }
         else if (wearVal.HasValue)
         {
-            smartAttrs.Add(new SmartAttributeTelemetry("WEAR", "Media Wear Level", Math.Round(wearVal.Value, 1), "%", smartSource, MetricAvailabilityState.Available));
+            smartAttrs.Add(new SmartAttributeTelemetry("WEAR", "Media Wear Level", Math.Round(wearVal.Value, 1), "%", ReliabilityWmiSource, MetricAvailabilityState.Available));
         }
 
         if (pohVal.HasValue)
         {
-            smartAttrs.Add(new SmartAttributeTelemetry("POH", "Power-On Hours", Math.Round(pohVal.Value, 0), "h", smartSource, MetricAvailabilityState.Available));
+            smartAttrs.Add(new SmartAttributeTelemetry("POH", "Power-On Hours", Math.Round(pohVal.Value, 0), "h", hoursSource, MetricAvailabilityState.Available));
         }
         if (rErrVal.HasValue)
         {
-            smartAttrs.Add(new SmartAttributeTelemetry("RERR", "Read Errors Total", rErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
+            smartAttrs.Add(new SmartAttributeTelemetry("RERR", "Read Errors Total", rErrVal.Value, "", ReliabilityWmiSource, MetricAvailabilityState.Available));
         }
         if (wErrVal.HasValue)
         {
-            smartAttrs.Add(new SmartAttributeTelemetry("WERR", "Write Errors Total", wErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
+            smartAttrs.Add(new SmartAttributeTelemetry("WERR", "Write Errors Total", wErrVal.Value, "", ReliabilityWmiSource, MetricAvailabilityState.Available));
         }
 
         MetricAvailabilityState smartAvailability = smartAttrs.Count > 0
@@ -569,7 +581,8 @@ internal sealed class StorageMonitor
             TotalDataRead: totalReadMetric,
             TotalDataWritten: totalWrittenMetric,
             SmartAttributes: smartAttrs,
-            NvmeHealth: nvmeHealth);
+            NvmeHealth: nvmeHealth,
+            WindowsHealthStatus: wmiHealthSummary, IsNvme: isNvme);
     }
 
     private static LogicalVolumeTelemetry UnavailableVolume(LogicalVolumeInfo vol, DateTimeOffset timestamp, string reason) =>
@@ -670,7 +683,7 @@ internal sealed class StorageMonitor
                     string model = (obj["FriendlyName"]?.ToString() ?? $"Physical Drive {idx}").Trim();
                     ushort mediaCode = obj["MediaType"] is ushort mc ? mc : (ushort)0;
                     ushort busCode = obj["BusType"] is ushort bc ? bc : (ushort)0;
-                    ushort healthCode = obj["HealthStatus"] is ushort hc ? hc : (ushort)0;
+                    ushort? healthCode = obj["HealthStatus"] as ushort?;
                     long? size = obj["Size"] is ulong sz && sz > 0 ? (long)sz : null;
 
                     map[idx] = new MsftDiskInfo(
@@ -704,7 +717,7 @@ internal sealed class StorageMonitor
                 using (disk)
                 {
                     if (!int.TryParse(disk["DeviceId"]?.ToString(), out int idx)) continue;
-                    ushort healthCode = disk["HealthStatus"] is ushort hc ? hc : (ushort)0;
+                    ushort? healthCode = disk["HealthStatus"] as ushort?;
                     string healthSummary = DecodeHealthStatus(healthCode);
 
                     double? tempC = null;
@@ -840,8 +853,9 @@ internal sealed class StorageMonitor
         _ => "Unknown"
     };
 
-    private static string DecodeHealthStatus(ushort code) => code switch
+    internal static string DecodeHealthStatus(ushort? code) => code switch
     {
+        null => "Unavailable",
         0 => "Healthy",
         1 => "Warning",
         2 => "Unhealthy",

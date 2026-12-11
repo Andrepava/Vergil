@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Activity, ChevronDown, ChevronRight, Fan, Gauge, HardDrive, Thermometer, Zap } from 'lucide-react';
 import type {
   GpuAdapterKind,
@@ -13,7 +13,7 @@ import { StatusBadge } from '../StatusBadge';
 import { useI18n } from '../../i18n/I18nContext';
 import { localizeRuntimeText } from '../../i18n/domainLocalizer';
 import { adaptiveGridClass, getGpuCapabilitySummary } from '../../utils/sensorCapabilities';
-import { resolveSelectedGpuBinding } from '../../utils/historyRequestController';
+import { resolveGpuVerifiedPersistentId, resolveSelectedGpuBinding } from '../../utils/historyRequestController';
 import {
   availabilityLabel,
   availabilityTone,
@@ -44,7 +44,10 @@ export function GpuHardwareView({
   rangeStats
 }: GpuHardwareViewProps) {
   const { t, language, locale, unitSystem } = useI18n();
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const selectionKey = (gpu: typeof snapshot.gpus[number]) =>
+    resolveGpuVerifiedPersistentId(gpu, snapshot.inventory.gpus.find(inv => inv.deviceId === gpu.deviceId)) ?? gpu.deviceId;
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(() =>
+    snapshot.gpus.length === 1 ? selectionKey(snapshot.gpus[0]) : null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const gpus = snapshot.gpus;
@@ -56,6 +59,13 @@ export function GpuHardwareView({
     return t('hw.gpu.kindUnknown');
   };
 
+  const binding = resolveSelectedGpuBinding(gpus, invList, selectedDeviceId, historyPoints,
+    rangeStats, selectedRange, isRangeAvailable, snapshot.sessionStats);
+  const verifiedSelection = binding?.verifiedPersistentId;
+  useEffect(() => {
+    if (verifiedSelection) setSelectedDeviceId(verifiedSelection);
+  }, [verifiedSelection]);
+
   if (gpus.length === 0 || invList.length === 0) {
     return (
       <section className="vergil-panel">
@@ -63,14 +73,19 @@ export function GpuHardwareView({
           <h2 className="vergil-panel-title">{t('hw.gpu.noAdaptersTitle')}</h2>
           <StatusBadge label={t('common.unavailable')} tone="neutral" />
         </div>
-        <div className="vergil-empty-state">{t('hw.gpu.noAdaptersBody')}</div>
+        <div className="vergil-empty-state">{t(selectedDeviceId ? 'hw.gpu.selectionUnavailable' : 'hw.gpu.noAdaptersBody')}</div>
       </section>
     );
   }
 
-  // R1 + R2 (V-19 / V-25 / 011D-R2): Bind selection strictly to stable session GpuTelemetry.deviceId,
-  // resolve persisted ranges via canonical verified persistentHardwareId, and isolate selected-range
-  // statistics strictly to rangeStats (never silently falling back to sessionStats).
+  if (!binding) {
+    return <section className="vergil-panel">
+      <p>{t(selectedDeviceId ? 'hw.gpu.selectionUnavailable' : 'hw.gpu.selectAdapter')}</p>
+      {gpus.map(item => <button key={item.deviceId} className="vergil-tab"
+        onClick={() => setSelectedDeviceId(selectionKey(item))}>{item.name} {item.pciBusId}</button>)}
+    </section>;
+  }
+
   const {
     gpu,
     inv,
@@ -79,16 +94,7 @@ export function GpuHardwareView({
     hasAdapterTempData,
     adapterTempStats,
     hasVerifiedPersistentIdentity
-  } = resolveSelectedGpuBinding(
-    gpus,
-    invList,
-    selectedDeviceId,
-    historyPoints,
-    rangeStats,
-    selectedRange,
-    isRangeAvailable,
-    snapshot.sessionStats
-  );
+  } = binding;
 
   const vramPercent =
     gpu.dedicatedVramUsed.availability === 'Available' &&
@@ -144,7 +150,7 @@ export function GpuHardwareView({
                   aria-selected={item.deviceId === gpu.deviceId}
                   className={`vergil-tab ${item.deviceId === gpu.deviceId ? 'active' : ''}`}
                   style={{ padding: '4px 10px', fontSize: '12px' }}
-                  onClick={() => setSelectedDeviceId(item.deviceId)}
+                  onClick={() => setSelectedDeviceId(selectionKey(item))}
                 >
                   GPU {idx}: {kindLabel(item.adapterKind)}
                   {item.pciBusId ? ` (${item.pciBusId})` : ''}

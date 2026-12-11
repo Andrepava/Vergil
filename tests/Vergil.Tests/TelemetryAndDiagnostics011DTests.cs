@@ -839,7 +839,8 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
     [Fact]
     public async Task R1_GpuPersistentVsSessionLocalIdentity_PreventsCrossSessionAttributionForUnverifiedIds()
     {
-        DateTimeOffset t1 = new(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
+        // The reopen below applies the production seven-day retention window.
+        DateTimeOffset t1 = DateTimeOffset.UtcNow.AddMinutes(-10);
         DateTimeOffset t2 = t1.AddMinutes(5);
 
         // 1. Verified persistent GPU identity retains history across sessions (SQLite reopen).
@@ -1118,7 +1119,8 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
     [Fact]
     public async Task R1_011DR2_MidSessionIdentityEnrichmentAndModeToggle_PreservesContinuousSessionHistoryAndCanonicalKeys()
     {
-        DateTimeOffset t1 = new(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
+        // Reopening the store enforces retention against the actual UTC clock.
+        DateTimeOffset t1 = DateTimeOffset.UtcNow.AddMinutes(-10);
         DateTimeOffset t2 = t1.AddSeconds(30);
         DateTimeOffset t3 = t1.AddSeconds(60);
         DateTimeOffset t4 = t1.AddSeconds(90);
@@ -1271,6 +1273,21 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
             await store1.FlushAsync();
         }
 
+        // A pre-013D series with the identical hardware key remains readable under unverified provenance.
+        using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}"))
+        {
+            conn.Open();
+            using var seed = conn.CreateCommand();
+            seed.CommandText = """
+                INSERT INTO telemetry_samples(timestamp_utc,timestamp_ms,hardware_id,hardware_name,hardware_role,
+                    sensor_id,metric_type,value,unit,data_source)
+                SELECT timestamp_utc,timestamp_ms,hardware_id,hardware_name,hardware_role,
+                    replace(sensor_id,'gpu:verified-adapter:', 'gpu:adapter:'),metric_type,99,unit,data_source
+                FROM telemetry_samples WHERE sensor_id LIKE 'gpu:verified-adapter:%:temperature' LIMIT 1;
+                """;
+            Assert.Equal(1, seed.ExecuteNonQuery());
+        }
+
         using (var store2 = new SqlitePersistenceStore(dbPath))
         {
             var persistedResp = store2.QueryPersistedHistory("24h", t4.AddMinutes(1));
@@ -1280,13 +1297,16 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
             Assert.Equal(2, persistedTemp.ValidSampleCount);
             Assert.Equal(68.0, persistedTemp.Min);
             Assert.Equal(74.0, persistedTemp.Max);
+            var prior = TelemetryHistoryTracker.GetGpuAdapterSensorKey("unverified-history:" + expectedCanonicalPersistentId, "temperature");
+            Assert.Equal(99, persistedResp.Stats[prior].Max);
         }
     }
 
     [Fact]
     public async Task R1_011DR2_IdenticalAdaptersRetainIndependentHistories_AndUnverifiedCannotInheritPersistedHistory()
     {
-        DateTimeOffset t1 = new(2026, 12, 3, 13, 0, 0, TimeSpan.Zero);
+        // Reopening the store enforces retention against the actual UTC clock.
+        DateTimeOffset t1 = DateTimeOffset.UtcNow.AddMinutes(-10);
         DateTimeOffset t2 = t1.AddSeconds(30);
 
         // Two physically identical GPUs with distinct verified persistent identities
@@ -1377,6 +1397,447 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
             Assert.False(hist.Stats.ContainsKey(TelemetryHistoryTracker.GetGpuAdapterSensorKey(unverified1Id, "temperature")));
             Assert.False(hist.Stats.ContainsKey(TelemetryHistoryTracker.GetGpuAdapterSensorKey(unverified2Id, "temperature")));
         }
+    }
+
+    private static readonly BatteryMonitor.BatteryEnumerationSnapshot NoInterfaces = new(0, false, null, [], []);
+    private static readonly NativeMethods.SystemPowerStatus Present = new() { BatteryFlag = 1, BatteryLifePercent = 65 };
+
+    private static IEnumerable<BatteryMonitor.WmiBatteryRow> FixtureRows(string name, int count)
+    {
+        for (int i = 1; i <= count; i++)
+        {
+            string instance = $"fixture-pack-{i}";
+            switch (name)
+            {
+                case "BatteryStaticData": yield return new(name, instance, (uint)i, 0, 50000); break;
+                case "BatteryFullChargedCapacity": yield return new(name, instance, (uint)i, Capacity: 40000); break;
+                case "BatteryStatus": yield return new(name, instance, (uint)i, Capacity: 20000); break;
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void BatteryReview_InterruptedWmiEnumerationRetainsPacksAndWithholdsSubset(int independentCount)
+    {
+        IEnumerable<BatteryMonitor.WmiBatteryRow> Read(string name, string properties)
+        {
+            foreach (var row in FixtureRows(name, 1)) yield return row;
+            if (name == "BatteryStaticData") throw new UnauthorizedAccessException("Fixture interruption");
+        }
+
+        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
+            () => BatteryMonitor.ReadWmiBatteries(Read), () => new(independentCount, null, null, null));
+        var inventory = monitor.DiscoverInventory();
+        Assert.Null(inventory.DesignCapacityMWh);
+        var telemetry = monitor.Sample(inventory, DateTimeOffset.UtcNow, out inventory);
+        Assert.True(telemetry.HasIncompleteBatteryCoverage);
+        Assert.Equal(Math.Max(1, independentCount), telemetry.DetectedBatteryCount);
+        Assert.Equal(20, Assert.Single(telemetry.Devices!).BatteryWear.Value);
+        Assert.Null(telemetry.BatteryWear.Value);
+        Assert.Null(telemetry.DesignCapacity.Value);
+        Assert.Equal(65, telemetry.ChargePercent.Value);
+    }
+
+    private sealed class BatteryCycleProvider(BatteryMonitor monitor) : IHardwareTelemetryProvider
+    {
+        private readonly DateTimeOffset _start = DateTimeOffset.UtcNow;
+        public BatteryInventory? InputInventory { get; private set; }
+
+        public HardwareInventory DiscoverInventory(CancellationToken token) =>
+            BuildBaseSnapshot(_start).Inventory with { Battery = monitor.DiscoverInventory() };
+
+        public FullMonitoringCycleResult CollectSample(HardwareInventory inventory, long sampleSequence,
+            int samplingIntervalMs, TelemetryHistoryTracker tracker, CancellationToken token)
+        {
+            InputInventory = inventory.Battery;
+            var now = _start.AddSeconds(sampleSequence * 2);
+            var battery = monitor.Sample(inventory.Battery, now, out var current);
+            var snapshot = BuildBaseSnapshot(now) with { Inventory = inventory with { Battery = current }, Battery = battery };
+            return new(snapshot, new(now, 0, 0, []));
+        }
+
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task BatteryReview_PresentPopulationAndDesignRecoverDuringSampling()
+    {
+        int count = 0, metadataReads = 0;
+        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
+            () => BatteryMonitor.ReadWmiBatteries((name, _) => FixtureRows(name, count)),
+            () => { metadataReads++; return new(0, null, null, null); });
+        var provider = new BatteryCycleProvider(monitor);
+        await using var service = new Vergil.Core.Services.HardwareMonitoringService(provider);
+        var snapshot = (await service.ExecuteSingleCycleAsync(default))!;
+        Assert.True(snapshot.Inventory.Battery.HasBattery);
+        Assert.Null(snapshot.Inventory.Battery.DesignCapacityMWh);
+        foreach (int packs in new[] { 1, 2, 2, 1 })
+        {
+            count = packs;
+            var previous = snapshot.Inventory.Battery;
+            snapshot = (await service.ExecuteSingleCycleAsync(default))!;
+            Assert.Same(previous, provider.InputInventory);
+            Assert.Same(snapshot, service.GetLatestSnapshot());
+            var inventory = snapshot.Inventory.Battery;
+            var telemetry = snapshot.Battery;
+            Assert.Equal(packs, inventory.BatteryCount);
+            Assert.Equal(packs, telemetry.ObservedBatteryCount);
+            Assert.Equal(50000d * packs, inventory.DesignCapacityMWh);
+            Assert.Equal(inventory.DesignCapacityMWh, telemetry.DesignCapacity.Value);
+            Assert.Equal(20, telemetry.BatteryWear.Value);
+            Assert.False(telemetry.HasIncompleteBatteryCoverage);
+        }
+        Assert.Equal(1, metadataReads);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatteryReview_OptionalCyclesDoNotInvalidateCorroboratedCapacity(bool providerDenied)
+    {
+        IEnumerable<BatteryMonitor.WmiBatteryRow> Read(string name, string properties)
+        {
+            if (name == "BatteryCycleCount" && providerDenied) throw new UnauthorizedAccessException("Fixture denial");
+            return FixtureRows(name, 2);
+        }
+        var result = BatteryMonitor.ReadWmiBatteries(Read);
+        Assert.Equal(providerDenied, result.WmiPopulationUnverified);
+        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
+            () => result, () => new(2, null, null, null));
+        var inventory = monitor.DiscoverInventory();
+        var telemetry = monitor.Sample(inventory, DateTimeOffset.UtcNow, out inventory);
+        Assert.False(telemetry.HasIncompleteBatteryCoverage);
+        Assert.Equal(100000, inventory.DesignCapacityMWh);
+        Assert.Equal(80000, telemetry.FullChargeCapacity.Value);
+        Assert.Equal(20, telemetry.BatteryWear.Value);
+        Assert.All(telemetry.Devices!, p => Assert.Null(p.ChargeCycles.Value));
+    }
+
+    [Fact]
+    public void BatteryReview_MissingOptionalPropertyPreservesPackPopulation()
+    {
+        var enumeration = BatteryMonitor.ReadWmiBatteries((name, _) => name == "BatteryCycleCount"
+            ? [new(name, "fixture-pack-1", 1, Cycles: null)] : FixtureRows(name, 2));
+        Assert.False(enumeration.HasIncompleteCoverage);
+        var telemetry = BatteryMonitor.BuildTelemetry(new BatteryInventory(true, "battery:0", null, null, null),
+            true, Present, enumeration, DateTimeOffset.UtcNow);
+        Assert.Equal(2, telemetry.ObservedBatteryCount);
+        Assert.Equal(20, telemetry.BatteryWear.Value);
+        Assert.All(telemetry.Devices!, pack => Assert.Null(pack.ChargeCycles.Value));
+    }
+
+    [Fact]
+    public void BatteryReview_Win32OnlyDesignAndPresenceSurviveAdditionalQueryFailure()
+    {
+        int metadataReads = 0, packReads = 0;
+        var monitor = new BatteryMonitor(() => (true, new() { BatteryFlag = 255, BatteryLifePercent = 65 }),
+            () => { packReads++; return NoInterfaces; },
+            () => BatteryMonitor.ReadWmiBatteries((_, _) => throw new UnauthorizedAccessException("Fixture denial")),
+            () => { metadataReads++; return new(1, "Fixture battery", null, 50000); });
+        var inventory = monitor.DiscoverInventory();
+        var now = DateTimeOffset.UtcNow;
+        foreach (int seconds in new[] { 2, 4, 31, 33 })
+        {
+            var telemetry = monitor.Sample(inventory, now.AddSeconds(seconds), out inventory);
+            Assert.True(inventory.HasBattery);
+            Assert.Equal(50000, telemetry.DesignCapacity.Value);
+            Assert.Null(telemetry.BatteryWear.Value);
+            Assert.Equal(65, telemetry.ChargePercent.Value);
+        }
+        Assert.Equal(2, packReads);
+        Assert.Equal(2, metadataReads);
+    }
+
+    [Fact]
+    public void BatteryReview_PreviousTwoPackCountSurvivesUncorroboratedProviderLoss()
+    {
+        bool fail = false;
+        IEnumerable<BatteryMonitor.WmiBatteryRow> Read(string name, string properties)
+        {
+            if (fail && name == "BatteryStatus") throw new UnauthorizedAccessException("Fixture denial");
+            return FixtureRows(name, fail ? 1 : 2);
+        }
+        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
+            () => BatteryMonitor.ReadWmiBatteries(Read), () => new(0, null, null, null));
+        var inventory = monitor.DiscoverInventory();
+        Assert.Equal(2, inventory.BatteryCount);
+        fail = true;
+        var telemetry = monitor.Sample(inventory, DateTimeOffset.UtcNow.AddSeconds(35), out inventory);
+        Assert.Equal(2, inventory.BatteryCount);
+        Assert.Null(inventory.DesignCapacityMWh);
+        Assert.True(telemetry.HasIncompleteBatteryCoverage);
+        Assert.Equal(1, telemetry.ObservedBatteryCount);
+        Assert.Null(telemetry.BatteryWear.Value);
+        Assert.Equal(20, Assert.Single(telemetry.Devices!).BatteryWear.Value);
+    }
+
+    [Fact]
+    public void BatteryReview_FailedWin32CensusCannotShrinkKnownPopulation()
+    {
+        BatteryMonitor.BatteryMetadata metadata = new(2, null, null, null);
+        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
+            () => BatteryMonitor.ReadWmiBatteries((name, _) => FixtureRows(name, 1)), () => metadata);
+        var inventory = monitor.DiscoverInventory();
+        var now = DateTimeOffset.UtcNow;
+        metadata = new(0, null, null, null, EnumerationComplete: false);
+        var incomplete = monitor.Sample(inventory, now.AddSeconds(31), out inventory);
+        Assert.True(incomplete.HasIncompleteBatteryCoverage);
+        Assert.Equal(2, inventory.BatteryCount);
+        Assert.Null(inventory.DesignCapacityMWh);
+        Assert.Null(incomplete.BatteryWear.Value);
+        metadata = new(1, "Fixture battery", null, 50000);
+        var complete = monitor.Sample(inventory, now.AddSeconds(62), out inventory);
+        Assert.Equal(1, inventory.BatteryCount);
+        Assert.Equal("Fixture battery", inventory.Name);
+        Assert.Equal(20, complete.BatteryWear.Value);
+    }
+
+    [Theory]
+    [InlineData(false, false, 12000, null)]
+    [InlineData(false, false, -12000, null)]
+    [InlineData(true, false, 12000, 12d)]
+    [InlineData(true, false, -12000, -12d)]
+    [InlineData(true, true, -12000, null)]
+    [InlineData(true, false, int.MinValue, null)]
+    public void BatteryReview_NativeRateNeedsAbsoluteUnitEvidence(bool infoOk, bool relative, int rate, double? watts)
+    {
+        var info = new NativeMethods.BatteryInformation { Capabilities = relative ? NativeMethods.BatteryCapacityRelative : 0,
+            DesignedCapacity = 100, FullChargedCapacity = 80 };
+        var status = new NativeMethods.BatteryStatus { Capacity = 40, Rate = rate,
+            PowerState = rate < 0 ? NativeMethods.BatteryDischarging : NativeMethods.BatteryCharging };
+        var reading = BatteryMonitor.ParseIoctlStructures("fixture", "Fixture pack", infoOk, info, true, status)!;
+        Assert.Equal(watts, reading.PowerRateW);
+        var inventory = new BatteryInventory(true, "battery:0", null, null, null);
+        var telemetry = BatteryMonitor.BuildTelemetry(inventory, true, Present, [reading], DateTimeOffset.UtcNow);
+        var pack = Assert.Single(telemetry.Devices!);
+        Assert.Equal(watts, pack.PowerRate.Value);
+        Assert.Equal(watts, telemetry.PowerRate.Value);
+        Assert.Equal(rate < 0 ? "Discharging" : "Charging", pack.ChargeState);
+        Assert.Equal(65, telemetry.ChargePercent.Value);
+        if (relative) Assert.Equal(50, pack.ChargePercent.Value);
+    }
+
+    [Fact]
+    public void D4_WmiStatusRetainsIndependentChargeEvidence()
+    {
+        Assert.Equal(NativeMethods.BatteryCharging, BatteryMonitor.WmiPackPowerState(true, null));
+        Assert.Equal(NativeMethods.BatteryDischarging, BatteryMonitor.WmiPackPowerState(null, true));
+        Assert.Equal(0u, BatteryMonitor.WmiPackPowerState(false, false));
+        Assert.Null(BatteryMonitor.WmiPackPowerState(false, null));
+    }
+
+    [Theory]
+    [InlineData(0, "Idle")]
+    [InlineData(1, "Idle")]
+    [InlineData(2, "Discharging")]
+    [InlineData(4, "Charging")]
+    [InlineData(6, "Unknown")]
+    [InlineData(null, "Unknown")]
+    public void D4_SystemChargingAndIndividualPackStates(int? flags, string expected)
+    {
+        var info = new NativeMethods.BatteryInformation { DesignedCapacity = 50000, FullChargedCapacity = 42000 };
+        var first = BatteryMonitor.ParseIoctlStructures("pack-a", "Fixture A", true, info, true,
+            new() { PowerState = NativeMethods.BatteryCharging })!;
+        var second = BatteryMonitor.ParseIoctlStructures("pack-b", "Fixture B", true, info, flags.HasValue,
+            new() { PowerState = (uint)(flags ?? 0) })!;
+        var inventory = new BatteryInventory(true, "battery:0", null, null, null);
+        var status = new NativeMethods.SystemPowerStatus { BatteryFlag = 8, ACLineStatus = 1 };
+        var multi = BatteryMonitor.BuildTelemetry(inventory, true, status, [first, second], DateTimeOffset.UtcNow);
+        Assert.Equal("Charging", multi.ChargeState);
+        Assert.Equal("Charging", multi.Devices![0].ChargeState);
+        Assert.Equal(expected, multi.Devices[1].ChargeState);
+        var single = BatteryMonitor.BuildTelemetry(inventory, true, status, [second], DateTimeOffset.UtcNow);
+        Assert.Equal(expected, Assert.Single(single.Devices!).ChargeState);
+        Assert.Equal("Charging", single.ChargeState);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void D3_WmiBatteriesJoinOnlyMatchingPacks(bool reverse)
+    {
+        BatteryMonitor.WmiBatteryRow[] rows = [
+            new("BatteryStaticData", "pack-a", 1, 0, 50000),
+            new("BatteryStaticData", "pack-b", 2, NativeMethods.BatteryCapacityRelative, 100),
+            new("BatteryFullChargedCapacity", "pack-b", 2, Capacity: 70),
+            new("BatteryFullChargedCapacity", "pack-a", 1, Capacity: 45000),
+            new("BatteryStatus", "pack-a", 1, Capacity: 22500, ChargeRate: 12000, DischargeRate: 0),
+            new("BatteryStatus", "pack-b", 2, Capacity: 35, DischargeRate: 10)
+        ];
+        var inventory = new BatteryInventory(true, "battery:0", null, null, null);
+        BatteryTelemetry Sample(IEnumerable<BatteryMonitor.WmiBatteryRow> fixture) =>
+            BatteryMonitor.BuildTelemetry(inventory, true, new() { BatteryLifePercent = 62 },
+                BatteryMonitor.JoinWmiBatteries(fixture.ToArray()), DateTimeOffset.UtcNow);
+        var both = Sample(reverse ? rows.Reverse() : rows);
+        var abs = both.Devices!.Single(d => d.CapacityUnit == "mWh");
+        var rel = both.Devices!.Single(d => d.CapacityUnit == "relative");
+        Assert.Equal(10, abs.BatteryWear.Value);
+        Assert.Equal(12, abs.PowerRate.Value);
+        Assert.Equal(30, rel.BatteryWear.Value);
+        Assert.Equal(50, rel.ChargePercent.Value);
+        Assert.Null(rel.PowerRate.Value);
+        Assert.Null(both.BatteryWear.Value);
+        Assert.Equal(62, both.ChargePercent.Value);
+        Assert.Null(Sample([rows[0], rows[2]]).BatteryWear.Value);
+        Assert.Null(Sample([rows[0], rows[3] with { Tag = 9 }]).BatteryWear.Value);
+        Assert.Null(Sample([rows[0], rows[0], rows[3]]).BatteryWear.Value);
+        Assert.Null(Sample([rows[0] with { Instance = null }, rows[3]]).BatteryWear.Value);
+        Assert.Null(Sample([rows[0] with { Capacity = uint.MaxValue }, rows[3]]).BatteryWear.Value);
+        var unknown = Sample([rows[0] with { Capabilities = null }, rows[3], rows[4],
+            new("BatteryCycleCount", "pack-a", 1, Cycles: 81)]);
+        Assert.Null(unknown.PowerRate.Value);
+        Assert.Null(unknown.BatteryWear.Value);
+        Assert.Equal(45000, unknown.FullChargeCapacity.Value);
+        Assert.Equal("unknown", unknown.FullChargeCapacity.Unit);
+        Assert.Equal(81, unknown.ChargeCycles.Value);
+        var partial = Sample([rows[0], rows[3], rows[1] with { Capabilities = 0, Capacity = 30000 }]);
+        Assert.Equal(80000, partial.DesignCapacity.Value);
+        Assert.Null(partial.FullChargeCapacity.Value);
+        Assert.Null(partial.BatteryWear.Value);
+        Assert.Equal(62, unknown.ChargePercent.Value);
+        Assert.Null(Sample([rows[0], rows[4] with { ChargeRate = 0x80000000 }]).PowerRate.Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void D3_UnknownPresenceRetriesAndRecovers(bool initialPowerOk)
+    {
+        byte flag = 255;
+        bool powerOk = initialPowerOk;
+        int reads = 0;
+        var empty = new BatteryMonitor.BatteryEnumerationSnapshot(0, false, null, [], []);
+        var monitor = new BatteryMonitor(() => (powerOk, new() { BatteryFlag = flag, BatteryLifePercent = 72 }),
+            () => { reads++; return empty; }, () => empty, () => new(0, null, null, null));
+        var inventory = monitor.DiscoverInventory();
+        var now = DateTimeOffset.UtcNow;
+        Assert.True(inventory.PresenceUnknown);
+        for (int tick = 0; tick < 10; tick++)
+        {
+            var pending = monitor.Sample(inventory, now.AddSeconds(tick * 2), out inventory);
+            Assert.True(pending.PresenceUnknown);
+            Assert.Equal(initialPowerOk ? 72d : (double?)null, pending.ChargePercent.Value);
+            Assert.Equal(DiagnosticCheckStatus.Inconclusive, DiagnosticsService.EvaluateBatteryHealth(pending, inventory).Status);
+        }
+        Assert.Equal(1, reads);
+        monitor.Sample(inventory, now.AddSeconds(31), out inventory);
+        Assert.Equal(2, reads);
+        powerOk = true;
+        flag = 8;
+        var present = monitor.Sample(inventory, now.AddSeconds(33), out inventory);
+        Assert.True(present.HasBattery);
+        Assert.True(inventory.HasBattery);
+        Assert.False(present.PresenceUnknown);
+        Assert.Equal(72, present.ChargePercent.Value);
+        flag = 128;
+        var absent = monitor.Sample(inventory, now.AddSeconds(35), out inventory);
+        Assert.False(absent.HasBattery);
+        Assert.False(absent.PresenceUnknown);
+        Assert.Equal(DiagnosticCheckStatus.Unavailable, DiagnosticsService.EvaluateBatteryHealth(absent, inventory).Status);
+        Assert.Equal(3, reads);
+    }
+
+    [Theory]
+    [InlineData("NVMe", null, 0, DiagnosticCheckStatus.Inconclusive)]
+    [InlineData("NVMe", 0, 0, DiagnosticCheckStatus.Inconclusive)]
+    [InlineData("NVMe", 1, 0, DiagnosticCheckStatus.FindingsDetected)]
+    [InlineData("NVMe", null, 3, DiagnosticCheckStatus.FindingsDetected)]
+    [InlineData("SATA", 0, 0, DiagnosticCheckStatus.Passed)]
+    public void D2_WindowsStatusAndControllerCoverage(string bus, int? status, double errors, DiagnosticCheckStatus expected)
+    {
+        var now = DateTimeOffset.UtcNow;
+        string os = StorageMonitor.DecodeHealthStatus((ushort?)status);
+        Assert.Equal(status switch { 0 => "Healthy", 1 => "Warning", _ => "Unavailable" }, os);
+        var info = new PhysicalDriveInfo("disk:0", 0, "Fixture disk", "SSD", bus, null, bus);
+        var drive = StorageMonitor.BuildPhysicalDriveTelemetry(info, 36, null, null, errors, null, os,
+            false, null, null, null, now);
+        Assert.Equal(36, drive.Temperature.Value);
+        Assert.Equal(os, drive.WindowsHealthStatus);
+        Assert.Null(drive.NvmeHealth);
+        Assert.Equal(expected, RunSingleSyncDiagnostic(CreateDiagnosticsServiceWithSnapshot(
+            BuildBaseSnapshot(now, drives: [drive])), DiagnosticCheckIds.StorageHealthSmart).Status);
+    }
+
+    [Fact]
+    public void D2_InvalidControllerMeasurementPreservesIndependentWindowsEvidence()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var info = new PhysicalDriveInfo("disk:0", 0, "Fixture disk", "SSD", "NVMe", null, "NVMe");
+        var elevated = new ElevatedStorageSmartReading(0, 999, null, null, null, null, "Fixture",
+            HasNvmeHealthLog: true, NvmeCriticalWarning: 4, NvmePercentageUsed: 300);
+        var drive = StorageMonitor.BuildPhysicalDriveTelemetry(info, 36, 10, null, null, null, "Healthy",
+            false, elevated, null, null, now);
+        Assert.Equal(36, drive.Temperature.Value);
+        Assert.Equal(90, drive.Health.Value);
+        Assert.Equal("Healthy", drive.WindowsHealthStatus);
+        Assert.Equal("Unhealthy", drive.HealthSummary);
+        Assert.True(drive.NvmeHealth!.IsPartialCoverage);
+        Assert.DoesNotContain("NVMe", drive.Temperature.DataSource);
+        Assert.DoesNotContain("NVMe", drive.Health.DataSource);
+        Assert.Equal(DiagnosticCheckStatus.FindingsDetected, RunSingleSyncDiagnostic(CreateDiagnosticsServiceWithSnapshot(
+            BuildBaseSnapshot(now, drives: [drive])), DiagnosticCheckIds.StorageHealthSmart).Status);
+    }
+
+    [Fact]
+    public void D2_TemperatureDescriptorUsesSdkLayoutAndReturnedLength()
+    {
+        byte[] descriptor = new byte[56];
+        BitConverter.GetBytes(40).CopyTo(descriptor, 0);
+        BitConverter.GetBytes(40).CopyTo(descriptor, 4);
+        descriptor[12] = 1;
+        descriptor[26] = 37;
+        Assert.Equal(37, AdvancedSensorProvider.ParseStorageTemperature(52, descriptor.AsSpan(0, 40)));
+        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(56, descriptor));
+        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor.AsSpan(0, 12)));
+        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor.AsSpan(0, 39)));
+        descriptor[12] = 2;
+        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
+        descriptor[4] = 56;
+        descriptor[40] = 1;
+        descriptor[42] = 61;
+        Assert.Equal(37, AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
+        BitConverter.GetBytes(short.MinValue).CopyTo(descriptor, 26);
+        Assert.Equal(61, AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
+        descriptor[42] = 255;
+        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
+        descriptor[12] = 0;
+        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
+        descriptor[12] = 2;
+        descriptor[0] = 8;
+        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task D1_CollidingInventoryCannotRegainIdentity(bool reverse)
+    {
+        var a = new GpuDeviceInfo("", "Fixture A", "NVIDIA", GpuAdapterKind.Dedicated, "luid_a", null,
+            null, null, null, true, PnpDeviceId: "fixture-a", PciBusId: "0000:01:00.0");
+        var b = a with { Name = "Fixture B", Luid = "luid_b", PnpDeviceId = "fixture_a", PciBusId = "0000:02:00.0" };
+        var inventory = GpuMonitor.AssignInventoryIdentities(reverse ? [b, a] : [a, b]);
+        Assert.All(inventory, gpu => Assert.True(gpu.IdentityConflict));
+        var now = DateTimeOffset.UtcNow;
+        var advanced = new AdvancedSensorSnapshotPayload(now, false, null, null, null, null, null,
+            [new ElevatedGpuSensorReading(a.Name, a.Vendor, true, false, 70, null, null, null, null, null,
+                null, "Fixture", PnpDeviceId: a.PnpDeviceId, PciBusId: a.PciBusId)], [], [], []);
+        var sampled = new GpuMonitor().SampleCore(inventory, now, advanced,
+            new Dictionary<string, (double?, double?)>(), new Dictionary<string, double> { ["luid_a"] = 20, ["luid_b"] = 80 });
+        Assert.All(sampled, gpu =>
+        {
+            Assert.Null(gpu.PersistentHardwareId);
+            Assert.Null(gpu.Temperature.Value);
+            Assert.Equal(gpu.Name == a.Name ? 20d : 80d, gpu.Utilization.Value);
+        });
+        Assert.Equal(2, sampled.Select(g => g.DeviceId).Distinct().Count());
+        var rows = TelemetryPersistenceExtractor.ExtractValidatedSamples(BuildSnapshotWithInventory(now, inventory, sampled));
+        Assert.DoesNotContain(rows, row => row.SensorId.StartsWith("gpu:"));
+        using var store = new SqlitePersistenceStore(CreateDbPath("collision.db"));
+        store.EnqueueTelemetryBatch(now, rows);
+        await store.FlushAsync();
+        Assert.Empty(store.QueryPersistedHistory("24h", now).GpuNamesByDeviceId!);
     }
 
     // =========================================================================

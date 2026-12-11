@@ -165,6 +165,7 @@ export function DashboardPage({
 
   const powerBadgeLabel = (() => {
     if (!snapshot) return `${t('hardware.tab.battery')}: ${t('common.unavailable')}`;
+    if (battery?.presenceUnknown) return t('hw.power.presenceUnknown');
     if (battery?.hasBattery) {
       const pct =
         battery.chargePercent.availability === 'Available' && battery.chargePercent.value !== null

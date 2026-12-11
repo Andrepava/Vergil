@@ -71,6 +71,7 @@ export interface MemoryInventory {
 }
 
 export interface GpuDeviceInfo {
+  identityConflict?: boolean;
   deviceId: string;
   name: string;
   vendor: string;
@@ -118,6 +119,7 @@ export interface StorageInventory {
 
 export interface BatteryInventory {
   hasBattery: boolean;
+  presenceUnknown?: boolean;
   deviceId: string | null;
   name: string | null;
   chemistry: string | null;
@@ -250,6 +252,8 @@ export interface PhysicalDriveTelemetry {
   temperature: TelemetryMetric;
   health: TelemetryMetric;
   healthSummary: string;
+  windowsHealthStatus?: string | null;
+  isNvme?: boolean;
   smartAvailability: MetricAvailabilityState;
   smartAvailabilityReason?: string | null;
   operatingHours: TelemetryMetric;
@@ -310,6 +314,7 @@ export interface BatteryDeviceTelemetry {
 
 export interface BatteryTelemetry {
   hasBattery: boolean;
+  presenceUnknown?: boolean;
   acAdapterStatus: string;
   chargeState: string;
   chargePercent: TelemetryMetric;

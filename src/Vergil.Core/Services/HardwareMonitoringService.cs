@@ -282,6 +282,7 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
                 Volatile.Read(ref _samplingIntervalMs),
                 _historyTracker,
                 cancellationToken);
+            _inventory = result.Snapshot.Inventory;
             sw.Stop();
 
             double durationMs = result.Snapshot.SamplingDurationMs > 0

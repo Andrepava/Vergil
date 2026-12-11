@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Management;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
@@ -19,7 +20,7 @@ internal sealed class AdvancedSensorProvider : IDisposable
 {
     private const uint IoCtlStorageQueryProperty = 0x002D1400;
     private const uint StorageDeviceProtocolSpecificProperty = 50;
-    private const uint StorageDeviceTemperatureProperty = 56;
+    private const uint StorageDeviceTemperatureProperty = 52;
     private const uint PropertyStandardQuery = 0;
 
     private const uint ProtocolTypeNvme = 3;
@@ -214,9 +215,13 @@ internal sealed class AdvancedSensorProvider : IDisposable
                     }
 
                     // 2. Documented Win32 NVMe SMART / Health Information Log (Log Page 0x02) via IOCTL_STORAGE_QUERY_PROPERTY
+                    string tempSource = source;
+                    string hoursSource = source;
                     NvmeSmartParsed? nvme = QueryNvmeHealthInfoLog(idx);
                     if (nvme is not null)
                     {
+                        if (!tempC.HasValue) tempSource = "Windows NVMe SMART IOCTL";
+                        if (!poh.HasValue) hoursSource = "Windows NVMe SMART IOCTL";
                         tempC ??= nvme.TemperatureC;
                         poh ??= nvme.PowerOnHours;
                         // V-11: Preserve typed NVMe CriticalWarning, AvailableSpare, AvailableSpareThreshold,
@@ -227,6 +232,7 @@ internal sealed class AdvancedSensorProvider : IDisposable
                     // 3. Fallback temperature via documented Win32 IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceTemperatureProperty)
                     if (!tempC.HasValue)
                     {
+                        tempSource = "Windows Storage Temperature IOCTL";
                         tempC = QueryStorageTemperatureIoctl(idx);
                         if (tempC.HasValue && nvme is null)
                         {
@@ -250,7 +256,8 @@ internal sealed class AdvancedSensorProvider : IDisposable
                             NvmeAvailableSpareThresholdPercent: nvme?.AvailableSpareThresholdPercent,
                             NvmePercentageUsed: nvme?.PercentageUsed,
                             NvmeMediaErrors: nvme?.MediaErrors,
-                            NvmeMediaErrorsApproximate: nvme?.MediaErrorsIsApproximate ?? false);
+                            NvmeMediaErrorsApproximate: nvme?.MediaErrorsIsApproximate ?? false,
+                            TemperatureSource: tempSource, PowerOnHoursSource: hoursSource);
                     }
                 }
             }
@@ -269,14 +276,15 @@ internal sealed class AdvancedSensorProvider : IDisposable
                     PowerOnHours: nvme0?.PowerOnHours,
                     ReadErrorsTotal: null,
                     WriteErrorsTotal: null,
-                    DataSource: "Vergil.Elevated (Windows NVMe SMART IOCTL)",
+                    DataSource: nvme0 is null ? "Windows Storage Temperature IOCTL" : "Windows NVMe SMART IOCTL",
                     HasNvmeHealthLog: nvme0 is not null,
                     NvmeCriticalWarning: nvme0?.CriticalWarning,
                     NvmeAvailableSparePercent: nvme0?.AvailableSparePercent,
                     NvmeAvailableSpareThresholdPercent: nvme0?.AvailableSpareThresholdPercent,
                     NvmePercentageUsed: nvme0?.PercentageUsed,
                     NvmeMediaErrors: nvme0?.MediaErrors,
-                    NvmeMediaErrorsApproximate: nvme0?.MediaErrorsIsApproximate ?? false);
+                    NvmeMediaErrorsApproximate: nvme0?.MediaErrorsIsApproximate ?? false,
+                    TemperatureSource: nvme0?.TemperatureC is null ? "Windows Storage Temperature IOCTL" : "Windows NVMe SMART IOCTL");
             }
         }
 
@@ -439,12 +447,18 @@ internal sealed class AdvancedSensorProvider : IDisposable
                 }
 
                 // Output begins with STORAGE_PROTOCOL_DATA_DESCRIPTOR (Version:4, Size:4, then STORAGE_PROTOCOL_SPECIFIC_DATA at offset 8).
-                if (bytesReturned < headerSize + protoSize + 208)
+                if (bytesReturned < headerSize + protoSize + 208 || bytesReturned > totalBufferSize
+                    || Marshal.ReadInt32(buffer) != headerSize + protoSize
+                    || Marshal.ReadInt32(buffer, 4) != headerSize + protoSize)
                 {
                     return null;
                 }
 
                 var outProto = Marshal.PtrToStructure<StorageProtocolSpecificData>(IntPtr.Add(buffer, headerSize));
+                if (outProto.ProtocolType != ProtocolTypeNvme || outProto.DataType != NvmeDataTypeLogPage
+                    || outProto.ProtocolDataOffset < protoSize
+                    || (ulong)headerSize + outProto.ProtocolDataOffset + outProto.ProtocolDataLength > bytesReturned)
+                    return null;
                 int dataStart = headerSize + (int)outProto.ProtocolDataOffset;
                 int dataLen = (int)outProto.ProtocolDataLength;
                 if (dataStart < headerSize + protoSize || dataLen < 208 || dataStart + dataLen > totalBufferSize)
@@ -469,6 +483,41 @@ internal sealed class AdvancedSensorProvider : IDisposable
         {
             CloseHandle(handle);
         }
+    }
+
+    // winioctl.h: TemperatureInfo starts at byte 24. Version includes one ANYSIZE_ARRAY entry.
+    private const int TemperatureHeaderSize = 24;
+    private const int TemperatureEntrySize = 16;
+    private const int TemperatureDescriptorVersion = TemperatureHeaderSize + TemperatureEntrySize;
+
+    internal static double? ParseStorageTemperature(uint propertyId, ReadOnlySpan<byte> data)
+    {
+        if (propertyId != StorageDeviceTemperatureProperty || data.Length < TemperatureDescriptorVersion
+            || BinaryPrimitives.ReadUInt32LittleEndian(data) != TemperatureDescriptorVersion)
+            return null;
+
+        uint size = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
+        int count = BinaryPrimitives.ReadUInt16LittleEndian(data[12..]);
+        if (count == 0 || size > data.Length || size < TemperatureHeaderSize + count * TemperatureEntrySize)
+            return null;
+
+        var indices = new HashSet<ushort>();
+        int selectedIndex = int.MaxValue;
+        short? temperature = null;
+        for (int i = 0; i < count; i++)
+        {
+            var entry = data[(TemperatureHeaderSize + i * TemperatureEntrySize)..];
+            ushort index = BinaryPrimitives.ReadUInt16LittleEndian(entry);
+            if (!indices.Add(index)) return null;
+            short value = BinaryPrimitives.ReadInt16LittleEndian(entry[2..]);
+            // Prefer the composite (index zero), then the lowest reporting sensor index.
+            if (value is >= 1 and <= 120 && index < selectedIndex)
+            {
+                selectedIndex = index;
+                temperature = value;
+            }
+        }
+        return temperature;
     }
 
     private static double? QueryStorageTemperatureIoctl(int driveIndex)
@@ -497,29 +546,25 @@ internal sealed class AdvancedSensorProvider : IDisposable
             };
 
             int inSize = Marshal.SizeOf<StoragePropertyQuery>();
-            const int outSize = 512;
+            const int headerSize = 8;
             IntPtr pIn = Marshal.AllocHGlobal(inSize);
-            IntPtr pOut = Marshal.AllocHGlobal(outSize);
+            IntPtr pOut = Marshal.AllocHGlobal(headerSize);
             try
             {
                 Marshal.StructureToPtr(query, pIn, false);
-                if (!DeviceIoControl(handle, IoCtlStorageQueryProperty, pIn, (uint)inSize, pOut, outSize, out uint bytesReturned, IntPtr.Zero))
-                {
+                if (!DeviceIoControl(handle, IoCtlStorageQueryProperty, pIn, (uint)inSize, pOut, headerSize, out uint returned, IntPtr.Zero)
+                    || returned != headerSize || Marshal.ReadInt32(pOut) != TemperatureDescriptorVersion)
                     return null;
-                }
-
-                if (bytesReturned >= 44)
-                {
-                    ushort infoCount = (ushort)Marshal.ReadInt16(pOut, 12);
-                    if (infoCount > 0)
-                    {
-                        short tempC = Marshal.ReadInt16(pOut, 42);
-                        if (tempC >= 1 && tempC <= 120)
-                        {
-                            return tempC;
-                        }
-                    }
-                }
+                int size = Marshal.ReadInt32(pOut, 4);
+                if (size < TemperatureDescriptorVersion || size > TemperatureHeaderSize + ushort.MaxValue * TemperatureEntrySize)
+                    return null;
+                pOut = Marshal.ReAllocHGlobal(pOut, size);
+                if (!DeviceIoControl(handle, IoCtlStorageQueryProperty, pIn, (uint)inSize, pOut, (uint)size, out returned, IntPtr.Zero)
+                    || returned > size)
+                    return null;
+                byte[] descriptor = new byte[returned];
+                Marshal.Copy(pOut, descriptor, 0, descriptor.Length);
+                return ParseStorageTemperature(query.PropertyId, descriptor);
             }
             finally
             {

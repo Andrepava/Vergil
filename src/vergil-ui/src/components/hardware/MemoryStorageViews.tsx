@@ -1,3 +1,4 @@
+import { storageEvidence } from '../../utils/sensorCapabilities';
 import { useState } from 'react';
 import {
   Activity,
@@ -242,7 +243,8 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
 
   const safeIdx = drives.length > 0 ? Math.min(selectedDriveIdx, drives.length - 1) : 0;
   const activeDrive = drives[safeIdx];
-  const activeInvDrive = invDrives[safeIdx];
+  const activeInvDrive = invDrives.find(drive => drive.deviceId === activeDrive?.deviceId);
+  const evidence = activeDrive ? storageEvidence(activeDrive) : null;
 
   const osHealthTone = (summary: string): BadgeTone => {
     if (summary === 'Healthy') return 'normal';
@@ -306,10 +308,12 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
             label={t('hw.storage.winHealthLabel')}
             subtitle={t('hw.storage.winHealthSub')}
             icon={<ShieldCheck size={15} />}
-            customValue={activeDrive.healthSummary}
+            customValue={evidence?.windowsStatus ?? t('common.unavailable')}
             customBadgeLabel={t('hw.storage.winHealthBadge')}
-            customBadgeTone={osHealthTone(activeDrive.healthSummary)}
-            footerText={t('hw.storage.winHealthFooter')}
+            customBadgeTone={osHealthTone(evidence?.windowsStatus ?? t('common.unavailable'))}
+            footerText={activeDrive.nvmeHealth
+              ? t('hw.storage.combinedHealth', { status: activeDrive.healthSummary })
+              : t('hw.storage.winHealthFooter')}
             tooltipText={t('hw.storage.winHealthTooltip')}
           />
           <TelemetryMetricCard
@@ -444,8 +448,10 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <StatusBadge
-                label={`SMART: ${availabilityLabel(activeDrive.smartAvailability, language)}`}
-                tone={availabilityTone(activeDrive.smartAvailability)}
+                label={evidence?.controllerStatus
+                  ? `NVMe SMART · ${t(`hw.storage.controller.${evidence.controllerStatus}`)}`
+                  : `Windows Storage · ${availabilityLabel(activeDrive.smartAvailability, language)}`}
+                tone={evidence?.controllerStatus && evidence.controllerStatus !== 'available' ? 'neutral' : availabilityTone(activeDrive.smartAvailability)}
               />
               <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
                 {advancedOpen ? t('common.collapse') : t('common.expand')}
@@ -484,12 +490,13 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
                   </div>
                   <div className="vergil-kv-item">
                     <span className="vergil-kv-label">{t('hw.storage.colWinStatus')}</span>
-                    <span className="vergil-kv-value">{activeDrive.healthSummary} (MSFT_PhysicalDisk)</span>
+                    <span className="vergil-kv-value">{evidence?.windowsStatus ?? t('common.unavailable')} (MSFT_PhysicalDisk)</span>
                   </div>
                   <div className="vergil-kv-item">
                     <span className="vergil-kv-label">{t('hw.storage.colSmartStatus')}</span>
                     <span className="vergil-kv-value">
                       {availabilityLabel(activeDrive.smartAvailability, language)}
+                      {evidence?.controllerStatus && <> · NVMe SMART: {t(`hw.storage.controller.${evidence.controllerStatus}`)}</>}
                       {activeDrive.smartAvailabilityReason ? ` — ${activeDrive.smartAvailabilityReason}` : ''}
                     </span>
                   </div>
@@ -527,7 +534,7 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
                           />
                         </td>
                         <td style={{ color: 'var(--text-secondary)', fontSize: '12px' }}>
-                          {attr.reason ?? attr.dataSource}
+                          {[attr.dataSource, attr.reason].filter(Boolean).join(' · ')}
                         </td>
                       </tr>
                     ))}

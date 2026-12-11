@@ -18,7 +18,7 @@ import { TelemetryMetricCard } from '../TelemetryMetricCard';
 import { StatusBadge } from '../StatusBadge';
 import { useI18n } from '../../i18n/I18nContext';
 import { localizeRuntimeText } from '../../i18n/domainLocalizer';
-import { adaptiveGridClass, getCoolingCapabilitySummary } from '../../utils/sensorCapabilities';
+import { adaptiveGridClass, batteryPackStatusLabel, getCoolingCapabilitySummary } from '../../utils/sensorCapabilities';
 import {
   availabilityLabel,
   availabilityTone,
@@ -184,6 +184,14 @@ export function PowerHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnv
   const { t, language, locale, unitSystem } = useI18n();
   const battery = snapshot.battery;
   const inv = snapshot.inventory.battery;
+
+  if (battery.presenceUnknown) {
+    return <section className="vergil-panel"><h2>{t('hardware.tab.battery')}</h2>
+      <p>{t('hw.power.presenceUnknown')}</p>
+      <p>{t('hw.power.acPower')} · {battery.acAdapterStatus}</p>
+      {battery.chargePercent.availability === 'Available' && <p>{formatMetricWithUnit(battery.chargePercent, 0, unitSystem, locale)}</p>}
+    </section>;
+  }
 
   if (!battery.hasBattery) {
     return (
@@ -369,7 +377,7 @@ export function PowerHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnv
                         {dev.observationFailed && dev.observationFailureReason ? ` · ${dev.observationFailureReason}` : ''}
                       </div>
                     </td>
-                    <td>{dev.observationFailed ? t('common.unavailable') : dev.chargeState}</td>
+                    <td>{t(batteryPackStatusLabel(dev))}</td>
                     <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.designCapacity, 0, unitSystem, locale)}</td>
                     <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.fullChargeCapacity, 0, unitSystem, locale)}</td>
                     <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.batteryWear, 1, unitSystem, locale)}</td>

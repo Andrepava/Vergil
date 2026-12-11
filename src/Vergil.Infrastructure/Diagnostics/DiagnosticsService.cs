@@ -1028,12 +1028,13 @@ public sealed class DiagnosticsService : IDiagnosticsService
                 smartUnavailableCount++;
             }
 
+            string osHealth = drive.WindowsHealthStatus ?? "Unavailable";
             var details = new List<string>
             {
                 $"Media: {drive.MediaType}",
                 hasSmartCoverage
-                    ? $"Windows OS Health: {drive.HealthSummary}"
-                    : $"Windows OS Health: {drive.HealthSummary} (OS indicator only — full SMART telemetry unavailable)"
+                    ? $"Windows OS Health: {osHealth}"
+                    : $"Windows OS Health: {osHealth} (OS indicator only — full SMART telemetry unavailable)"
             };
 
             if (drive.Temperature.Availability == MetricAvailabilityState.Available && drive.Temperature.Value.HasValue)
@@ -1066,6 +1067,12 @@ public sealed class DiagnosticsService : IDiagnosticsService
             if (drive.NvmeHealth is NvmeHealthTelemetry nvme)
             {
                 usedElevatedSmart = true;
+                foreach (var attr in drive.SmartAttributes.Where(a => a.Id is "RERR" or "WERR"
+                    && a.Availability == MetricAvailabilityState.Available && a.Value > 0))
+                {
+                    driveWarning = true;
+                    details.Add($"{attr.Name} = {attr.Value:F0}");
+                }
 
                 if (nvme.CriticalWarningAvailability == MetricAvailabilityState.Available && nvme.CriticalWarning.HasValue)
                 {
@@ -1178,7 +1185,12 @@ public sealed class DiagnosticsService : IDiagnosticsService
             }
             else
             {
-                // Non-NVMe / SATA / WMI reliability path.
+                if (drive.IsNvme)
+                {
+                    drivePartialCoverage = true;
+                    details.Add("NVMe controller health log unavailable.");
+                }
+                // Independent Windows reliability evidence remains actionable.
                 bool hasNonTempHealthIndicator = false;
 
                 if (drive.Health.Availability == MetricAvailabilityState.Available && drive.Health.Value.HasValue)
@@ -1244,7 +1256,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
             bool hasAnyFinding = driveWarning || driveTempAdvisory;
             if (hasAnyFinding) warningCount++;
             if (driveTempAdvisory && !hasHealthWarning) tempAdvisoryOnlyCount++;
-            if (drivePartialCoverage) partialCoverageCount++;
+            if (drivePartialCoverage && hasSmartCoverage) partialCoverageCount++;
 
             string? recommendation = hasHealthWarning
                 ? "Back up important data and review full SMART attributes in the Storage section."
@@ -1274,7 +1286,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
                     : $"Inspected {drives.Count} physical drive(s): {warningCount} drive(s) reported health, SMART, or temperature findings."))
             : (smartUnavailableCount > 0 || partialCoverageCount > 0)
                 ? $"Inspected {drives.Count} physical drive(s): no warnings were reported among observed indicators, but full SMART/NVMe health coverage was incomplete for {smartUnavailableCount + partialCoverageCount} drive(s) (partial coverage — does not confirm full health verification)."
-                : $"Inspected {drives.Count} physical drive(s): Windows OS health and supported SMART/NVMe health indicators reported normal status.";
+                : $"Inspected {drives.Count} physical drive(s): supported storage health indicators reported normal status.";
 
         return CreateSimpleResult(
             runGroupId, def,
@@ -1471,6 +1483,10 @@ public sealed class DiagnosticsService : IDiagnosticsService
         EvaluateBatteryHealth(BatteryTelemetry? bat, BatteryInventory? inv)
     {
         bool hasBattery = bat?.HasBattery ?? inv?.HasBattery ?? false;
+        if (bat?.PresenceUnknown == true || (bat is null && (inv is null || inv.PresenceUnknown || inv.HasBattery)))
+            return (DiagnosticCheckStatus.Inconclusive, "Battery presence or telemetry is unavailable.",
+                [new DiagnosticFinding("Battery observation unavailable", "Windows battery evidence is pending.", "Info")]);
+
         if (!hasBattery || bat is null)
         {
             return (
@@ -1605,6 +1621,13 @@ public sealed class DiagnosticsService : IDiagnosticsService
     {
         TelemetrySnapshotEnvelope? snap = _monitoringService.GetLatestSnapshot();
         bool hasBattery = snap?.Battery.HasBattery ?? snap?.Inventory.Battery.HasBattery ?? false;
+        if (snap is null || snap.Battery.PresenceUnknown)
+        {
+            sw.Stop();
+            return CreateSimpleResult(runGroupId, def, DiagnosticCheckStatus.Inconclusive, started, DateTimeOffset.UtcNow,
+                usedElevation: false, exitCode: null, dataSource: "Windows battery providers",
+                summary: "Battery presence is currently unknown.", findings: [], durationMsOverride: sw.ElapsedMilliseconds);
+        }
         if (!hasBattery)
         {
             sw.Stop();
