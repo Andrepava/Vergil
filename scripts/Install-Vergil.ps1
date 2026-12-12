@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Safely installs, upgrades, or recovers VERGIL 0.1.0-alpha (Windows 11 x64, Unsigned Educational Alpha)
     into the fixed trusted Program Files\VERGIL directory with complete SHA-256 integrity verification,
@@ -775,27 +775,86 @@ function Read-VergilManifest {
     return $entries
 }
 
+function Read-VergilPackageProvenance {
+    param([string]$Root, $Manifest)
+    $prov = Get-Content -LiteralPath (Join-Path $Root 'RELEASE_PROVENANCE.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (($prov.schemaVersion -isnot [int] -and $prov.schemaVersion -isnot [long]) -or $prov.schemaVersion -ne 1 -or $prov.product -cne 'VERGIL' -or
+        $prov.version -isnot [string] -or $prov.version.Length -gt 64 -or
+        $prov.version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][A-Za-z0-9-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][A-Za-z0-9-]*))*)?$' -or
+        $prov.gitCommit -isnot [string] -or $prov.gitCommit -notmatch '^[a-f0-9]{40}$' -or
+        $prov.gitTreeClean -isnot [bool] -or !$prov.gitTreeClean -or $prov.signed -isnot [bool] -or $prov.signed -or
+        [string]::IsNullOrWhiteSpace($prov.gitBranch) -or $prov.targetRuntime -cne 'win-x64' -or
+        $prov.frontendDependencyRestoration -cne 'npm ci' -or $prov.frontendLockfileSha256 -notmatch '^[a-f0-9]{64}$') {
+        throw 'Invalid VERGIL release provenance.'
+    }
+    if (!$prov.builtUtc) { throw 'Missing provenance build date.' }
+    $null = [datetimeoffset]$prov.builtUtc
+    foreach ($tool in @('dotnetSdk','node','npm','msbuild','git','powershell','os')) {
+        if ([string]::IsNullOrWhiteSpace($prov.toolchains.$tool)) { throw "Missing toolchain provenance for $tool." }
+    }
+    foreach ($group in @('nugetDirect','frontendProduction')) {
+        if (@($prov.dependencies.$group.PSObject.Properties).Count -eq 0) { throw "Missing $group dependency provenance." }
+    }
+    foreach ($path in @('Desktop\Vergil.Desktop.exe','Desktop\Vergil.Desktop.dll','Desktop\wwwroot\index.html',
+                        'Elevated\Vergil.Launcher.exe','Elevated\Vergil.Elevated.exe','Elevated\Vergil.Elevated.dll')) {
+        if (!$prov.components.PSObject.Properties[$path]) { throw "Missing component provenance for $path." }
+    }
+    foreach ($component in $prov.components.PSObject.Properties) {
+        if (!$Manifest.ContainsKey($component.Name) -or $component.Value -isnot [string] -or $component.Value -ne $Manifest[$component.Name]) {
+            throw "Component hash disagrees with manifest for $($component.Name)."
+        }
+    }
+    $html = Get-Content -LiteralPath (Join-Path $Root 'Desktop\wwwroot\index.html') -Raw -Encoding UTF8
+    $assets = [regex]::Matches($html, '(?i)\b(?:src|href)=["''](?:\./|/)?(assets/[^"'']+)["'']')
+    if (!($assets | Where-Object { $_.Groups[1].Value -match '\.js$' })) { throw 'Missing frontend script entry point.' }
+    foreach ($match in $assets) {
+        $asset = 'Desktop\wwwroot\' + $match.Groups[1].Value.Replace('/','\')
+        if (!$Manifest.ContainsKey($asset)) { throw "Missing frontend asset $asset." }
+    }
+    foreach ($hostName in @('Desktop','Elevated')) {
+        $base = Join-Path $Root $hostName
+        $config = Get-Content -LiteralPath (Join-Path $base "Vergil.$hostName.runtimeconfig.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($config.runtimeOptions.tfm -ne 'net10.0' -or 'Microsoft.NETCore.App' -notin $config.runtimeOptions.includedFrameworks.name) { throw "Invalid self-contained $hostName runtime configuration." }
+        $deps = Get-Content -LiteralPath (Join-Path $base "Vergil.$hostName.deps.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        $target = $deps.targets.($deps.runtimeTarget.name)
+        if ($deps.runtimeTarget.name -cne '.NETCoreApp,Version=v10.0/win-x64' -or
+            !$target.PSObject.Properties["Vergil.$hostName/$($prov.version)"]) { throw "Dependency metadata disagrees with $hostName release identity." }
+        foreach ($library in $target.PSObject.Properties) {
+            foreach ($kind in @('runtime','native')) {
+                $assets = $library.Value.PSObject.Properties[$kind]
+                if (!$assets) { continue }
+                foreach ($asset in $assets.Value.PSObject.Properties) {
+                    $relative = "$hostName\$([IO.Path]::GetFileName($asset.Name))"
+                    if (!$Manifest.ContainsKey($relative)) { throw "Missing published dependency $relative." }
+                }
+            }
+        }
+        foreach ($dll in @("Vergil.$hostName.dll",'Vergil.Core.dll') + @('Vergil.Infrastructure.dll' | Where-Object { $hostName -eq 'Desktop' })) {
+            $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $base $dll))
+            if ($info.ProductVersion -cne "$($prov.version)+$($prov.gitCommit)") { throw "Assembly provenance mismatch for $hostName\$dll." }
+        }
+    }
+    return $prov
+}
+
 function Test-VergilReleasePackageIntegrity {
-    param([Parameter(Mandatory = $true)][string]$PackageRoot)
+    param([Parameter(Mandatory = $true)][string]$PackageRoot, [ref]$VerifiedProvenance)
 
     $pkgFull = [System.IO.Path]::GetFullPath($PackageRoot).TrimEnd('\')
     Assert-VergilSafeSubtree -RootDir $pkgFull
-
     $manifestPath = Join-Path $pkgFull 'SHA256SUMS.txt'
     $manifest = Read-VergilManifest -ManifestPath $manifestPath
 
-    $requiredFiles = @(
-        'Desktop\Vergil.Desktop.exe',
-        'Desktop\wwwroot\index.html',
-        'Elevated\Vergil.Launcher.exe',
-        'Elevated\Vergil.Elevated.exe',
-        'Elevated\Vergil.Elevated.runtimeconfig.json',
-        'Install-Vergil.ps1',
-        'Uninstall-Vergil.ps1',
-        'THIRD_PARTY_NOTICES.md',
-        'RELEASE_NOTES.md',
-        'RELEASE_PROVENANCE.json'
-    )
+    $requiredFiles = @('Desktop\wwwroot\index.html','Desktop\Assets\vergil.ico','Desktop\Vergil.Infrastructure.dll',
+        'Desktop\Microsoft.Web.WebView2.Wpf.dll','Desktop\Microsoft.Web.WebView2.Core.dll','Desktop\WebView2Loader.dll',
+        'Desktop\PresentationFramework.dll','Desktop\e_sqlite3.dll','Elevated\Vergil.Launcher.exe',
+        'Install-Vergil.ps1','Uninstall-Vergil.ps1','THIRD_PARTY_NOTICES.md','RELEASE_NOTES.md','RELEASE_PROVENANCE.json')
+    foreach ($hostName in @('Desktop','Elevated')) {
+        foreach ($leaf in @("Vergil.$hostName.exe","Vergil.$hostName.dll","Vergil.$hostName.runtimeconfig.json",
+                "Vergil.$hostName.deps.json",'Vergil.Core.dll','hostfxr.dll','hostpolicy.dll','coreclr.dll','clrjit.dll','System.Private.CoreLib.dll')) {
+            $requiredFiles += "$hostName\$leaf"
+        }
+    }
     foreach ($req in $requiredFiles) {
         if (-not $manifest.ContainsKey($req)) {
             throw "Release manifest is incomplete: missing required entry '$req'."
@@ -844,6 +903,8 @@ function Test-VergilReleasePackageIntegrity {
         }
     }
 
+    $provenance = Read-VergilPackageProvenance $pkgFull $manifest
+    if ($VerifiedProvenance) { $VerifiedProvenance.Value = $provenance }
     return $manifest
 }
 
@@ -1001,15 +1062,25 @@ function Write-VergilAtomicJsonFile {
     }
 
     if (Test-Path -LiteralPath $fullPath) {
-        [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value, $true)
+        # Win32 1175 leaves both original names intact. Retry only that outcome under the deployment lock.
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [VergilInstallNative]::AssertSafeFilesystemObject($tmpPath, $false)
+                [VergilInstallNative]::AssertSafeFilesystemObject($fullPath, $false)
+                [IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value, $true)
+                break
+            } catch {
+                if (($_.Exception.GetBaseException().HResult -band 0xffff) -ne 1175 -or $attempt -ge 3) { throw }
+                Start-Sleep -Milliseconds 100
+            }
+        }
     } else {
         [System.IO.File]::Move($tmpPath, $fullPath)
     }
 }
 
-function Write-VergilInstallInventory {
+function New-VergilInstallInventory {
     param(
-        [Parameter(Mandatory = $true)][string]$StageDir,
         [Parameter(Mandatory = $true)][string]$BoundInstallRoot,
         [Parameter(Mandatory = $true)][string]$Version,
         [AllowNull()][string]$GitCommit,
@@ -1031,9 +1102,7 @@ function Write-VergilInstallInventory {
         files         = $sortedFiles
     }
 
-    $invPath = Join-Path $StageDir $script:VergilInventoryFileName
-    Write-VergilAtomicJsonFile -Path $invPath -Object $inventory
-    return $invPath
+    return $inventory
 }
 
 function Test-VergilSafeRelativePath {
@@ -1283,6 +1352,105 @@ function Test-VergilInstalledContentOwnership {
         DeclaredCount    = $expectedFiles.Count
         ExpectedFiles    = $expectedFiles
         ActualFileHashes = $actualFileHashes
+    }
+}
+
+function Get-VergilShellAccount {
+    return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+function Get-VergilRunValue {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+    if (!$key) { return }
+    try {
+        if ('VERGIL' -in $key.GetValueNames()) {
+            return @{ kind=$key.GetValueKind('VERGIL').ToString(); value=$key.GetValue('VERGIL', $null, 'DoNotExpandEnvironmentNames') }
+        }
+    } finally { $key.Dispose() }
+}
+
+function Set-VergilRunValue {
+    param($Value)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $true)
+    if (!$key) { throw 'Original startup registry key unavailable.' }
+    try {
+        if ($null -eq $Value) { $key.DeleteValue('VERGIL') }
+        else { $key.SetValue('VERGIL', $Value.value, [Microsoft.Win32.RegistryValueKind]$Value.kind) }
+        $key.Flush()
+    } finally { $key.Dispose() }
+}
+
+function Test-VergilOwnedRunValue {
+    param($Entry, [string]$ExpectedExe)
+    if ($null -eq $Entry -or $Entry.kind -notin @('String','ExpandString')) { return $false }
+    $command = $Entry.value.Trim()
+    return $command -ieq $ExpectedExe -or $command -match ('^"' + [regex]::Escape($ExpectedExe) + '"(?:\s|$)') -or
+        $command -match ('^' + [regex]::Escape($ExpectedExe) + '(?:\s|$)')
+}
+
+function Sync-VergilTransactionShell {
+    param($Transaction, [bool]$Forward, [bool]$Fixture, [string]$InterruptAfterPhase, [switch]$VerifyOnly)
+    $plan = $Transaction.shell
+    $menu = $Transaction.startMenuProgramsDir
+    $exe = Join-Path $Transaction.targetDir 'Vergil.Desktop.exe'
+    if (!$Fixture -and $menu -ine (Get-VergilFixedSystemPaths).StartMenuPrograms) { throw 'Invalid transaction Start Menu location.' }
+    if ($plan.shortcut) {
+        $prior = $plan.before
+        $next = $plan.after
+        $desired = if ($Forward) { $next } else { $prior }
+        $check = Test-VergilStartMenuShortcutOwnership -StartMenuProgramsDir $menu -ExpectedDesktopExe $exe -SkipAclCheckForUnprivilegedTest:$Fixture
+        $path = $check.ShortcutPath
+        $current = if ($check.Exists) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) }
+        $scratch = Join-Path $menu ("VERGIL." + $Transaction.transactionId + '.lnk')
+        Assert-VergilNoReparseInChain -Path $scratch -ExpectLeafDirectory $false
+        if (Test-Path -LiteralPath $scratch) {
+            # Atomic publication leaves the canonical bytes at the source state until the move succeeds.
+            $intended = if ($current -ceq $prior) { $next } elseif ($current -ceq $next) { $prior }
+            if ($Forward -or $VerifyOnly -or $prior -ceq $next -or [string]::IsNullOrEmpty($intended)) {
+                throw 'Unconfirmed transaction shortcut scratch ownership.'
+            }
+            if (!$Fixture) { Test-VergilStrictAclAndOwnership -Path $scratch -IsDirectory $false -Scope 'ApplicationOwned' }
+            $bytes = [Convert]::FromBase64String($intended)
+            if ((Get-Item -LiteralPath $scratch -Force).Length -gt $bytes.Length) { throw 'Unexpected transaction shortcut scratch length.' }
+            $partial = [IO.File]::ReadAllBytes($scratch)
+            if ($partial.Length -gt $bytes.Length -or
+                [Convert]::ToBase64String($partial) -cne [Convert]::ToBase64String($bytes,0,$partial.Length)) {
+                throw 'Unexpected transaction shortcut scratch content.'
+            }
+            [IO.File]::Delete($scratch)
+        }
+        if ($current -cne $desired) {
+            if ($VerifyOnly) { throw 'Transaction shortcut state is unconfirmed.' }
+            if ($current -cne $prior -and $current -cne $next) { throw 'Start Menu shortcut changed since transaction began.' }
+            if ($null -eq $desired) { [IO.File]::Delete($path) }
+            else {
+                # Write privately, then publish atomically with the destination directory's inheritance.
+                $bytes = [Convert]::FromBase64String($desired)
+                $stream = [IO.File]::Open($scratch, 'CreateNew', 'Write', 'None')
+                try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+                if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($scratch)) -cne $desired) { throw 'Unexpected transaction shortcut scratch content.' }
+                $wsh = New-Object -ComObject WScript.Shell
+                if ($wsh.CreateShortcut($scratch).TargetPath -ine $exe) { throw 'Unowned transaction shortcut target.' }
+                if ($check.Exists -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $current) {
+                    throw 'Start Menu shortcut changed before replacement.'
+                }
+                if (!$check.Exists) { [IO.File]::Move($scratch,$path) }
+                else { [IO.File]::Replace($scratch,$path,[NullString]::Value) }
+            }
+            if ($InterruptAfterPhase -eq 'ShortcutChanged') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:ShortcutChanged' }
+        }
+    }
+    if ($null -ne $plan.startup) {
+        if ($plan.account -cne (Get-VergilShellAccount)) { throw 'Startup recovery requires the originating account.' }
+        if (!(Test-VergilOwnedRunValue $plan.startup $exe)) { throw 'Invalid transaction startup ownership.' }
+        $current = Get-VergilRunValue
+        if ($null -ne $current -and ($current.kind -cne $plan.startup.kind -or $current.value -cne $plan.startup.value)) {
+            throw 'Startup registration changed since transaction began.'
+        }
+        if ($VerifyOnly -and ($Forward -eq ($null -ne $current))) { throw 'Transaction startup state is unconfirmed.' }
+        if ($Forward -and $null -ne $current) { Set-VergilRunValue $null }
+        if (!$Forward -and $null -eq $current) { Set-VergilRunValue $plan.startup }
+        if ($InterruptAfterPhase -eq 'StartupChanged') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:StartupChanged' }
     }
 }
 
@@ -1821,6 +1989,33 @@ function Invoke-VergilDeploymentRecoveryCore {
     $failedDir    = Join-Path $pfFull ("VERGIL.failed.$txId")
     $failedExists = Test-Path -LiteralPath $failedDir
 
+    if ($committed -ne ($phase -in @('Committed','CleaningBackup','CommittedCleanupPending'))) { throw 'Indeterminate commit record.' }
+    $previousVerifyMode = if ($op -eq 'Uninstall' -and !$previousWasComplete) { 'OwnershipOnly' } else { 'CompleteIntegrity' }
+    $finishRecovery = {
+        if ($committed -and $op -ne 'Uninstall') {
+            [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                -DirPath $targetDir `
+                -ExpectedInstallRoot $targetDir `
+                -TransactionInventoryPath $stageInvPath `
+                -Role ReplacementInstallation `
+                -Mode CompleteIntegrity `
+                -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
+        } elseif (!$committed -and $hadPrevious) {
+            [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                -DirPath $targetDir `
+                -ExpectedInstallRoot $targetDir `
+                -TransactionInventoryPath $backupInvPath `
+                -Role PreviousInstallation `
+                -Mode $previousVerifyMode `
+                -AllowLegacy:$hadLegacy `
+                -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
+        } elseif (Test-Path -LiteralPath $targetDir) { throw 'Indeterminate recovery: unexpected live installation.' }
+        if (!$committed -and $tx.PSObject.Properties['shellStarted'] -and $tx.shellStarted) {
+            Sync-VergilTransactionShell $tx $false ([bool]$SkipAclHardeningForUnprivilegedTest)
+        }
+        Remove-VergilTransactionRecord -DeploymentStateDir $DeploymentStateDir -TransactionId $txId
+    }
+
     if ($committed -or $phase -in @('Committed', 'CleaningBackup', 'CommittedCleanupPending')) {
         # Committed transaction: verify committed replacement identity BEFORE removing any recoverable backup!
         if ($op -ne 'Uninstall') {
@@ -1868,7 +2063,7 @@ function Invoke-VergilDeploymentRecoveryCore {
                 -ExternalInventoryPath $stageInvPath `
                 -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
         }
-        Remove-VergilTransactionRecord -DeploymentStateDir $DeploymentStateDir -TransactionId $txId
+        & $finishRecovery
         return New-Object PSObject -Property @{
             RecoveryNeeded = $true
             Recovered      = $true
@@ -1879,6 +2074,7 @@ function Invoke-VergilDeploymentRecoveryCore {
 
     # Uncommitted Staging/Staged transaction: verify previous installation identity before clearing stage.
     if ($phase -in @('Staging', 'Staged')) {
+        if ((!$hadPrevious -and $targetExists) -or $backupExists -or $failedExists) { throw 'Indeterminate staging participants.' }
         if ($hadPrevious) {
             if (-not $targetExists) {
                 throw "Indeterminate recovery state: interrupted $op transaction '$txId' ($phase) expected existing installation at '$targetDir', but it is missing. Preserving journal."
@@ -1893,6 +2089,20 @@ function Invoke-VergilDeploymentRecoveryCore {
                 -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
         }
         if ($stageExists) {
+            if ($phase -eq 'Staging' -and $tx.PSObject.Properties['inventoryScratchBytes']) {
+                $scratch = Join-Path $stageDir "inventory.$txId.tmp"
+                if (Test-Path -LiteralPath $scratch) {
+                    Assert-VergilNoReparseInChain -Path $scratch -ExpectLeafDirectory $false
+                    if (!$SkipAclHardeningForUnprivilegedTest) { Test-VergilStrictAclAndOwnership -Path $scratch -IsDirectory $false -Scope 'ApplicationOwned' }
+                    $expected = [Convert]::FromBase64String($tx.inventoryScratchBytes)
+                    $length = (Get-Item -LiteralPath $scratch).Length
+                    if ($length -gt $expected.Length -or
+                        [Convert]::ToBase64String([IO.File]::ReadAllBytes($scratch)) -cne [Convert]::ToBase64String($expected,0,[int]$length)) {
+                        throw 'Unexpected inventory scratch bytes. Preserving stage.'
+                    }
+                    [IO.File]::Delete($scratch)
+                }
+            }
             Remove-VergilVerifiedTransientDir `
                 -DirPath $stageDir `
                 -ProgramFilesDir $pfFull `
@@ -1901,7 +2111,7 @@ function Invoke-VergilDeploymentRecoveryCore {
                 -ExternalInventoryPath $stageInvPath `
                 -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
         }
-        Remove-VergilTransactionRecord -DeploymentStateDir $DeploymentStateDir -TransactionId $txId
+        & $finishRecovery
         return New-Object PSObject -Property @{
             RecoveryNeeded = $true
             Recovered      = $true
@@ -1911,7 +2121,6 @@ function Invoke-VergilDeploymentRecoveryCore {
     }
 
     if ($phase -in @('MovingTargetToBackup', 'TargetMovedToBackup', 'MovingStageToTarget', 'StageMovedToTarget')) {
-        $previousVerifyMode = if ($op -eq 'Uninstall' -and (-not $previousWasComplete)) { 'OwnershipOnly' } else { 'CompleteIntegrity' }
 
         if ($hadPrevious) {
             if ($backupExists) {
@@ -1930,12 +2139,12 @@ function Invoke-VergilDeploymentRecoveryCore {
                     if ($op -eq 'Uninstall') {
                         throw "Indeterminate recovery state: Uninstall transaction '$txId' ($phase) has both '$targetDir' and '$backupDir' present. Preserving journal."
                     }
-                    [void](Test-VergilInstalledContentOwnership `
-                        -TargetDir $targetDir `
+                    [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                        -DirPath $targetDir `
                         -ExpectedInstallRoot $targetDir `
-                        -Mode 'OwnershipOnly' `
-                        -ExternalInventoryPath $stageInvPath `
-                        -RequireExternalInventory `
+                        -TransactionInventoryPath $stageInvPath `
+                        -Role ReplacementInstallation `
+                        -Mode CompleteIntegrity `
                         -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
                     if ($failedExists) {
                         Remove-VergilVerifiedTransientDir `
@@ -1954,6 +2163,14 @@ function Invoke-VergilDeploymentRecoveryCore {
                     & $BeforeRestoreHook $backupDir $targetDir
                 }
 
+                [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                    -DirPath $backupDir `
+                    -ExpectedInstallRoot $targetDir `
+                    -TransactionInventoryPath $backupInvPath `
+                    -Role PreviousInstallation `
+                    -Mode $previousVerifyMode `
+                    -AllowLegacy:$hadLegacy `
+                    -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
                 [System.IO.Directory]::Move($backupDir, $targetDir)
                 # Verify restored target matches the EXACT transaction-recorded previous installation BEFORE reporting success!
                 [void](Assert-VergilDirectoryMatchesTransactionInventory `
@@ -1983,7 +2200,7 @@ function Invoke-VergilDeploymentRecoveryCore {
                         -ExternalInventoryPath $stageInvPath `
                         -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
                 }
-                Remove-VergilTransactionRecord -DeploymentStateDir $DeploymentStateDir -TransactionId $txId
+                & $finishRecovery
                 return New-Object PSObject -Property @{
                     RecoveryNeeded = $true
                     Recovered      = $true
@@ -2018,7 +2235,7 @@ function Invoke-VergilDeploymentRecoveryCore {
                         -ExternalInventoryPath $stageInvPath `
                         -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
                 }
-                Remove-VergilTransactionRecord -DeploymentStateDir $DeploymentStateDir -TransactionId $txId
+                & $finishRecovery
                 return New-Object PSObject -Property @{
                     RecoveryNeeded = $true
                     Recovered      = $true
@@ -2030,15 +2247,17 @@ function Invoke-VergilDeploymentRecoveryCore {
             }
         } else {
             # Interrupted fresh install (no previous installation).
+            if ($backupExists -or ($op -eq 'Uninstall' -and $targetExists)) { throw 'Unexpected uncommitted deployment participant.' }
             if ($targetExists) {
-                [void](Test-VergilInstalledContentOwnership `
-                    -TargetDir $targetDir `
+                [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                    -DirPath $targetDir `
                     -ExpectedInstallRoot $targetDir `
-                    -Mode 'OwnershipOnly' `
-                    -ExternalInventoryPath $stageInvPath `
-                    -RequireExternalInventory `
+                    -TransactionInventoryPath $stageInvPath `
+                    -Role ReplacementInstallation `
+                    -Mode CompleteIntegrity `
                     -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
-                Remove-Item -LiteralPath $targetDir -Recurse -Force
+                [IO.Directory]::Move($targetDir, $failedDir)
+                $failedExists = $true
             }
             if ($stageExists) {
                 Remove-VergilVerifiedTransientDir `
@@ -2058,7 +2277,7 @@ function Invoke-VergilDeploymentRecoveryCore {
                     -ExternalInventoryPath $stageInvPath `
                     -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
             }
-            Remove-VergilTransactionRecord -DeploymentStateDir $DeploymentStateDir -TransactionId $txId
+            & $finishRecovery
             return New-Object PSObject -Property @{
                 RecoveryNeeded = $true
                 Recovered      = $true
@@ -2133,20 +2352,10 @@ function Invoke-VergilStagedInstall {
 
         # 1. Validate complete release package and SHA-256 manifest before modifying anything.
         $pkgFull = [System.IO.Path]::GetFullPath($PackageRoot).TrimEnd('\')
-        $manifest = Test-VergilReleasePackageIntegrity -PackageRoot $pkgFull
-
-        $pkgVersion = '0.1.0-alpha'
-        $pkgCommit = $null
-        $provPath = Join-Path $pkgFull 'RELEASE_PROVENANCE.json'
-        if (Test-Path -LiteralPath $provPath -PathType Leaf) {
-            $prov = Get-Content -LiteralPath $provPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($null -ne $prov.PSObject.Properties['version'] -and -not [string]::IsNullOrWhiteSpace([string]$prov.version)) {
-                $pkgVersion = [string]$prov.version
-            }
-            if ($null -ne $prov.PSObject.Properties['gitCommit'] -and -not [string]::IsNullOrWhiteSpace([string]$prov.gitCommit)) {
-                $pkgCommit = [string]$prov.gitCommit
-            }
-        }
+        $prov = $null
+        $manifest = Test-VergilReleasePackageIntegrity -PackageRoot $pkgFull -VerifiedProvenance ([ref]$prov)
+        $pkgVersion = $prov.version
+        $pkgCommit = $prov.gitCommit
 
         # 2. Pre-validate existing Start Menu shortcut ownership BEFORE touching Program Files\VERGIL.
         $expectedDesktopExe = Join-Path $targetDir 'Vergil.Desktop.exe'
@@ -2209,6 +2418,22 @@ function Invoke-VergilStagedInstall {
                 -RelativeFileHashes $previousOwnership.ExpectedFiles
         }
 
+        $shellPlan = [ordered]@{ shortcut=!$SkipShortcut; before=$null; after=$null; account=$null; startup=$null }
+        if ($shellPlan.shortcut) {
+            $owned = Test-VergilStartMenuShortcutOwnership -StartMenuProgramsDir $StartMenuProgramsDir -ExpectedDesktopExe $expectedDesktopExe -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
+            if ($owned.Exists) { $shellPlan.before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($owned.ShortcutPath)) }
+            if (Test-Path -LiteralPath (Join-Path $StartMenuProgramsDir "VERGIL.$txId.lnk")) { throw 'Transaction shortcut scratch path already occupied.' }
+            $draft = Join-Path $lock.StateDir "shortcut.$txId.lnk"
+            if (Test-Path -LiteralPath $draft) { throw 'Transaction shortcut draft already exists.' }
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($draft)
+            $sc.TargetPath = $expectedDesktopExe
+            $sc.WorkingDirectory = $targetDir
+            $sc.IconLocation = (Join-Path $targetDir 'Assets\vergil.ico') + ',0'
+            $sc.Description = "VERGIL — Hardware Monitoring & System Management ($pkgVersion)"
+            $sc.Save()
+            try { $shellPlan.after = [Convert]::ToBase64String([IO.File]::ReadAllBytes($draft)) } finally { [IO.File]::Delete($draft) }
+        }
         $txRecord = [ordered]@{
             schemaVersion        = 1
             transactionId        = $txId
@@ -2220,6 +2445,8 @@ function Invoke-VergilStagedInstall {
             targetDir            = $targetDir
             stageDir             = $stageDir
             backupDir            = $backupDir
+            shell                = $shellPlan
+            shellStarted         = $false
             startMenuProgramsDir = $StartMenuProgramsDir
             hadPrevious          = $hadPrevious
             hadLegacyPrevious    = $hadLegacyPrevious
@@ -2282,13 +2509,18 @@ function Invoke-VergilStagedInstall {
             $inventoryRelHashes.Add('SHA256SUMS.txt', $sumsHash)
 
             # Write persistent installation identity & inventory bound to canonical $targetDir BEFORE ACL hardening.
-            [void](Write-VergilInstallInventory `
-                -StageDir $stageDir `
-                -BoundInstallRoot $targetDir `
-                -Version $pkgVersion `
-                -GitCommit $pkgCommit `
-                -RelativeFileHashes $inventoryRelHashes)
-
+            $inventory = New-VergilInstallInventory -BoundInstallRoot $targetDir -Version $pkgVersion -GitCommit $pkgCommit -RelativeFileHashes $inventoryRelHashes
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($inventory | ConvertTo-Json -Depth 10))
+            $scratch = Join-Path $stageDir "inventory.$txId.tmp"
+            if (Test-Path -LiteralPath $scratch) { throw 'Inventory scratch path already occupied.' }
+            $txRecord['inventoryScratchBytes'] = [Convert]::ToBase64String($bytes)
+            Write-VergilTransactionRecord -DeploymentStateDir $lock.StateDir -Record $txRecord
+            if ($InterruptAfterPhase -eq 'BeforeInventoryCreate') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:BeforeInventoryCreate' }
+            $stream = [IO.File]::Open($scratch, 'CreateNew', 'Write', 'None')
+            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+            if ($InterruptAfterPhase -eq 'BeforeInventoryRename') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:BeforeInventoryRename' }
+            [IO.File]::Move($scratch, (Join-Path $stageDir $script:VergilInventoryFileName))
+            $txRecord.Remove('inventoryScratchBytes')
             if ($InterruptAfterPhase -eq 'Staging') {
                 $simulatedInterruption = $true
                 throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:Staging'
@@ -2340,6 +2572,14 @@ function Invoke-VergilStagedInstall {
                     throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:MovingTargetToBackup'
                 }
 
+                [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                    -DirPath $targetDir `
+                    -ExpectedInstallRoot $targetDir `
+                    -TransactionInventoryPath $backupInvPath `
+                    -Role PreviousInstallation `
+                    -Mode CompleteIntegrity `
+                    -AllowLegacy:$hadLegacyPrevious `
+                    -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
                 [System.IO.Directory]::Move($targetDir, $backupDir)
                 $swappedToBackup = $true
 
@@ -2358,6 +2598,13 @@ function Invoke-VergilStagedInstall {
                 throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:MovingStageToTarget'
             }
 
+            [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                -DirPath $stageDir `
+                -ExpectedInstallRoot $targetDir `
+                -TransactionInventoryPath $stageInvPath `
+                -Role ReplacementInstallation `
+                -Mode CompleteIntegrity `
+                -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
             [System.IO.Directory]::Move($stageDir, $targetDir)
             $swappedToTarget = $true
 
@@ -2373,32 +2620,31 @@ function Invoke-VergilStagedInstall {
             }
 
             # 8. Final post-swap ownership, inventory & ACL verification on live installation directory.
-            [void](Test-VergilInstalledContentOwnership `
-                -TargetDir $targetDir `
+            [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                -DirPath $targetDir `
                 -ExpectedInstallRoot $targetDir `
+                -TransactionInventoryPath $stageInvPath `
+                -Role ReplacementInstallation `
+                -Mode CompleteIntegrity `
                 -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
 
-            # 9. Verify & update Start Menu shortcut launching Vergil.Desktop.exe as standard user.
-            if (-not $SkipShortcut) {
-                [void](Test-VergilStartMenuShortcutOwnership `
-                    -StartMenuProgramsDir $StartMenuProgramsDir `
-                    -ExpectedDesktopExe $expectedDesktopExe `
-                    -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
-
-                $shortcutPath = Join-Path $StartMenuProgramsDir 'VERGIL.lnk'
-                $wsh = New-Object -ComObject WScript.Shell
-                $sc = $wsh.CreateShortcut($shortcutPath)
-                $sc.TargetPath = $expectedDesktopExe
-                $sc.WorkingDirectory = $targetDir
-                $sc.IconLocation = (Join-Path $targetDir 'Assets\vergil.ico') + ',0'
-                $sc.Description = "VERGIL — Hardware Monitoring & System Management ($pkgVersion)"
-                $sc.Save()
-            }
+            $txRecord.shellStarted = $true
+            Write-VergilTransactionRecord -DeploymentStateDir $lock.StateDir -Record $txRecord
+            Sync-VergilTransactionShell $txRecord $true ([bool]$SkipAclHardeningForUnprivilegedTest) $InterruptAfterPhase
 
             # 10. Record durable transaction commitment BEFORE marking $committed = $true or touching backup!
             if ($null -ne $BeforeCommitWriteHook) {
                 & $BeforeCommitWriteHook $targetDir $backupDir
             }
+            [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                -DirPath $targetDir `
+                -ExpectedInstallRoot $targetDir `
+                -TransactionInventoryPath $stageInvPath `
+                -Role ReplacementInstallation `
+                -Mode CompleteIntegrity `
+                -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
+            if ($hadPrevious) { [void](Assert-VergilDirectoryMatchesTransactionInventory -DirPath $backupDir -ExpectedInstallRoot $targetDir -TransactionInventoryPath $backupInvPath -Role PreviousInstallation -Mode CompleteIntegrity -AllowLegacy:$hadLegacyPrevious -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest) }
+            Sync-VergilTransactionShell $txRecord $true ([bool]$SkipAclHardeningForUnprivilegedTest) -VerifyOnly
             $commitRecord = [ordered]@{}
             foreach ($k in $txRecord.Keys) { $commitRecord[$k] = $txRecord[$k] }
             $commitRecord['committed'] = $true
@@ -2412,81 +2658,21 @@ function Invoke-VergilStagedInstall {
             }
         }
         catch {
-            if ($simulatedInterruption) {
+            if ($simulatedInterruption -or ($InterruptAfterPhase -and $_.Exception.Message -eq "SIMULATED_INTERRUPTION_AFTER_PHASE:$InterruptAfterPhase")) {
                 # Preserve exact durable transaction journal on disk to simulate abrupt process termination!
                 throw
             }
 
             $installError = $_
-            $rollbackVerified = $false
-            $rollbackError = $null
-
             try {
-                if ($swappedToTarget -and (Test-Path -LiteralPath $targetDir)) {
-                    if (Test-Path -LiteralPath $failedDir) {
-                        Remove-VergilVerifiedTransientDir -DirPath $failedDir -ProgramFilesDir $pfFull -AllowedName ("VERGIL.failed.$txId") -ExpectedInstallRoot $targetDir -ExternalInventoryPath $stageInvPath -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
-                    }
-                    [System.IO.Directory]::Move($targetDir, $failedDir)
-                }
-
-                if ($swappedToBackup) {
-                    if (-not (Test-Path -LiteralPath $backupDir)) {
-                        throw "Verified backup directory '$backupDir' is missing during rollback."
-                    }
-                    if (Test-Path -LiteralPath $targetDir) {
-                        throw "Target directory '$targetDir' could not be cleared before restoring backup."
-                    }
-                    if ($null -ne $BeforeRestoreHook) {
-                        & $BeforeRestoreHook $backupDir $targetDir
-                    }
-                    [System.IO.Directory]::Move($backupDir, $targetDir)
-                    # Verify COMPLETE restoration integrity AND exact transaction-recorded previous identity BEFORE reporting rollback success!
-                    [void](Assert-VergilDirectoryMatchesTransactionInventory `
-                        -DirPath $targetDir `
-                        -ExpectedInstallRoot $targetDir `
-                        -TransactionInventoryPath $backupInvPath `
-                        -Role 'PreviousInstallation' `
-                        -Mode 'CompleteIntegrity' `
-                        -AllowLegacy:$hadLegacyPrevious `
-                        -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
-                    $rollbackVerified = $true
-                } else {
-                    if ($hadPrevious) {
-                        [void](Assert-VergilDirectoryMatchesTransactionInventory `
-                            -DirPath $targetDir `
-                            -ExpectedInstallRoot $targetDir `
-                            -TransactionInventoryPath $backupInvPath `
-                            -Role 'PreviousInstallation' `
-                            -Mode 'CompleteIntegrity' `
-                            -AllowLegacy:$hadLegacyPrevious `
-                            -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
-                        $rollbackVerified = $true
-                    } elseif (-not (Test-Path -LiteralPath $targetDir)) {
-                        $rollbackVerified = $true
-                    }
-                }
-
-                # Clean up uncommitted stage/failed dirs ONLY after target state is verified!
-                if (Test-Path -LiteralPath $failedDir) {
-                    Remove-VergilVerifiedTransientDir -DirPath $failedDir -ProgramFilesDir $pfFull -AllowedName ("VERGIL.failed.$txId") -ExpectedInstallRoot $targetDir -ExternalInventoryPath $stageInvPath -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
-                }
-                if (Test-Path -LiteralPath $stageDir) {
-                    Remove-VergilVerifiedTransientDir -DirPath $stageDir -ProgramFilesDir $pfFull -AllowedName ("VERGIL.stage.$txId") -ExpectedInstallRoot $targetDir -ExternalInventoryPath $stageInvPath -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
-                }
-                Remove-VergilTransactionRecord -DeploymentStateDir $lock.StateDir -TransactionId $txId
+                $reconciled = Invoke-VergilDeploymentRecoveryCore -ProgramFilesDir $pfFull -DeploymentStateDir $lock.StateDir -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest -BeforeRestoreHook $BeforeRestoreHook
+                if (!$reconciled.Recovered) { throw 'Missing durable transaction.' }
+            } catch {
+                throw "Installation failed ($($installError.Exception.Message)) and rollback could NOT be verified ($($_.Exception.Message)). Recoverable transaction state has been preserved."
             }
-            catch {
-                $rollbackError = $_
-                $txRecord['committed'] = $false
-                $txRecord['lastError'] = "InstallError=$($installError.Exception.Message); RollbackError=$($rollbackError.Exception.Message)"
-                Write-VergilTransactionRecord -DeploymentStateDir $lock.StateDir -Record $txRecord
+            if ($reconciled.Action -eq 'CompletedCommittedCleanup') {
+                throw 'Recovered a durably committed transaction after a write error. Committed cleanup completed.'
             }
-
-            if ($null -ne $rollbackError -or (-not $rollbackVerified)) {
-                $detail = if ($null -ne $rollbackError) { $rollbackError.Exception.Message } else { 'Post-rollback verification did not pass.' }
-                throw "Installation failed ($($installError.Exception.Message)) and rollback could NOT be verified ($detail). Recoverable transaction state has been preserved in '$($lock.StateDir)' for subsequent recovery."
-            }
-
             $rollbackNote = if ($swappedToBackup) {
                 ' Previous working VERGIL installation was restored and verified.'
             } elseif ($hadPrevious) {
@@ -2511,12 +2697,19 @@ function Invoke-VergilStagedInstall {
                 if ($FailOnBackupCleanup) {
                     throw 'Simulated post-commit backup cleanup failure (e.g. locked backup file).'
                 }
+                [void](Assert-VergilDirectoryMatchesTransactionInventory `
+                    -DirPath $targetDir `
+                    -ExpectedInstallRoot $targetDir `
+                    -TransactionInventoryPath $stageInvPath `
+                    -Role ReplacementInstallation `
+                    -Mode CompleteIntegrity `
+                    -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest)
                 Remove-VergilVerifiedTransientDir -DirPath $backupDir -ProgramFilesDir $pfFull -AllowedName ("VERGIL.backup.$txId") -ExpectedInstallRoot $targetDir -ExternalInventoryPath $backupInvPath -AllowLegacy:$hadLegacyPrevious -SkipAclHardeningForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
                 Remove-VergilTransactionRecord -DeploymentStateDir $lock.StateDir -TransactionId $txId
             }
             catch {
                 $backupCleanupSucceeded = $false
-                $cleanupWarning = "New VERGIL installation is committed and verified at '$targetDir', but backup cleanup of '$backupDir' failed: $($_.Exception.Message). Re-run with -RecoverOnly to clean up the leftover backup."
+                $cleanupWarning = "VERGIL installation was committed at '$targetDir', but backup cleanup of '$backupDir' failed: $($_.Exception.Message). Re-run with -RecoverOnly to clean up the leftover backup."
                 $txRecord['phase'] = 'CommittedCleanupPending'
                 $txRecord['backupCleanupPending'] = $true
                 $txRecord['lastError'] = $_.Exception.Message

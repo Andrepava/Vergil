@@ -70,6 +70,12 @@ export function AppShell({
   const { t, localizeNotification, formatDateTime } = useI18n();
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
 
+  function openQuickJump() {
+    if (!document.querySelector('[aria-modal="true"]')) {
+      setQuickJumpOpen(true);
+    }
+  }
+
   const navItems = useMemo<(NavItemDefinition & { icon: ReactNode })[]>(
     () => [
       {
@@ -122,7 +128,8 @@ export function AppShell({
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
-        setQuickJumpOpen((prev) => !prev);
+        if (quickJumpOpen) setQuickJumpOpen(false);
+        else openQuickJump();
       } else if (event.key === 'Escape' && notificationsOpen) {
         onSetNotificationsOpen(false);
       }
@@ -130,7 +137,7 @@ export function AppShell({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [notificationsOpen, onSetNotificationsOpen]);
+  }, [quickJumpOpen, notificationsOpen, onSetNotificationsOpen]);
 
   const footerStatus = (() => {
     if (!hostAvailable) {
@@ -181,7 +188,7 @@ export function AppShell({
         <button
           type="button"
           className="vergil-search-trigger"
-          onClick={() => setQuickJumpOpen(true)}
+          onClick={openQuickJump}
         >
           <span className="vergil-search-trigger-left">
             <Search size={14} aria-hidden="true" />

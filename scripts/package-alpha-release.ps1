@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds and stages a verifiable VERGIL Windows 11 x64 distribution package
     under release\VERGIL-<Version>-win-x64\ and release\VERGIL-<Version>-win-x64.zip
@@ -90,6 +90,20 @@ public static class VergilPackageNative
 
     public static void AssertSafeDiskObject(string path, bool expectDirectory)
     {
+        InspectSafeDiskObject(path, expectDirectory);
+    }
+
+    public static string GetDirectoryIdentity(string path)
+    {
+        BY_HANDLE_FILE_INFORMATION info = InspectSafeDiskObject(path, true);
+        if (info.FileIndexHigh == 0 && info.FileIndexLow == 0)
+            throw new InvalidOperationException("Directory has no usable filesystem identifier.");
+        return String.Format("{0:X8}{1:X8}{2:X8}{3:X8}{4:X8}", info.VolumeSerialNumber, info.FileIndexHigh,
+            info.FileIndexLow, info.CreationTime.dwHighDateTime, info.CreationTime.dwLowDateTime);
+    }
+
+    private static BY_HANDLE_FILE_INFORMATION InspectSafeDiskObject(string path, bool expectDirectory)
+    {
         if (string.IsNullOrWhiteSpace(path))
         {
             throw new InvalidOperationException("Filesystem path cannot be empty.");
@@ -142,6 +156,7 @@ public static class VergilPackageNative
             {
                 throw new InvalidOperationException("Unexpected hard-linked file rejected (links=" + info.NumberOfLinks + "): '" + path + "'.");
             }
+            return info;
         }
     }
 }
@@ -315,6 +330,11 @@ function Read-VergilPackageManifestFile {
     [VergilPackageNative]::AssertSafeDiskObject($ManifestPath, $false)
 
     $lines = Get-Content -LiteralPath $ManifestPath -Encoding UTF8
+    return ConvertFrom-VergilManifestLines $lines $ManifestPath
+}
+
+function ConvertFrom-VergilManifestLines {
+    param($Lines, [string]$ManifestPath)
     if ($null -eq $lines -or @($lines).Count -eq 0) {
         throw "Manifest '$ManifestPath' is empty."
     }
@@ -351,6 +371,35 @@ function Read-VergilPackageManifestFile {
     return $entries
 }
 
+function Assert-VergilArtifactProvenance {
+    param($Document, $Manifest, [string]$Version)
+    if ($Document.schemaVersion -ne 1 -or $Document.product -cne 'VERGIL' -or
+        $Document.version -cne $Version -or $Document.gitCommit -notmatch '^[a-f0-9]{40}$' -or
+        [string]::IsNullOrWhiteSpace($Document.gitBranch) -or $Document.targetRuntime -cne 'win-x64' -or
+        $Document.gitTreeClean -isnot [bool] -or !$Document.gitTreeClean -or $Document.signed -isnot [bool] -or $Document.signed) {
+        throw 'Invalid previous candidate provenance.'
+    }
+    foreach ($rel in @('Desktop\Vergil.Desktop.exe','Desktop\Vergil.Desktop.dll','Desktop\wwwroot\index.html',
+                        'Elevated\Vergil.Launcher.exe','Elevated\Vergil.Elevated.exe','Elevated\Vergil.Elevated.dll')) {
+        if (!$Document.components.PSObject.Properties[$rel]) { throw "Missing previous candidate component $rel." }
+    }
+    foreach ($field in $Document.components.PSObject.Properties) {
+        if (!$Manifest.ContainsKey($field.Name) -or $Manifest[$field.Name] -ne $field.Value) {
+            throw "Previous candidate provenance disagrees with manifest for $($field.Name)."
+        }
+    }
+}
+
+function Get-VergilManifestDirectories {
+    param($Manifest)
+    $dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($rel in $Manifest.Keys) {
+        $parent = [IO.Path]::GetDirectoryName($rel)
+        while ($parent -and $dirs.Add($parent)) { $parent = [IO.Path]::GetDirectoryName($parent) }
+    }
+    return ,$dirs
+}
+
 function Test-VergilVerifiedPackagingDirectory {
     param(
         [Parameter(Mandatory = $true)][string]$DistDir,
@@ -384,6 +433,9 @@ function Test-VergilVerifiedPackagingDirectory {
         throw "Refusing to remove '$distFull': manifest does not identify a verified VERGIL package."
     }
 
+    if ([IO.Path]::GetFileName($distFull) -cne "VERGIL-$($prov.version)-win-x64") { throw 'Previous distribution name and provenance disagree.' }
+    Assert-VergilArtifactProvenance $prov $manifest (Assert-VergilReleaseVersion $prov.version)
+    $directories = Get-VergilManifestDirectories $manifest
     # Verify EVERY file currently inside $distFull is owned by the verified manifest (no unrelated files).
     $prefixLen = $distFull.Length + 1
     $stack = New-Object System.Collections.Stack
@@ -394,6 +446,7 @@ function Test-VergilVerifiedPackagingDirectory {
         foreach ($entry in [System.IO.Directory]::GetFileSystemEntries($dir)) {
             $attrs = [System.IO.File]::GetAttributes($entry)
             if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                if (!$directories.Contains($entry.Substring($prefixLen))) { throw "Unexpected directory in previous candidate: $entry." }
                 $stack.Push($entry)
             } else {
                 $rel = $entry.Substring($prefixLen)
@@ -402,6 +455,8 @@ function Test-VergilVerifiedPackagingDirectory {
                 }
                 if (-not $manifest.ContainsKey($rel)) {
                     $unexpected.Add($rel)
+                } elseif ((Get-FileHash -LiteralPath $entry).Hash -ne $manifest[$rel]) {
+                    throw "Modified manifest-listed file in previous candidate: $rel."
                 }
             }
         }
@@ -414,66 +469,216 @@ function Test-VergilVerifiedPackagingDirectory {
     return $true
 }
 
+function Read-VergilCleanupEvidence {
+    param($Record, $Dest)
+    if ($Record.schemaVersion -ne 1 -or $Record.distName -cne $Dest.DistName -or
+        $Record.directoryId -cnotmatch '^[A-F0-9]{40}$' -or $Record.companions -isnot [PSCustomObject]) {
+        throw 'Invalid previous cleanup receipt.'
+    }
+    $companionNames = @($Dest.ZipPath,$Dest.ZipSha256Path,$Dest.CandidateMetaPath) | ForEach-Object { [IO.Path]::GetFileName($_) }
+    foreach ($field in $Record.companions.PSObject.Properties) {
+        if ($field.Name -cnotin $companionNames -or $field.Value -notmatch '^[a-f0-9]{64}$') { throw 'Invalid cleanup companion.' }
+    }
+    $manifestBytes = [Convert]::FromBase64String($Record.manifest)
+    $provenanceBytes = [Convert]::FromBase64String($Record.provenance)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $manifestHash = [BitConverter]::ToString($sha256.ComputeHash($manifestBytes)).Replace('-','')
+        $provenanceHash = [BitConverter]::ToString($sha256.ComputeHash($provenanceBytes)).Replace('-','')
+    } finally { $sha256.Dispose() }
+    $manifestText = [Text.Encoding]::UTF8.GetString($manifestBytes).TrimStart([char]0xFEFF)
+    $entries = ConvertFrom-VergilManifestLines ($manifestText -split '\r?\n') 'cleanup receipt'
+    $provenance = [Text.Encoding]::UTF8.GetString($provenanceBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+    Assert-VergilArtifactProvenance $provenance $entries $Dest.Version
+    if (!$entries.ContainsKey('RELEASE_PROVENANCE.json') -or $entries['RELEASE_PROVENANCE.json'] -ne $provenanceHash) {
+        throw 'Previous cleanup provenance and manifest disagree.'
+    }
+    return @{manifestHash=$manifestHash; provenanceHash=$provenanceHash}
+}
+
+function Assert-VergilCleanupReceiptHash {
+    param([string]$Path, [string]$Expected)
+    Assert-VergilPackageNoReparseInChain $Path $false
+    if ((Get-FileHash -LiteralPath $Path -ErrorAction Stop).Hash -ne $Expected) {
+        throw 'Previous cleanup receipt changed.'
+    }
+}
+
+function Assert-VergilCleanupRemainder {
+    param($Dest, $Record, $Evidence)
+    Assert-VergilPackageNoReparseInChain $Dest.DistDir $true
+    if ([VergilPackageNative]::GetDirectoryIdentity($Dest.DistDir) -cne $Record.directoryId) {
+        throw 'Previous cleanup directory identity changed.'
+    }
+    foreach ($entry in [IO.Directory]::GetFileSystemEntries($Dest.DistDir)) {
+        Assert-VergilPackageNoReparseInChain $entry $false
+        $expected = switch -CaseSensitive ([IO.Path]::GetFileName($entry)) {
+            'SHA256SUMS.txt' { $Evidence.manifestHash }
+            'RELEASE_PROVENANCE.json' { $Evidence.provenanceHash }
+            default { throw 'Unexpected content in previous cleanup directory.' }
+        }
+        if ((Get-FileHash -LiteralPath $entry).Hash -ne $expected) { throw 'Previous cleanup metadata changed.' }
+    }
+}
+
 function Remove-VergilVerifiedPackagingArtifacts {
     param(
-        [Parameter(Mandatory = $true)]$Destination
+        [Parameter(Mandatory = $true)]$Destination,
+        [scriptblock]$AfterRemoval
     )
 
-    if (Test-Path -LiteralPath $Destination.DistDir) {
-        [void](Test-VergilVerifiedPackagingDirectory -DistDir $Destination.DistDir -ReleaseBase $Destination.ReleaseBase)
-        Remove-Item -LiteralPath $Destination.DistDir -Recurse -Force
+    $dest = Resolve-VergilSafePackagingDestination -RepoRoot $Destination.RepoRoot -Version $Destination.Version
+    $hasDir = Test-Path -LiteralPath $dest.DistDir
+    $manifestPath = $null
+    $manifest = $null
+    $prov = $null
+    $manifestHash = $null
+    $sha = $null
+    $sidecars = [ordered]@{}
+    # This receipt covers only the final two metadata files and their original directory.
+    $receiptPath = $dest.DistDir + '.cleanup.json'
+    Assert-VergilPackageNoReparseInChain $receiptPath $false
+    $record = $null
+    if (Test-Path -LiteralPath $receiptPath) {
+        $receiptHash = (Get-FileHash -LiteralPath $receiptPath).Hash
+        $record = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $evidence = Read-VergilCleanupEvidence $record $dest
+        if ($hasDir) { Assert-VergilCleanupRemainder $dest $record $evidence }
     }
-
-    if (Test-Path -LiteralPath $Destination.ZipPath) {
-        Assert-VergilPackageNoReparseInChain -Path $Destination.ZipPath -ExpectLeafDirectory $false
-        if (-not (Test-Path -LiteralPath $Destination.ZipSha256Path -PathType Leaf)) {
-            throw "Refusing to remove existing archive '$($Destination.ZipPath)': missing matching sidecar '$($Destination.ZipSha256Path)'."
-        }
-        Assert-VergilPackageNoReparseInChain -Path $Destination.ZipSha256Path -ExpectLeafDirectory $false
-        $shaLine = (Get-Content -LiteralPath $Destination.ZipSha256Path -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1).Trim()
-        if ($shaLine -notmatch '^([0-9a-fA-F]{64})\s{2}(.+)$') {
-            throw "Refusing to remove existing archive '$($Destination.ZipPath)': malformed SHA-256 sidecar."
-        }
-        $expectedSidecarHash = $Matches[1].ToLowerInvariant()
-        $expectedZipName = [System.IO.Path]::GetFileName($Destination.ZipPath)
-        if (-not [string]::Equals($Matches[2].Trim(), $expectedZipName, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Refusing to remove existing archive '$($Destination.ZipPath)': sidecar filename mismatch."
-        }
-        $actualZipHash = (Get-FileHash -LiteralPath $Destination.ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if (-not [string]::Equals($actualZipHash, $expectedSidecarHash, [System.StringComparison]::Ordinal)) {
-            throw "Refusing to remove existing archive '$($Destination.ZipPath)': archive hash does not match sidecar (may be modified or unrelated)."
-        }
-
-        # Verify archive actually contains VERGIL provenance marker before deleting it.
-        $zip = [System.IO.Compression.ZipFile]::OpenRead($Destination.ZipPath)
+    if ($hasDir -and !$record) {
+        $directoryId = [VergilPackageNative]::GetDirectoryIdentity($dest.DistDir)
+        [void](Test-VergilVerifiedPackagingDirectory $dest.DistDir $dest.ReleaseBase)
+        $manifestPath = Join-Path $dest.DistDir 'SHA256SUMS.txt'
+        $manifestHash = (Get-FileHash -LiteralPath $manifestPath).Hash
+        $manifest = Read-VergilPackageManifestFile $manifestPath
+        $prov = Get-Content -LiteralPath (Join-Path $dest.DistDir 'RELEASE_PROVENANCE.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+    $zipName = [IO.Path]::GetFileName($dest.ZipPath)
+    if (Test-Path -LiteralPath $dest.ZipSha256Path) {
+        $sidecars[$dest.ZipSha256Path] = (Get-FileHash -LiteralPath $dest.ZipSha256Path).Hash
+        $line = (Get-Content -LiteralPath $dest.ZipSha256Path -Raw -Encoding UTF8).TrimEnd([char[]]"`r`n")
+        if ($line -cnotmatch ('^([a-fA-F0-9]{64})  ' + [regex]::Escape($zipName) + '$')) { throw 'Previous checksum sidecar filename or format mismatch.' }
+        $sha = $Matches[1]
+    }
+    if (Test-Path -LiteralPath $dest.ZipPath) {
+        if (!$sha) { throw 'Previous archive missing matching sidecar.' }
+        $sidecars[$dest.ZipPath] = $sha
+        if ((Get-FileHash -LiteralPath $dest.ZipPath).Hash -ne $sha) { throw 'Previous archive hash mismatch.' }
+        $tmpManifest = $null
         try {
-            $hasProv = $null -ne ($zip.Entries | Where-Object { $_.FullName -ieq 'RELEASE_PROVENANCE.json' } | Select-Object -First 1)
-            $hasSums = $null -ne ($zip.Entries | Where-Object { $_.FullName -ieq 'SHA256SUMS.txt' } | Select-Object -First 1)
-            if (-not ($hasProv -and $hasSums)) {
-                throw "Refusing to remove existing archive '$($Destination.ZipPath)': archive lacks VERGIL provenance markers."
+            if (!$hasDir -or $record) {
+                # Read only the two fixed metadata entries. All archive paths are checked by the ZIP verifier.
+                $zip = [IO.Compression.ZipFile]::OpenRead($dest.ZipPath)
+                try {
+                    $tmpManifest = [IO.Path]::GetTempFileName()
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry('SHA256SUMS.txt'),$tmpManifest,$true)
+                    $manifestPath = $tmpManifest
+                    $manifest = Read-VergilPackageManifestFile $tmpManifest
+                    $reader = New-Object IO.StreamReader($zip.GetEntry('RELEASE_PROVENANCE.json').Open())
+                    try { $prov = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+                    Assert-VergilArtifactProvenance $prov $manifest $dest.Version
+                } finally { $zip.Dispose() }
             }
-        } finally {
-            $zip.Dispose()
-        }
-
-        Remove-Item -LiteralPath $Destination.ZipPath -Force
-        Remove-Item -LiteralPath $Destination.ZipSha256Path -Force
-    } elseif (Test-Path -LiteralPath $Destination.ZipSha256Path) {
-        Assert-VergilPackageNoReparseInChain -Path $Destination.ZipSha256Path -ExpectLeafDirectory $false
-        $shaLine = (Get-Content -LiteralPath $Destination.ZipSha256Path -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
-        if ([string]::IsNullOrWhiteSpace($shaLine) -or $shaLine.Trim() -notmatch '^[0-9a-fA-F]{64}\s{2}VERGIL-.+\.zip$') {
-            throw "Refusing to remove unverified sidecar file '$($Destination.ZipSha256Path)'."
-        }
-        Remove-Item -LiteralPath $Destination.ZipSha256Path -Force
+            $verified = Test-VergilZipArchiveAgainstManifest $dest.ZipPath $manifestPath
+            if ($verified.ArchiveSha256 -ne $sha) { throw 'Previous archive changed during verification.' }
+            $manifestHash = $verified.ManifestSha256
+        } finally { if ($tmpManifest) { [IO.File]::Delete($tmpManifest) } }
     }
-
-    if (Test-Path -LiteralPath $Destination.CandidateMetaPath) {
-        Assert-VergilPackageNoReparseInChain -Path $Destination.CandidateMetaPath -ExpectLeafDirectory $false
-        $meta = Get-Content -LiteralPath $Destination.CandidateMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -eq $meta -or $meta.product -ne 'VERGIL' -or $meta.schemaVersion -ne 1) {
-            throw "Refusing to remove unverified file '$($Destination.CandidateMetaPath)'."
+    if (Test-Path -LiteralPath $dest.CandidateMetaPath) {
+        $sidecars[$dest.CandidateMetaPath] = (Get-FileHash -LiteralPath $dest.CandidateMetaPath).Hash
+        $meta = Get-Content -LiteralPath $dest.CandidateMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($meta.schemaVersion -ne 1 -or $meta.product -cne 'VERGIL' -or $meta.version -cne $dest.Version -or
+            $meta.archiveFileName -cne $zipName -or $meta.gitCommit -notmatch '^[a-f0-9]{40}$' -or
+            [string]::IsNullOrWhiteSpace($meta.gitBranch) -or $meta.signed -isnot [bool] -or $meta.signed -or
+            $meta.archiveSha256 -notmatch '^[a-f0-9]{64}$' -or $meta.manifestSha256 -notmatch '^[a-f0-9]{64}$' -or
+            $meta.verifiedFiles -le 0 -or ($sha -and $meta.archiveSha256 -ne $sha) -or
+            ($manifestHash -and ($meta.manifestSha256 -ne $manifestHash -or $meta.verifiedFiles -ne $manifest.Count)) -or
+            ($prov -and ($meta.gitCommit -ne $prov.gitCommit -or $meta.gitBranch -cne $prov.gitBranch))) {
+            throw 'Contradictory previous archive provenance sidecar.'
         }
-        Remove-Item -LiteralPath $Destination.CandidateMetaPath -Force
+    }
+    if ($record) {
+        # A retry may see fewer companions, but never a new or changed one.
+        foreach ($file in $sidecars.Keys) {
+            $saved = $record.companions.PSObject.Properties[[IO.Path]::GetFileName($file)]
+            if (!$saved -or $saved.Value -ne $sidecars[$file]) { throw 'Previous cleanup companion changed.' }
+        }
+        if ($manifest -and $manifestHash -ne $evidence.manifestHash) {
+            throw 'Previous archive disagrees with cleanup receipt.'
+        }
+    }
+    # Preflight is complete. Delete only the individually verified objects. A newly arrived child prevents directory removal.
+    if ($hasDir -and !$record) {
+        if ((Get-FileHash -LiteralPath $manifestPath).Hash -ne $manifestHash) { throw 'Previous manifest changed.' }
+        [void](Test-VergilVerifiedPackagingDirectory $dest.DistDir $dest.ReleaseBase)
+        $entries = @(Get-ChildItem -LiteralPath $dest.DistDir -Recurse -Force)
+        $provenancePath = Join-Path $dest.DistDir 'RELEASE_PROVENANCE.json'
+        $payload = @($entries | Where-Object { !$_.PSIsContainer -and $_.FullName -notin @($manifestPath,$provenancePath) })
+        foreach ($entry in $payload) {
+            $file = $entry.FullName
+            Assert-VergilPackageNoReparseInChain $file $false
+            $rel = $file.Substring($dest.DistDir.Length + 1)
+            $expected = $manifest[$rel]
+            if ((Get-FileHash -LiteralPath $file).Hash -ne $expected) { throw "Previous candidate changed: $rel." }
+            [IO.File]::Delete($file)
+            if ($AfterRemoval) { & $AfterRemoval $file }
+        }
+        $authorizedDirectories = Get-VergilManifestDirectories $manifest
+        foreach ($entry in ($entries | Where-Object PSIsContainer | Sort-Object { $_.FullName.Length } -Descending)) {
+            $dir = $entry.FullName
+            Assert-VergilPackageNoReparseInChain $dir $true
+            if (!$authorizedDirectories.Contains($dir.Substring($dest.DistDir.Length + 1))) { throw "Unexpected directory: $dir." }
+            [IO.Directory]::Delete($dir)
+        }
+        $companions = [ordered]@{}
+        foreach ($file in $sidecars.Keys) { $companions[[IO.Path]::GetFileName($file)] = $sidecars[$file] }
+        $record = [ordered]@{
+            schemaVersion=1; distName=$dest.DistName; directoryId=$directoryId
+            manifest=[Convert]::ToBase64String([IO.File]::ReadAllBytes($manifestPath))
+            provenance=[Convert]::ToBase64String([IO.File]::ReadAllBytes($provenancePath))
+            companions=$companions
+        }
+        $receiptText = $record | ConvertTo-Json -Depth 4 -Compress
+        $evidence = Read-VergilCleanupEvidence ($receiptText | ConvertFrom-Json) $dest
+        if ($evidence.manifestHash -ne $manifestHash) { throw 'Previous manifest changed before cleanup receipt publication.' }
+        Assert-VergilCleanupRemainder $dest $record $evidence
+        # Publish on the same volume before removing either source of identity.
+        $tempPath = Join-Path $dest.ReleaseBase ([IO.Path]::GetRandomFileName())
+        $stream = [IO.File]::Open($tempPath,'CreateNew','Write','None')
+        try {
+            try {
+                $bytes = [Text.Encoding]::UTF8.GetBytes($receiptText)
+                $stream.Write($bytes,0,$bytes.Length)
+                $stream.Flush($true)
+            } finally { $stream.Dispose() }
+            $receiptHash = (Get-FileHash -LiteralPath $tempPath).Hash
+            [IO.File]::Move($tempPath,$receiptPath)
+            $tempPath = $null
+        } finally { if ($tempPath) { [IO.File]::Delete($tempPath) } }
+    }
+    if ($hasDir) {
+        foreach ($name in @('RELEASE_PROVENANCE.json','SHA256SUMS.txt')) {
+            Assert-VergilCleanupReceiptHash $receiptPath $receiptHash
+            Assert-VergilCleanupRemainder $dest $record $evidence
+            $file = Join-Path $dest.DistDir $name
+            if ([IO.File]::Exists($file)) {
+                [IO.File]::Delete($file)
+                if ($AfterRemoval) { & $AfterRemoval $file }
+            }
+        }
+        Assert-VergilCleanupReceiptHash $receiptPath $receiptHash
+        Assert-VergilCleanupRemainder $dest $record $evidence
+        [IO.Directory]::Delete($dest.DistDir)
+    }
+    foreach ($file in @($dest.ZipPath,$dest.CandidateMetaPath,$dest.ZipSha256Path)) {
+        if (!$sidecars.Contains($file)) { continue }
+        Assert-VergilPackageNoReparseInChain $file $false
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $sidecars[$file]) { throw "Previous artifact changed: $file." }
+        [IO.File]::Delete($file)
+    }
+    if ($record) {
+        Assert-VergilCleanupReceiptHash $receiptPath $receiptHash
+        [IO.File]::Delete($receiptPath)
     }
 }
 
@@ -809,6 +1014,7 @@ function Test-VergilZipArchiveAgainstManifest {
     $expectedManifest = Read-VergilPackageManifestFile -ManifestPath $ManifestPath
     $expectedManifestHash = (Get-FileHash -LiteralPath $ManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
+    $directories = Get-VergilManifestDirectories $expectedManifest
     $seenFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $manifestSeenInZip = $false
 
@@ -818,6 +1024,7 @@ function Test-VergilZipArchiveAgainstManifest {
             $rawName = $entry.FullName
             # Skip directory entries (ending in / or \)
             if ([string]::IsNullOrEmpty($entry.Name) -and ($rawName.EndsWith('/') -or $rawName.EndsWith('\'))) {
+                if (!$directories.Contains($rawName.Replace('/','\').TrimEnd('\'))) { throw "Unexpected directory in release archive: $rawName." }
                 continue
             }
 
@@ -954,7 +1161,7 @@ function Invoke-VergilNativeCommand {
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $global:LASTEXITCODE = 0
+        $global:LASTEXITCODE = $null
         try {
             & $resolvedCmd @Arguments 2>&1 | ForEach-Object {
                 Write-Host ([string]$_)
@@ -1052,6 +1259,33 @@ function Assert-VergilReleaseRevisionUnchanged {
     return $currentGit
 }
 
+function Publish-VergilManagedHost {
+    param(
+        [string]$RepoRoot,
+        [ValidateSet('Desktop', 'Elevated')][string]$HostName,
+        [string]$Destination,
+        [string]$ReleaseVersion,
+        [string]$CommitSha
+    )
+    $project = Join-Path $RepoRoot "src\Vergil.$HostName\Vergil.$HostName.csproj"
+    $common = @($project, '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
+        '-p:PublishSingleFile=false', '-p:DebugType=none', '-p:DebugSymbols=false',
+        "-p:Version=$ReleaseVersion", "-p:InformationalVersion=$ReleaseVersion+$CommitSha",
+        "-p:SourceRevisionId=$CommitSha", '-p:IncludeSourceRevisionInInformationalVersion=false')
+    if ($HostName -eq 'Desktop') { $common += '-p:SkipFrontendBuild=true' }
+    $code = Invoke-VergilNativeCommand -Command dotnet -Arguments (@('build', '--no-incremental') + $common) -WorkingDirectory $RepoRoot
+    if ($code -ne 0) { throw "Vergil.$HostName build failed with exit code $code." }
+    $code = Invoke-VergilNativeCommand -Command dotnet -Arguments (@('publish', '--no-build') + $common + @('-o', $Destination)) -WorkingDirectory $RepoRoot
+    if ($code -ne 0) { throw "Vergil.$HostName publish failed with exit code $code." }
+}
+
+function Copy-VergilPackageSupportFiles {
+    param([string]$RepoRoot, [string]$Destination)
+    foreach ($relative in @('THIRD_PARTY_NOTICES.md', 'scripts\Install-Vergil.ps1', 'scripts\Uninstall-Vergil.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $relative) -Destination $Destination -Force
+    }
+}
+
 function Invoke-VergilReleasePackaging {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
@@ -1105,44 +1339,10 @@ function Invoke-VergilReleasePackaging {
     $frontendResult = Invoke-VergilFrontendReleaseBuild -RepoRoot $dest.RepoRoot -BuildStartedUtc $buildStartedUtc
 
     # 5. Clean-publish self-contained win-x64 Vergil.Desktop and Vergil.Elevated with embedded commit SHA.
-    $infoVersion = "$($dest.Version)+$($gitInfo.CommitSha)"
-
-    Write-Host '[3/5] Publishing self-contained Vergil.Desktop (win-x64)...'
-    $desktopCsproj = Join-Path $dest.RepoRoot 'src\Vergil.Desktop\Vergil.Desktop.csproj'
-    $desktopExit = Invoke-VergilNativeCommand `
-        -Command 'dotnet' `
-        -Arguments @(
-            'publish', $desktopCsproj,
-            '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '--no-incremental',
-            '-p:PublishSingleFile=false',
-            '-p:SkipFrontendBuild=true',
-            '-p:DebugType=none', '-p:DebugSymbols=false',
-            "-p:Version=$($dest.Version)",
-            "-p:InformationalVersion=$infoVersion",
-            "-p:SourceRevisionId=$($gitInfo.CommitSha)",
-            '-p:IncludeSourceRevisionInInformationalVersion=false',
-            '-o', $dest.DesktopOut
-        ) `
-        -WorkingDirectory $dest.RepoRoot
-    if ($desktopExit -ne 0) { throw "Vergil.Desktop publish failed with exit code $desktopExit." }
-
-    Write-Host '[4/5] Publishing self-contained Vergil.Elevated (win-x64) and staging Vergil.Launcher.exe...'
-    $elevatedCsproj = Join-Path $dest.RepoRoot 'src\Vergil.Elevated\Vergil.Elevated.csproj'
-    $elevatedExit = Invoke-VergilNativeCommand `
-        -Command 'dotnet' `
-        -Arguments @(
-            'publish', $elevatedCsproj,
-            '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '--no-incremental',
-            '-p:PublishSingleFile=false',
-            '-p:DebugType=none', '-p:DebugSymbols=false',
-            "-p:Version=$($dest.Version)",
-            "-p:InformationalVersion=$infoVersion",
-            "-p:SourceRevisionId=$($gitInfo.CommitSha)",
-            '-p:IncludeSourceRevisionInInformationalVersion=false',
-            '-o', $dest.ElevatedOut
-        ) `
-        -WorkingDirectory $dest.RepoRoot
-    if ($elevatedExit -ne 0) { throw "Vergil.Elevated publish failed with exit code $elevatedExit." }
+    foreach ($component in @('Desktop', 'Elevated')) {
+        Write-Host "Publishing self-contained Vergil.$component (win-x64)..."
+        Publish-VergilManagedHost -RepoRoot $dest.RepoRoot -HostName $component -Destination (Join-Path $dest.DistDir $component) -ReleaseVersion $dest.Version -CommitSha $gitInfo.CommitSha
+    }
 
     Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $dest.ElevatedOut 'Vergil.Launcher.exe') -Force
 
@@ -1168,9 +1368,7 @@ function Invoke-VergilReleasePackaging {
 
     # 7. Stage notices, hardened scripts, provenance metadata, release notes, complete SHA-256 manifest, and verified ZIP archive.
     Write-Host '[5/5] Staging notices, scripts, provenance metadata, SHA256SUMS.txt, and verified ZIP archive...'
-    Copy-Item -LiteralPath (Join-Path $dest.RepoRoot 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $dest.DistDir 'THIRD_PARTY_NOTICES.md') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-Vergil.ps1') -Destination (Join-Path $dest.DistDir 'Install-Vergil.ps1') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Uninstall-Vergil.ps1') -Destination (Join-Path $dest.DistDir 'Uninstall-Vergil.ps1') -Force
+    Copy-VergilPackageSupportFiles -RepoRoot $dest.RepoRoot -Destination $dest.DistDir
 
     $inv = Get-VergilToolchainAndDependencyInventory -RepoRoot $dest.RepoRoot -MsBuildPath $msbuildPath
     $provenanceDoc = [ordered]@{
