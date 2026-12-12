@@ -1,6 +1,6 @@
 # Third-Party License Notices
 
-VERGIL (`0.1.0-alpha`) distributes or bundles the third-party software components and fonts listed below. All copyright and license terms remain with their respective owners.
+These notices accompany the VERGIL `0.1.0-alpha` package and apply to the listed third-party components. The repository has no separate license declaration for VERGIL's own code. Reconcile this inventory with the actual candidate before distribution.
 
 ---
 
@@ -19,7 +19,7 @@ VERGIL (`0.1.0-alpha`) distributes or bundles the third-party software component
 | `System.CodeDom` | `10.0.2` | MIT License |
 | `SQLitePCLRaw.bundle_e_sqlite3`, `SQLitePCLRaw.core`, `SQLitePCLRaw.provider.e_sqlite3` | `2.1.11` | Apache License 2.0 |
 | `SQLitePCLRaw.lib.e_sqlite3` (`e_sqlite3.dll`) | `2.1.14` | Apache License 2.0 (wrapper) / Public Domain (SQLite) |
-| Microsoft Visual C++ Static Runtime (`/MT` linked into `Vergil.Launcher.exe`) | Visual Studio 2022 `v143` toolset | Microsoft Visual Studio License Terms (see Section 2) |
+| Microsoft Visual C++ Static Runtime (`/MT` linked into `Vergil.Launcher.exe`) | Release project selects the MSVC `v143` platform toolset | Microsoft Visual Studio License Terms (see Section 2) |
 
 ### Bundled Frontend Runtime Dependencies (`src/vergil-ui`, compiled into `wwwroot\`)
 
@@ -38,7 +38,7 @@ VERGIL (`0.1.0-alpha`) distributes or bundles the third-party software component
 
 ## 2. Redistribution & Licensing Verification Note (Visual C++ Static CRT)
 
-`Vergil.Launcher.exe` is compiled with Microsoft Visual Studio 2022 (`v143`, `/MT` static C/C++ runtime linkage). Redistribution of Microsoft Visual C++ distributable code is governed by the **Microsoft Software License Terms for Microsoft Visual Studio** (including edition-specific eligibility terms such as Visual Studio Community vs. Professional/Enterprise organizational limits). Before any public or organizational distribution of compiled binaries, the project owner must confirm eligibility under the applicable Visual Studio license terms rather than assuming unrestricted redistribution rights.
+The Release x64 launcher project requests `v143` and the multithreaded static C/C++ runtime (`/MT`). Packaging discovers MSBuild on the build host. The owner must identify the Visual Studio or Build Tools edition, actual compiler/toolset version and linked runtime used for the candidate, and confirm eligibility under the applicable Microsoft terms before distributing compiled binaries. That decision remains open.
 
 ---
 

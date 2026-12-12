@@ -1,5 +1,7 @@
 # Prompt Engineering Archive
 
+The tables below catalogue the early design and foundation work. For the full series, browse the [Antigravity development and remediation prompts](antigravity/) and [Codex verification and remediation prompts](codex/), including [Task 013G](codex/013G_documentation_consistency_alignment.md). Use the [documentation index](../README.md) for current behavior and release status.
+
 > **Consolidation Baseline:** November 29, 2026  
 > **Scope:** Index and archival conventions for AI prompts used in the VERGIL project.
 
