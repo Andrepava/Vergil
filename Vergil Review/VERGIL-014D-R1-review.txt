@@ -1,0 +1,462 @@
+﻿=== BRANCH ===
+main
+
+=== HEAD ===
+db62b7e4390b1811a64e27493900bcdd4ed37e11
+
+=== WORKING TREE ===
+ M scripts/Install-Vergil.ps1
+ M scripts/Uninstall-Vergil.ps1
+ M tests/PowerShell/DeploymentReleaseIntegrity011E.Tests.ps1
+?? docs/prompts/codex/014D-R1_start_menu_shortcut_acl_remediation.md
+
+=== DIFF STAT ===
+ scripts/Install-Vergil.ps1                         | 149 ++++++++++++++++++---
+ scripts/Uninstall-Vergil.ps1                       |  71 +++++++++-
+ .../DeploymentReleaseIntegrity011E.Tests.ps1       | 121 +++++++++++++++++
+ 3 files changed, 317 insertions(+), 24 deletions(-)
+
+=== DIFF CHECK ===
+Exit code: 0
+
+=== COMPLETE DIFF ===
+diff --git a/scripts/Install-Vergil.ps1 b/scripts/Install-Vergil.ps1
+index 6204845..898f8d2 100644
+--- a/scripts/Install-Vergil.ps1
++++ b/scripts/Install-Vergil.ps1
+@@ -143,6 +143,71 @@ public static class VergilInstallNative
+         public uint FileIndexLow;
+     }
+ 
++    // Serialize the shell plan before journaling without creating an unjournaled .lnk.
++    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++    private interface IShellLinkW
++    {
++        void GetPath(IntPtr path, int size, IntPtr findData, uint flags);
++        void GetIDList(out IntPtr list);
++        void SetIDList(IntPtr list);
++        void GetDescription(IntPtr text, int size);
++        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
++        void GetWorkingDirectory(IntPtr path, int size);
++        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
++        void GetArguments(IntPtr text, int size);
++        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string text);
++        void GetHotkey(out short key);
++        void SetHotkey(short key);
++        void GetShowCmd(out int cmd);
++        void SetShowCmd(int cmd);
++        void GetIconLocation(IntPtr path, int size, out int index);
++        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
++        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
++        void Resolve(IntPtr window, uint flags);
++        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
++    }
++
++    [ComImport, Guid("00000109-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++    private interface IPersistStream
++    {
++        void GetClassID(out Guid clsid);
++        [PreserveSig] int IsDirty();
++        void Load(System.Runtime.InteropServices.ComTypes.IStream stream);
++        void Save(System.Runtime.InteropServices.ComTypes.IStream stream, [MarshalAs(UnmanagedType.Bool)] bool clearDirty);
++        void GetSizeMax(out long size);
++    }
++
++    [DllImport("ole32.dll", PreserveSig = false)]
++    private static extern void CreateStreamOnHGlobal(IntPtr memory, [MarshalAs(UnmanagedType.Bool)] bool deleteOnRelease,
++        out System.Runtime.InteropServices.ComTypes.IStream stream);
++
++    public static byte[] CreateShortcutBytes(string exe, string directory, string icon, string description)
++    {
++        Guid shellLinkClass = new Guid("00021401-0000-0000-C000-000000000046");
++        IShellLinkW link = (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(shellLinkClass));
++        System.Runtime.InteropServices.ComTypes.IStream stream = null;
++        try
++        {
++            link.SetPath(exe);
++            link.SetWorkingDirectory(directory);
++            link.SetIconLocation(icon, 0);
++            link.SetDescription(description);
++            CreateStreamOnHGlobal(IntPtr.Zero, true, out stream);
++            ((IPersistStream)link).Save(stream, true);
++            System.Runtime.InteropServices.ComTypes.STATSTG stat;
++            stream.Stat(out stat, 1);
++            byte[] bytes = new byte[checked((int)stat.cbSize)];
++            stream.Seek(0, 0, IntPtr.Zero);
++            stream.Read(bytes, bytes.Length, IntPtr.Zero);
++            return bytes;
++        }
++        finally
++        {
++            if (stream != null) Marshal.ReleaseComObject(stream);
++            Marshal.ReleaseComObject(link);
++        }
++    }
++
+     [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+     private static extern int SHGetKnownFolderPath(
+         [MarshalAs(UnmanagedType.LPStruct)] Guid rfid,
+@@ -163,6 +228,23 @@ public static class VergilInstallNative
+         uint dwFlagsAndAttributes,
+         IntPtr hTemplateFile);
+ 
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
++    private static extern bool MoveFileExW(string source, string destination, uint flags);
++
++    public static void PublishShortcut(string scratch, string path, bool replace)
++    {
++        // Both names are in the same directory. Rename the secured file itself.
++        // ReplaceFile would merge metadata (including the old DACL) into it.
++        const uint MOVEFILE_REPLACE_EXISTING = 1;
++        const uint MOVEFILE_WRITE_THROUGH = 8;
++        uint flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0u);
++        if (!MoveFileExW(scratch, path, flags))
++        {
++            int error = Marshal.GetLastWin32Error();
++            throw new Win32Exception(error, "Shortcut rename failed (Win32 error " + error + ").");
++        }
++    }
++
+     [DllImport("kernel32.dll", SetLastError = true)]
+     [return: MarshalAs(UnmanagedType.Bool)]
+     private static extern bool GetFileInformationByHandle(
+@@ -1388,6 +1470,30 @@ function Test-VergilOwnedRunValue {
+         $command -match ('^' + [regex]::Escape($ExpectedExe) + '(?:\s|$)')
+ }
+ 
++function New-VergilShortcutStream {
++    param([string]$Path, [bool]$Fixture)
++    if ($Fixture) { return [IO.File]::Open($Path, 'CreateNew', 'Write', 'None') }
++
++    # Pass owner and protected DACL to CREATE_NEW. Even an empty interrupted
++    # write must pass the same strict ownership check as a complete shortcut.
++    $acl = [Security.AccessControl.FileSecurity]::new()
++    $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;BU)')
++    if ($PSVersionTable.PSEdition -eq 'Desktop') {
++        return [IO.FileStream]::new($Path, 'CreateNew', [Security.AccessControl.FileSystemRights]::Write,
++            'None', 4096, 'None', $acl)
++    }
++    return [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), 'CreateNew',
++        [Security.AccessControl.FileSystemRights]::Write, 'None', 4096, 'None', $acl)
++}
++
++function Assert-VergilProvisionedShortcut {
++    param([string]$Path)
++    Test-VergilStrictAclAndOwnership -Path $Path -IsDirectory $false -Scope 'ApplicationOwned'
++    if (!(Get-Acl -LiteralPath $Path).AreAccessRulesProtected) {
++        throw "Unprotected transaction shortcut DACL on '$Path'."
++    }
++}
++
+ function Sync-VergilTransactionShell {
+     param($Transaction, [bool]$Forward, [bool]$Fixture, [string]$InterruptAfterPhase, [switch]$VerifyOnly)
+     $plan = $Transaction.shell
+@@ -1401,6 +1507,11 @@ function Sync-VergilTransactionShell {
+         $check = Test-VergilStartMenuShortcutOwnership -StartMenuProgramsDir $menu -ExpectedDesktopExe $exe -SkipAclCheckForUnprivilegedTest:$Fixture
+         $path = $check.ShortcutPath
+         $current = if ($check.Exists) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) }
++        if ($VerifyOnly -and !$Fixture -and $check.Exists -and $null -ne $desired -and $prior -cne $next) {
++            # Ownership above verifies the strict ACL. A file published by this
++            # transaction must also retain its protected DACL through commit.
++            if (!(Get-Acl -LiteralPath $path).AreAccessRulesProtected) { throw 'Published shortcut lost DACL protection.' }
++        }
+         $scratch = Join-Path $menu ("VERGIL." + $Transaction.transactionId + '.lnk')
+         Assert-VergilNoReparseInChain -Path $scratch -ExpectLeafDirectory $false
+         if (Test-Path -LiteralPath $scratch) {
+@@ -1424,18 +1535,29 @@ function Sync-VergilTransactionShell {
+             if ($current -cne $prior -and $current -cne $next) { throw 'Start Menu shortcut changed since transaction began.' }
+             if ($null -eq $desired) { [IO.File]::Delete($path) }
+             else {
+-                # Write privately, then publish atomically with the destination directory's inheritance.
+                 $bytes = [Convert]::FromBase64String($desired)
+-                $stream = [IO.File]::Open($scratch, 'CreateNew', 'Write', 'None')
+-                try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
++                $stream = New-VergilShortcutStream $scratch $Fixture
++                try {
++                    if ($InterruptAfterPhase -eq 'ShortcutCreated') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:ShortcutCreated' }
++                    $stream.Write($bytes, 0, $bytes.Length)
++                    $stream.Flush($true)
++                } finally { $stream.Dispose() }
++                if (!$Fixture) { Assert-VergilProvisionedShortcut $scratch }
+                 if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($scratch)) -cne $desired) { throw 'Unexpected transaction shortcut scratch content.' }
+                 $wsh = New-Object -ComObject WScript.Shell
+                 if ($wsh.CreateShortcut($scratch).TargetPath -ine $exe) { throw 'Unowned transaction shortcut target.' }
+-                if ($check.Exists -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $current) {
+-                    throw 'Start Menu shortcut changed before replacement.'
++                if ($InterruptAfterPhase -eq 'ShortcutPrepared') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:ShortcutPrepared' }
++                if ($check.Exists) {
++                    $existing = Test-VergilStartMenuShortcutOwnership -StartMenuProgramsDir $menu -ExpectedDesktopExe $exe -SkipAclCheckForUnprivilegedTest:$Fixture
++                    if (!$existing.Exists -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $current) {
++                        throw 'Start Menu shortcut changed before replacement.'
++                    }
++                }
++                [VergilInstallNative]::PublishShortcut($scratch, $path, $check.Exists)
++                if (!$Fixture) { Assert-VergilProvisionedShortcut $path }
++                if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $desired) {
++                    throw 'Published shortcut differs from transaction.'
+                 }
+-                if (!$check.Exists) { [IO.File]::Move($scratch,$path) }
+-                else { [IO.File]::Replace($scratch,$path,[NullString]::Value) }
+             }
+             if ($InterruptAfterPhase -eq 'ShortcutChanged') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:ShortcutChanged' }
+         }
+@@ -2423,16 +2545,9 @@ function Invoke-VergilStagedInstall {
+             $owned = Test-VergilStartMenuShortcutOwnership -StartMenuProgramsDir $StartMenuProgramsDir -ExpectedDesktopExe $expectedDesktopExe -SkipAclCheckForUnprivilegedTest:$SkipAclHardeningForUnprivilegedTest
+             if ($owned.Exists) { $shellPlan.before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($owned.ShortcutPath)) }
+             if (Test-Path -LiteralPath (Join-Path $StartMenuProgramsDir "VERGIL.$txId.lnk")) { throw 'Transaction shortcut scratch path already occupied.' }
+-            $draft = Join-Path $lock.StateDir "shortcut.$txId.lnk"
+-            if (Test-Path -LiteralPath $draft) { throw 'Transaction shortcut draft already exists.' }
+-            $wsh = New-Object -ComObject WScript.Shell
+-            $sc = $wsh.CreateShortcut($draft)
+-            $sc.TargetPath = $expectedDesktopExe
+-            $sc.WorkingDirectory = $targetDir
+-            $sc.IconLocation = (Join-Path $targetDir 'Assets\vergil.ico') + ',0'
+-            $sc.Description = "VERGIL ÔÇö Hardware Monitoring & System Management ($pkgVersion)"
+-            $sc.Save()
+-            try { $shellPlan.after = [Convert]::ToBase64String([IO.File]::ReadAllBytes($draft)) } finally { [IO.File]::Delete($draft) }
++            $shortcutBytes = [VergilInstallNative]::CreateShortcutBytes($expectedDesktopExe, $targetDir,
++                (Join-Path $targetDir 'Assets\vergil.ico'), "VERGIL ÔÇö Hardware Monitoring & System Management ($pkgVersion)")
++            $shellPlan.after = [Convert]::ToBase64String($shortcutBytes)
+         }
+         $txRecord = [ordered]@{
+             schemaVersion        = 1
+diff --git a/scripts/Uninstall-Vergil.ps1 b/scripts/Uninstall-Vergil.ps1
+index f95dcac..461f406 100644
+--- a/scripts/Uninstall-Vergil.ps1
++++ b/scripts/Uninstall-Vergil.ps1
+@@ -140,6 +140,23 @@ public static class VergilUninstallNative
+         uint dwFlagsAndAttributes,
+         IntPtr hTemplateFile);
+ 
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
++    private static extern bool MoveFileExW(string source, string destination, uint flags);
++
++    public static void PublishShortcut(string scratch, string path, bool replace)
++    {
++        // Both names are in the same directory. Rename the secured file itself.
++        // ReplaceFile would merge metadata (including the old DACL) into it.
++        const uint MOVEFILE_REPLACE_EXISTING = 1;
++        const uint MOVEFILE_WRITE_THROUGH = 8;
++        uint flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0u);
++        if (!MoveFileExW(scratch, path, flags))
++        {
++            int error = Marshal.GetLastWin32Error();
++            throw new Win32Exception(error, "Shortcut rename failed (Win32 error " + error + ").");
++        }
++    }
++
+     [DllImport("kernel32.dll", SetLastError = true)]
+     [return: MarshalAs(UnmanagedType.Bool)]
+     private static extern bool GetFileInformationByHandle(
+@@ -830,6 +847,30 @@ function Test-VergilOwnedRunValue {
+         $command -match ('^' + [regex]::Escape($ExpectedExe) + '(?:\s|$)')
+ }
+ 
++function New-VergilUninstallShortcutStream {
++    param([string]$Path, [bool]$Fixture)
++    if ($Fixture) { return [IO.File]::Open($Path, 'CreateNew', 'Write', 'None') }
++
++    # Pass owner and protected DACL to CREATE_NEW. Even an empty interrupted
++    # write must pass the same strict ownership check as a complete shortcut.
++    $acl = [Security.AccessControl.FileSecurity]::new()
++    $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;BU)')
++    if ($PSVersionTable.PSEdition -eq 'Desktop') {
++        return [IO.FileStream]::new($Path, 'CreateNew', [Security.AccessControl.FileSystemRights]::Write,
++            'None', 4096, 'None', $acl)
++    }
++    return [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), 'CreateNew',
++        [Security.AccessControl.FileSystemRights]::Write, 'None', 4096, 'None', $acl)
++}
++
++function Assert-VergilUninstallProvisionedShortcut {
++    param([string]$Path)
++    Test-VergilUninstallStrictAclAndOwnership -Path $Path -IsDirectory $false -Scope 'ApplicationOwned'
++    if (!(Get-Acl -LiteralPath $Path).AreAccessRulesProtected) {
++        throw "Unprotected transaction shortcut DACL on '$Path'."
++    }
++}
++
+ function Sync-VergilUninstallTransactionShell {
+     param($Transaction, [bool]$Forward, [bool]$Fixture, [string]$InterruptAfterPhase, [switch]$VerifyOnly)
+     $plan = $Transaction.shell
+@@ -843,6 +884,11 @@ function Sync-VergilUninstallTransactionShell {
+         $check = Test-VergilUninstallStartMenuShortcutOwnership -StartMenuProgramsDir $menu -ExpectedDesktopExe $exe -SkipAclCheckForUnprivilegedTest:$Fixture
+         $path = $check.ShortcutPath
+         $current = if ($check.Exists) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) }
++        if ($VerifyOnly -and !$Fixture -and $check.Exists -and $null -ne $desired -and $prior -cne $next) {
++            # Ownership above verifies the strict ACL. A file published by this
++            # transaction must also retain its protected DACL through commit.
++            if (!(Get-Acl -LiteralPath $path).AreAccessRulesProtected) { throw 'Published shortcut lost DACL protection.' }
++        }
+         $scratch = Join-Path $menu ("VERGIL." + $Transaction.transactionId + '.lnk')
+         Assert-VergilUninstallNoReparseInChain -Path $scratch -ExpectLeafDirectory $false
+         if (Test-Path -LiteralPath $scratch) {
+@@ -866,18 +912,29 @@ function Sync-VergilUninstallTransactionShell {
+             if ($current -cne $prior -and $current -cne $next) { throw 'Start Menu shortcut changed since transaction began.' }
+             if ($null -eq $desired) { [IO.File]::Delete($path) }
+             else {
+-                # Write privately, then publish atomically with the destination directory's inheritance.
+                 $bytes = [Convert]::FromBase64String($desired)
+-                $stream = [IO.File]::Open($scratch, 'CreateNew', 'Write', 'None')
+-                try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
++                $stream = New-VergilUninstallShortcutStream $scratch $Fixture
++                try {
++                    if ($InterruptAfterPhase -eq 'ShortcutCreated') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:ShortcutCreated' }
++                    $stream.Write($bytes, 0, $bytes.Length)
++                    $stream.Flush($true)
++                } finally { $stream.Dispose() }
++                if (!$Fixture) { Assert-VergilUninstallProvisionedShortcut $scratch }
+                 if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($scratch)) -cne $desired) { throw 'Unexpected transaction shortcut scratch content.' }
+                 $wsh = New-Object -ComObject WScript.Shell
+                 if ($wsh.CreateShortcut($scratch).TargetPath -ine $exe) { throw 'Unowned transaction shortcut target.' }
+-                if ($check.Exists -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $current) {
+-                    throw 'Start Menu shortcut changed before replacement.'
++                if ($InterruptAfterPhase -eq 'ShortcutPrepared') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:ShortcutPrepared' }
++                if ($check.Exists) {
++                    $existing = Test-VergilUninstallStartMenuShortcutOwnership -StartMenuProgramsDir $menu -ExpectedDesktopExe $exe -SkipAclCheckForUnprivilegedTest:$Fixture
++                    if (!$existing.Exists -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $current) {
++                        throw 'Start Menu shortcut changed before replacement.'
++                    }
++                }
++                [VergilUninstallNative]::PublishShortcut($scratch, $path, $check.Exists)
++                if (!$Fixture) { Assert-VergilUninstallProvisionedShortcut $path }
++                if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne $desired) {
++                    throw 'Published shortcut differs from transaction.'
+                 }
+-                if (!$check.Exists) { [IO.File]::Move($scratch,$path) }
+-                else { [IO.File]::Replace($scratch,$path,[NullString]::Value) }
+             }
+             if ($InterruptAfterPhase -eq 'ShortcutChanged') { throw 'SIMULATED_INTERRUPTION_AFTER_PHASE:ShortcutChanged' }
+         }
+diff --git a/tests/PowerShell/DeploymentReleaseIntegrity011E.Tests.ps1 b/tests/PowerShell/DeploymentReleaseIntegrity011E.Tests.ps1
+index 9470e64..4aa687f 100644
+--- a/tests/PowerShell/DeploymentReleaseIntegrity011E.Tests.ps1
++++ b/tests/PowerShell/DeploymentReleaseIntegrity011E.Tests.ps1
+@@ -1357,6 +1357,127 @@ Invoke-TestCase '013F-R1 Shortcut write prefixes recover through both deployment
+     } finally { Remove-DisposableRoot $root }
+ }
+ 
++# Production security and transaction paths. Only known-folder resolution points
++# at the fixture. An explicit selection must fail if prerequisites are missing.
++if ($CasePattern -ne '*' -or (Test-VergilIsAdministrator)) {
++    Invoke-TestCase '014D-F01 Strict NTFS shortcut publication and journal recovery' {
++        if (!(Test-VergilIsAdministrator)) { throw 'Elevated Windows administrator token required for trusted NTFS owner.' }
++        $root = New-DisposableRoot
++        try {
++            Assert-True ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).DriveFormat -eq 'NTFS') 'NTFS temp volume required.'
++            $pf = Join-Path $root 'pf'
++            $state = Join-Path $root 'deployment-state\deployment'
++            $menu = Join-Path $root 'menu'
++            $pkg = Join-Path $root 'pkg'
++            $target = Join-Path $pf 'VERGIL'
++            $exe = Join-Path $target 'Vergil.Desktop.exe'
++            $path = Join-Path $menu 'VERGIL.lnk'
++            $journal = Join-Path $state 'transaction.json'
++            $fixturePrograms = $menu
++            function Get-VergilFixedSystemPaths { @{StartMenuPrograms=$fixturePrograms} }
++            function Get-VergilUninstallFixedPaths { @{StartMenuPrograms=$fixturePrograms} }
++            [void][IO.Directory]::CreateDirectory($pf)
++            [void][IO.Directory]::CreateDirectory($menu)
++            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
++            $acl = [Security.AccessControl.DirectorySecurity]::new()
++            $acl.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OIIO;0x00010040;;;$sid)")
++            Set-Acl -LiteralPath $menu -AclObject $acl
++            $menuSddl = (Get-Acl -LiteralPath $menu).Sddl
++            $probe = Join-Path $menu 'control.lnk'
++            [IO.File]::WriteAllBytes($probe, [byte[]]@())
++            $probeAcl = Get-Acl -LiteralPath $probe
++            $probeAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
++            Set-Acl -LiteralPath $probe -AclObject $probeAcl
++            $probeAcl = Get-Acl -LiteralPath $probe
++            Assert-True (!$probeAcl.AreAccessRulesProtected) 'Control did not inherit.'
++            [void](Assert-Throws { Test-VergilStrictAclAndOwnership $probe $false } "forbidden rights 0x00010040")
++            [void](New-MockReleasePackage $pkg)
++            $install = @{ProgramFilesDir=$pf; DeploymentStateDir=$state; StartMenuProgramsDir=$menu; PackageRoot=$pkg}
++            $remove = @{ProgramFilesDir=$pf; DeploymentStateDir=$state; StartMenuProgramsDir=$menu; RunRegistryPath=''}
++
++            function Assert-ShortcutDescriptor([string]$File) {
++                Test-VergilStrictAclAndOwnership $File $false
++                Test-VergilUninstallStrictAclAndOwnership $File $false
++                $actual = Get-Acl -LiteralPath $File
++                Assert-True ($actual.AreAccessRulesProtected -and $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'Expected protected administrator-owned shortcut.'
++                $rules = $actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
++                Assert-True ($rules.Count -eq 3) 'Unexpected shortcut ACE count.'
++                foreach ($principal in @('S-1-5-32-544','S-1-5-18','S-1-5-32-545')) {
++                    $rule = @($rules | Where-Object { $_.IdentityReference.Value -eq $principal })
++                    $rights = if ($principal -eq 'S-1-5-32-545') { 0x1200a9 } else { 0x1f01ff }
++                    Assert-True ($rule.Count -eq 1 -and !$rule[0].IsInherited -and $rule[0].AccessControlType -eq 'Allow' -and [int]$rule[0].FileSystemRights -eq $rights) "Unexpected shortcut ACE for $principal."
++                }
++            }
++
++            foreach ($phase in @('ShortcutCreated','ShortcutPrepared','ShortcutChanged')) {
++                [void](Assert-Throws { Invoke-VergilStagedInstall @install -InterruptAfterPhase $phase } "SIMULATED_INTERRUPTION_AFTER_PHASE:$phase")
++                $tx = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
++                $scratch = Join-Path $menu "VERGIL.$($tx.transactionId).lnk"
++                Assert-True ($tx.shellStarted -and !$tx.committed -and $tx.phase -eq 'StageMovedToTarget') 'Unexpected interruption journal.'
++                $published = $phase -eq 'ShortcutChanged'
++                Assert-True ((Test-Path $path) -eq $published -and (Test-Path $scratch) -ne $published) 'Unexpected rename state.'
++                $artifact = if ($published) { $path } else { $scratch }
++                Assert-ShortcutDescriptor $artifact
++                $expected = if ($phase -eq 'ShortcutCreated') { '' } else { $tx.shell.after }
++                Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($artifact)) -ceq $expected) 'Unexpected shortcut bytes.'
++                if ($phase -eq 'ShortcutPrepared') {
++                    # Model a process exit with only a journal-confirmed prefix on disk.
++                    [IO.File]::WriteAllBytes($scratch, [Convert]::FromBase64String($expected)[0..16])
++                    $rec = Invoke-VergilUninstallDeploymentRecovery $pf $state
++                } else { $rec = Invoke-VergilDeploymentRecovery $pf $state }
++                Assert-True ($rec.Action -eq 'RolledBackIncompleteFreshInstall' -and !(Test-Path $target) -and !(Test-Path $journal) -and !(Test-Path $scratch) -and !(Test-Path $path)) 'Incomplete fresh rollback.'
++            }
++
++            [void](Invoke-VergilStagedInstall @install)
++            Assert-ShortcutDescriptor $path
++            $wsh = New-Object -ComObject WScript.Shell
++            $old = $wsh.CreateShortcut($path)
++            Assert-True ($old.TargetPath -ieq $exe -and $old.WorkingDirectory -ieq $target -and $old.IconLocation -match 'vergil\.ico,\s*0$' -and $old.Description -like '*0.1.0-alpha*') 'Shortcut properties changed.'
++            $icon = Join-Path $target 'Assets\vergil.ico'
++            [IO.File]::WriteAllBytes($path, [VergilInstallNative]::CreateShortcutBytes($exe, $target, $icon, 'Previously verified shortcut'))
++            # A different, strictly acceptable destination DACL detects ReplaceFile DACL merging.
++            $provisionedSddl = (Get-Acl -LiteralPath $path).Sddl
++            $oldAcl = Get-Acl -LiteralPath $path
++            $oldAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-11'), 'Read', 'Allow'))
++            Set-Acl -LiteralPath $path -AclObject $oldAcl
++            Assert-True ((Get-Acl -LiteralPath $path).Sddl -cne $provisionedSddl) 'Replacement control requires a distinct destination DACL.'
++            Test-VergilStrictAclAndOwnership $path $false
++            $previous = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
++            # Deny delete sharing on the verified destination. A failed rename
++            # must leave its bytes intact and roll back the completed scratch.
++            $locked = [IO.File]::Open($path, 'Open', 'Read', 'Read')
++            try {
++                [void](Assert-Throws { Invoke-VergilStagedInstall @install } 'Shortcut rename failed.*restored and verified')
++                Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $previous) 'Failed rename changed canonical bytes.'
++                Assert-True (!(Test-Path $journal) -and [IO.Directory]::GetFiles($menu).Count -eq 2 -and (Test-Path $probe)) 'Failed replacement left transaction artifacts.'
++            } finally { $locked.Dispose() }
++            [void](Assert-Throws { Invoke-VergilStagedInstall @install -InterruptAfterPhase ShortcutChanged } 'SIMULATED_INTERRUPTION')
++            Assert-ShortcutDescriptor $path
++            $tx = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
++            Assert-True ($tx.shell.before -ceq $previous -and $tx.shell.after -cne $previous -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $tx.shell.after) 'Replacement bytes mismatch.'
++
++            # Same-target edits and unrelated targets must both survive refused recovery.
++            foreach ($other in @($exe,(Join-Path $root 'unrelated.exe'))) {
++                [IO.File]::WriteAllBytes($path, [VergilInstallNative]::CreateShortcutBytes($other, $target, $icon, 'External change'))
++                $hash = (Get-FileHash $path).Hash
++                [void](Assert-Throws { Invoke-VergilUninstallDeploymentRecovery $pf $state } 'changed since transaction began|unrelated target')
++                Assert-True ((Test-Path $journal) -and (Get-FileHash $path).Hash -eq $hash) 'Recovery consumed conflicting state.'
++            }
++            [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($tx.shell.after))
++            [void](Invoke-VergilUninstallDeploymentRecovery $pf $state)
++            Assert-ShortcutDescriptor $path
++            Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $previous -and !(Test-Path $journal)) 'Upgrade rollback failed.'
++            [void](Assert-Throws { Invoke-VergilSafeUninstall @remove -InterruptAfterPhase ShortcutChanged } 'SIMULATED_INTERRUPTION')
++            Assert-True (!(Test-Path $path)) 'Interrupted uninstall failed to remove shortcut.'
++            [void](Invoke-VergilUninstallDeploymentRecovery $pf $state)
++            Assert-ShortcutDescriptor $path
++            Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $previous -and !(Test-Path $journal)) 'Uninstall rollback failed.'
++            [void](Invoke-VergilSafeUninstall @remove)
++            Assert-True (!(Test-Path $path) -and !(Test-Path $journal) -and (Get-Acl -LiteralPath $menu).Sddl -ceq $menuSddl) 'Incomplete uninstall or modified parent DACL.'
++        } finally { Remove-DisposableRoot $root }
++    }
++} else { Write-Host 'SKIP [014D-F01] Trusted-owner NTFS acceptance requires an elevated token.' }
++
+ Invoke-TestCase '013F Interrupted inventory publication recovers only recorded bytes' {
+     foreach ($engine in @('install','uninstall')) {
+         foreach ($phase in @('BeforeInventoryCreate','BeforeInventoryRename','Staging')) {

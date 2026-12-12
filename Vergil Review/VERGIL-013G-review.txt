@@ -1,0 +1,976 @@
+diff --git a/README.md b/README.md
+index 2687be7..2a0c847 100644
+--- a/README.md
++++ b/README.md
+@@ -1,293 +1,11 @@
+ # VERGIL
+ 
+-**Hardware Monitoring & System Management for Windows 11 (`0.1.0-alpha` — Unsigned Educational Alpha)**
++VERGIL is a local-first hardware monitor and system management desktop application for **Windows 11 x64**. It is an educational project developed for the Boolean AI Web Developer course. **Release status is NO-GO.** The consolidated source targets `0.1.0-alpha`. Controlled Task 014 acceptance and owner approval are pending.
+ 
+-> **Release Status:** `0.1.0-alpha` (Unsigned Educational Alpha — Boolean AI Web Developer Project).  
+-> All seven application sections (**Dashboard**, **Hardware**, **Diagnostics**, **Maintenance**, **Security & Updates**, **Activity Log**, and **Settings**), local SQLite persistence, English/Italian localization, notifications, Windows system tray integration, and the two-stage privilege-separated elevation boundary are implemented.  
+-> **Important:** This is an **unsigned educational alpha** release. Neither the compiled binaries nor the PowerShell deployment scripts are Authenticode-signed. Release SHA-256 manifests verify integrity against accidental corruption or modification, **not** cryptographic publisher authenticity. It is **not** certified as production-ready and requires controlled verification under active antivirus protections (see [Unsigned Alpha & Antivirus Compatibility Notice](#unsigned-alpha--antivirus-compatibility-notice)).
++The Dashboard and Hardware views show live readings and history where Windows, firmware and drivers expose usable measurements. Diagnostics runs read-only checks. Maintenance supports selected temporary-file cleanup, direct Recycle Bin emptying and confirmed Windows servicing. Security & Updates offers Microsoft Defender operations and individually selected WinGet updates. Activity Log and Settings provide local history, export, notifications, startup and tray preferences. The interface supports English and Italian.
+ 
+----
++Run the WPF/WebView2 desktop as a standard user. Advanced Monitoring is opt-in for each session. A protected native launcher requests UAC for the separate worker when an operation needs elevation. The packaged desktop requires the Evergreen WebView2 Runtime. The installer flattens `Desktop\` directly into `C:\Program Files\VERGIL\` and places the worker and launcher in `Elevated\`.
+ 
+-## 1. Project Purpose & Functionality
++VERGIL stores settings and history under `%LOCALAPPDATA%\VERGIL`. Databases using SQLite WAL v7 migrate from versioned schema v7 to v8, which preserves the distinction between an unknown deletion total and a measured zero. External network traffic DOES occur when Windows components retrieve packages, Defender intelligence or repair content. VERGIL binaries and scripts are unsigned. SHA-256 checks depend on a trusted reference digest and establish no publisher identity.
+ 
+-VERGIL is a local-first Windows desktop utility that consolidates live hardware monitoring, read-only system diagnostics, explicitly confirmed Windows maintenance, Microsoft Defender & WinGet software update management, persistent local activity auditing, and desktop notifications inside a dark-graphite interface.
+-
+-### Implemented Sections
+-
+-1. **Dashboard**: Real-time summary cards (CPU, GPU, Memory, Storage, Network, Battery/Power), hybrid GPU acquisition mode indicator derived strictly from per-adapter telemetry, interactive historical chart (`5m`, `15m`, `1h`, `24h`, `7d`) with raw-sample `Min`/`Avg`/`Max` stats and explicit missing-data gap disclosure, quick jump (`Ctrl+K`), and active monitoring mode banner.
+-2. **Hardware**: Eight dedicated read-only views — **CPU** (topology, cache, per-core utilization, honest global vs. per-core clock attribution), **GPU** (separate integrated and dedicated adapter series, VRAM/shared memory, passive DXGI/PDH vs. opt-in vendor polling), **Memory** (SMBIOS physical modules vs. OS-visible memory), **Storage** (physical drives with decimal/binary capacity and SMART reliability vs. logical volumes and live I/O), **Cooling** (ACPI thermal zones with clear hardware limitations), **Power/Battery** (design vs. full charge capacity, wear, AC/discharge state), **Network** (physical vs. virtual adapters, link speed in `Mbps`/`Gbps`, live throughput), and **Processes** (read-only CPU/memory top list).
+-3. **Diagnostics**: Reorganized into **Overview** (Quick Standard Diagnostics + 4 category summary cards), **Custom Checks** (System Info & Pending Restart, Startup Inventory, Event Log Critical/Error analysis, Storage Health & SMART, Read-Only `CHKDSK`, Volume Dirty Bit, `SFC /verifyonly`, `DISM /CheckHealth` / `/ScanHealth` / `/AnalyzeComponentStore`, Battery Report export, with a sticky execution bar), and **History** (persisted runs with expandable findings and raw Windows output).
+-4. **Maintenance**: Separated into **Available Operations** and **History**, with a dedicated **Review & Explicit Confirmation** workflow for every operation:
+-   - **Temporary File Cleanup** (standard-user, allowlisted user temp directories only, handle-validated, symlink/junction/hardlink-safe, individual-file preview before deletion).
+-   - **Windows Servicing Operations** (`DISM /StartComponentCleanup`, `DISM /RestoreHealth`, `SFC /scannow`) with explicit scope, consequence disclosures, administrative elevation confirmation, and detached execution safety.
+-5. **Security & Updates**:
+-   - **Microsoft Defender**: Protection status and third-party antivirus detection; manual status refresh, security intelligence update (`Update-MpSignature`), and Quick Scan (`Start-MpScan -ScanType QuickScan`). Unsupported actions are disabled automatically when Defender is inactive, passive, or replaced by third-party antivirus.
+-   - **WinGet Software Updates**: Standard-user update discovery bound directly to the verified Microsoft-signed App Installer (`Microsoft.DesktopAppInstaller`) execution path, explicit per-package selection, and user-confirmed installation. Never runs elevated through `Vergil.Elevated`.
+-6. **Activity Log**: Filterable, searchable local event history persisted in SQLite (90-day retention), render-time EN/IT localization of known event types while preserving stored records and raw technical details, and safe CSV, TXT, and HTML export.
+-7. **Settings, Notifications & System Integration**:
+-   - Persistent validated preferences (`%LOCALAPPDATA%\VERGIL\settings.json`) with atomic writes and corruption recovery.
+-   - Complete **English (default)** and **Italian** localization across all views, modals, tooltips, Activity Log entries, notifications, and system tray menus.
+-   - Mathematical **Binary (`KiB`/`MiB`/`GiB`/`TiB`)** vs. **Decimal (`KB`/`MB`/`GB`/`TB`)** display unit conversion without mutating stored canonical telemetry; network link speeds remain explicitly in bits (`Mbps`/`Gbps`).
+-   - Configurable live monitoring intervals (`2s`, `5s`, `10s`; default `2s`).
+-   - Configurable local notifications with hysteresis and cooldowns (strictly informational), single-instance guard, optional installed-path-only Windows startup registration, SQLite database health/retention inspection and clearing controls, and native Windows system tray integration with custom VERGIL branding.
+-
+----
+-
+-## 2. Visual Identity & Design References
+-
+-The UI follows a dark-graphite design system prototyped in **Google Stitch** and refined across seven primary screens. The images below are the approved Stitch design reference mockups stored in the repository (containing synthetic placeholder data and zero personal information):
+-
+-| Dashboard (`v02` Reference) | Hardware Reference |
+-| :---: | :---: |
+-| ![Dashboard Design Reference](docs/design/dashboard/v02/screen.png) | ![Hardware Design Reference](docs/design/hardware/screen.png) |
+-
+-| Diagnostics Reference | Maintenance Reference |
+-| :---: | :---: |
+-| ![Diagnostics Design Reference](docs/design/diagnostics/screen.png) | ![Maintenance Design Reference](docs/design/maintenance/screen.png) |
+-
+-| Security & Updates Reference | Activity Log Reference |
+-| :---: | :---: |
+-| ![Security Design Reference](docs/design/security/screen.png) | ![Activity Log Design Reference](docs/design/activity/screen.png) |
+-
+-| Settings Reference | Design System & Review Docs |
+-| :---: | :--- |
+-| ![Settings Design Reference](docs/design/settings/screen.png) | See [Design System](docs/design/DESIGN_SYSTEM.md) and [Consolidated Design Review (02)](docs/design/DESIGN_REVIEW_02.md) for palette tokens, typography (`Inter` + `JetBrains Mono`), and layout specifications. |
+-
+----
+-
+-## 3. Technology Stack
+-
+-| Layer | Technology & Pinned Versions |
+-| :--- | :--- |
+-| **Desktop Host** | C#, .NET 10 LTS (`net10.0-windows`), WPF, Microsoft WebView2 (`1.0.4370.26`), `asInvoker` |
+-| **Standard Telemetry & OS APIs** | Windows Native APIs (Kernel, Power, Battery Class Driver IOCTLs, DXGI, IP Helper, PDH, WMI, `DriveInfo`, `NetworkInterface`), `System.Diagnostics.PerformanceCounter` (`10.0.15`), `System.Management` (`10.0.2`) |
+-| **Native UAC Launcher** | `Vergil.Launcher` — x64 C++20 Win32 (`/MT`, `/DEPENDENTLOADFLAG:0x800`, `requireAdministrator`, zero CLR, KnownDLL-only imports) |
+-| **Isolated Elevated Worker** | `Vergil.Elevated` — self-contained `.NET 10` (`win-x64`, `asInvoker`, `System.StartupHookProvider.IsSupported=false`), official System32 `nvml.dll` / `atiadlxx.dll`, Storage WMI + NVMe SMART IOCTL, fixed System32 `sfc.exe`/`dism.exe`/`chkdsk.exe`/`fsutil.exe` templates |
+-| **Frontend UI** | React 19, TypeScript (strict), Vite 6, locally bundled `@fontsource/inter`, `@fontsource/jetbrains-mono`, `lucide-react` |
+-| **Local Persistence** | `Microsoft.Data.Sqlite` (`10.0.0`) + `SQLitePCLRaw.lib.e_sqlite3` (`2.1.14`) — WAL mode, versioned schema v7 |
+-| **Automated Testing** | xUnit (`2.9.3`), `Microsoft.NET.Test.Sdk` (`17.13.0`), native C++ `Vergil.Launcher.Tests.exe` |
+-
+-Third-party license notices are preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+-
+----
+-
+-## 4. Architecture & Privilege Separation
+-
+-VERGIL strictly separates standard-user execution from opt-in administrative operations:
+-
+-```text
+-┌──────────────────────────────────────────────────────────────────────┐
+-│ Vergil.Desktop.exe (WPF + WebView2, standard user: asInvoker)       │
+-│  • Local virtual host https://app.vergil.local/ (strict CSP, no CDN)│
+-│  • Allowlisted WebView2 JSON IPC (size-capped, rate-limited)        │
+-│  • Standard Monitoring (2s/5s/10s), SQLite WAL v7, Settings, Tray   │
+-│  • Standard-user Temp Cleanup & Microsoft-signed WinGet updates     │
+-└───────────────────────────────┬──────────────────────────────────────┘
+-                                │ Opt-in UAC only (TrustedDeploymentValidator)
+-                                ▼
+-┌──────────────────────────────────────────────────────────────────────┐
+-│ C:\Program Files\VERGIL\Elevated\Vergil.Launcher.exe                │
+-│  • Native x64 C++20 Win32 (requireAdministrator, zero CLR)          │
+-│  • Validates Program Files path, reparse points, NTFS ACLs, args    │
+-│  • Launches fixed Vergil.Elevated.exe with clean allowlisted env    │
+-│  • Job Object: KILL_ON_JOB_CLOSE | BREAKAWAY_OK                     │
+-└───────────────────────────────┬──────────────────────────────────────┘
+-                                │ Authenticated Named Pipe IPC
+-                                │ (DACL + Caller PID + single-use token file)
+-                                ▼
+-┌──────────────────────────────────────────────────────────────────────┐
+-│ C:\Program Files\VERGIL\Elevated\Vergil.Elevated.exe                │
+-│  • Self-contained .NET 10 win-x64 (asInvoker, no StartupHooks)      │
+-│  • Verifies parent Vergil.Launcher.exe identity & sanitized env     │
+-│  • Opt-in NVML/ADL2 GPU polling (D0 sleep-checked), NVMe SMART      │
+-│  • Fixed System32 SFC/DISM/CHKDSK/fsutil & Defender fallback        │
+-│  • SFC/DISM servicing launches detached (CREATE_BREAKAWAY_FROM_JOB) │
+-└──────────────────────────────────────────────────────────────────────┘
+-```
+-
+-- **Standard Monitoring is Always Default**: VERGIL starts strictly as `asInvoker`. Advanced Monitoring is **never** persisted to auto-start on boot or application restart.
+-- **Trusted Deployment Enforcement**: Both `TrustedDeploymentValidator` and native `Vergil.Launcher.exe` refuse elevation unless elevated binaries live under `C:\Program Files\VERGIL\Elevated\` without reparse points and with restrictive NTFS ACLs blocking unprivileged write/delete/ACL modification.
+-- **Detached Servicing Safety**: Confirmed `SFC /scannow`, `DISM /StartComponentCleanup`, and `DISM /RestoreHealth` jobs launch detached from the launcher Job Object (`CREATE_BREAKAWAY_FROM_JOB`) with file-backed output under ACL-protected `ProgramData\VERGIL\servicing` so closing or disconnecting VERGIL never abruptly terminates an active Windows servicing operation.
+-
+-For detailed component and security-boundary specifications, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+-
+----
+-
+-## 5. Supported Platform
+-
+-- **Operating System**: Windows 11 (64-bit / `x64`)
+-- **UI Runtime**: Microsoft Edge WebView2 Evergreen Runtime (preinstalled on Windows 11)
+-- **Privileges**: Standard Windows user account for daily monitoring, persistence, diagnostics preview, temp cleanup, and WinGet updates; Administrator UAC approval only when the user explicitly opts into Advanced Monitoring or an administrative diagnostic/maintenance/Defender action.
+-
+----
+-
+-## 6. Build, Packaging, Installation, Upgrade & Uninstallation
+-
+-### Build & Test from Source
+-
+-**Prerequisites**: Windows 11 x64, .NET 10 SDK, Node.js (LTS) + npm, Visual Studio 2022/2026 C++ Build Tools (for rebuilding `Vergil.Launcher.exe` and `Vergil.Launcher.Tests.exe`).
+-
+-```powershell
+-# 1. Install frontend dependencies
+-Push-Location src/vergil-ui
+-npm ci
+-Pop-Location
+-
+-# 2. Build Release solution (includes TypeScript typecheck + Vite frontend bundle)
+-dotnet build Vergil.slnx -c Release
+-
+-# 3. Run C# xUnit regression suite
+-dotnet test Vergil.slnx -c Release --no-build
+-
+-# 4. Run standard-user desktop app from build output (Standard Monitoring only)
+-dotnet run --project src/Vergil.Desktop/Vergil.Desktop.csproj -c Release --no-build
+-```
+-
+-### Package the Unsigned `0.1.0-alpha` Release
+-
+-`scripts/package-alpha-release.ps1` requires a **clean Git working tree** and consistent repository version metadata (`0.1.0-alpha` across `.csproj`, `package.json`, and `package-lock.json`). It rebuilds the native C++ launcher (`Vergil.Launcher.exe`), the React/TypeScript frontend (`wwwroot\`), and the self-contained `.NET 10` (`win-x64`) desktop and elevated components cleanly from the same recorded Git commit, embeds and verifies the commit revision in distributed VERGIL managed assemblies, writes `RELEASE_PROVENANCE.json` and `SHA256SUMS.txt`, verifies the generated ZIP archive against `SHA256SUMS.txt`, and records the final archive SHA-256 separately in `release\VERGIL-0.1.0-alpha-win-x64.zip.sha256` and `release\VERGIL-0.1.0-alpha-win-x64.provenance.json` (**does not install automatically**):
+-
+-```powershell
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-alpha-release.ps1
+-```
+-
+-### Install or Upgrade (`C:\Program Files\VERGIL`)
+-
+-Elevated features (Advanced Monitoring, administrative Diagnostics, Windows Servicing) require deployment under `C:\Program Files\VERGIL` with protected NTFS permissions.
+-
+-1. Close any running VERGIL instance (`Install-Vergil.ps1` refuses to run while `Vergil.Desktop`, `Vergil.Launcher`, `Vergil.Elevated`, `sfc`, or `dism` are active; it does **not** kill running processes).
+-2. Extract `VERGIL-0.1.0-alpha-win-x64.zip`.
+-3. Optionally verify the archive hash against `VERGIL-0.1.0-alpha-win-x64.zip.sha256` (integrity check only; does not establish publisher authenticity for an unsigned release).
+-4. Open an **Administrator** Windows PowerShell prompt inside the extracted package folder and run:
+-
+-```powershell
+-# Fresh install or verified in-place upgrade (preserves %LOCALAPPDATA%\VERGIL user data)
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-Vergil.ps1
+-```
+-
+-**Actual deployment layout & safety behavior:**
+-- `Install-Vergil.ps1` verifies every file in the extracted package against `SHA256SUMS.txt`, flattens `Desktop\` directly into `C:\Program Files\VERGIL\` (so `Vergil.Desktop.exe`, `wwwroot\`, and `Assets\` live directly under `C:\Program Files\VERGIL\`), and deploys `Elevated\` (`Vergil.Launcher.exe` and self-contained `Vergil.Elevated.exe`) into `C:\Program Files\VERGIL\Elevated\`.
+-- It writes a persistent installation ownership inventory (`C:\Program Files\VERGIL\vergil-install-inventory.json`) bound to `C:\Program Files\VERGIL`, applies hardened NTFS ACLs (`Administrators` + `SYSTEM` Full Control; `Users` Read & Execute; `Administrators` owner), serializes deployment via an exclusive lock and durable recovery journal under `%ProgramData%\VERGIL\deployment\`, and creates/updates the `VERGIL.lnk` Start Menu shortcut only if absent or verified to point to `C:\Program Files\VERGIL\Vergil.Desktop.exe`.
+-- Upgrading refuses to overwrite unrelated protected directories, directories containing unexpected files, or directories with missing/invalid `vergil-install-inventory.json`. For pre-011E legacy VERGIL installations that lack `vergil-install-inventory.json` but contain a valid `SHA256SUMS.txt` matching every file present, use `-AllowLegacyMigration` after inspecting the directory.
+-- Optional supported parameters on `Install-Vergil.ps1`: `-SkipStartMenuShortcut`, `-AllowLegacyMigration`, `-RecoverOnly` (reconciles an interrupted deployment transaction without starting a new install).
+-- Existing `%LOCALAPPDATA%\VERGIL` user data (`vergil.db`, `settings.json`, WebView2 profile) is preserved untouched across upgrades.
+-
+-### Uninstall
+-
+-Close any running VERGIL instance first. Open an **Administrator** Windows PowerShell prompt and run:
+-
+-```powershell
+-# Remove verified C:\Program Files\VERGIL installation, verified Start Menu shortcut,
+-# and verified current-account HKCU startup entry (always preserves %LOCALAPPDATA%\VERGIL)
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\VERGIL\Uninstall-Vergil.ps1"
+-```
+-
+-Supported parameters on `Uninstall-Vergil.ps1`: `-AllowLegacyUninstall` (only for pre-011E installations whose contents strictly match `SHA256SUMS.txt` with zero unexpected files) and `-RecoverOnly`. There is **no** `-RemoveUserData` switch: `Uninstall-Vergil.ps1` intentionally never deletes user-writable `%LOCALAPPDATA%\VERGIL` data from an elevated process.
+-
+-**Optional standard-user local data & startup cleanup:**
+-- To optionally delete local settings, SQLite history, and WebView2 cache, open a **standard (non-elevated)** Windows PowerShell prompt and run:
+-  ```powershell
+-  Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'VERGIL') -Recurse -Force
+-  ```
+-- If "Start VERGIL with Windows" was enabled under a standard user account different from the administrator account running `Uninstall-Vergil.ps1`, disable it inside **Settings -> General** before uninstalling, or verify that `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\VERGIL` points to `C:\Program Files\VERGIL\Vergil.Desktop.exe` before removing it (do not blindly remove an unverified `VERGIL` startup entry).
+-
+----
+-
+-## 7. Local-First Architecture, Data Storage & Network Activity Disclosure
+-
+-VERGIL follows a **local-first architecture** (application state and persistence stay local, and VERGIL itself sends no analytics, crash reports, or proprietary cloud requests), which is **not** the same as the complete absence of network traffic:
+-
+-- **Telemetry & Activity Database**: `%LOCALAPPDATA%\VERGIL\vergil.db` (SQLite WAL mode, versioned schema v7).
+-  - Validated hardware telemetry persisted every 30 seconds (7-day automatic retention).
+-  - Structured Activity Log, Diagnostic runs, Maintenance runs, Security/Update runs, and local notifications (90-day retention).
+-  - Exportable to CSV/TXT/HTML and clearable from **Settings**.
+-- **Preferences**: `%LOCALAPPDATA%\VERGIL\settings.json` (versioned schema v1, atomic write-and-replace, automatic backup & reset on corruption).
+-- **Protected Deployment & Servicing State**: `%ProgramData%\VERGIL\deployment` (ACL-restricted transaction lock and recovery journal) and `%ProgramData%\VERGIL\servicing` (ACL-restricted servicing logs when elevated `SFC`/`DISM` runs).
+-- **Network Activity Disclosure**:
+-  - VERGIL's local WebView2 UI is served from a local virtual host (`https://app.vergil.local/`) with a restrictive CSP (`default-src 'self'; connect-src 'self'`), loads no remote CDNs, and performs no VERGIL-owned telemetry or background cloud polling.
+-  - **External network traffic DOES occur** when the user initiates supported Windows operations through official Windows components:
+-    - **WinGet Software Updates** (`winget upgrade` / `winget list` via Microsoft App Installer) contacts configured package repositories (such as the Microsoft/WinGet community catalog and vendor download URLs) to check for and download software updates.
+-    - **Microsoft Defender Security Intelligence Updates** (`Update-MpSignature`) contacts Microsoft Update / Defender definition servers when explicitly triggered.
+-    - **Windows Servicing** (`DISM /RestoreHealth`) may contact Windows Update to download healthy component repair files when explicitly triggered.
+-    - Standard OS-level Windows and Microsoft Edge WebView2 runtime maintenance/network checks remain governed by Windows itself.
+-
+----
+-
+-## 8. Safety Principles
+-
+-- **Standard-User Default**: Never auto-elevates on launch, never persists Advanced Monitoring across restarts.
+-- **Zero Kernel Drivers**: Never installs, bundles, or loads unsigned or vulnerable kernel drivers (no PawnIO, no WinRing0, no `LibreHardwareMonitorLib`).
+-- **No Unattended System Modifications**: Never automatically cleans temporary files, runs `SFC`/`DISM`, modifies registry/BIOS/power plans, adjusts fans/clocks/voltages, terminates processes, changes antivirus settings, or installs updates.
+-- **Preview & Explicit Confirmation**: Temporary cleanup previews exact file candidates and recoverable space before deletion; Windows servicing and software updates require explicit user confirmation.
+-- **Truthful Reporting**: Missing, unsupported, or access-denied hardware sensors are displayed explicitly and excluded from averages/charts—never replaced with `0` or unrelated ACPI thermal zones.
+-
+----
+-
+-## 9. Known Hardware & Runtime Limitations
+-
+-- **CPU Package Temperature, RAPL Power & Thermal Throttling**: Windows does not expose MSR/SMU CPU package sensors to standard user-mode APIs without a kernel driver. Because VERGIL refuses to bundle kernel drivers (such as PawnIO/WinRing0), these sensors report `AccessDenied` / unavailable in Standard Mode (and may remain unavailable in Advanced Mode depending on platform ACPI/firmware support). Unrelated motherboard ACPI zones are never relabeled as CPU package temperature.
+-- **Per-Core CPU Frequencies**: On systems where Windows exposes only the global `_Total` `% Processor Performance` counter (or uniform platform clocks), VERGIL reports the global CPU frequency honestly and marks individual per-core clocks as unsupported rather than duplicating one value across every core.
+-- **Motherboard & Embedded Controller Fan RPM**: Super I/O and EC probing require kernel/port-I/O access outside VERGIL's safety boundary; fan RPM sensors are generally unavailable.
+-- **Hybrid Multi-GPU Laptops**: Passive DXGI/PDH monitoring is active by default so sleeping discrete GPUs remain in D3 power-saving state. Opt-in Advanced Monitoring queries official System32 `nvml.dll` / `atiadlxx.dll` only after verifying PnP D0 active power state, so sleeping dGPUs report `TemporarilyUnavailable` instead of waking on every poll.
+-- **Storage Health vs. Full SMART**: Windows OS `MSFT_PhysicalDisk.HealthStatus` (`Healthy`) alone does **not** prove full SMART verification. When SMART reliability telemetry is unavailable (common in Standard Mode or behind certain storage/NVMe controllers), Diagnostics explicitly reports **Inconclusive / Partial Coverage** rather than a green full pass.
+-- **Microsoft Defender with Third-Party Antivirus**: When a third-party antivirus (e.g., Avast) manages active protection, Defender signature updates and Quick Scans are disabled with an explanation; VERGIL never alters third-party antivirus configuration.
+-
+----
+-
+-## 10. Automated Verification Suites
+-
+-VERGIL maintains version-controlled automated regression suites covering managed .NET services, native C++ launcher security checks, frontend behavioral logic, and PowerShell deployment/packaging integrity:
+-
+-| Suite | Command / Target | Scope |
+-| :--- | :--- | :--- |
+-| **Frontend Typecheck, Build & Behavioral Tests** | `npm run typecheck`, `npm run build`, `node --test tests/*.test.ts` (`src/vergil-ui`) | TypeScript strict check, Vite production bundle, history/capability/localization/modal-accessibility behavioral logic |
+-| **Complete .NET Release Build & xUnit Suite** | `dotnet build Vergil.slnx -c Release` & `dotnet test Vergil.slnx -c Release --no-build` | Telemetry, persistence, maintenance, diagnostics, security, and privilege contracts |
+-| **Native C++ Launcher Tests** | `Vergil.Launcher.Tests.exe` | ACL, reparse, path, environment, job, and argument guards |
+-| **PowerShell Deployment & Packaging Suites** | `tests/PowerShell/*.Tests.ps1` | Shared ACL policy equivalence, packaging provenance & destination safety, installed-content ownership, and transactional recovery |
+-
+-> **Scope Note:** Automated unit and fixture-based suites do not replace controlled real-world Windows installation, UAC elevation, live WebView2 keyboard/assistive-technology testing, or cross-hardware acceptance testing.
+-
+----
+-
+-## 11. Remaining Unverified Functionality
+-
+-The following scenarios have **not** been fully verified end-to-end across diverse hardware and remain open for manual user validation:
+-
+-1. **Cross-Hardware Validation**: Testing on Intel/AMD/NVIDIA desktop towers, single-GPU systems, AMD Radeon (`atiadlxx.dll`) systems, and non-hybrid laptops (current live measurements come from a single hybrid multi-GPU Windows 11 laptop).
+-2. **Live Elevated Servicing & Destructive Operations**: Full live UAC-approved execution of `SFC /scannow`, `DISM /StartComponentCleanup`, `DISM /RestoreHealth`, Microsoft Defender Quick Scans/signature updates (on a machine where Defender is the active AV), and WinGet live package installations were intentionally not triggered during automated validation to avoid mutating the host system; their contracts, allowlists, previews, and guardrails are verified via automated tests.
+-3. **Interactive Packaged-Install Verification with Active Antivirus**: Manual installation of `VERGIL-0.1.0-alpha-win-x64` into `C:\Program Files\VERGIL` and interactive walkthrough under active real-time antivirus protections (see below).
+-
+----
+-
+-## 12. Unsigned Alpha & Antivirus Compatibility Notice
+-
+-- **Unsigned Binaries & Scripts**: `Vergil.Desktop.exe`, `Vergil.Launcher.exe`, `Vergil.Elevated.exe`, `Install-Vergil.ps1`, and `Uninstall-Vergil.ps1` in `0.1.0-alpha` are **not Authenticode-signed**. Windows SmartScreen or third-party antivirus heuristic shields (such as Avast Behavior Shield `IDP.Generic`) may prompt on or block unsigned local executables that invoke system utilities or elevation boundaries.
+-- **Integrity vs. Authenticity**: `SHA256SUMS.txt` and `VERGIL-0.1.0-alpha-win-x64.zip.sha256` detect accidental corruption or modification of the distributed files, but checksums alone do **not** provide cryptographic publisher authenticity for an unsigned release.
+-- **Prior Behavior Shield Investigation & Hardening**: During development, Avast Behavior Shield flagged `Vergil.Desktop.exe` when invoking WinGet via an indirect path; WinGet resolution was subsequently hardened to bind to the verified Microsoft App Installer package (`Microsoft.DesktopAppInstaller`). Because binaries remain unsigned, heuristic alerts can still occur on any Windows endpoint.
+-- **Manual Verification Guidance**: Verify packaged releases with antivirus protections **enabled**. **Do not** disable real-time protection or add blind antivirus exclusions to force execution; if a heuristic alert occurs, inspect the exact process/path reported and verify file hashes against `SHA256SUMS.txt`.
+-
+----
+-
+-## 13. Transparent AI-Assisted Vibe Coding Workflow
+-
+-VERGIL was created as an educational Vibe Coding project for the **Boolean AI Web Developer** course using human-led architecture, security oversight, and iterative validation paired with AI tooling:
+-
+-- **Human Oversight & Verification**: Product direction, task decomposition (Tasks 001–010), strict safety/privilege boundaries, visual inspection of 22 live application screenshots to identify UX/localization/telemetry defects, antivirus behavior review, and final release approval.
+-- **ChatGPT**: Initial product specification, structured Prompt Engineering, safety guardrail definition, and task review prompts.
+-- **Google Stitch**: UI/UX exploration, dark-graphite visual design system, and all seven primary screen prototypes (`docs/design/`).
+-- **Google Antigravity (Gemini)**: End-to-end C#/.NET 10, native C++20 Win32 launcher, SQLite persistence, React/TypeScript frontend implementation, security hardening, automated regression test authoring, and release packaging.
+-- **Git & GitHub**: Version control, prompt archive, architectural specifications, and audit history.
+-
+----
+-
+-## 14. Additional Documentation
+-
+-- [Architecture & Security Boundaries](docs/ARCHITECTURE.md)
+-- [Project Vision](docs/PROJECT_VISION.md)
+-- [Requirements](docs/REQUIREMENTS.md)
+-- [Safety Guardrails](docs/SAFETY_GUARDRAILS.md)
+-- [AI Workflow](docs/AI_WORKFLOW.md)
+-- [Design System](docs/design/DESIGN_SYSTEM.md) & [Design Review (02)](docs/design/DESIGN_REVIEW_02.md)
+-- [Hardware Engine Validation Review (002)](docs/reviews/002_hardware_engine_validation.md)
+-- [Prompt Engineering Archive](docs/prompts/README.md)
+-- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
++Start with the [documentation index](docs/README.md), [build and deployment guide](docs/BUILD_AND_DEPLOYMENT.md), or [release evidence and open acceptance requirements](docs/RELEASE_STATUS.md). The repository contains [third-party notices](THIRD_PARTY_NOTICES.md). It contains no project-wide license for VERGIL's own code.
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 5b6a2fa..f3d4eb1 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -1,6 +1,6 @@
+ # Third-Party License Notices
+ 
+-VERGIL (`0.1.0-alpha`) distributes or bundles the third-party software components and fonts listed below. All copyright and license terms remain with their respective owners.
++These notices accompany the VERGIL `0.1.0-alpha` package and apply to the listed third-party components. The repository has no separate license declaration for VERGIL's own code. Reconcile this inventory with the actual candidate before distribution.
+ 
+ ---
+ 
+@@ -19,7 +19,7 @@ VERGIL (`0.1.0-alpha`) distributes or bundles the third-party software component
+ | `System.CodeDom` | `10.0.2` | MIT License |
+ | `SQLitePCLRaw.bundle_e_sqlite3`, `SQLitePCLRaw.core`, `SQLitePCLRaw.provider.e_sqlite3` | `2.1.11` | Apache License 2.0 |
+ | `SQLitePCLRaw.lib.e_sqlite3` (`e_sqlite3.dll`) | `2.1.14` | Apache License 2.0 (wrapper) / Public Domain (SQLite) |
+-| Microsoft Visual C++ Static Runtime (`/MT` linked into `Vergil.Launcher.exe`) | Visual Studio 2022 `v143` toolset | Microsoft Visual Studio License Terms (see Section 2) |
++| Microsoft Visual C++ Static Runtime (`/MT` linked into `Vergil.Launcher.exe`) | Release project selects the MSVC `v143` platform toolset | Microsoft Visual Studio License Terms (see Section 2) |
+ 
+ ### Bundled Frontend Runtime Dependencies (`src/vergil-ui`, compiled into `wwwroot\`)
+ 
+@@ -38,7 +38,7 @@ VERGIL (`0.1.0-alpha`) distributes or bundles the third-party software component
+ 
+ ## 2. Redistribution & Licensing Verification Note (Visual C++ Static CRT)
+ 
+-`Vergil.Launcher.exe` is compiled with Microsoft Visual Studio 2022 (`v143`, `/MT` static C/C++ runtime linkage). Redistribution of Microsoft Visual C++ distributable code is governed by the **Microsoft Software License Terms for Microsoft Visual Studio** (including edition-specific eligibility terms such as Visual Studio Community vs. Professional/Enterprise organizational limits). Before any public or organizational distribution of compiled binaries, the project owner must confirm eligibility under the applicable Visual Studio license terms rather than assuming unrestricted redistribution rights.
++The Release x64 launcher project requests `v143` and the multithreaded static C/C++ runtime (`/MT`). Packaging discovers MSBuild on the build host. The owner must identify the Visual Studio or Build Tools edition, actual compiler/toolset version and linked runtime used for the candidate, and confirm eligibility under the applicable Microsoft terms before distributing compiled binaries. That decision remains open.
+ 
+ ---
+ 
+diff --git a/docs/ARCHITECTURE-task-010.md b/docs/ARCHITECTURE-task-010.md
+new file mode 100644
+index 0000000..529439e
+--- /dev/null
++++ b/docs/ARCHITECTURE-task-010.md
+@@ -0,0 +1,150 @@
++# Architecture
++
++- **Baseline Date**: December 1, 2026
++- **Current Stage**: Alpha Release Consolidation (`0.1.0-alpha`, Task 010) — Standard Monitoring (`asInvoker`) remains default and is never bypassed on startup; opt-in Advanced Monitoring, administrative diagnostics, confirmed Windows servicing, and fallback Defender actions elevate exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated`; local SQLite (WAL, schema v5) persists 30-second hardware history (`24h`/`7d`), Activity Log (CSV/TXT/HTML export with render-time EN/IT localization), diagnostic runs, maintenance runs, security/update runs, and local notifications; persistent validated settings (`%LOCALAPPDATA%\VERGIL\settings.json`), complete EN/IT localization, mathematical decimal/binary display units, configurable 2s/5s/10s monitoring intervals, single-instance guard, optional installed-path-only HKCU startup registration, native Windows system tray integration with VERGIL branding, and reproducible unsigned `0.1.0-alpha` x64 release packaging (`scripts/package-alpha-release.ps1`, `Install-Vergil.ps1`, `Uninstall-Vergil.ps1`) are complete.
++
++---
++
++## 1. Technology Stack & Pinned Dependencies
++
++### Approved Core Stack
++
++| Layer | Technology | Rationale |
++| :--- | :--- | :--- |
++| **Desktop Host** | **C# / .NET 10 LTS + WPF** | Native Windows 10/11 desktop lifecycle, standard-user execution (`asInvoker`), PerMonitorV2 DPI awareness, and direct boundary to Windows native APIs. |
++| **Local UI Rendering** | **Microsoft WebView2 (`1.0.4370.26`)** | Hardware-accelerated modern Chromium rendering inside WPF without requiring a separate browser window or shipping an Electron runtime. |
++| **Standard Monitoring & Security** | **Standard-User Windows Native APIs + `System.Diagnostics.PerformanceCounter` (`10.0.15`) + `System.Management` (`10.0.2`)** | Default read-only standard-user hardware telemetry and read-only Microsoft Defender / SecurityCenter2 status without elevation or kernel drivers. |
++| **Native Secure Launcher** | **`Vergil.Launcher` (x64 C++20 Win32, `/MT`, `/DEPENDENTLOADFLAG:0x800`, `requireAdministrator`)** | Zero-CLR UAC elevation boundary with KnownDLL-only static imports (`KERNEL32`, `ADVAPI32`, `SHELL32`, `ole32`). Verifies protected Program Files deployment, reparse points, NTFS ACLs, and fixed IPC arguments; launches fixed `Vergil.Elevated.exe` via `CreateProcessW` with `bInheritHandles = FALSE`, a clean allowlisted environment block, and a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE \| JOB_OBJECT_LIMIT_BREAKAWAY_OK`) that contains the worker and non-servicing children while allowing ONLY authorized `SFC`/`DISM` servicing children launched with `CREATE_BREAKAWAY_FROM_JOB` to survive worker/launcher shutdown. |
++| **Isolated Elevated Worker** | **`Vergil.Elevated` (self-contained `net10.0-windows` `win-x64`, `asInvoker`, `StartupHookSupport=false`)** | Launched exclusively by `Vergil.Launcher.exe` (enforces parent process identity, sanitized environment, `SetDefaultDllDirectories(APP_DIR \| SYSTEM32)`, and `[DefaultDllImportSearchPaths(System32)]`). Queries official System32 GPU vendor APIs (`nvml.dll`, `atiadlxx.dll`), documented Windows Storage WMI + NVMe SMART IOCTL, read-only Defender WMI, and fixed System32 diagnostic/servicing templates (`sfc.exe /verifyonly\|/scannow`, `dism.exe /CheckHealth\|/ScanHealth\|/AnalyzeComponentStore\|/StartComponentCleanup\|/RestoreHealth`, read-only `chkdsk.exe`, `fsutil.exe dirty query`) over authenticated Named Pipe IPC. Servicing processes launch detached via `ServicingProcessLauncher` (`CREATE_BREAKAWAY_FROM_JOB` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + file-backed stdout/stderr in ACL-protected `ProgramData\VERGIL\servicing`). Never loaded into WPF/WebView2. |
++| **Frontend UI** | **React 19 + TypeScript (`strict`)** | Componentized interface architecture matching the seven approved UI/UX designs with compile-time type safety. |
++| **Frontend Build & Assets** | **Vite 6 + CSS Design Tokens (`@fontsource`, `lucide-react`)** | Reproducible local production bundles (`wwwroot/`) with locally bundled `Inter` and `JetBrains Mono` fonts and inline SVG graphics—no runtime CDN dependencies. |
++| **Local Persistence** | **`Microsoft.Data.Sqlite` (`10.0.0`) + `SQLitePCLRaw.lib.e_sqlite3` (`2.1.14`)** | Standard-user WAL-mode SQLite database at `%LOCALAPPDATA%\VERGIL\vergil.db` with versioned `schema_migrations`, async serialized transactional writes, 7-day telemetry / 90-day activity retention, bounded downsampled `24h`/`7d` history, and safe CSV/TXT/HTML Activity Log exports. |
++| **Automated Tests** | **xUnit (`2.9.3`) / `Microsoft.NET.Test.Sdk` (`17.13.0`)** | Isolated unit and regression tests using synthetic fixtures for SQLite persistence, retention, GPU attribution, safe exports, privileged allowlists, IPC auth, elevation fallback, metric-specific validation, Defender state classification, and WebView2 IPC security. |
++
++### Controlled Elevation & Official Vendor API Note (Task 004D)
++
++Following project owner approval (November 29, 2026), controlled administrative elevation is implemented exclusively through the two-stage boundary `Vergil.Launcher.exe` (native x64 C++ `requireAdministrator`, zero CLR) -> `Vergil.Elevated.exe` (self-contained `.NET 10` `win-x64`, `asInvoker`, `System.StartupHookProvider.IsSupported = false`) deployed inside an ACL-locked Program Files directory (`C:\Program Files\VERGIL\Elevated\`). `LibreHardwareMonitorLib` has been removed; advanced telemetry relies strictly on documented Windows APIs (Storage WMI `MSFT_StorageReliabilityCounter`, Win32 `IOCTL_STORAGE_QUERY_PROPERTY` NVMe SMART Log Page `0x02` & temperature, Defender WMI) and official signed GPU vendor libraries in `C:\Windows\System32` (`nvml.dll`, `atiadlxx.dll`), with PnP D0 sleep checks and explicit user opt-in. PawnIO remains uninstalled.
++
++### Alpha Release Packaging (`0.1.0-alpha`, Task 010)
++
++Reproducible unsigned x64 packaging is provided by `scripts/package-alpha-release.ps1` (emitting `release/VERGIL-0.1.0-alpha-win-x64/` and `VERGIL-0.1.0-alpha-win-x64.zip` with `SHA256SUMS.txt`, `RELEASE_NOTES.md`, `THIRD_PARTY_NOTICES.md`, `scripts/Install-Vergil.ps1`, and `scripts/Uninstall-Vergil.ps1`). Installation to `C:\Program Files\VERGIL` with hardened NTFS ACLs is always explicit and manual.
++
++---
++
++## 2. Solution Structure
++
++```text
++VERGIL/
++├── Vergil.slnx
++├── THIRD_PARTY_NOTICES.md
++├── src/
++│   ├── Vergil.Core/            # Shared contracts, telemetry/privilege/Defender models, TelemetryValidator, history tracker, monitoring scheduler
++│   ├── Vergil.Infrastructure/  # Standard-user Windows native API collectors, Defender status monitor, trusted deployment & elevated IPC client
++│   ├── Vergil.Launcher/        # Native x64 C++ Win32 UAC launcher (zero CLR, clean allowlisted env, fixed worker path)
++│   ├── Vergil.Elevated/        # Isolated self-contained worker (asInvoker, authenticated Named Pipe server, official NVML/ADL2/NVMe SMART & Defender)
++│   ├── Vergil.Desktop/         # Native WPF window (asInvoker), WebView2 host, hardened IPC security, local asset hosting
++│   └── vergil-ui/              # React + TypeScript + Vite frontend and centralized CSS design tokens
++└── tests/
++    └── Vergil.Tests/           # Isolated xUnit automated & regression tests (synthetic fixtures)
++```
++
++### Component Responsibilities
++
++- **`Vergil.Core`** (`net10.0`)
++  - Defines strongly typed `TelemetryMetric`, `TelemetryValidator`, `MetricAvailabilityState` (`Available`, `Unsupported`, `AccessDenied`, `TemporarilyUnavailable`, `Stale`, `Error`), `HardwareInventory`, `TelemetrySnapshotEnvelope`, `ProcessTelemetry`, `TelemetryHistoryTracker`, `ProcessCpuCalculator`, `HardwareMonitoringService`, and allowlisted `HostBridgeActions` / `HostBridgeRequest` / `HostBridgeResponse` contracts.
++  - Zero UI or OS-driver dependencies.
++- **`Vergil.Infrastructure`** (`net10.0-windows`)
++  - Implements `WindowsHardwareTelemetryProvider` and isolated subsystem monitors (`CpuMonitor`, `MemoryMonitor`, `GpuMonitor`, `StorageMonitor`, `CoolingMonitor`, `BatteryMonitor`, `NetworkMonitor`, `ProcessMonitor`).
++  - Supplies updated `FoundationMetadataProvider` marking `Dashboard` and `Hardware` as `Available` while keeping unbuilt subsystems explicitly `NotImplemented`.
++- **`Vergil.Desktop`** (`net10.0-windows`, `UseWPF=true`)
++  - Owns a single `HardwareMonitoringService` instance for the entire desktop window lifetime, starting off the UI thread on load and disposing cleanly on close.
++  - Hosts `MainWindow` with native Windows dark titlebar (`DwmSetWindowAttribute`), WebView2 runtime check and fallback UI, local virtual host mapping, and hardened `WebViewHostSecurity`.
++- **`vergil-ui`** (`React 19`, `TypeScript 5`, `Vite 6`)
++  - Maintains a single shared WebView2 telemetry subscription in `App.tsx` (zero duplicate polling or subscriptions across navigation).
++  - Connects live telemetry into `DashboardPage` and all 8 `HardwarePage` views (`CPU`, `GPU`, `Memory`, `Storage`, `Cooling`, `Power`, `Network`, `Processes`).
++
++---
++
++## 3. Hardware Monitoring Architecture
++
++### Sampling & Lifecycle Behavior
++
++- **Separation of Discovery and Sampling**: `DiscoverInventory` runs once at startup (CPU topology via `GetLogicalProcessorInformationEx`, WMI processor/memory/disk/video metadata, DXGI adapter enumeration, battery presence) and is cached rather than repeated on every cycle.
++- **Single Centralized 2-Second Loop**: `HardwareMonitoringService` runs on a background thread using `PeriodicTimer` (2000 ms default interval) guarded by a non-blocking `SemaphoreSlim(1, 1)` so sampling cycles never overlap.
++- **Isolated Failure Handling**: Each hardware collector runs inside isolated error boundaries; individual sensor or subsystem failures increment `SensorErrorCount` and emit explicit `Availability` states (`Error`, `AccessDenied`, `Unsupported`, `TemporarilyUnavailable`) without terminating the loop or substituting missing values with zero.
++- **Metric-Specific & Source-Specific Validation**: `TelemetryMetric.FromReading` and `TelemetryValidator` reject `null`, `NaN`, `Infinity`, out-of-range readings, `<= 1.0 °C` CPU temperature zero-fill artifacts, `<= 0.05 W` CPU package power zero-fill artifacts, and ACPI thermal zones masquerading as CPU package temperature, while preserving legitimate `0` readings for CPU utilization, network throughput, disk I/O, and idle battery rate.
++
++### Data Sources & Read-Only Boundaries
++
++| Subsystem | Data Sources Used | Guardrail & Privilege Limitations |
++| :--- | :--- | :--- |
++| **CPU** | `Win32_Processor`, `GetLogicalProcessorInformationEx` (physical cores vs. logical processors & L1/L2/L3 cache), `NtQuerySystemInformation` & `GetSystemTimes` (overall, per-core, per-logical utilization), `CallNtPowerInformation` + `% Processor Performance` (frequencies). | Direct CPU package temperature, RAPL package power, and thermal throttling MSRs/SMU require kernel-level access outside standard-user guardrails and are reported as `AccessDenied`. Unrelated Windows ACPI thermal zones are never substituted as CPU package temperature. |
++| **Memory** | `GlobalMemoryStatusEx` (OS-visible, used, available in binary `GiB`, utilization %) and `Win32_PhysicalMemory` / `Win32_PhysicalMemoryArray` (installed physical total, SMBIOS `BankLabel` + `DeviceLocator`, capacity in `GiB`, DDR type, effective transfer rate in `MT/s`, form factor). | Serial numbers are intentionally excluded. SMBus DIMM SPD thermal probing is disabled. Physically installed memory and OS-visible memory are tracked separately. |
++| **GPU** | `DXGI` (`CreateDXGIFactory1` / `EnumAdapters1` / `GetDesc1`) + `Win32_VideoController` (model, vendor, Integrated/Dedicated classification, LUID, dedicated VRAM vs. shared memory pool in `GiB`, driver version/date), and passive PDH counters (`GPU Engine`, `GPU Adapter Memory`). | **Passive-Only Default**: Active vendor GPU polling (`NVAPI`/`NVML`/`ADL`/`IGCL`) and `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERPERFDATA)` are disabled so inactive dedicated GPUs on hybrid multi-GPU laptops remain asleep. Integrated and dedicated GPU limitations are reported distinctly without assuming battery presence means running on battery power. |
++| **Storage** | `Win32_DiskDrive`, `MSFT_PhysicalDisk` (OS-level `HealthStatus`), `MSFT_StorageReliabilityCounter` (refreshed every 30s when accessible), `DriveInfo` (logical volumes in binary `GiB`), and `PhysicalDisk` PDH counters (live read/write in `MiB/s`). | Physical drives (decimal `GB`/`TB` + binary `GiB`) and logical volumes (binary `GiB`) are strictly separated. Windows-reported `Healthy` status is presented separately from SMART reliability telemetry availability, remaining-life wear estimates, and drive temperature. No raw `\\.\PhysicalDriveN` IOCTLs or disk repair commands are executed. |
++| **Cooling** | Readable Windows `Thermal Zone Information` ACPI thermal zones (reported explicitly as platform ACPI zones, separate from CPU package temperature). | Motherboard Super I/O and embedded controller probing are permanently disabled; fan RPM sensors remain unavailable under standard-user read-only constraints. |
++| **Battery & Power** | `GetSystemPowerStatus`, standard Windows Battery Class Driver IOCTLs (`IOCTL_BATTERY_QUERY_TAG`, `IOCTL_BATTERY_QUERY_INFORMATION`, `IOCTL_BATTERY_QUERY_STATUS`), and `Win32_Battery` metadata. | Battery panels appear only when battery hardware is detected. Design capacity, full charge capacity, wear %, and current charge state are reported distinctly without duplicating AC adapter labels; `CycleCount == 0` is reported `Unsupported` per Win32 specification. |
++| **Network** | `System.Net.NetworkInformation.NetworkInterface` (`OperationalStatus`, link speed, `GetIPStatistics()` in `KiB/s` and `MiB`), `MSFT_NetAdapter` (`root\StandardCimv2` for language-independent physical vs. virtual classification), and `iphlpapi.dll` `GetIpForwardTable` (local IPv4 default-route primary interface selection). | Counter-only monitoring with manual interface selection; no packet inspection and zero external telemetry transmission. Physical and virtual adapters (e.g., Hyper-V/WSL) are clearly distinguished and never summed together to avoid double-counting. |
++| **Processes** | `System.Diagnostics.Process.GetProcesses()` + `ProcessCpuCalculator` (CPU % from `TotalProcessorTime` deltas, PID reuse detection via `StartTime`, `WorkingSet64` in `MiB`/`GiB`). | Strictly read-only: no termination, suspension, command-line collection, or environment-variable collection. Processes whose CPU counters cannot be read report `AccessDenied` using neutral wording without assuming elevated/protected status. |
++
++### Bounded Session History, Local SQLite Persistence & Statistics
++
++- `TelemetryHistoryTracker` maintains a bounded in-memory circular buffer capped at `1,800` samples (1 hour at 2-second sampling) and hydrates pre-restart samples from SQLite on startup.
++- `SqlitePersistenceStore` (`%LOCALAPPDATA%\VERGIL\vergil.db`, WAL mode, versioned `schema_migrations`) persists strictly validated CPU, Integrated GPU, Dedicated GPU, Memory, Storage, Network, and Battery metrics at 30-second intervals (7-day retention) and structured Activity Log events (90-day retention) via asynchronous serialized transactions.
++- Supported historical ranges: **`5m`**, **`15m`**, **`1h`** (2-second session + hydrated persistence) and **`24h`**, **`7d`** (downsampled SQLite buckets with exact raw-sample `Current`/`Min`/`Avg`/`Max` stats and preserved missing-data gaps).
++- Integrated and dedicated GPU series are tracked and attributed separately (`gpu:integrated:*` vs. `gpu:dedicated:*`) so multi-GPU readings and statistics are always bound to their exact hardware adapter.
++- Rejects unavailable, non-finite, stale (`Availability == Stale` or age > 15s), non-monotonic/duplicate, and implausible temperature readings (`<= 1.0 °C` or ACPI thermal zone sources).
++
++---
++
++## 4. Security Boundaries & Privilege Separation
++
++### Host & WebView2 Hardening (`Vergil.Desktop`)
++
++- **Standard User Privileges**: `app.manifest` enforces `level="asInvoker"`; VERGIL never requests administrator privileges at startup.
++- **Local Virtual Host Mapping**: Compiled frontend assets are served strictly from `https://app.vergil.local/index.html` mapped to local `wwwroot/` with `CoreWebView2HostResourceAccessKind.DenyCors`.
++- **Navigation & Popup Restrictions**: `NavigationStarting` cancels any navigation outside `https://app.vergil.local/`; `NewWindowRequested` blocks popups and external tabs.
++- **Disabled Capabilities**: `AreHostObjectsAllowed = false`, `AreDefaultScriptDialogsEnabled = false`, `AreDefaultContextMenusEnabled = false`, `AreBrowserAcceleratorKeysEnabled = false`, `IsStatusBarEnabled = false`, `IsZoomControlEnabled = false`.
++- **Content Security Policy**: `index.html` restricts `default-src`, `script-src`, `font-src`, and `connect-src` to `'self'`, blocking external network calls and runtime CDNs.
++- **Hardened IPC Allowlist (`WebViewHostSecurity`)**:
++  - Verifies origin prefix (`https://app.vergil.local/`).
++  - Enforces maximum inbound message size (`4,096` bytes) and sliding-window rate limiting (`40` requests per `10` seconds).
++  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, `security:getDefenderStatus`, `activity:query`, `activity:export`, `storage:getStats`, `storage:clearData`, `diagnostics:getState`, `diagnostics:startRun`, `diagnostics:cancelRun`, `diagnostics:exportBatteryReport`, `maintenance:getState`, `maintenance:preview`, `maintenance:execute`, `security:getState`, `security:runDefenderAction`, `updates:discover`, `updates:installSelected`, `settings:get`, `settings:update`, `notifications:get`, `notifications:markRead`, `notifications:dismiss`, `notifications:clearAll`, and `system:openNativeTool` (fixed allowlisted targets only: `volumeProperties` with validated local volume letter, `eventViewer`, `taskManagerStartup`, `windowsUpdate`).
++  - Validates section, history-range, monitoring-mode, diagnostic check ID, local volume letter, maintenance operation ID, explicit confirmation flag, preview ID, WinGet exact package ID / approved source / target version, language (`en`/`it`), unit system (`binary`/`decimal`), monitoring interval (`2`/`5`/`10` s), and startup path eligibility parameters against explicit allowlists; rejects malformed or unauthorized requests.
++  - Delivers live updates via structured JSON host-pushed `telemetry:snapshot`, `notifications:updated`, and `ui:openNotifications` events without exposing native host objects or command execution.
++
++### Settings, Localization, Notifications & Desktop Integration (`Task 009`)
++
++- **Persistent Settings (`JsonAppSettingsStore`)**: Stored at `%LOCALAPPDATA%\VERGIL\settings.json` using atomic write-and-replace, schema versioning (`v1`), safe defaults, threshold clamping, and corruption recovery (backs up corrupt files to `settings.corrupt-*.json` and resets cleanly). Advanced Monitoring is never persisted for auto-start.
++- **Localization & Mathematical Unit Conversion**: Centralized EN/IT catalog (`src/vergil-ui/src/i18n/translations.ts`) with full key parity and locale-aware date/time/number formatting (`en-US`/`it-IT`). Canonical telemetry remains unchanged in SQLite; binary (`KiB`/`MiB`/`GiB`/`TiB`) vs. decimal (`KB`/`MB`/`GB`/`TB`) display applies exact `1024`/`1000` math.
++- **Local Notifications (`NotificationService` + SQLite v5)**: Evaluates strictly `Available` and physically valid sensors for configurable CPU/GPU/SSD thermal thresholds, supported SMART warnings, low disk space, AC-disconnected low battery, monitoring state transitions, and operation completions with hysteresis (`5 °C` thermal, `3%` disk, `5%` battery) and cooldowns. Notifications are strictly informational and never auto-trigger repairs, scans, updates, or shutdown.
++- **Single Instance, Startup & System Tray (`SingleInstanceGuard`, `WindowsStartupRegistrar`, `SystemTrayController`)**: Per-user named `Mutex` + activation event prevents duplicate instances and focuses the existing window; optional HKCU Run registration rejects development/build/temp/reparse-point paths and allows only verified installation directories; native tray icon provides Open, read-only monitoring mode status, Show notifications, and graceful Exit (disposing monitoring, shutting down `Vergil.Elevated` while preserving detached servicing, flushing SQLite, and removing the tray icon).
++
++### Isolated Elevated Boundary (`Vergil.Launcher` -> `Vergil.Elevated`)
++
++- **Two-Stage Native Boundary**: Only native C++ `Vergil.Launcher.exe` uses `level="requireAdministrator"`. `Vergil.Elevated.exe` uses `level="asInvoker"`, rejects direct execution not parented by `Vergil.Launcher.exe`, and verifies its sanitized environment (`CORECLR_ENABLE_PROFILING=0`, `DOTNET_EnableDiagnostics=0`, `DOTNET_MULTILEVEL_LOOKUP=0`, no `DOTNET_ROOT`/`DOTNET_STARTUP_HOOKS`/`CORECLR_PROFILER*`). `Vergil.Desktop.exe`, WebView2, and WinGet updates remain strictly `asInvoker` (WinGet is never executed through `Vergil.Elevated`).
++- **Trusted Deployment Enforcement**: Both `TrustedDeploymentValidator` (desktop side) and `Vergil.Launcher.exe` (native side) block elevation unless `Vergil.Launcher.exe`, `Vergil.Elevated.exe`, and self-contained runtime files (`hostfxr.dll`, `hostpolicy.dll`, `coreclr.dll`, `Vergil.Elevated.runtimeconfig.json` with `System.StartupHookProvider.IsSupported = false`) reside in `C:\Program Files\VERGIL\Elevated\` without reparse points and with restrictive NTFS ACLs denying unprivileged write access.
++- **Authenticated Local IPC & Safe Servicing Breakaway**: Uses a per-session Named Pipe with a strict `PipeSecurity` DACL (launching user SID + Administrators + SYSTEM), `GetNamedPipeClientProcessId` caller PID verification, a single-use owner-only NTFS session token file (never passed on CLI), constant-time token comparison, and a strict operation allowlist (`helper:ping`, `helper:shutdown`, `helper:getCapabilities`, `sensors:sampleAdvanced`, `security:getDefenderStatus`, `diagnostics:sfcVerifyOnly`, `diagnostics:dismCheckHealth`, `diagnostics:dismScanHealth`, `diagnostics:dismAnalyzeStore`, `diagnostics:chkdskReadOnly`, `diagnostics:queryVolumeDirtyBit`, `diagnostics:pollJob`, `diagnostics:cancelJob`, `maintenance:dismStartComponentCleanup`, `maintenance:dismRestoreHealth`, `maintenance:sfcScanNow`, `security:defenderUpdateSignatures`, `security:defenderQuickScan`). `Vergil.Launcher` configures its Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`, preserving containment for `Vergil.Elevated` and non-servicing children while allowing authorized `sfc.exe`/`dism.exe` processes launched via `CreateProcessW(CREATE_BREAKAWAY_FROM_JOB)` with file-backed stdout/stderr to finish safely even if VERGIL closes, disconnects, or crashes. Overlapping servicing is blocked both in-process and against active `sfc.exe`/`dism.exe` processes; no new privileged requests are accepted after the desktop session ends.
++
++---
++
++## 5. Build, Test & Verification Summary
++
++Verified on Windows 11 (x64, `it-IT`) under standard user privileges (`Elevated: False`) for the `0.1.0-alpha` release:
++
++- **TypeScript typecheck & Vite production build (`npm run typecheck && npm run build`)**: Passed (`0` errors; `1,655` modules bundled into `wwwroot/`; `16 / 16` TypeScript capability/localization assertions).
++- **.NET Release build (`dotnet build Vergil.slnx -c Release`)**: Passed (`0` warnings, `0` errors; zero kernel-driver/PawnIO/LHM binaries in output).
++- **C# xUnit regression suite (`dotnet test Vergil.slnx -c Release --no-build`)**: Passed (**167 / 167** tests, `0` failed, `0` skipped, ~5 s).
++- **Native C++ launcher test suite (`Vergil.Launcher.Tests.exe`)**: Passed (**49 / 49** tests, `0` failed).
++- **Standard-user runtime observation (30 s, single hybrid multi-GPU laptop, live `2s -> 5s -> 2s` interval switch, SQLite v5 WAL)**:
++  - Sampling latency: `min = 30.1 ms`, `avg = 91.2 ms` (steady-state `~30 ms`), `max = 518.5 ms` (initial cold WMI/PDH cycle); average backend host CPU `0.35%`; Working Set `73.6 MiB`; Private Memory `32.9 MiB`.
++  - Global-only CPU clock attribution verified (`3870 MHz` global, per-core `Unsupported`); CPU package temperature reported `AccessDenied`; hybrid GPU defaulted to passive-only (`2` adapters, zero active vendor polling); storage diagnostics returned `Inconclusive` (partial coverage — OS Healthy only, SMART unavailable); Defender detected `ReplacedByThirdParty` with scans/updates disabled; WinGet capability probe succeeded (`v1.29.380.0`) via verified Microsoft App Installer package binding.
++  - Historical hardware engine validation measurements remain archived in [002_hardware_engine_validation.md](reviews/002_hardware_engine_validation.md).
++
++---
++
++## 6. Remaining Open Validation Items
++
++- Cross-hardware validation on Intel/AMD/NVIDIA desktop towers, single-GPU systems, AMD Radeon (`atiadlxx.dll`), and non-hybrid laptops.
++- Live UAC-approved servicing (`SFC`/`DISM`) and Defender/WinGet live update verification on dedicated test hardware.
++- Manual user verification of the packaged unsigned `0.1.0-alpha` release under active antivirus protections without adding exclusions; Authenticode code signing for any future public distribution.
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 529439e..80afa60 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -1,150 +1,22 @@
+-# Architecture
++# Architecture and privilege separation
+ 
+-- **Baseline Date**: December 1, 2026
+-- **Current Stage**: Alpha Release Consolidation (`0.1.0-alpha`, Task 010) — Standard Monitoring (`asInvoker`) remains default and is never bypassed on startup; opt-in Advanced Monitoring, administrative diagnostics, confirmed Windows servicing, and fallback Defender actions elevate exclusively through native C++ `Vergil.Launcher` -> self-contained `Vergil.Elevated`; local SQLite (WAL, schema v5) persists 30-second hardware history (`24h`/`7d`), Activity Log (CSV/TXT/HTML export with render-time EN/IT localization), diagnostic runs, maintenance runs, security/update runs, and local notifications; persistent validated settings (`%LOCALAPPDATA%\VERGIL\settings.json`), complete EN/IT localization, mathematical decimal/binary display units, configurable 2s/5s/10s monitoring intervals, single-instance guard, optional installed-path-only HKCU startup registration, native Windows system tray integration with VERGIL branding, and reproducible unsigned `0.1.0-alpha` x64 release packaging (`scripts/package-alpha-release.ps1`, `Install-Vergil.ps1`, `Uninstall-Vergil.ps1`) are complete.
++The WPF desktop owns the window, WebView2, notifications and application lifetime. Start it with an ordinary user token. The desktop manifest uses `asInvoker`, and the startup guard checks the effective token before initializing the application. Administrative access belongs to a separately launched process. [Desktop entry point](../src/Vergil.Desktop/App.xaml.cs) · [Elevation guard](../src/Vergil.Desktop/Services/DesktopElevationGuard.cs)
+ 
+----
++| Component | Responsibility |
++| --- | --- |
++| [React and TypeScript UI](../src/vergil-ui/src/) | Renders seven sections from local assets. Receives telemetry and submits typed requests over the WebView2 bridge. |
++| [Desktop host](../src/Vergil.Desktop/) | Hosts the local virtual origin `https://app.vergil.local/`, restricts navigation, validates message origin, action, size and rate, and owns native confirmation dialogs. |
++| [Managed core](../src/Vergil.Core/) | Defines contracts, availability and identity models, history, the sampling scheduler, and operation and outcome classifications. |
++| [Infrastructure](../src/Vergil.Infrastructure/) | Implements Windows collectors, SQLite persistence, diagnostics, maintenance, Defender, WinGet, startup registration and the client side of elevated IPC. |
++| [Native launcher](../src/Vergil.Launcher/) | The x64 C++ `requireAdministrator` entry point. Checks deployment and launch arguments, builds a restricted environment, starts the fixed worker and establishes job containment. |
++| [Elevated worker](../src/Vergil.Elevated/) | Self-contained .NET process with an `asInvoker` manifest. It inherits the launcher's elevated context, validates its parent and handles the allowlisted operations for the authorized scope. |
+ 
+-## 1. Technology Stack & Pinned Dependencies
++## Consent and elevated communication
+ 
+-### Approved Core Stack
++Standard Monitoring starts each session. To request Advanced Monitoring, the user opts in and approves UAC for a trusted installed launcher. A read-only session can collect additional sensor evidence and perform allowlisted diagnostics. Servicing and elevated Defender actions require native confirmation and an operation-specific launch scope. The dispatcher checks the authorized operation and consumes a scoped mutation once. Denial or unavailable trusted deployment leaves standard-user functionality available. [Privilege contracts](../src/Vergil.Core/Privilege/PrivilegedContracts.cs) · [Native confirmation](../src/Vergil.Desktop/Services/NativeDesktopMutationAuthorizer.cs) · [Worker dispatcher](../src/Vergil.Elevated/PrivilegedRequestDispatcher.cs)
+ 
+-| Layer | Technology | Rationale |
+-| :--- | :--- | :--- |
+-| **Desktop Host** | **C# / .NET 10 LTS + WPF** | Native Windows 10/11 desktop lifecycle, standard-user execution (`asInvoker`), PerMonitorV2 DPI awareness, and direct boundary to Windows native APIs. |
+-| **Local UI Rendering** | **Microsoft WebView2 (`1.0.4370.26`)** | Hardware-accelerated modern Chromium rendering inside WPF without requiring a separate browser window or shipping an Electron runtime. |
+-| **Standard Monitoring & Security** | **Standard-User Windows Native APIs + `System.Diagnostics.PerformanceCounter` (`10.0.15`) + `System.Management` (`10.0.2`)** | Default read-only standard-user hardware telemetry and read-only Microsoft Defender / SecurityCenter2 status without elevation or kernel drivers. |
+-| **Native Secure Launcher** | **`Vergil.Launcher` (x64 C++20 Win32, `/MT`, `/DEPENDENTLOADFLAG:0x800`, `requireAdministrator`)** | Zero-CLR UAC elevation boundary with KnownDLL-only static imports (`KERNEL32`, `ADVAPI32`, `SHELL32`, `ole32`). Verifies protected Program Files deployment, reparse points, NTFS ACLs, and fixed IPC arguments; launches fixed `Vergil.Elevated.exe` via `CreateProcessW` with `bInheritHandles = FALSE`, a clean allowlisted environment block, and a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE \| JOB_OBJECT_LIMIT_BREAKAWAY_OK`) that contains the worker and non-servicing children while allowing ONLY authorized `SFC`/`DISM` servicing children launched with `CREATE_BREAKAWAY_FROM_JOB` to survive worker/launcher shutdown. |
+-| **Isolated Elevated Worker** | **`Vergil.Elevated` (self-contained `net10.0-windows` `win-x64`, `asInvoker`, `StartupHookSupport=false`)** | Launched exclusively by `Vergil.Launcher.exe` (enforces parent process identity, sanitized environment, `SetDefaultDllDirectories(APP_DIR \| SYSTEM32)`, and `[DefaultDllImportSearchPaths(System32)]`). Queries official System32 GPU vendor APIs (`nvml.dll`, `atiadlxx.dll`), documented Windows Storage WMI + NVMe SMART IOCTL, read-only Defender WMI, and fixed System32 diagnostic/servicing templates (`sfc.exe /verifyonly\|/scannow`, `dism.exe /CheckHealth\|/ScanHealth\|/AnalyzeComponentStore\|/StartComponentCleanup\|/RestoreHealth`, read-only `chkdsk.exe`, `fsutil.exe dirty query`) over authenticated Named Pipe IPC. Servicing processes launch detached via `ServicingProcessLauncher` (`CREATE_BREAKAWAY_FROM_JOB` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + file-backed stdout/stderr in ACL-protected `ProgramData\VERGIL\servicing`). Never loaded into WPF/WebView2. |
+-| **Frontend UI** | **React 19 + TypeScript (`strict`)** | Componentized interface architecture matching the seven approved UI/UX designs with compile-time type safety. |
+-| **Frontend Build & Assets** | **Vite 6 + CSS Design Tokens (`@fontsource`, `lucide-react`)** | Reproducible local production bundles (`wwwroot/`) with locally bundled `Inter` and `JetBrains Mono` fonts and inline SVG graphics—no runtime CDN dependencies. |
+-| **Local Persistence** | **`Microsoft.Data.Sqlite` (`10.0.0`) + `SQLitePCLRaw.lib.e_sqlite3` (`2.1.14`)** | Standard-user WAL-mode SQLite database at `%LOCALAPPDATA%\VERGIL\vergil.db` with versioned `schema_migrations`, async serialized transactional writes, 7-day telemetry / 90-day activity retention, bounded downsampled `24h`/`7d` history, and safe CSV/TXT/HTML Activity Log exports. |
+-| **Automated Tests** | **xUnit (`2.9.3`) / `Microsoft.NET.Test.Sdk` (`17.13.0`)** | Isolated unit and regression tests using synthetic fixtures for SQLite persistence, retention, GPU attribution, safe exports, privileged allowlists, IPC auth, elevation fallback, metric-specific validation, Defender state classification, and WebView2 IPC security. |
++The desktop validator and launcher check the protected Program Files deployment, including ownership, write permissions, reparse points and linked dependencies. A bootstrap secret establishes an authenticated local named-pipe session. Endpoint checks, caller process identity, restricted ACLs, bounded framing, request authentication and correlated response proofs bind messages to that session. The renderer cannot supply an arbitrary privileged executable or command line. [Deployment validator](../src/Vergil.Infrastructure/Privilege/TrustedDeploymentValidator.cs) · [Launcher checks](../src/Vergil.Launcher/LauncherSecurity.cpp) · [Pipe transport](../src/Vergil.Infrastructure/Privilege/ElevatedPipeTransport.cs) · [Worker endpoint](../src/Vergil.Elevated/ElevatedPipeServer.cs)
+ 
+-### Controlled Elevation & Official Vendor API Note (Task 004D)
++The launcher uses job containment for the worker. Confirmed SFC and DISM servicing may use a controlled breakaway with file-backed output so Windows can continue after the desktop exits. Durable evidence supports reconciliation on restart. A lost connection alone cannot establish completion. [Servicing launcher](../src/Vergil.Elevated/ServicingProcessLauncher.cs) · [Reconciliation](../src/Vergil.Infrastructure/Maintenance/ServicingReconciliation.cs)
+ 
+-Following project owner approval (November 29, 2026), controlled administrative elevation is implemented exclusively through the two-stage boundary `Vergil.Launcher.exe` (native x64 C++ `requireAdministrator`, zero CLR) -> `Vergil.Elevated.exe` (self-contained `.NET 10` `win-x64`, `asInvoker`, `System.StartupHookProvider.IsSupported = false`) deployed inside an ACL-locked Program Files directory (`C:\Program Files\VERGIL\Elevated\`). `LibreHardwareMonitorLib` has been removed; advanced telemetry relies strictly on documented Windows APIs (Storage WMI `MSFT_StorageReliabilityCounter`, Win32 `IOCTL_STORAGE_QUERY_PROPERTY` NVMe SMART Log Page `0x02` & temperature, Defender WMI) and official signed GPU vendor libraries in `C:\Windows\System32` (`nvml.dll`, `atiadlxx.dll`), with PnP D0 sleep checks and explicit user opt-in. PawnIO remains uninstalled.
+-
+-### Alpha Release Packaging (`0.1.0-alpha`, Task 010)
+-
+-Reproducible unsigned x64 packaging is provided by `scripts/package-alpha-release.ps1` (emitting `release/VERGIL-0.1.0-alpha-win-x64/` and `VERGIL-0.1.0-alpha-win-x64.zip` with `SHA256SUMS.txt`, `RELEASE_NOTES.md`, `THIRD_PARTY_NOTICES.md`, `scripts/Install-Vergil.ps1`, and `scripts/Uninstall-Vergil.ps1`). Installation to `C:\Program Files\VERGIL` with hardened NTFS ACLs is always explicit and manual.
+-
+----
+-
+-## 2. Solution Structure
+-
+-```text
+-VERGIL/
+-├── Vergil.slnx
+-├── THIRD_PARTY_NOTICES.md
+-├── src/
+-│   ├── Vergil.Core/            # Shared contracts, telemetry/privilege/Defender models, TelemetryValidator, history tracker, monitoring scheduler
+-│   ├── Vergil.Infrastructure/  # Standard-user Windows native API collectors, Defender status monitor, trusted deployment & elevated IPC client
+-│   ├── Vergil.Launcher/        # Native x64 C++ Win32 UAC launcher (zero CLR, clean allowlisted env, fixed worker path)
+-│   ├── Vergil.Elevated/        # Isolated self-contained worker (asInvoker, authenticated Named Pipe server, official NVML/ADL2/NVMe SMART & Defender)
+-│   ├── Vergil.Desktop/         # Native WPF window (asInvoker), WebView2 host, hardened IPC security, local asset hosting
+-│   └── vergil-ui/              # React + TypeScript + Vite frontend and centralized CSS design tokens
+-└── tests/
+-    └── Vergil.Tests/           # Isolated xUnit automated & regression tests (synthetic fixtures)
+-```
+-
+-### Component Responsibilities
+-
+-- **`Vergil.Core`** (`net10.0`)
+-  - Defines strongly typed `TelemetryMetric`, `TelemetryValidator`, `MetricAvailabilityState` (`Available`, `Unsupported`, `AccessDenied`, `TemporarilyUnavailable`, `Stale`, `Error`), `HardwareInventory`, `TelemetrySnapshotEnvelope`, `ProcessTelemetry`, `TelemetryHistoryTracker`, `ProcessCpuCalculator`, `HardwareMonitoringService`, and allowlisted `HostBridgeActions` / `HostBridgeRequest` / `HostBridgeResponse` contracts.
+-  - Zero UI or OS-driver dependencies.
+-- **`Vergil.Infrastructure`** (`net10.0-windows`)
+-  - Implements `WindowsHardwareTelemetryProvider` and isolated subsystem monitors (`CpuMonitor`, `MemoryMonitor`, `GpuMonitor`, `StorageMonitor`, `CoolingMonitor`, `BatteryMonitor`, `NetworkMonitor`, `ProcessMonitor`).
+-  - Supplies updated `FoundationMetadataProvider` marking `Dashboard` and `Hardware` as `Available` while keeping unbuilt subsystems explicitly `NotImplemented`.
+-- **`Vergil.Desktop`** (`net10.0-windows`, `UseWPF=true`)
+-  - Owns a single `HardwareMonitoringService` instance for the entire desktop window lifetime, starting off the UI thread on load and disposing cleanly on close.
+-  - Hosts `MainWindow` with native Windows dark titlebar (`DwmSetWindowAttribute`), WebView2 runtime check and fallback UI, local virtual host mapping, and hardened `WebViewHostSecurity`.
+-- **`vergil-ui`** (`React 19`, `TypeScript 5`, `Vite 6`)
+-  - Maintains a single shared WebView2 telemetry subscription in `App.tsx` (zero duplicate polling or subscriptions across navigation).
+-  - Connects live telemetry into `DashboardPage` and all 8 `HardwarePage` views (`CPU`, `GPU`, `Memory`, `Storage`, `Cooling`, `Power`, `Network`, `Processes`).
+-
+----
+-
+-## 3. Hardware Monitoring Architecture
+-
+-### Sampling & Lifecycle Behavior
+-
+-- **Separation of Discovery and Sampling**: `DiscoverInventory` runs once at startup (CPU topology via `GetLogicalProcessorInformationEx`, WMI processor/memory/disk/video metadata, DXGI adapter enumeration, battery presence) and is cached rather than repeated on every cycle.
+-- **Single Centralized 2-Second Loop**: `HardwareMonitoringService` runs on a background thread using `PeriodicTimer` (2000 ms default interval) guarded by a non-blocking `SemaphoreSlim(1, 1)` so sampling cycles never overlap.
+-- **Isolated Failure Handling**: Each hardware collector runs inside isolated error boundaries; individual sensor or subsystem failures increment `SensorErrorCount` and emit explicit `Availability` states (`Error`, `AccessDenied`, `Unsupported`, `TemporarilyUnavailable`) without terminating the loop or substituting missing values with zero.
+-- **Metric-Specific & Source-Specific Validation**: `TelemetryMetric.FromReading` and `TelemetryValidator` reject `null`, `NaN`, `Infinity`, out-of-range readings, `<= 1.0 °C` CPU temperature zero-fill artifacts, `<= 0.05 W` CPU package power zero-fill artifacts, and ACPI thermal zones masquerading as CPU package temperature, while preserving legitimate `0` readings for CPU utilization, network throughput, disk I/O, and idle battery rate.
+-
+-### Data Sources & Read-Only Boundaries
+-
+-| Subsystem | Data Sources Used | Guardrail & Privilege Limitations |
+-| :--- | :--- | :--- |
+-| **CPU** | `Win32_Processor`, `GetLogicalProcessorInformationEx` (physical cores vs. logical processors & L1/L2/L3 cache), `NtQuerySystemInformation` & `GetSystemTimes` (overall, per-core, per-logical utilization), `CallNtPowerInformation` + `% Processor Performance` (frequencies). | Direct CPU package temperature, RAPL package power, and thermal throttling MSRs/SMU require kernel-level access outside standard-user guardrails and are reported as `AccessDenied`. Unrelated Windows ACPI thermal zones are never substituted as CPU package temperature. |
+-| **Memory** | `GlobalMemoryStatusEx` (OS-visible, used, available in binary `GiB`, utilization %) and `Win32_PhysicalMemory` / `Win32_PhysicalMemoryArray` (installed physical total, SMBIOS `BankLabel` + `DeviceLocator`, capacity in `GiB`, DDR type, effective transfer rate in `MT/s`, form factor). | Serial numbers are intentionally excluded. SMBus DIMM SPD thermal probing is disabled. Physically installed memory and OS-visible memory are tracked separately. |
+-| **GPU** | `DXGI` (`CreateDXGIFactory1` / `EnumAdapters1` / `GetDesc1`) + `Win32_VideoController` (model, vendor, Integrated/Dedicated classification, LUID, dedicated VRAM vs. shared memory pool in `GiB`, driver version/date), and passive PDH counters (`GPU Engine`, `GPU Adapter Memory`). | **Passive-Only Default**: Active vendor GPU polling (`NVAPI`/`NVML`/`ADL`/`IGCL`) and `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERPERFDATA)` are disabled so inactive dedicated GPUs on hybrid multi-GPU laptops remain asleep. Integrated and dedicated GPU limitations are reported distinctly without assuming battery presence means running on battery power. |
+-| **Storage** | `Win32_DiskDrive`, `MSFT_PhysicalDisk` (OS-level `HealthStatus`), `MSFT_StorageReliabilityCounter` (refreshed every 30s when accessible), `DriveInfo` (logical volumes in binary `GiB`), and `PhysicalDisk` PDH counters (live read/write in `MiB/s`). | Physical drives (decimal `GB`/`TB` + binary `GiB`) and logical volumes (binary `GiB`) are strictly separated. Windows-reported `Healthy` status is presented separately from SMART reliability telemetry availability, remaining-life wear estimates, and drive temperature. No raw `\\.\PhysicalDriveN` IOCTLs or disk repair commands are executed. |
+-| **Cooling** | Readable Windows `Thermal Zone Information` ACPI thermal zones (reported explicitly as platform ACPI zones, separate from CPU package temperature). | Motherboard Super I/O and embedded controller probing are permanently disabled; fan RPM sensors remain unavailable under standard-user read-only constraints. |
+-| **Battery & Power** | `GetSystemPowerStatus`, standard Windows Battery Class Driver IOCTLs (`IOCTL_BATTERY_QUERY_TAG`, `IOCTL_BATTERY_QUERY_INFORMATION`, `IOCTL_BATTERY_QUERY_STATUS`), and `Win32_Battery` metadata. | Battery panels appear only when battery hardware is detected. Design capacity, full charge capacity, wear %, and current charge state are reported distinctly without duplicating AC adapter labels; `CycleCount == 0` is reported `Unsupported` per Win32 specification. |
+-| **Network** | `System.Net.NetworkInformation.NetworkInterface` (`OperationalStatus`, link speed, `GetIPStatistics()` in `KiB/s` and `MiB`), `MSFT_NetAdapter` (`root\StandardCimv2` for language-independent physical vs. virtual classification), and `iphlpapi.dll` `GetIpForwardTable` (local IPv4 default-route primary interface selection). | Counter-only monitoring with manual interface selection; no packet inspection and zero external telemetry transmission. Physical and virtual adapters (e.g., Hyper-V/WSL) are clearly distinguished and never summed together to avoid double-counting. |
+-| **Processes** | `System.Diagnostics.Process.GetProcesses()` + `ProcessCpuCalculator` (CPU % from `TotalProcessorTime` deltas, PID reuse detection via `StartTime`, `WorkingSet64` in `MiB`/`GiB`). | Strictly read-only: no termination, suspension, command-line collection, or environment-variable collection. Processes whose CPU counters cannot be read report `AccessDenied` using neutral wording without assuming elevated/protected status. |
+-
+-### Bounded Session History, Local SQLite Persistence & Statistics
+-
+-- `TelemetryHistoryTracker` maintains a bounded in-memory circular buffer capped at `1,800` samples (1 hour at 2-second sampling) and hydrates pre-restart samples from SQLite on startup.
+-- `SqlitePersistenceStore` (`%LOCALAPPDATA%\VERGIL\vergil.db`, WAL mode, versioned `schema_migrations`) persists strictly validated CPU, Integrated GPU, Dedicated GPU, Memory, Storage, Network, and Battery metrics at 30-second intervals (7-day retention) and structured Activity Log events (90-day retention) via asynchronous serialized transactions.
+-- Supported historical ranges: **`5m`**, **`15m`**, **`1h`** (2-second session + hydrated persistence) and **`24h`**, **`7d`** (downsampled SQLite buckets with exact raw-sample `Current`/`Min`/`Avg`/`Max` stats and preserved missing-data gaps).
+-- Integrated and dedicated GPU series are tracked and attributed separately (`gpu:integrated:*` vs. `gpu:dedicated:*`) so multi-GPU readings and statistics are always bound to their exact hardware adapter.
+-- Rejects unavailable, non-finite, stale (`Availability == Stale` or age > 15s), non-monotonic/duplicate, and implausible temperature readings (`<= 1.0 °C` or ACPI thermal zone sources).
+-
+----
+-
+-## 4. Security Boundaries & Privilege Separation
+-
+-### Host & WebView2 Hardening (`Vergil.Desktop`)
+-
+-- **Standard User Privileges**: `app.manifest` enforces `level="asInvoker"`; VERGIL never requests administrator privileges at startup.
+-- **Local Virtual Host Mapping**: Compiled frontend assets are served strictly from `https://app.vergil.local/index.html` mapped to local `wwwroot/` with `CoreWebView2HostResourceAccessKind.DenyCors`.
+-- **Navigation & Popup Restrictions**: `NavigationStarting` cancels any navigation outside `https://app.vergil.local/`; `NewWindowRequested` blocks popups and external tabs.
+-- **Disabled Capabilities**: `AreHostObjectsAllowed = false`, `AreDefaultScriptDialogsEnabled = false`, `AreDefaultContextMenusEnabled = false`, `AreBrowserAcceleratorKeysEnabled = false`, `IsStatusBarEnabled = false`, `IsZoomControlEnabled = false`.
+-- **Content Security Policy**: `index.html` restricts `default-src`, `script-src`, `font-src`, and `connect-src` to `'self'`, blocking external network calls and runtime CDNs.
+-- **Hardened IPC Allowlist (`WebViewHostSecurity`)**:
+-  - Verifies origin prefix (`https://app.vergil.local/`).
+-  - Enforces maximum inbound message size (`4,096` bytes) and sliding-window rate limiting (`40` requests per `10` seconds).
+-  - Validates JSON structure (`MaxDepth = 8`) and restricts inbound actions strictly to: `app:getMetadata`, `app:navigationChanged`, `telemetry:getSnapshot`, `telemetry:getHistory`, `telemetry:getProcesses`, `monitoring:getModeStatus`, `monitoring:setMode`, `security:getDefenderStatus`, `activity:query`, `activity:export`, `storage:getStats`, `storage:clearData`, `diagnostics:getState`, `diagnostics:startRun`, `diagnostics:cancelRun`, `diagnostics:exportBatteryReport`, `maintenance:getState`, `maintenance:preview`, `maintenance:execute`, `security:getState`, `security:runDefenderAction`, `updates:discover`, `updates:installSelected`, `settings:get`, `settings:update`, `notifications:get`, `notifications:markRead`, `notifications:dismiss`, `notifications:clearAll`, and `system:openNativeTool` (fixed allowlisted targets only: `volumeProperties` with validated local volume letter, `eventViewer`, `taskManagerStartup`, `windowsUpdate`).
+-  - Validates section, history-range, monitoring-mode, diagnostic check ID, local volume letter, maintenance operation ID, explicit confirmation flag, preview ID, WinGet exact package ID / approved source / target version, language (`en`/`it`), unit system (`binary`/`decimal`), monitoring interval (`2`/`5`/`10` s), and startup path eligibility parameters against explicit allowlists; rejects malformed or unauthorized requests.
+-  - Delivers live updates via structured JSON host-pushed `telemetry:snapshot`, `notifications:updated`, and `ui:openNotifications` events without exposing native host objects or command execution.
+-
+-### Settings, Localization, Notifications & Desktop Integration (`Task 009`)
+-
+-- **Persistent Settings (`JsonAppSettingsStore`)**: Stored at `%LOCALAPPDATA%\VERGIL\settings.json` using atomic write-and-replace, schema versioning (`v1`), safe defaults, threshold clamping, and corruption recovery (backs up corrupt files to `settings.corrupt-*.json` and resets cleanly). Advanced Monitoring is never persisted for auto-start.
+-- **Localization & Mathematical Unit Conversion**: Centralized EN/IT catalog (`src/vergil-ui/src/i18n/translations.ts`) with full key parity and locale-aware date/time/number formatting (`en-US`/`it-IT`). Canonical telemetry remains unchanged in SQLite; binary (`KiB`/`MiB`/`GiB`/`TiB`) vs. decimal (`KB`/`MB`/`GB`/`TB`) display applies exact `1024`/`1000` math.
+-- **Local Notifications (`NotificationService` + SQLite v5)**: Evaluates strictly `Available` and physically valid sensors for configurable CPU/GPU/SSD thermal thresholds, supported SMART warnings, low disk space, AC-disconnected low battery, monitoring state transitions, and operation completions with hysteresis (`5 °C` thermal, `3%` disk, `5%` battery) and cooldowns. Notifications are strictly informational and never auto-trigger repairs, scans, updates, or shutdown.
+-- **Single Instance, Startup & System Tray (`SingleInstanceGuard`, `WindowsStartupRegistrar`, `SystemTrayController`)**: Per-user named `Mutex` + activation event prevents duplicate instances and focuses the existing window; optional HKCU Run registration rejects development/build/temp/reparse-point paths and allows only verified installation directories; native tray icon provides Open, read-only monitoring mode status, Show notifications, and graceful Exit (disposing monitoring, shutting down `Vergil.Elevated` while preserving detached servicing, flushing SQLite, and removing the tray icon).
+-
+-### Isolated Elevated Boundary (`Vergil.Launcher` -> `Vergil.Elevated`)
+-
+-- **Two-Stage Native Boundary**: Only native C++ `Vergil.Launcher.exe` uses `level="requireAdministrator"`. `Vergil.Elevated.exe` uses `level="asInvoker"`, rejects direct execution not parented by `Vergil.Launcher.exe`, and verifies its sanitized environment (`CORECLR_ENABLE_PROFILING=0`, `DOTNET_EnableDiagnostics=0`, `DOTNET_MULTILEVEL_LOOKUP=0`, no `DOTNET_ROOT`/`DOTNET_STARTUP_HOOKS`/`CORECLR_PROFILER*`). `Vergil.Desktop.exe`, WebView2, and WinGet updates remain strictly `asInvoker` (WinGet is never executed through `Vergil.Elevated`).
+-- **Trusted Deployment Enforcement**: Both `TrustedDeploymentValidator` (desktop side) and `Vergil.Launcher.exe` (native side) block elevation unless `Vergil.Launcher.exe`, `Vergil.Elevated.exe`, and self-contained runtime files (`hostfxr.dll`, `hostpolicy.dll`, `coreclr.dll`, `Vergil.Elevated.runtimeconfig.json` with `System.StartupHookProvider.IsSupported = false`) reside in `C:\Program Files\VERGIL\Elevated\` without reparse points and with restrictive NTFS ACLs denying unprivileged write access.
+-- **Authenticated Local IPC & Safe Servicing Breakaway**: Uses a per-session Named Pipe with a strict `PipeSecurity` DACL (launching user SID + Administrators + SYSTEM), `GetNamedPipeClientProcessId` caller PID verification, a single-use owner-only NTFS session token file (never passed on CLI), constant-time token comparison, and a strict operation allowlist (`helper:ping`, `helper:shutdown`, `helper:getCapabilities`, `sensors:sampleAdvanced`, `security:getDefenderStatus`, `diagnostics:sfcVerifyOnly`, `diagnostics:dismCheckHealth`, `diagnostics:dismScanHealth`, `diagnostics:dismAnalyzeStore`, `diagnostics:chkdskReadOnly`, `diagnostics:queryVolumeDirtyBit`, `diagnostics:pollJob`, `diagnostics:cancelJob`, `maintenance:dismStartComponentCleanup`, `maintenance:dismRestoreHealth`, `maintenance:sfcScanNow`, `security:defenderUpdateSignatures`, `security:defenderQuickScan`). `Vergil.Launcher` configures its Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`, preserving containment for `Vergil.Elevated` and non-servicing children while allowing authorized `sfc.exe`/`dism.exe` processes launched via `CreateProcessW(CREATE_BREAKAWAY_FROM_JOB)` with file-backed stdout/stderr to finish safely even if VERGIL closes, disconnects, or crashes. Overlapping servicing is blocked both in-process and against active `sfc.exe`/`dism.exe` processes; no new privileged requests are accepted after the desktop session ends.
+-
+----
+-
+-## 5. Build, Test & Verification Summary
+-
+-Verified on Windows 11 (x64, `it-IT`) under standard user privileges (`Elevated: False`) for the `0.1.0-alpha` release:
+-
+-- **TypeScript typecheck & Vite production build (`npm run typecheck && npm run build`)**: Passed (`0` errors; `1,655` modules bundled into `wwwroot/`; `16 / 16` TypeScript capability/localization assertions).
+-- **.NET Release build (`dotnet build Vergil.slnx -c Release`)**: Passed (`0` warnings, `0` errors; zero kernel-driver/PawnIO/LHM binaries in output).
+-- **C# xUnit regression suite (`dotnet test Vergil.slnx -c Release --no-build`)**: Passed (**167 / 167** tests, `0` failed, `0` skipped, ~5 s).
+-- **Native C++ launcher test suite (`Vergil.Launcher.Tests.exe`)**: Passed (**49 / 49** tests, `0` failed).
+-- **Standard-user runtime observation (30 s, single hybrid multi-GPU laptop, live `2s -> 5s -> 2s` interval switch, SQLite v5 WAL)**:
+-  - Sampling latency: `min = 30.1 ms`, `avg = 91.2 ms` (steady-state `~30 ms`), `max = 518.5 ms` (initial cold WMI/PDH cycle); average backend host CPU `0.35%`; Working Set `73.6 MiB`; Private Memory `32.9 MiB`.
+-  - Global-only CPU clock attribution verified (`3870 MHz` global, per-core `Unsupported`); CPU package temperature reported `AccessDenied`; hybrid GPU defaulted to passive-only (`2` adapters, zero active vendor polling); storage diagnostics returned `Inconclusive` (partial coverage — OS Healthy only, SMART unavailable); Defender detected `ReplacedByThirdParty` with scans/updates disabled; WinGet capability probe succeeded (`v1.29.380.0`) via verified Microsoft App Installer package binding.
+-  - Historical hardware engine validation measurements remain archived in [002_hardware_engine_validation.md](reviews/002_hardware_engine_validation.md).
+-
+----
+-
+-## 6. Remaining Open Validation Items
+-
+-- Cross-hardware validation on Intel/AMD/NVIDIA desktop towers, single-GPU systems, AMD Radeon (`atiadlxx.dll`), and non-hybrid laptops.
+-- Live UAC-approved servicing (`SFC`/`DISM`) and Defender/WinGet live update verification on dedicated test hardware.
+-- Manual user verification of the packaged unsigned `0.1.0-alpha` release under active antivirus protections without adding exclusions; Authenticode code signing for any future public distribution.
++For user-visible behavior and exclusions, see [Functionality and local data](OPERATIONS.md). For live verification still required, see [Release evidence and acceptance](RELEASE_STATUS.md).
+diff --git a/docs/BUILD_AND_DEPLOYMENT.md b/docs/BUILD_AND_DEPLOYMENT.md
+new file mode 100644
+index 0000000..251dafe
+--- /dev/null
++++ b/docs/BUILD_AND_DEPLOYMENT.md
+@@ -0,0 +1,74 @@
++# Build and deployment
++
++The target is **Windows 11 x64**. Source builds are for development. The packaging and deployment commands below document the candidate workflow for controlled acceptance. **Release remains NO-GO.** [Release status](RELEASE_STATUS.md)
++
++## Build from a checkout
++
++Use the .NET 10 SDK with Windows desktop targeting support, Node.js and npm. Node 22 LTS is an example compatible with the locked Vite engine range. The managed solution includes the desktop, core, infrastructure, elevated worker and managed tests. Building the desktop invokes TypeScript checking and Vite and copies the local bundle into the output. From the repository root, in a standard-user shell, run:
++
++```powershell
++Push-Location src/vergil-ui
++npm ci
++Pop-Location
++dotnet build Vergil.slnx -c Release
++dotnet test Vergil.slnx -c Release --no-build
++dotnet run --project src/Vergil.Desktop/Vergil.Desktop.csproj -c Release --no-build
++```
++
++Run the development desktop with the Evergreen Microsoft Edge WebView2 Runtime available. Standard Monitoring works from a build directory. Elevated operations require the trusted installation. The solution build does not produce the native launcher. Its separate Visual C++ project requires Visual Studio MSBuild, the x64 MSVC v143 toolset with C++20 support and a Windows 10 SDK. From a Visual Studio developer shell at the repository root:
++
++```powershell
++MSBuild.exe src/Vergil.Launcher/Vergil.Launcher.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64
++```
++
++The native project produces the launcher. Native test source, frontend behavioral tests and PowerShell deployment fixtures are separate from the managed suite. [Solution](../Vergil.slnx) · [Desktop build targets](../src/Vergil.Desktop/Vergil.Desktop.csproj) · [Launcher project](../src/Vergil.Launcher/Vergil.Launcher.vcxproj) · [Frontend lockfile](../src/vergil-ui/package-lock.json)
++
++## Package and identify a candidate
++
++Use Git and the build tools above. The packager rejects staged, unstaged or non-ignored untracked content, checks the release version across managed projects and frontend metadata, and rechecks the clean source revision. The default version is `0.1.0-alpha`. Run from the repository root using Windows PowerShell 5.1. The scripts also contain PowerShell 7 compatibility paths.
++
++```powershell
++powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-alpha-release.ps1
++```
++
++Packaging rebuilds the native launcher, restores frontend dependencies using `npm ci`, builds the UI, then builds and publishes the managed hosts self-contained for `win-x64`. It checks the embedded `version+fullCommit` of the VERGIL managed assemblies. The release tree contains a distribution directory and ZIP named for the version and architecture. Inside are `Desktop\`, `Elevated\`, both deployment scripts at the package root, release notes, third-party notices, `RELEASE_PROVENANCE.json` and `SHA256SUMS.txt`. The packager verifies ZIP contents and writes external `.zip.sha256` and `.zip.provenance.json` sidecars. Package cleanup checks ownership and uses a receipt to resume interrupted removal of verified outputs. Conflicting artifacts can stop a subsequent run. [Packaging implementation](../scripts/package-alpha-release.ps1)
++
++Before extraction, compare the computed SHA-256 with the digest obtained for the intended candidate, and verify the source revision in its provenance. From the repository root, for the default output:
++
++```powershell
++Get-FileHash -Algorithm SHA256 -LiteralPath .\release\VERGIL-0.1.0-alpha-win-x64.zip
++Get-Content -LiteralPath .\release\VERGIL-0.1.0-alpha-win-x64.zip.sha256
++```
++
++The binaries and deployment scripts are unsigned. A matching digest ties the archive to the reference supplied. A replacement archive and matching replacement checksum can agree. Check candidate identity through a trusted channel and keep endpoint protections enabled.
++
++## Install or upgrade
++
++1. Use a candidate authorized for acceptance. Extract the verified ZIP. The distribution includes the .NET runtime and requires Evergreen WebView2 on the machine.
++2. Exit VERGIL and allow active SFC or DISM work to finish. Open an **Administrator Windows PowerShell** prompt in the extracted directory containing `Install-Vergil.ps1`. Run the following command. The execution policy option applies to that invocation.
++
++```powershell
++powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-Vergil.ps1
++```
++
++3. Close the elevated shell. Launch VERGIL normally from the Start Menu, or run the installed desktop executable as a standard user.
++
++The installer verifies the manifest, provenance, required startup payload and deployment boundary. It flattens the package's desktop contents into `C:\Program Files\VERGIL\`, keeps the launcher and worker under `Elevated\`, and records ownership in `vergil-install-inventory.json`. It applies protected NTFS permissions and checks existing shortcut ownership. Use `-SkipStartMenuShortcut` to omit the shortcut. Upgrades require a complete, verified previous installation. The explicit `-AllowLegacyMigration` option applies only to a qualifying legacy installation with a matching manifest. An unrelated directory, unexpected file or conflicting identity can block replacement. [Installer](../scripts/Install-Vergil.ps1)
++
++## Recover or uninstall
++
++Installation and uninstallation share a protected deployment lock and journal in `%ProgramData%\VERGIL\deployment`. Recovery uses recorded identities and inventories to roll back or finish the interrupted phase, including shortcut and startup state. Partial transaction-owned writes can be reconciled when the bytes match the expected prefix. An unexpected link, owner, hash or conflicting file can require investigation. Preserve the journal and remaining files if recovery refuses them.
++
++From the verified extracted package in an Administrator Windows PowerShell prompt, recover without starting a new deployment:
++
++```powershell
++powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-Vergil.ps1 -RecoverOnly
++```
++
++The uninstaller also supports `-RecoverOnly`. For an ordinary uninstall, exit VERGIL and wait for servicing to finish. If a different account will perform the uninstall, first disable automatic startup in the original user's Settings. Then run from an Administrator Windows PowerShell prompt:
++
++```powershell
++powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\VERGIL\Uninstall-Vergil.ps1"
++```
++
++Uninstall verifies ownership of the remaining installed contents. Its removal checks allow an incomplete owned installation where the surviving evidence is sufficient. It checks shortcut targets and the applicable account's startup entry. For a qualifying pre-inventory installation, `-AllowLegacyUninstall` requires matching legacy evidence. The elevated uninstaller preserves each user's `%LOCALAPPDATA%\VERGIL`, including settings, database and WebView2 profile. Any subsequent removal of that directory is a separate choice for its owner under their standard account. [Uninstaller](../scripts/Uninstall-Vergil.ps1)
+diff --git a/docs/OPERATIONS.md b/docs/OPERATIONS.md
+new file mode 100644
+index 0000000..40b3acc
+--- /dev/null
++++ b/docs/OPERATIONS.md
+@@ -0,0 +1,40 @@
++# Functionality and local data
++
++## What the hardware views measure
++
++The Dashboard summarizes the latest samples. Hardware provides CPU, GPU, memory, storage, cooling, power, network and process views. Standard Monitoring uses Windows APIs without installing a kernel driver. The following limits apply even on a supported Windows 11 x64 system. [Windows collectors](../src/Vergil.Infrastructure/Hardware/) · [Advanced sensor providers](../src/Vergil.Elevated/)
++
++| View | Interpreting a reading |
++| --- | --- |
++| CPU and cooling | Topology, load and clock evidence depend on Windows counters. A global clock remains global. ACPI zone temperatures describe the zone. CPU package temperature, package power, throttling and fan RPM can remain unavailable. |
++| GPU | Standard acquisition uses passive adapter and performance-counter data. Advanced Monitoring can query NVIDIA NVML or AMD ADL when available. Device matching and power-state evidence affect attribution. A sleeping adapter may have no sample. |
++| Memory | OS-visible physical memory and firmware-reported installed modules answer different questions. Missing module information limits the inventory. |
++| Storage | Logical volume usage and I/O are separate from physical disk identity and reliability. Controller or driver limitations can hide SMART/NVMe fields. A healthy OS status alone supplies only partial diagnostic coverage. |
++| Battery | Pack identity, capacity units and compatible design/full-charge evidence govern wear estimates. Relative capacities do not establish mWh or watts. A missing, ambiguous or unreadable pack can leave the result inconclusive. |
++| Network and processes | Link speed is in bits per second. Throughput is measured separately. Adapter selection and per-process CPU readings depend on available counters and process identity. Process inspection is read-only. |
++
++An `Available` metric carries a validated value, including zero where meaningful. `Unsupported` identifies an unsupported measurement, `AccessDenied` reports a permissions limit and `TemporarilyUnavailable` describes a missing current reading. `Stale` and `Error` distinguish old or failed observations. Missing readings leave gaps. [Metric contract](../src/Vergil.Core/Telemetry/TelemetryMetric.cs)
++
++Live sampling supports 2, 5 and 10 seconds, with a 2-second default. The 5-minute, 15-minute and 1-hour charts use bounded session history. The 24-hour and 7-day views query downsampled SQLite history. A selected GPU uses its session identity for short ranges and a verified persistent identity for device-specific long ranges. Older unverified or role-level series cannot establish measurements for the currently named adapter. [Monitoring service](../src/Vergil.Core/Services/HardwareMonitoringService.cs) · [GPU history selection](../src/vergil-ui/src/utils/historyRequestController.ts)
++
++## Diagnostics, maintenance and updates
++
++| Action | Scope and result |
++| --- | --- |
++| Quick and custom diagnostics | System information, restart indicators, startup inventory, event logs, storage and battery checks. A generated Windows battery report can be exported. Access failures or missing evidence can produce a partial or inconclusive result. Run history retains findings and available Windows output. |
++| Administrative diagnostics | Fixed read-only CHKDSK and volume dirty-bit queries, SFC `/verifyonly`, DISM `/CheckHealth`, `/ScanHealth` and `/AnalyzeComponentStore`. SFC classification considers qualified and localized output as well as the exit code. |
++| Temporary-file cleanup | Preview up to 500 eligible files under the current user's verified Local AppData Temp folder. Select files and confirm. The engine rechecks identity, contents, containment and link status on an exclusive handle. Changed, locked, protected or unidentified files are skipped. The root and directories are preserved. |
++| Recycle Bin | Review the current user's bin, then request emptying through Windows Shell with its native confirmation. VERGIL checks the Shell result and queries the resulting state. Cancellation, remaining items, or failed verification affect the reported outcome. Observing an empty bin afterwards alone cannot establish what VERGIL deleted. |
++| Windows servicing | DISM `/StartComponentCleanup`, DISM `/RestoreHealth` and SFC `/scannow` each require review, native consent and operation-specific elevation. A durably handed-off Windows process may continue after exit. The next session reconciles evidence before allowing conflicting work. |
++| Microsoft Defender | Inspect status and protection provider. An eligible active Defender installation supports a confirmed intelligence update or Quick Scan. Standard-user fixed PowerShell commands are attempted first. On access denial the user can authorize a scoped worker to call the fixed local Defender WMI method. Completion depends on provider evidence. Passive or replaced Defender restricts actions. |
++| WinGet | Discover updates using the verified Microsoft App Installer executable. Select individual packages, review the target source/version and confirm. VERGIL starts WinGet as the standard user. Package installers may have their own UI or privilege requirements. VERGIL respects pins and leaves source agreements to the user. Interrupted or uncertain dispatch retains durable evidence and can block a conflicting retry. Use the offered reconciliation and recovery controls. |
++
++Implementation references are the [diagnostic service](../src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs), [SFC classifier](../src/Vergil.Core/Diagnostics/SfcEvidence.cs), [cleanup engine](../src/Vergil.Infrastructure/Maintenance/SafeTempCleanupEngine.cs), [Recycle Bin provider](../src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs), and [security and update service](../src/Vergil.Infrastructure/Security/SecurityUpdateService.cs).
++
++## Preferences, privacy and shutdown
++
++- **Activity and history.** The SQLite database at `%LOCALAPPDATA%\VERGIL\vergil.db` uses WAL and schema v8. The default persistence interval is 30 seconds. Retention defaults are seven days for telemetry and 90 days for activity, completed run history and notifications. Unresolved servicing and update records have separate lifecycles. [SQLite store](../src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs)
++- **Clearing and exporting.** Settings provides separate controls for telemetry and Activity Log. A committed telemetry clear coordinates stored samples with session history. Clearing activity deletes activity events, leaving operation histories and reconciliation records in their respective tables. Activity exports support CSV, TXT and HTML with filtering and truncation reporting. Exports and raw Windows output can reveal machine or package details. Review them before sharing. [Host actions](../src/Vergil.Desktop/Services/WebViewHostSecurity.cs) · [Activity exporter](../src/Vergil.Core/Persistence/ActivityLogExporter.cs)
++- **Settings and notifications.** Preferences are stored in `%LOCALAPPDATA%\VERGIL\settings.json`. Options include English/Italian, decimal/binary units, sampling interval and local informational notifications. Startup is opt-in and tied to the verified installed desktop path and the user's Run entry. An unreadable registration is an unknown state. [Settings and startup](../src/Vergil.Infrastructure/Settings/) · [Notifications](../src/Vergil.Infrastructure/Notifications/NotificationService.cs)
++- **Window and process lifetime.** Closing to the tray can keep monitoring active. Explicit Exit coordinates accepted work, active bridge handlers, service shutdown and the persistence writer. Durable servicing handoff and unresolved WinGet work have distinct recovery paths. If completion cannot be established, the operation can remain pending or inconclusive. [Window lifecycle](../src/Vergil.Desktop/MainWindow.xaml.cs) · [Bridge dispatcher](../src/Vergil.Desktop/Services/WebViewBridgeDispatcher.cs)
++- **Data boundaries.** The WebView2 profile is local. Protected deployment state and servicing output are under `%ProgramData%\VERGIL`. The UI loads local assets. Windows Update, Defender and WinGet may contact external services during requested operations. OS and WebView2 runtime maintenance are governed by Windows. [Deployment and removal](BUILD_AND_DEPLOYMENT.md)
+diff --git a/docs/README.md b/docs/README.md
+new file mode 100644
+index 0000000..63aec3f
+--- /dev/null
++++ b/docs/README.md
+@@ -0,0 +1,28 @@
++# VERGIL documentation
++
++Use the references below for the consolidated Windows 11 x64 educational alpha. **Global release status is NO-GO pending Task 014 acceptance.**
++
++| Current reference | What it covers |
++| --- | --- |
++| [Architecture and privilege separation](ARCHITECTURE.md) | Desktop, local UI, managed services, launcher, worker, authenticated IPC and operation scopes |
++| [Functionality and local data](OPERATIONS.md) | Measurements and their limits, diagnostics, maintenance, updates, history, privacy and shutdown |
++| [Build and deployment](BUILD_AND_DEPLOYMENT.md) | Requirements, source builds, unsigned packaging, installation, upgrade, recovery and uninstall |
++| [Release evidence and acceptance](RELEASE_STATUS.md) | Audit and remediation chronology, recorded regressions, evidence limits and Task 014 |
++| [Third-party notices](../THIRD_PARTY_NOTICES.md) | Dependency inventory, distributed license texts and outstanding redistribution review |
++
++## Historical records
++
++These are dated specifications, requests, source diffs, observations and reviews. Read their platform targets, planned capabilities, task numbers, measurements and conclusions in the context of the revision they describe.
++
++The pre-013G project introduction includes the original development credits, antivirus observation and design gallery. From a checkout, use `git show cd4d667:README.md` to read that version.
++
++| Collection | Contents |
++| --- | --- |
++| [Vision](PROJECT_VISION.md), [requirements](REQUIREMENTS.md), [safety guardrails](SAFETY_GUARDRAILS.md) and [AI workflow](AI_WORKFLOW.md) | Original planning decisions, constraints and development process. The workflow retains the earlier acceptance numbering. |
++| [Task 010 architecture and verification snapshot](ARCHITECTURE-task-010.md) | Original architecture, build results and one-machine observations |
++| [Independent audit](audits/001_independent_audit_report.md), [findings assessment](audits/001_findings_assessment.md) and [remediation plan](audits/001_remediation_plan.md) | Original findings register, assessment and proposed sequence |
++| [Narrative reviews](reviews/), [013G documentation review](reviews/013G_documentation_review.md) and [archived code reviews](../Vergil%20Review/) | Early product and hardware validation reports, the documentation findings, and the original 011/013 code review diffs. The diffs retain the original filenames and finding IDs. |
++| [Prompt archive](prompts/README.md), [Antigravity tasks](prompts/antigravity/) and [Codex tasks](prompts/codex/) | Stitch design prompts, development instructions, independent verification and corrective iterations, including [Task 013G](prompts/codex/013G_documentation_consistency_alignment.md) |
++| [Design system](design/DESIGN_SYSTEM.md), [first](design/DESIGN_REVIEW_01.md) and [consolidated](design/DESIGN_REVIEW_02.md) design reviews | Visual specification and screen-by-screen review. Browse the [organized Stitch exports](design/), [original Stitch tree](../stitch/) and [foundation-shell screenshots](screenshots/). The dashboard has two design iterations. |
++
++Use the [preserved dashboard v01 screenshot](design/dashboard/v01/screen.png) to view that iteration. Its organized HTML export refers twice to a logo placeholder absent from the archive.
+diff --git a/docs/RELEASE_STATUS.md b/docs/RELEASE_STATUS.md
+new file mode 100644
+index 0000000..65b0ad9
+--- /dev/null
++++ b/docs/RELEASE_STATUS.md
+@@ -0,0 +1,37 @@
++# Release evidence and Task 014
++
++**Global release decision: NO-GO.** The consolidated source targets the unsigned `0.1.0-alpha` Windows 11 x64 candidate. Task 013G is a static documentation review. Task 014 functional acceptance and the owner's distribution decision remain outstanding.
++
++## From findings to consolidated source
++
++The original independent audit at `3908abd` recommended withholding the ZIP. The subsequent assessment recorded 31 findings: 28 confirmed at source level, two conditional and one partially confirmed. The original plan grouped the work into security, reliability, maintenance, telemetry and deployment. The 011 series implemented corrections, including a separate 011F Recycle Bin outcome correction. The 012 series independently verified the consolidated baseline at `6abe53e` and supplied the IV findings addressed below. The earlier plan's “Task 013” acceptance label predates the 013 corrective series and the Task 014 gate. [Audit](audits/001_independent_audit_report.md) · [Assessment](audits/001_findings_assessment.md) · [Original plan](audits/001_remediation_plan.md) · [012F verification scope](prompts/codex/012F_integration_final_assessment.md)
++
++| Consolidated work | Finding lineage and review material | Production commit |
++| --- | --- | --- |
++| 013A lifecycle and persistence | IV-012B-01 through 05 and IV-012F-01. Shutdown, clear ordering, startup state and reconciliation reads. [Scope](prompts/codex/013A_lifecycle_persistence_remediation.md) · [Review diff](../Vergil%20Review/VERGIL-013A-review.txt) | `aa87c2d` |
++| 013B security and privilege | IV-012A-01 through 07. Token, filesystem, launcher and IPC boundaries. [Scope](prompts/codex/013B_security_privilege_remediation.md) · [Review diff](../Vergil%20Review/VERGIL-013B-review.txt) | `a303e72` |
++| 013C and R1 maintenance and updates | IV-012C-01 through 10. Cleanup, servicing, Defender, WinGet and process-exit evidence. [Scope](prompts/codex/013C_maintenance_updates_remediation.md) · [R1 review](../Vergil%20Review/VERGIL-013C-R1-review.txt) | `93b94dd` |
++| 013D and R1 hardware acquisition | IV-012D-01 through 05 and 11. Device attribution, storage, battery and persistent identity. [Scope](prompts/codex/013D_hardware_acquisition_identity_remediation.md) · [R1 review](../Vergil%20Review/VERGIL-013D-R1-review.txt) | `fe04bd4` |
++| 013E and R1 diagnostics and presentation | IV-012D-06 through 10. SFC output, GPU series and registry observation. [Scope](prompts/codex/013E_diagnostics_presentation_remediation.md) · [R1 review](../Vergil%20Review/VERGIL-013E-R1-review.txt) | `2a46957` |
++| 013F and R1 deployment and release integrity | IV-012E-01 through 09. Includes managed publishing, package inventory and notices, transaction recovery and modal ownership. R-013F-01 and R-013F-02 address interrupted shortcut writes and package cleanup. [Scope](prompts/codex/013F_deployment_release_remediation.md) · [R1 scope](prompts/codex/013F-R1_interrupted_write_cleanup_recovery.md) · [R1 review](../Vergil%20Review/VERGIL-013F-R1-review.txt) | `12e8edf` |
++
++The commits establish consolidation. Archived patches preserve what was submitted for review. The tree contains the correction fixtures, but a patch or a prompt requesting a test supplies no execution result.
++
++## Recorded verification and its limits
++
++- The early hardware validation recorded 33/33 managed tests passing. The Task 010 snapshot recorded 167/167 managed tests, 49/49 native tests and 16/16 frontend assertions, plus a short standard-user observation on one hybrid laptop. These are measurements of those revisions. [Hardware validation](reviews/002_hardware_engine_validation.md) · [Task 010 snapshot](ARCHITECTURE-task-010.md)
++- The 011E-R2 baseline reported 75 PowerShell cases passing on each of Windows PowerShell 5.1 and PowerShell 7, and 18 frontend tests. The 368 managed and 128 native passes were explicitly carried forward. The archive does not establish a cumulative passing count for the 013F-R1 consolidation. [011E-R2 baseline](prompts/antigravity/011E-R2_packaging_exit_code_recovery_identity.md)
++- The 013F-R1 record explicitly carries forward sandbox restrictions on junctions, hard links and browser verification. The deployed scripts, security policies and modal behavior require controlled Windows acceptance. The 013G checks supply no build, test-suite, deployment or live hardware result. [013F-R1 verification boundaries](prompts/codex/013F-R1_interrupted_write_cleanup_recovery.md)
++
++## Outstanding acceptance
++
++| Area | Evidence still needed for the candidate |
++| --- | --- |
++| Candidate identity and distribution | Identify the exact source SHA, version, embedded assembly revisions, archive digest and provenance. Reconcile the actual packaged dependency inventory and notices, MSVC toolchain, static runtime and redistribution eligibility. Exercise the unsigned candidate with antivirus and SmartScreen protections active. |
++| Installation and recovery | Clean install, upgrade, interrupted installation, rollback, repeat recovery and uninstall on disposable Windows systems. Exercise real ACLs, ownership, junctions and hard links, interrupted writes, shortcut ownership, account-specific startup state and preservation of unrelated files and user data. Cover supported PowerShell hosts. |
++| Privilege and servicing | Standard-user launch, rejection of an elevated desktop, consent, UAC denial and approval, read-only Advanced Monitoring and operation-scoped access. Observe detached SFC/DISM and restart reconciliation. |
++| Hardware and diagnostics | Compare measurements against independent evidence on representative Intel, AMD and NVIDIA systems, hybrid and single-GPU machines, storage controllers and battery configurations. Record missing sensors, uncertain device identity and limited diagnostic coverage. |
++| Operations and persistence | Verify selected temporary-file cleanup, native Recycle Bin confirmation and outcomes, active/passive Defender, selected WinGet install and interrupted-update recovery. Exercise persistence, clear/export, startup, tray, shutdown and restart with pending work. |
++| UI and accessibility | Walk all seven sections in English and Italian in the installed WebView2 host. Verify nested modal ownership, keyboard focus, Escape, focus restoration and assistive-technology behavior in the live UI. |
++
++Record each executed, blocked or unexecuted case against the specific candidate and environment. These are outstanding acceptance items from the remediation and verification records. The project owner determines whether the resulting evidence supports distribution.
+diff --git a/docs/prompts/README.md b/docs/prompts/README.md
+index 50e5161..713730c 100644
+--- a/docs/prompts/README.md
++++ b/docs/prompts/README.md
+@@ -1,5 +1,7 @@
+ # Prompt Engineering Archive
+ 
++The tables below catalogue the early design and foundation work. For the full series, browse the [Antigravity development and remediation prompts](antigravity/) and [Codex verification and remediation prompts](codex/), including [Task 013G](codex/013G_documentation_consistency_alignment.md). Use the [documentation index](../README.md) for current behavior and release status.
++
+ > **Consolidation Baseline:** November 29, 2026  
+ > **Scope:** Index and archival conventions for AI prompts used in the VERGIL project.
+ 
+diff --git a/docs/reviews/013G_documentation_review.md b/docs/reviews/013G_documentation_review.md
+new file mode 100644
+index 0000000..15f7cdf
+--- /dev/null
++++ b/docs/reviews/013G_documentation_review.md
+@@ -0,0 +1,96 @@
++# Task 013G documentation consistency and organization review
++
++## A. Baseline
++
++Branch `main` tracked `origin/main`. Starting and final HEAD were `cd4d667c72d523b173c233a55de7b5ad25e6a258`. The initial status contained only the untracked [013G prompt](../prompts/codex/013G_documentation_consistency_alignment.md).
++
++Commit `12e8edf` consolidated 013F and R1. All eight final blob IDs in the archived R1 diff match that commit, including both deployment scripts, the packager and the recovery fixture. Commit `6d95fd2` preserved the prompts. The starting HEAD preserved review and design materials. The final tree has four modified tracked documents and seven untracked documents, including the original prompt. Section E enumerates them. No staged changes, commit or push.
++
++## B. Coverage
++
++The starting inventory contained 165 tracked files in scope, plus the 013G prompt. The distinction between current reference and historical evidence is documented in the [index](../README.md).
++
++| Starting collection | Count | Review treatment |
++| --- | ---: | --- |
++| Root README and third-party notices | 2 | Current public introduction and packaging input |
++| Architecture, requirements, project vision, safety guardrails, AI workflow | 5 | Architecture mixed implementation claims with dated verification. The other four retain original planning, policy and workflow context. |
++| Audit, findings assessment and remediation plan | 3 | Historical finding IDs, evidence and original release decision |
++| Narrative product and hardware reviews | 2 | Historical decisions, measurements and execution reports |
++| Root `Vergil Review/` | 29 | 011 and 013 source diffs for review, including follow-ups |
++| `docs/prompts/` | 66 | One archive index, 13 Stitch prompts, 35 Antigravity prompts and 17 tracked Codex prompts. The 013G prompt was additional. |
++| `docs/design/`, `stitch/`, `docs/screenshots/` | 58 | Three design documents, two sets of 24 export files, seven earlier application screenshots |
++
++Production inspection was limited to the contracts, service and host paths, build definitions, scripts and fixture assertions relevant to the claims below. Existing restore metadata and local SDK license text informed the dependency check. Generated release artifacts, owner-local materials outside the tracked inventory, live services and external accounts were outside scope. Separate 012 execution reports or a cumulative 013F-R1 run transcript were not present in the tracked collections. Findings assigned by the corrective prompts remain traceable without reconstructing missing reports.
++
++## C. Consistency findings
++
++Each result below is a static documentation verification against the stated evidence. Multiple symptoms are grouped where they have the same correction.
++
++| ID and category | Affected document and discrepancy | Evidence, correction and verification |
++| --- | --- | --- |
++| G-01 · DOC-CONTRADICTION | README storage and architecture baseline gave schema v7 and v5 respectively. | The SQLite store declares v8 and migrates deletion metric availability. README and Operations now describe v8 and the v7 upgrade. Confirmed both the constant and migration SQL. [Store](../../src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs) |
++| G-02 · DOC-OBSOLETE | Architecture responsibilities still described unbuilt subsystems. Original requirements and vision described an earlier Windows 10/11 planning target. | The metadata provider marks all seven sections available. The distribution targets Windows 11 x64. Replaced the current architecture and labeled the dated plans in navigation. Checked the seven entries, release notes template and platform target. [Metadata](../../src/Vergil.Infrastructure/FoundationMetadataProvider.cs) · [Packager](../../scripts/package-alpha-release.ps1) |
++| G-03 · DOC-OMISSION | README and architecture privilege diagrams omitted the effective-token guard, scoped mutations and authenticated responses. | Current Architecture covers startup checks, native consent, authenticated pipe endpoints and request/response proofs, plus one mutation per authorized scope. Checked the entry point, transport and dispatcher. [Guard](../../src/Vergil.Desktop/Services/DesktopElevationGuard.cs) · [Transport](../../src/Vergil.Infrastructure/Privilege/ElevatedPipeTransport.cs) · [Dispatcher](../../src/Vergil.Elevated/PrivilegedRequestDispatcher.cs) |
++| G-04 · DOC-OMISSION | README Maintenance omitted direct Recycle Bin emptying. Its temporary cleanup description omitted the single verified root and selected-file limit. | Operations describes native Shell confirmation and post-state checks, plus bounded temp preview, selection, handle revalidation and skips. Confirmed the Shell result branches and cleanup root and cap. [Recycle Bin](../../src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs) · [Temporary cleanup](../../src/Vergil.Infrastructure/Maintenance/SafeTempCleanupEngine.cs) |
++| G-05 · DOC-AMBIGUITY | README Security & Updates did not explain how Defender can proceed after access denial, or how uncertain WinGet dispatch affects retries. | Operations documents the standard attempt, scoped elevated WMI fallback, separate standard-user WinGet path and durable reconciliation. Checked both dispatch paths and the indeterminate state. [Security and updates](../../src/Vergil.Infrastructure/Security/SecurityUpdateService.cs) · [Defender provider](../../src/Vergil.Elevated/ElevatedDefenderProvider.cs) |
++| G-06 · DOC-OMISSION | README Hardware, Diagnostics and charts lacked the distinction between historical GPU role and verified device identity, unit-compatible battery evidence and qualified SFC outcomes. | Operations explains those distinctions, the six metric states, partial SMART coverage and hardware-dependent limits. Confirmed range-specific identity selection, battery units, availability enum and SFC classifier. [History selection](../../src/vergil-ui/src/utils/historyRequestController.ts) · [Battery monitor](../../src/Vergil.Infrastructure/Hardware/BatteryMonitor.cs) · [SFC evidence](../../src/Vergil.Core/Diagnostics/SfcEvidence.cs) |
++| G-07 · DOC-AMBIGUITY | README Local Data grouped history, export and clearing in a way that implied all tables shared the same controls. Architecture described graceful exit without explaining pending work. | Operations identifies exactly which records each clear affects, export truncation reporting, retention, startup read uncertainty and the distinction between tray close, coordinated exit and durable handoff. Checked DELETE targets, host export handling and window close path. [Store](../../src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs) · [Host actions](../../src/Vergil.Desktop/Services/WebViewHostSecurity.cs) · [Window](../../src/Vergil.Desktop/MainWindow.xaml.cs) |
++| G-08 · DOC-OMISSION | README Build listed Visual Studio editions without specifying the separate native target, v143 and Windows SDK requirements. The frontend test example covered only a subset of files. | Build guide distinguishes managed solution and native project, shows the actual targets, explains npm restoration and identifies the separate test families. Checked solution membership, native Release configuration, desktop frontend targets and script names. [Solution](../../Vergil.slnx) · [Native project](../../src/Vergil.Launcher/Vergil.Launcher.vcxproj) · [Desktop project](../../src/Vergil.Desktop/Vergil.Desktop.csproj) |
++| G-09 · DOC-REFERENCE | Architecture packaging section put deployment scripts under a package `scripts/` directory. | The guide distinguishes checkout and extracted-package paths and records the flattened installed layout. Checked support-file staging, package validation and installed script location. [Packager](../../scripts/package-alpha-release.ps1) · [Installer](../../scripts/Install-Vergil.ps1) |
++| G-10 · DOC-OMISSION | README deployment did not explain candidate identity checks, interrupted shortcut writes, resumable packaging cleanup, or recovery refusal on conflicting evidence. | Build guide documents verified inventory, journal, recovery-only invocation, prefix validation, cleanup receipt and uninstall ownership checks. Checked both recovery entry points and the separate packaging receipt. [Installer](../../scripts/Install-Vergil.ps1) · [Uninstaller](../../scripts/Uninstall-Vergil.ps1) · [Packager](../../scripts/package-alpha-release.ps1) |
++| G-11 · DOC-UNSUPPORTED | Architecture described reproducible packaging as complete and presented Task 010 test counts under a current architecture heading. README did not identify Task 014 as the release gate. | Preserved the original measurements verbatim in the snapshot. Release Status ties reported passes to their own revisions, tracks 011–013 corrections and names the environment-limited and live cases separately. Checked against the audit, 011E-R2 baseline, 013F-R1 prompt and Git ancestry. [Release evidence](../RELEASE_STATUS.md) |
++| G-12 · DOC-UNSUPPORTED | Notices §2 identified a specific Visual Studio release as the compiler used. The public introduction linked dependency licenses without stating the project's own license status. | The project selects v143 and Release /MT. Local prior-build state identifies VC tools 14.44.35207, which does not establish a future candidate's edition or eligibility. Updated sections 1–2 and the README. Confirmed no tracked project license and preserved the license and attribution block. [Native project](../../src/Vergil.Launcher/Vergil.Launcher.vcxproj) · [Notices](../../THIRD_PARTY_NOTICES.md) |
++| G-13 · DOC-ORGANIZATION | Root README duplicated technical material. Its navigation and the early prompt index did not distinguish current references, the full task series, two review collections and both design trees. | Added navigation organized by reader need, linked both historical collections and made the early prompt table's coverage explicit. Verified local reference targets and the historical snapshot's original relative review link. [Index](../README.md) · [Prompt archive](../prompts/README.md) |
++| G-14 · DOC-REFERENCE | The historical organized dashboard v01 HTML references the same absent local logo placeholder twice. | Preserved the export and documented the limitation in the index, with a working link to the original screenshot. Confirmed both references existed at starting HEAD and the target was absent there. The image dependency in the historical HTML remains unresolved. [Export](../design/dashboard/v01/code.html) · [Screenshot](../design/dashboard/v01/screen.png) |
++
++## D. Structure and path decisions
++
++Previously the README served as introduction, operating manual and release guide. The flat `docs/` directory mixed dated plans and architecture with historical subdirectories. The final structure keeps current architecture, operations, build/deployment and release status beside the documentation index. A reader can reach the original plans, reports and assets through its historical section.
++
++**Complete move list:** `docs/ARCHITECTURE.md` → `docs/ARCHITECTURE-task-010.md`. A new current reference occupies the original architecture path so existing links still resolve. Keeping the snapshot in the same directory preserves its own relative links. The destination was absent before the move.
++
++The root README and notices stay at their tested and packaged locations. The original task filenames, audit directory, narrative reviews and screenshots stay in place. Historical prompts name `Vergil Review/`; the index connects its diffs to the narrative reviews. The frontend stylesheet refers to `docs/design/DESIGN_SYSTEM.md`. The dashboard v01 HTML differs between the two export trees, so deleting either as a duplicate would lose evidence. Both trees are indexed. There is no remaining required relocation.
++
++## E. Final documentation changes
++
++| File | Change and purpose |
++| --- | --- |
++| [README](../../README.md) | Modified. Public introduction, supported platform and operations, schema transition, network disclosure, unsigned status, gate and navigation. |
++| [Third-party notices](../../THIRD_PARTY_NOTICES.md) | Modified. Clarified project license status and actual-toolchain eligibility. |
++| [Architecture](../ARCHITECTURE.md) | Replaced at the established path with current component responsibilities and security boundaries. |
++| [Prompt index](../prompts/README.md) | Modified navigation only. Original tables and conventions retained. |
++| [Task 010 snapshot](../ARCHITECTURE-task-010.md) | Untracked destination of the sole organizational move. Original contents preserved. |
++| [Documentation index](../README.md) | New. Current references and historical entry points. |
++| [Operations](../OPERATIONS.md) | New. Authoritative guide to functionality, evidence limits, local data and lifecycle. |
++| [Build and deployment](../BUILD_AND_DEPLOYMENT.md) | New. Commands, requirements, distribution layout and recovery. |
++| [Release status](../RELEASE_STATUS.md) | New. Historical verification, consolidated corrections and acceptance gate. |
++| [013G report](013G_documentation_review.md) | New. Review findings, disposition and static verification. |
++| [013G prompt](../prompts/codex/013G_documentation_consistency_alignment.md) | Already untracked at start. Preserved at the established location. |
++
++## F. Historical preservation
++
++The Task 010 snapshot matches the starting architecture Git blob `529439e0a3e38df36230553197a6cb7a99d709b6`. The audits, findings, plans, review patches, prior prompts and design evidence retain their baseline contents. No binary asset moved. The pre-existing 013G prompt's SHA-256 remained `d35d9105eb2514549bcda07ac8f513cd883d7efbca3addfcce16091895bcc66c`. Historical review outcomes and task instructions were left intact.
++
++## G. Reference and integrity checks
++
++Checked local Markdown navigation, relative targets, image references, paths in the current guides, build project membership, scripted package layout, script parameters and source references. The index reaches the moved snapshot, its linked review, both design trees and both review collections. No unresolved internal Markdown target was identified. The only unresolved local image target was the historical HTML placeholder in G-14. Old prompts still refer to the layout and line numbers of their time. External websites and live tool invocations were outside these checks.
++
++The changed paths are documentation only. No source, configuration, dependency, test or release artifact was changed. The required root README and notices remain in place. `git diff --check` and the supplementary whitespace check on new Markdown passed. No build, test suite, packaging, installation or deployment ran.
++
++**Owner observation.** The V-30.2 deployment fixture still expects README literals describing v7. The README accurately retains the v7 migration context, but the assertion cannot establish the current schema. The SQLite implementation is authoritative. [Fixture](../../tests/PowerShell/DeploymentReleaseIntegrity011E.Tests.ps1) · [Migration](../../src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs)
++
++## H. Privacy, attribution and licensing
++
++The text scan covered tracked documentation, review diffs and prototype HTML. It screened for common credential and key formats, email addresses, profile paths, account SIDs and network or machine identifiers. SID, path and example email hits in review patches appeared in fixture code. Screenshot inspection covered the seven shell captures and eight distinct design images. OCR was unavailable in the inspection environment, so visual review does not certify every small label.
++
++The [historical hardware validation](002_hardware_engine_validation.md), [Task 004B prompt](../prompts/antigravity/004b_hardware_audit.md) and [Task 010 snapshot](../ARCHITECTURE-task-010.md) contain machine-specific hardware or runtime observations. These serve as dated verification context. The original dashboard v01 HTML references externally hosted icon resources. Their continued availability and redistribution rights were not established here. No credential, actual account SID, personal email or confidential third-party content was confirmed. No history or asset was redacted.
++
++The frontend lockfile agrees with the listed runtime package versions. The notice retains the WebView2 BSD text, MIT and ISC attributions, full SQLitePCLRaw Apache 2.0 text and font licenses. A project-wide license and the actual candidate's Visual C++ redistribution eligibility remain owner decisions. **Owner observation:** the English and Italian Settings About strings use a generic Microsoft license label for the WebView2 SDK, while the resolved SDK's license text and distributed notice contain the BSD terms. The application wording remains for owner evaluation. [Translations](../../src/vergil-ui/src/i18n/translations.ts) · [Notices](../../THIRD_PARTY_NOTICES.md)
++
++## I. Remaining acceptance
++
++Task 014 still requires the identified unsigned candidate, active endpoint protections, real filesystem and deployment recovery, UAC, representative hardware, maintenance, Defender/WinGet, persistence, shutdown and live EN/IT WebView2 accessibility evidence. The [release status](../RELEASE_STATUS.md) distinguishes those requirements from implemented corrections and recorded automated passes.
++
++## J. Conclusion
++
++The current documentation is ready for targeted review and owner-authorized consolidation. Global release status remains **NO-GO**. Task 014 has not begun.

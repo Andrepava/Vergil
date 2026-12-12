@@ -1357,6 +1357,127 @@ Invoke-TestCase '013F-R1 Shortcut write prefixes recover through both deployment
     } finally { Remove-DisposableRoot $root }
 }
 
+# Production security and transaction paths. Only known-folder resolution points
+# at the fixture. An explicit selection must fail if prerequisites are missing.
+if ($CasePattern -ne '*' -or (Test-VergilIsAdministrator)) {
+    Invoke-TestCase '014D-F01 Strict NTFS shortcut publication and journal recovery' {
+        if (!(Test-VergilIsAdministrator)) { throw 'Elevated Windows administrator token required for trusted NTFS owner.' }
+        $root = New-DisposableRoot
+        try {
+            Assert-True ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($root)).DriveFormat -eq 'NTFS') 'NTFS temp volume required.'
+            $pf = Join-Path $root 'pf'
+            $state = Join-Path $root 'deployment-state\deployment'
+            $menu = Join-Path $root 'menu'
+            $pkg = Join-Path $root 'pkg'
+            $target = Join-Path $pf 'VERGIL'
+            $exe = Join-Path $target 'Vergil.Desktop.exe'
+            $path = Join-Path $menu 'VERGIL.lnk'
+            $journal = Join-Path $state 'transaction.json'
+            $fixturePrograms = $menu
+            function Get-VergilFixedSystemPaths { @{StartMenuPrograms=$fixturePrograms} }
+            function Get-VergilUninstallFixedPaths { @{StartMenuPrograms=$fixturePrograms} }
+            [void][IO.Directory]::CreateDirectory($pf)
+            [void][IO.Directory]::CreateDirectory($menu)
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OIIO;0x00010040;;;$sid)")
+            Set-Acl -LiteralPath $menu -AclObject $acl
+            $menuSddl = (Get-Acl -LiteralPath $menu).Sddl
+            $probe = Join-Path $menu 'control.lnk'
+            [IO.File]::WriteAllBytes($probe, [byte[]]@())
+            $probeAcl = Get-Acl -LiteralPath $probe
+            $probeAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+            Set-Acl -LiteralPath $probe -AclObject $probeAcl
+            $probeAcl = Get-Acl -LiteralPath $probe
+            Assert-True (!$probeAcl.AreAccessRulesProtected) 'Control did not inherit.'
+            [void](Assert-Throws { Test-VergilStrictAclAndOwnership $probe $false } "forbidden rights 0x00010040")
+            [void](New-MockReleasePackage $pkg)
+            $install = @{ProgramFilesDir=$pf; DeploymentStateDir=$state; StartMenuProgramsDir=$menu; PackageRoot=$pkg}
+            $remove = @{ProgramFilesDir=$pf; DeploymentStateDir=$state; StartMenuProgramsDir=$menu; RunRegistryPath=''}
+
+            function Assert-ShortcutDescriptor([string]$File) {
+                Test-VergilStrictAclAndOwnership $File $false
+                Test-VergilUninstallStrictAclAndOwnership $File $false
+                $actual = Get-Acl -LiteralPath $File
+                Assert-True ($actual.AreAccessRulesProtected -and $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'Expected protected administrator-owned shortcut.'
+                $rules = $actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+                Assert-True ($rules.Count -eq 3) 'Unexpected shortcut ACE count.'
+                foreach ($principal in @('S-1-5-32-544','S-1-5-18','S-1-5-32-545')) {
+                    $rule = @($rules | Where-Object { $_.IdentityReference.Value -eq $principal })
+                    $rights = if ($principal -eq 'S-1-5-32-545') { 0x1200a9 } else { 0x1f01ff }
+                    Assert-True ($rule.Count -eq 1 -and !$rule[0].IsInherited -and $rule[0].AccessControlType -eq 'Allow' -and [int]$rule[0].FileSystemRights -eq $rights) "Unexpected shortcut ACE for $principal."
+                }
+            }
+
+            foreach ($phase in @('ShortcutCreated','ShortcutPrepared','ShortcutChanged')) {
+                [void](Assert-Throws { Invoke-VergilStagedInstall @install -InterruptAfterPhase $phase } "SIMULATED_INTERRUPTION_AFTER_PHASE:$phase")
+                $tx = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+                $scratch = Join-Path $menu "VERGIL.$($tx.transactionId).lnk"
+                Assert-True ($tx.shellStarted -and !$tx.committed -and $tx.phase -eq 'StageMovedToTarget') 'Unexpected interruption journal.'
+                $published = $phase -eq 'ShortcutChanged'
+                Assert-True ((Test-Path $path) -eq $published -and (Test-Path $scratch) -ne $published) 'Unexpected rename state.'
+                $artifact = if ($published) { $path } else { $scratch }
+                Assert-ShortcutDescriptor $artifact
+                $expected = if ($phase -eq 'ShortcutCreated') { '' } else { $tx.shell.after }
+                Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($artifact)) -ceq $expected) 'Unexpected shortcut bytes.'
+                if ($phase -eq 'ShortcutPrepared') {
+                    # Model a process exit with only a journal-confirmed prefix on disk.
+                    [IO.File]::WriteAllBytes($scratch, [Convert]::FromBase64String($expected)[0..16])
+                    $rec = Invoke-VergilUninstallDeploymentRecovery $pf $state
+                } else { $rec = Invoke-VergilDeploymentRecovery $pf $state }
+                Assert-True ($rec.Action -eq 'RolledBackIncompleteFreshInstall' -and !(Test-Path $target) -and !(Test-Path $journal) -and !(Test-Path $scratch) -and !(Test-Path $path)) 'Incomplete fresh rollback.'
+            }
+
+            [void](Invoke-VergilStagedInstall @install)
+            Assert-ShortcutDescriptor $path
+            $wsh = New-Object -ComObject WScript.Shell
+            $old = $wsh.CreateShortcut($path)
+            Assert-True ($old.TargetPath -ieq $exe -and $old.WorkingDirectory -ieq $target -and $old.IconLocation -match 'vergil\.ico,\s*0$' -and $old.Description -like '*0.1.0-alpha*') 'Shortcut properties changed.'
+            $icon = Join-Path $target 'Assets\vergil.ico'
+            [IO.File]::WriteAllBytes($path, [VergilInstallNative]::CreateShortcutBytes($exe, $target, $icon, 'Previously verified shortcut'))
+            # A different, strictly acceptable destination DACL detects ReplaceFile DACL merging.
+            $provisionedSddl = (Get-Acl -LiteralPath $path).Sddl
+            $oldAcl = Get-Acl -LiteralPath $path
+            $oldAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-11'), 'Read', 'Allow'))
+            Set-Acl -LiteralPath $path -AclObject $oldAcl
+            Assert-True ((Get-Acl -LiteralPath $path).Sddl -cne $provisionedSddl) 'Replacement control requires a distinct destination DACL.'
+            Test-VergilStrictAclAndOwnership $path $false
+            $previous = [Convert]::ToBase64String([IO.File]::ReadAllBytes($path))
+            # Deny delete sharing on the verified destination. A failed rename
+            # must leave its bytes intact and roll back the completed scratch.
+            $locked = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+            try {
+                [void](Assert-Throws { Invoke-VergilStagedInstall @install } 'Shortcut rename failed.*restored and verified')
+                Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $previous) 'Failed rename changed canonical bytes.'
+                Assert-True (!(Test-Path $journal) -and [IO.Directory]::GetFiles($menu).Count -eq 2 -and (Test-Path $probe)) 'Failed replacement left transaction artifacts.'
+            } finally { $locked.Dispose() }
+            [void](Assert-Throws { Invoke-VergilStagedInstall @install -InterruptAfterPhase ShortcutChanged } 'SIMULATED_INTERRUPTION')
+            Assert-ShortcutDescriptor $path
+            $tx = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+            Assert-True ($tx.shell.before -ceq $previous -and $tx.shell.after -cne $previous -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $tx.shell.after) 'Replacement bytes mismatch.'
+
+            # Same-target edits and unrelated targets must both survive refused recovery.
+            foreach ($other in @($exe,(Join-Path $root 'unrelated.exe'))) {
+                [IO.File]::WriteAllBytes($path, [VergilInstallNative]::CreateShortcutBytes($other, $target, $icon, 'External change'))
+                $hash = (Get-FileHash $path).Hash
+                [void](Assert-Throws { Invoke-VergilUninstallDeploymentRecovery $pf $state } 'changed since transaction began|unrelated target')
+                Assert-True ((Test-Path $journal) -and (Get-FileHash $path).Hash -eq $hash) 'Recovery consumed conflicting state.'
+            }
+            [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($tx.shell.after))
+            [void](Invoke-VergilUninstallDeploymentRecovery $pf $state)
+            Assert-ShortcutDescriptor $path
+            Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $previous -and !(Test-Path $journal)) 'Upgrade rollback failed.'
+            [void](Assert-Throws { Invoke-VergilSafeUninstall @remove -InterruptAfterPhase ShortcutChanged } 'SIMULATED_INTERRUPTION')
+            Assert-True (!(Test-Path $path)) 'Interrupted uninstall failed to remove shortcut.'
+            [void](Invoke-VergilUninstallDeploymentRecovery $pf $state)
+            Assert-ShortcutDescriptor $path
+            Assert-True ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -ceq $previous -and !(Test-Path $journal)) 'Uninstall rollback failed.'
+            [void](Invoke-VergilSafeUninstall @remove)
+            Assert-True (!(Test-Path $path) -and !(Test-Path $journal) -and (Get-Acl -LiteralPath $menu).Sddl -ceq $menuSddl) 'Incomplete uninstall or modified parent DACL.'
+        } finally { Remove-DisposableRoot $root }
+    }
+} else { Write-Host 'SKIP [014D-F01] Trusted-owner NTFS acceptance requires an elevated token.' }
+
 Invoke-TestCase '013F Interrupted inventory publication recovers only recorded bytes' {
     foreach ($engine in @('install','uninstall')) {
         foreach ($phase in @('BeforeInventoryCreate','BeforeInventoryRename','Staging')) {
