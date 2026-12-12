@@ -801,7 +801,7 @@ Invoke-TestCase 'V-30.2 Documentation and scripts match actual deployment layout
     Assert-True ($readme -notmatch 'copies `Desktop\\` to `C:\\Program Files\\VERGIL\\Desktop\\`') 'README must not describe outdated VERGIL\Desktop layout.'
     Assert-True ($readme -match 'flattens `Desktop\\` directly into `C:\\Program Files\\VERGIL\\`') 'README must document flattened Desktop deployment layout.'
     Assert-True ($readme -match 'External network traffic DOES occur') 'README must accurately disclose network activity for Windows operations.'
-    Assert-True ($readme -match 'versioned schema v7' -and $readme -match 'SQLite WAL v7') 'README must document SQLite schema v7.'
+    Assert-True ($readme -match 'WAL mode and schema version 8') 'README must document SQLite WAL mode and schema version 8.'
     Assert-True ($readme -notmatch 'schema v5|WAL v5') 'README must not contain outdated SQLite schema v5 references.'
 
     $uninst = Get-Content -LiteralPath $uninstallScript -Raw -Encoding UTF8

@@ -733,7 +733,7 @@ export const EN_TRANSLATIONS = {
   'settings.about.vibeTitle': 'Development Note',
   'settings.about.vibeBody': 'VERGIL was developed through AI-assisted vibe coding for the Boolean AI Web Developer educational project — iteratively designed with Stitch, implemented and verified with Antigravity / Gemini, and validated with structured security guardrails and automated regression testing.',
   'settings.about.noticesTitle': 'Third-Party Notices',
-  'settings.about.noticesBody': 'Built with open-source and Microsoft components including .NET Runtime (MIT), Microsoft.Data.Sqlite (MIT), Microsoft.Web.WebView2 SDK (Microsoft License), React (MIT), TypeScript (Apache-2.0), Vite (MIT), and Lucide React (ISC). All hardware diagnostics and updates invoke standard Windows APIs, Microsoft Defender, and Microsoft WinGet (App Installer).',
+  'settings.about.noticesBody': 'Built with open-source and Microsoft components including .NET Runtime (MIT), Microsoft.Data.Sqlite (MIT), Microsoft.Web.WebView2 SDK (BSD-3-Clause), React (MIT), TypeScript (Apache-2.0), Vite (MIT), and Lucide React (ISC). All hardware diagnostics and updates invoke standard Windows APIs, Microsoft Defender, and Microsoft WinGet (App Installer).',
 
   // Dynamic Notifications (MessageKeys from NotificationService)
   'notif.cpuTemp.title': 'CPU temperature threshold reached',
@@ -1581,7 +1581,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'settings.about.vibeTitle': 'Nota sullo Sviluppo',
   'settings.about.vibeBody': 'VERGIL è stato sviluppato tramite vibe coding assistito da AI per il progetto educativo Boolean AI Web Developer — progettato iterativamente con Stitch, implementato e verificato con Antigravity / Gemini, e validato con controlli di sicurezza strutturati e test di regressione automatici.',
   'settings.about.noticesTitle': 'Avvisi di Terze Parti',
-  'settings.about.noticesBody': 'Realizzato con componenti open-source e Microsoft tra cui .NET Runtime (MIT), Microsoft.Data.Sqlite (MIT), Microsoft.Web.WebView2 SDK (Licenza Microsoft), React (MIT), TypeScript (Apache-2.0), Vite (MIT) e Lucide React (ISC). La diagnostica e gli aggiornamenti invocano esclusivamente API Windows standard, Microsoft Defender e Microsoft WinGet (App Installer).',
+  'settings.about.noticesBody': 'Realizzato con componenti open-source e Microsoft tra cui .NET Runtime (MIT), Microsoft.Data.Sqlite (MIT), Microsoft.Web.WebView2 SDK (BSD-3-Clause), React (MIT), TypeScript (Apache-2.0), Vite (MIT) e Lucide React (ISC). La diagnostica e gli aggiornamenti invocano esclusivamente API Windows standard, Microsoft Defender e Microsoft WinGet (App Installer).',
 
   // Dynamic Notifications (MessageKeys from NotificationService)
   'notif.cpuTemp.title': 'Soglia temperatura CPU raggiunta',
