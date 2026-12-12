@@ -1,0 +1,1450 @@
+diff --git a/scripts/Install-Vergil.ps1 b/scripts/Install-Vergil.ps1
+index c043b2c..9bb78a8 100644
+--- a/scripts/Install-Vergil.ps1
++++ b/scripts/Install-Vergil.ps1
+@@ -487,7 +487,7 @@ public static class VergilInstallNative
+             {
+                 throw new InvalidOperationException("Expected regular file but found directory: '" + path + "'.");
+             }
+-            if (!isDir && info.NumberOfLinks > 1)
++            if (!isDir && info.NumberOfLinks != 1)
+             {
+                 throw new InvalidOperationException("Unexpected hard-linked file rejected (links=" + info.NumberOfLinks + "): '" + path + "'.");
+             }
+@@ -604,7 +604,7 @@ public static class VergilInstallNative
+             {
+                 throw new InvalidOperationException("Expected regular file but found directory: '" + path + "'.");
+             }
+-            if (!isDir && info.NumberOfLinks > 1)
++            if (!isDir && info.NumberOfLinks != 1)
+             {
+                 throw new InvalidOperationException("Unexpected hard-linked file rejected (links=" + info.NumberOfLinks + "): '" + path + "'.");
+             }
+diff --git a/src/Vergil.Elevated/BootstrapTokenReader.cs b/src/Vergil.Elevated/BootstrapTokenReader.cs
+index c820d87..e15abf5 100644
+--- a/src/Vergil.Elevated/BootstrapTokenReader.cs
++++ b/src/Vergil.Elevated/BootstrapTokenReader.cs
+@@ -75,8 +75,12 @@ internal static class BootstrapTokenReader
+             return new BootstrapTokenReadResult(false, null, BootstrapTokenReadFailure.InvalidPath, "Token path is malformed.");
+         }
+ 
+-        if (!fullTokenPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+-            || !fullTokenPath.Contains(@"\VERGIL\ipc\token-", StringComparison.OrdinalIgnoreCase)
++        if (tokenFilePath.Length < 3 || !char.IsAsciiLetter(tokenFilePath[0]) || tokenFilePath[1] != ':'
++            || tokenFilePath[2] != '\\' || tokenFilePath.AsSpan(2).Contains(':')
++            || !string.Equals(tokenFilePath, fullTokenPath, StringComparison.OrdinalIgnoreCase)
++            || !Path.GetFileName(fullTokenPath).StartsWith("token-", StringComparison.OrdinalIgnoreCase)
++            || Path.GetDirectoryName(fullTokenPath)?.EndsWith(@"\VERGIL\ipc", StringComparison.OrdinalIgnoreCase) != true
++            || !fullTokenPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+             || HasReparsePointInParentChain(fullTokenPath))
+         {
+             return new BootstrapTokenReadResult(false, null, BootstrapTokenReadFailure.InvalidPath, "Token path shape or parent chain failed validation.");
+diff --git a/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs b/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
+index bb6baba..c42bc4b 100644
+--- a/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
++++ b/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
+@@ -137,7 +137,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+                 "VERGIL",
+                 "servicing")
+             : servicingLogDirectory;
+-        _externalServicingActiveCheck = externalServicingActiveCheck ?? IsExternalWindowsServicingRunning;
++        _externalServicingActiveCheck = externalServicingActiveCheck ?? (() => IsExternalWindowsServicingRunning(Process.GetProcessesByName));
+         _ = defenderStatusCheck; // Retained parameter for test/source compatibility; elevated Defender actions are withheld (V-06).
+         _directoryProtector = directoryProtector ?? new WindowsServicingOutputDirectoryProtector();
+         _applyRestrictiveCaptureFileAcl = applyRestrictiveCaptureFileAcl;
+@@ -207,10 +207,21 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+                     $"Another elevated operation ('{_activeJob.Operation}') is already running. Wait for it to finish before starting another operation.");
+             }
+ 
+-            if (isServicing && _externalServicingActiveCheck())
++            if (isServicing)
+             {
+-                throw PreExecutionRejectionMarker.Create(
+-                    "Another Windows servicing process (sfc.exe or dism.exe) is currently active on this system. Wait for it to complete before starting a new servicing operation.");
++                bool active;
++                try
++                {
++                    active = _externalServicingActiveCheck();
++                }
++                catch (Exception ex)
++                {
++                    throw PreExecutionRejectionMarker.Create(
++                        "Unable to enumerate SFC and DISM processes. No servicing operation was started. Retry when process enumeration is available.", ex);
++                }
++                if (active)
++                    throw PreExecutionRejectionMarker.Create(
++                        "Another Windows servicing process (sfc.exe or dism.exe) is currently active on this system. Wait for it to complete before starting a new servicing operation.");
+             }
+ 
+             _activeJob = state;
+@@ -980,22 +991,14 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+         }
+     }
+ 
+-    private static bool IsExternalWindowsServicingRunning()
++    internal static bool IsExternalWindowsServicingRunning(Func<string, Process[]> enumerate)
+     {
+-        try
+-        {
+-            if (Process.GetProcessesByName("sfc").Length > 0)
+-            {
+-                return true;
+-            }
+-            if (Process.GetProcessesByName("dism").Length > 0)
+-            {
+-                return true;
+-            }
+-        }
+-        catch
++        foreach (string name in new[] { "sfc", "dism" })
+         {
+-            // Process enumeration best-effort.
++            Process[] processes = enumerate(name);
++            foreach (Process process in processes)
++                process.Dispose();
++            if (processes.Length > 0) return true;
+         }
+         return false;
+     }
+diff --git a/src/Vergil.Infrastructure/Privilege/BootstrapTokenStore.cs b/src/Vergil.Infrastructure/Privilege/BootstrapTokenStore.cs
+index 9f4c72b..677d5db 100644
+--- a/src/Vergil.Infrastructure/Privilege/BootstrapTokenStore.cs
++++ b/src/Vergil.Infrastructure/Privilege/BootstrapTokenStore.cs
+@@ -6,6 +6,7 @@ using System.Security.Principal;
+ using System.Text;
+ using Microsoft.Win32.SafeHandles;
+ using Vergil.Core.Privilege;
++using static Vergil.Infrastructure.Privilege.WindowsFileMetadata;
+ 
+ namespace Vergil.Infrastructure.Privilege;
+ 
+@@ -130,7 +131,7 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
+             // Atomic creation with restrictive DACL in place BEFORE writing token bytes.
+             IntPtr rawHandle = CreateFileW(
+                 tokenPath,
+-                GenericWrite | FileReadAttributes,
++                GenericWrite | FileReadAttributes | DeleteAccess,
+                 FileShareRead,
+                 ref sa,
+                 CreateNew,
+@@ -145,36 +146,8 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
+ 
+             using var safeHandle = new SafeFileHandle(rawHandle, ownsHandle: true);
+ 
+-            if (GetFileType(safeHandle.DangerousGetHandle()) != FileTypeDisk)
+-            {
+-                throw new InvalidOperationException("Bootstrap token target resolved to a non-disk object.");
+-            }
+-
+-            if (!GetFileInformationByHandle(safeHandle.DangerousGetHandle(), out ByHandleFileInformation info))
+-            {
+-                int err = Marshal.GetLastWin32Error();
+-                throw new Win32Exception(err, $"Unable to query bootstrap token object identity (Win32 error {err}).");
+-            }
+-
+-            if ((info.dwFileAttributes & (FileAttributeReparsePoint | FileAttributeDirectory)) != 0 || info.nNumberOfLinks != 1)
+-            {
+-                throw new InvalidOperationException("Bootstrap token creation produced an unexpected filesystem object.");
+-            }
+-
+-            using (var stream = new FileStream(safeHandle, FileAccess.Write, bufferSize: 128, isAsync: false))
+-            {
+-                stream.Write(tokenBytes, 0, tokenBytes.Length);
+-                stream.Flush(flushToDisk: true);
+-            }
+-
+-            ulong fileIndex = ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+-            return new BootstrapTokenArtifact(tokenPath, new FileObjectIdentity(info.dwVolumeSerialNumber, fileIndex));
+-        }
+-        catch
+-        {
+-            // Never leave an unverified partial artifact behind; wipe token bytes in memory.
+-            Array.Clear(tokenBytes, 0, tokenBytes.Length);
+-            throw;
++            return CompleteCreation(tokenPath, safeHandle, tokenBytes, InspectCreatedToken,
++                (handle, bytes) => RandomAccess.Write(handle, bytes, 0), RandomAccess.FlushToDisk);
+         }
+         finally
+         {
+@@ -183,6 +156,36 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
+         }
+     }
+ 
++    internal static BootstrapTokenArtifact CompleteCreation(string path, SafeFileHandle handle, byte[] bytes,
++        Func<SafeFileHandle, FileObjectIdentity> inspect, Action<SafeFileHandle, byte[]> write, Action<SafeFileHandle> flush)
++    {
++        try
++        {
++            var artifact = new BootstrapTokenArtifact(path, inspect(handle));
++            write(handle, bytes);
++            flush(handle);
++            return artifact;
++        }
++        catch (Exception creationError)
++        {
++            var cleanup = MarkForDeletion(handle);
++            if (!cleanup.Cleaned)
++                throw new IOException($"{creationError.Message} Partial bootstrap token cleanup failed: {cleanup.Error}", creationError);
++            throw;
++        }
++    }
++
++    private static FileObjectIdentity InspectCreatedToken(SafeFileHandle handle)
++    {
++        if (GetFileType(handle.DangerousGetHandle()) != FileTypeDisk)
++            throw new InvalidOperationException("Bootstrap token target resolved to a non-disk object.");
++        if (!GetFileInformationByHandle(handle, out ByHandleFileInformation info))
++            throw new Win32Exception(Marshal.GetLastWin32Error(), "Unable to query created bootstrap token identity.");
++        if ((info.dwFileAttributes & (FileAttributeReparsePoint | FileAttributeDirectory)) != 0 || info.nNumberOfLinks != 1)
++            throw new InvalidOperationException("Bootstrap token creation produced an unexpected filesystem object.");
++        return new FileObjectIdentity(info.dwVolumeSerialNumber, ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow);
++    }
++
+     public BootstrapTokenCleanupResult CleanupTokenFile(BootstrapTokenArtifact artifact)
+     {
+         if (artifact is null || string.IsNullOrWhiteSpace(artifact.FilePath))
+@@ -217,7 +220,7 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
+                 return new BootstrapTokenCleanupResult(false, false, "Cleanup refused: target is not a regular disk file.");
+             }
+ 
+-            if (!GetFileInformationByHandle(safeHandle.DangerousGetHandle(), out ByHandleFileInformation info))
++            if (!GetFileInformationByHandle(safeHandle, out ByHandleFileInformation info))
+             {
+                 int err = Marshal.GetLastWin32Error();
+                 return new BootstrapTokenCleanupResult(false, false, $"Cleanup refused: unable to query file identity (Win32 error {err}).");
+@@ -240,18 +243,7 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
+                 return new BootstrapTokenCleanupResult(false, false, "Cleanup refused: filesystem object identity changed since creation.");
+             }
+ 
+-            var disposition = new FileDispositionInfo { DeleteFile = true };
+-            if (!SetFileInformationByHandle(
+-                    safeHandle.DangerousGetHandle(),
+-                    FileDispositionInfoClass,
+-                    ref disposition,
+-                    (uint)Marshal.SizeOf<FileDispositionInfo>()))
+-            {
+-                int err = Marshal.GetLastWin32Error();
+-                return new BootstrapTokenCleanupResult(false, false, $"Handle-bound token deletion failed (Win32 error {err}).");
+-            }
+-
+-            return new BootstrapTokenCleanupResult(true, FileWasMissing: false);
++            return MarkForDeletion(safeHandle);
+         }
+         catch (Exception ex)
+         {
+@@ -259,6 +251,14 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
+         }
+     }
+ 
++    private static BootstrapTokenCleanupResult MarkForDeletion(SafeFileHandle handle)
++    {
++        var disposition = new FileDispositionInfo { DeleteFile = true };
++        if (!SetFileInformationByHandle(handle, FileDispositionInfoClass, ref disposition, (uint)Marshal.SizeOf<FileDispositionInfo>()))
++            return new(false, false, $"Handle-bound token deletion failed (Win32 error {Marshal.GetLastWin32Error()}).");
++        return new(true, false);
++    }
++
+     private static void EnsureProtectedTokenDirectory(string directory, SecurityIdentifier userSid)
+     {
+         if (HasReparsePointInExistingChain(directory))
+@@ -349,25 +349,10 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
+         public bool bInheritHandle;
+     }
+ 
+-    [StructLayout(LayoutKind.Sequential)]
+-    private struct ByHandleFileInformation
+-    {
+-        public uint dwFileAttributes;
+-        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+-        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+-        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+-        public uint dwVolumeSerialNumber;
+-        public uint nFileSizeHigh;
+-        public uint nFileSizeLow;
+-        public uint nNumberOfLinks;
+-        public uint nFileIndexHigh;
+-        public uint nFileIndexLow;
+-    }
+-
+     [StructLayout(LayoutKind.Sequential)]
+     private struct FileDispositionInfo
+     {
+-        [MarshalAs(UnmanagedType.Bool)]
++        [MarshalAs(UnmanagedType.U1)]
+         public bool DeleteFile;
+     }
+ 
+@@ -397,16 +382,11 @@ public sealed class WindowsBootstrapTokenStore : IBootstrapTokenStore
+     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+     private static extern uint GetFileType(IntPtr hFile);
+ 
+-    [DllImport("kernel32.dll", SetLastError = true)]
+-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+-    [return: MarshalAs(UnmanagedType.Bool)]
+-    private static extern bool GetFileInformationByHandle(IntPtr hFile, out ByHandleFileInformation lpFileInformation);
+-
+     [DllImport("kernel32.dll", SetLastError = true)]
+     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+     [return: MarshalAs(UnmanagedType.Bool)]
+     private static extern bool SetFileInformationByHandle(
+-        IntPtr hFile,
++        SafeFileHandle hFile,
+         int fileInformationClass,
+         ref FileDispositionInfo lpFileInformation,
+         uint dwBufferSize);
+diff --git a/src/Vergil.Infrastructure/Privilege/ElevatedHelperClient.cs b/src/Vergil.Infrastructure/Privilege/ElevatedHelperClient.cs
+index b8a1db8..a26beff 100644
+--- a/src/Vergil.Infrastructure/Privilege/ElevatedHelperClient.cs
++++ b/src/Vergil.Infrastructure/Privilege/ElevatedHelperClient.cs
+@@ -711,7 +711,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
+             $"Requesting controlled administrative elevation via Vergil.Launcher (scope: {scopeCliToken}) for {purposeLabel}.",
+             ActivityResult.Info);
+ 
+-        string args = $"--pipe \"{generatedPipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenArtifact.FilePath}\" --scope {scopeCliToken}";
++        string args = $"--pipe \"{generatedPipeName}\" --caller-pid {callerPid} --caller-sid \"{callerSid}\" --token-file \"{tokenArtifact.FilePath}\" --token-id {tokenArtifact.Identity.ToCliToken()} --scope {scopeCliToken}";
+         ElevatedLaunchResult launch = _launcher.LaunchElevated(trustCheck.ResolvedExecutablePath, args);
+ 
+         if (launch.Outcome == ElevatedLaunchOutcome.DeniedByUser)
+@@ -993,6 +993,8 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
+         114 => "launcher worker wait failed",
+         115 => "launcher worker exit code query failed",
+         116 => "launcher caller desktop identity verification failed",
++        117 => "launcher job assignment failed, worker never resumed and termination could not be confirmed",
++        118 => "launcher thread resumption failed and worker termination could not be confirmed",
+         _ => "unexpected helper exit"
+     };
+ 
+diff --git a/src/Vergil.Infrastructure/Privilege/TrustedDeploymentValidator.cs b/src/Vergil.Infrastructure/Privilege/TrustedDeploymentValidator.cs
+index e7d15a2..f29e727 100644
+--- a/src/Vergil.Infrastructure/Privilege/TrustedDeploymentValidator.cs
++++ b/src/Vergil.Infrastructure/Privilege/TrustedDeploymentValidator.cs
+@@ -245,12 +245,15 @@ public sealed class TrustedDeploymentValidator : ITrustedDeploymentPolicy, ILaun
+ 
+             foreach (string depFile in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+             {
+-                if ((File.GetAttributes(depFile) & FileAttributes.ReparsePoint) != 0)
++                using var handle = WindowsFileMetadata.OpenForInspection(depFile);
++                if (handle.IsInvalid || !WindowsFileMetadata.GetFileInformationByHandle(handle, out var info)
++                    || (info.dwFileAttributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0
++                    || info.nNumberOfLinks != 1)
+                 {
+                     return new TrustedDeploymentCheckResult(
+                         false,
+                         fullPath,
+-                        $"Elevation blocked: deployed file '{Path.GetRelativePath(directory, depFile)}' is a reparse point.");
++                        $"Elevation blocked: deployed file '{Path.GetRelativePath(directory, depFile)}' could not be verified as a single-link regular file.");
+                 }
+ 
+                 if (!HasTrustedSecurityDescriptor(depFile, SecurityDescriptorScope.ApplicationOwned, out string? fileDetail))
+diff --git a/src/Vergil.Infrastructure/Privilege/WindowsFileMetadata.cs b/src/Vergil.Infrastructure/Privilege/WindowsFileMetadata.cs
+new file mode 100644
+index 0000000..3fb532b
+--- /dev/null
++++ b/src/Vergil.Infrastructure/Privilege/WindowsFileMetadata.cs
+@@ -0,0 +1,36 @@
++using System.Runtime.InteropServices;
++using Microsoft.Win32.SafeHandles;
++
++namespace Vergil.Infrastructure.Privilege;
++
++internal static class WindowsFileMetadata
++{
++    [StructLayout(LayoutKind.Sequential)]
++    internal struct ByHandleFileInformation
++    {
++        public uint dwFileAttributes;
++        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
++        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
++        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
++        public uint dwVolumeSerialNumber;
++        public uint nFileSizeHigh;
++        public uint nFileSizeLow;
++        public uint nNumberOfLinks;
++        public uint nFileIndexHigh;
++        public uint nFileIndexLow;
++    }
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    internal static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out ByHandleFileInformation lpFileInformation);
++
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
++        IntPtr security, uint disposition, uint flags, IntPtr template);
++
++    internal static SafeFileHandle OpenForInspection(string path) =>
++        CreateFileW(path, 0x80 /* FILE_READ_ATTRIBUTES */, FileShare.Read, IntPtr.Zero,
++            3 /* OPEN_EXISTING */, 0x00200000 /* FILE_FLAG_OPEN_REPARSE_POINT */, IntPtr.Zero);
++}
+diff --git a/src/Vergil.Launcher/LauncherSecurity.cpp b/src/Vergil.Launcher/LauncherSecurity.cpp
+index 60345e7..4bef3f6 100644
+--- a/src/Vergil.Launcher/LauncherSecurity.cpp
++++ b/src/Vergil.Launcher/LauncherSecurity.cpp
+@@ -44,10 +44,10 @@ namespace vergil::launcher
+ 
+         constexpr DWORD kMaxBootstrapTokenFileBytes = 128;
+ 
+-        bool GetKnownFolderString(REFKNOWNFOLDERID folderId, std::wstring& out)
++        bool GetKnownFolderString(REFKNOWNFOLDERID folderId, std::wstring& out, HANDLE userToken = nullptr)
+         {
+             PWSTR raw = nullptr;
+-            HRESULT hr = SHGetKnownFolderPath(folderId, KF_FLAG_DONT_VERIFY | KF_FLAG_NO_ALIAS, nullptr, &raw);
++            HRESULT hr = SHGetKnownFolderPath(folderId, KF_FLAG_DONT_VERIFY | KF_FLAG_NO_ALIAS, userToken, &raw);
+             if (FAILED(hr) || raw == nullptr || raw[0] == L'\0')
+             {
+                 if (raw != nullptr)
+@@ -72,20 +72,6 @@ namespace vergil::launcher
+             return a.size() == b.size() && _wcsicmp(a.c_str(), b.c_str()) == 0;
+         }
+ 
+-        bool ContainsIgnoreCase(const std::wstring& haystack, const std::wstring& needle)
+-        {
+-            if (needle.empty() || needle.size() > haystack.size())
+-            {
+-                return false;
+-            }
+-
+-            auto it = std::search(
+-                haystack.begin(), haystack.end(),
+-                needle.begin(), needle.end(),
+-                [](wchar_t c1, wchar_t c2) { return std::towlower(c1) == std::towlower(c2); });
+-            return it != haystack.end();
+-        }
+-
+         bool EndsWithIgnoreCase(const std::wstring& value, const std::wstring& suffix)
+         {
+             if (suffix.size() > value.size())
+@@ -136,18 +122,6 @@ namespace vergil::launcher
+                 || EqualsIgnoreCase(sidStr, kTrustedInstallerSid);
+         }
+ 
+-        bool HasForbiddenControlOrQuoteChars(const std::wstring& s)
+-        {
+-            for (wchar_t c : s)
+-            {
+-                if (c < 0x20 || c == L'"' || c == L'\'' || c == L'`' || c == L'&' || c == L'|' || c == L';' || c == L'<' || c == L'>')
+-                {
+-                    return true;
+-                }
+-            }
+-            return false;
+-        }
+-
+         bool IsValidPipeName(const std::wstring& pipeName)
+         {
+             const std::wstring prefix = L"vergil-elevated-";
+@@ -201,25 +175,17 @@ namespace vergil::launcher
+ 
+         bool IsValidCallerSid(const std::wstring& sidStr)
+         {
+-            if (sidStr.size() < 10 || sidStr.size() > 96 || !StartsWithExact(sidStr, L"S-1-5-"))
+-            {
+-                return false;
+-            }
+-            for (wchar_t c : sidStr)
+-            {
+-                bool ok = (c >= L'0' && c <= L'9') || c == L'S' || c == L'-';
+-                if (!ok)
+-                {
+-                    return false;
+-                }
+-            }
+             PSID parsedSid = nullptr;
+             if (!ConvertStringSidToSidW(sidStr.c_str(), &parsedSid))
+             {
+                 return false;
+             }
++            // The desktop sends WindowsIdentity.User.Value. Require that canonical form,
++            // excluding aliases and any trailing text before forwarding the argument.
++            std::wstring canonical;
++            bool valid = SidToString(parsedSid, canonical) && canonical == sidStr;
+             LocalFree(parsedSid);
+-            return true;
++            return valid;
+         }
+ 
+         bool IsValidTokenFilePath(const std::wstring& path)
+@@ -228,29 +194,29 @@ namespace vergil::launcher
+             {
+                 return false;
+             }
+-            if (HasForbiddenControlOrQuoteChars(path))
+-            {
+-                return false;
+-            }
+             if (!((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'))
+                 || path[1] != L':'
+                 || path[2] != L'\\')
+             {
+                 return false;
+             }
+-            if (path.find(L'/') != std::wstring::npos || path.find(L"..") != std::wstring::npos)
++            // Validate DOS path components before any API can normalize traversal or aliases.
++            for (size_t start = 3; start < path.size(); )
+             {
+-                return false;
+-            }
+-            if (!ContainsIgnoreCase(path, L"\\VERGIL\\ipc\\token-"))
+-            {
+-                return false;
+-            }
+-            if (!EndsWithIgnoreCase(path, L".tmp"))
+-            {
+-                return false;
++                size_t end = path.find(L'\\', start);
++                std::wstring component = path.substr(start, end - start);
++                if (component.empty() || component.back() == L'.' || component.back() == L' '
++                    || component.find_first_of(L":/\"<>|?*") != std::wstring::npos
++                    || std::any_of(component.begin(), component.end(), [](wchar_t c) { return c < 32; }))
++                    return false;
++                if (end == std::wstring::npos)
++                {
++                    return EndsWithIgnoreCase(path.substr(0, start), L"\\VERGIL\\ipc\\")
++                        && _wcsnicmp(component.c_str(), L"token-", 6) == 0 && EndsWithIgnoreCase(component, L".tmp");
++                }
++                start = end + 1;
+             }
+-            return true;
++            return false;
+         }
+ 
+         bool IsValidSessionScope(const std::wstring& scope)
+@@ -486,6 +452,13 @@ namespace vergil::launcher
+             return false;
+         }
+ 
++        if (!isDirectory && info.nNumberOfLinks != 1)
++        {
++            CloseHandle(h);
++            error = L"Protected file must have exactly one hard link: " + existingPath;
++            return false;
++        }
++
+         wchar_t finalBuf[1024]{};
+         DWORD len = GetFinalPathNameByHandleW(h, finalBuf, static_cast<DWORD>(std::size(finalBuf)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+         CloseHandle(h);
+@@ -837,10 +810,10 @@ namespace vergil::launcher
+         ValidatedWorkerArgs& out,
+         std::wstring& error)
+     {
+-        // Expect exact argv layout: argv[0] + 5 key-value pairs = 11 entries.
+-        if (argc != 11 || argv == nullptr)
++        // Expect exact argv layout: argv[0] + 6 key-value pairs = 13 entries.
++        if (argc != 13 || argv == nullptr)
+         {
+-            error = L"Invalid argument count: expected exact 5 IPC bootstrap parameters.";
++            error = L"Invalid argument count: expected exact 6 IPC bootstrap parameters.";
+             return false;
+         }
+ 
+@@ -848,6 +821,7 @@ namespace vergil::launcher
+         bool hasPid = false;
+         bool hasSid = false;
+         bool hasToken = false;
++        bool hasIdentity = false;
+         bool hasScope = false;
+ 
+         for (int i = 1; i < argc; i += 2)
+@@ -903,6 +877,19 @@ namespace vergil::launcher
+                 out.tokenFilePath = value;
+                 hasToken = true;
+             }
++            else if (flag == L"--token-id")
++            {
++                if (hasIdentity || value.size() != 25 || value[8] != L':'
++                    || value.substr(0, 8).find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos
++                    || value.substr(9).find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos
++                    || value == L"00000000:0000000000000000")
++                {
++                    error = L"Invalid or duplicate --token-id argument.";
++                    return false;
++                }
++                out.tokenIdentity = value;
++                hasIdentity = true;
++            }
+             else if (flag == L"--scope")
+             {
+                 if (hasScope || !IsValidSessionScope(value))
+@@ -920,7 +907,7 @@ namespace vergil::launcher
+             }
+         }
+ 
+-        if (!hasPipe || !hasPid || !hasSid || !hasToken || !hasScope)
++        if (!hasPipe || !hasPid || !hasSid || !hasToken || !hasIdentity || !hasScope)
+         {
+             error = L"Missing required IPC bootstrap arguments.";
+             return false;
+@@ -932,48 +919,50 @@ namespace vergil::launcher
+             + L" --caller-pid " + out.callerPid
+             + L" --caller-sid " + out.callerSid
+             + L" --token-file \"" + out.tokenFilePath + L"\""
+-            + L" --scope " + out.scope;
++            + L" --scope " + out.scope + L" --token-id " + out.tokenIdentity;
+ 
+         return true;
+     }
+ 
+     std::wstring BuildFinalWorkerCommandLine(
+-        const std::wstring& fixedWorkerExe,
+         const ValidatedWorkerArgs& args,
+-        uint64_t callerCreationTime100ns,
+-        const std::wstring& tokenIdentityArg)
++        uint64_t callerCreationTime100ns)
+     {
+-        return L"\"" + fixedWorkerExe + L"\" "
+-            + L"--pipe " + args.pipeName
+-            + L" --caller-pid " + args.callerPid
+-            + L" --caller-sid " + args.callerSid
+-            + L" --token-file \"" + args.tokenFilePath + L"\""
+-            + L" --scope " + args.scope
+-            + L" --caller-ctime " + std::to_wstring(callerCreationTime100ns)
+-            + L" --token-id " + tokenIdentityArg;
++        return args.commandLine + L" --caller-ctime " + std::to_wstring(callerCreationTime100ns);
+     }
+ 
+-    bool VerifyAndIdentifyBootstrapTokenFile(
++    bool VerifyBootstrapTokenFile(
+         const std::wstring& tokenFilePath,
+         const std::wstring& expectedCallerSid,
+-        std::wstring& outTokenIdentityArg,
++        const std::wstring& expectedIdentity,
++        const std::wstring& callerLocalAppData,
+         std::wstring& error)
+     {
+-        outTokenIdentityArg.clear();
+-        if (!IsValidTokenFilePath(tokenFilePath))
++        if (callerLocalAppData.empty() || !IsValidTokenFilePath(tokenFilePath))
+         {
+             error = L"Bootstrap token path failed shape validation.";
+             return false;
+         }
+ 
+-        if (HasReparsePointInPath(tokenFilePath))
++        size_t separator = tokenFilePath.find_last_of(L'\\');
++        std::wstring directory = callerLocalAppData;
++        if (directory.back() != L'\\') directory += L'\\';
++        directory += L"VERGIL\\ipc";
++        if (!EqualsIgnoreCase(tokenFilePath.substr(0, separator), directory))
++        {
++            error = L"Bootstrap token is outside the caller's IPC directory.";
++            return false;
++        }
++        // Open through the authenticated directory spelling, including on case-sensitive directories.
++        std::wstring scopedPath = directory + tokenFilePath.substr(separator);
++        if (HasReparsePointInPath(scopedPath))
+         {
+             error = L"Bootstrap token path or parent directory contains a reparse point.";
+             return false;
+         }
+ 
+         HANDLE h = CreateFileW(
+-            tokenFilePath.c_str(),
++            scopedPath.c_str(),
+             FILE_READ_ATTRIBUTES | READ_CONTROL,
+             FILE_SHARE_READ,
+             nullptr,
+@@ -1034,7 +1023,7 @@ namespace vergil::launcher
+         }
+ 
+         std::wstring canonical = StripExtendedPrefix(std::wstring(finalBuf, len));
+-        if (!EqualsIgnoreCase(canonical, StripExtendedPrefix(tokenFilePath)))
++        if (!EqualsIgnoreCase(canonical, scopedPath))
+         {
+             CloseHandle(h);
+             error = L"Bootstrap token handle canonical path mismatch.";
+@@ -1130,7 +1119,11 @@ namespace vergil::launcher
+         uint64_t fileIndex = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+         wchar_t idBuf[32]{};
+         swprintf_s(idBuf, std::size(idBuf), L"%08x:%016llx", info.dwVolumeSerialNumber, static_cast<unsigned long long>(fileIndex));
+-        outTokenIdentityArg.assign(idBuf);
++        if (!EqualsIgnoreCase(expectedIdentity, idBuf))
++        {
++            error = L"Bootstrap token filesystem identity changed since creation.";
++            return false;
++        }
+         return true;
+     }
+ 
+@@ -1140,6 +1133,7 @@ namespace vergil::launcher
+         const std::wstring& expectedDesktopExePath,
+         bool requireTrustedDesktopAcl,
+         uint64_t& outCreationTime100ns,
++        std::wstring& callerLocalAppData,
+         std::wstring& error)
+     {
+         outCreationTime100ns = 0;
+@@ -1205,7 +1199,7 @@ namespace vergil::launcher
+         }
+ 
+         HANDLE hToken = nullptr;
+-        if (!OpenProcessToken(hCaller, TOKEN_QUERY, &hToken) || hToken == nullptr)
++        if (!OpenProcessToken(hCaller, TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE, &hToken) || hToken == nullptr)
+         {
+             CloseHandle(hCaller);
+             error = L"Unable to open caller process token.";
+@@ -1254,8 +1248,14 @@ namespace vergil::launcher
+             return false;
+         }
+ 
++        bool resolved = GetKnownFolderString(FOLDERID_LocalAppData, callerLocalAppData, hToken);
+         CloseHandle(hToken);
+         CloseHandle(hCaller);
++        if (!resolved)
++        {
++            error = L"Unable to resolve the authenticated caller's Local AppData directory.";
++            return false;
++        }
+         outCreationTime100ns = ctime;
+         return true;
+     }
+@@ -1411,36 +1411,34 @@ namespace vergil::launcher
+             return res;
+         }
+ 
+-        // 4. Fail closed if Job Object assignment fails — NEVER resume an uncontained worker!
+-        if (!ops.assignProcessToJob || !ops.assignProcessToJob(job, pi.hProcess))
+-        {
++        auto abortStartup = [&](int failureCode, int unconfirmedCode, const wchar_t* failure) {
+             res.win32Error = GetLastError();
+-            ops.terminateProcess(pi.hProcess, 112);
+-            ops.waitForSingleObject(pi.hProcess, 5000);
++            BOOL requested = ops.terminateProcess(pi.hProcess, failureCode);
++            DWORD terminateError = requested ? ERROR_SUCCESS : GetLastError();
++            // The request may fail if the process has already exited. Always check the handle.
++            DWORD wait = ops.waitForSingleObject(pi.hProcess, 5000);
++            DWORD waitError = wait == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+             ops.closeHandle(pi.hThread);
+             ops.closeHandle(pi.hProcess);
+             ops.closeHandle(job);
+-            res.succeeded = false;
+-            res.exitCode = 112;
+-            res.error = L"Fail-closed: AssignProcessToJobObject failed; suspended worker terminated without resuming.";
++            res.exitCode = wait == WAIT_OBJECT_0 ? failureCode : unconfirmedCode;
++            res.error = failure;
++            if (!requested)
++                res.error += L" TerminateProcess failed with error " + std::to_wstring(terminateError) + L".";
++            if (wait == WAIT_OBJECT_0)
++                res.error += L" Worker exit confirmed.";
++            else
++                res.error += L" Worker termination unconfirmed (wait result " + std::to_wstring(wait)
++                    + L", error " + std::to_wstring(waitError) + L").";
+             return res;
+-        }
++        };
++
++        if (!ops.assignProcessToJob || !ops.assignProcessToJob(job, pi.hProcess))
++            return abortStartup(112, 117, L"Job assignment failed. Worker never resumed.");
+ 
+-        // 5. Fail closed if thread resumption fails — terminate and dispose cleanly.
+         DWORD prevSuspendCount = ops.resumeMainThread ? ops.resumeMainThread(pi.hThread) : static_cast<DWORD>(-1);
+         if (prevSuspendCount == static_cast<DWORD>(-1))
+-        {
+-            res.win32Error = GetLastError();
+-            ops.terminateProcess(pi.hProcess, 113);
+-            ops.waitForSingleObject(pi.hProcess, 5000);
+-            ops.closeHandle(pi.hThread);
+-            ops.closeHandle(pi.hProcess);
+-            ops.closeHandle(job);
+-            res.succeeded = false;
+-            res.exitCode = 113;
+-            res.error = L"Fail-closed: ResumeThread failed; worker terminated.";
+-            return res;
+-        }
++            return abortStartup(113, 118, L"Worker thread resumption failed.");
+ 
+         ops.closeHandle(pi.hThread);
+ 
+diff --git a/src/Vergil.Launcher/LauncherSecurity.h b/src/Vergil.Launcher/LauncherSecurity.h
+index e76827b..9137681 100644
+--- a/src/Vergil.Launcher/LauncherSecurity.h
++++ b/src/Vergil.Launcher/LauncherSecurity.h
+@@ -34,6 +34,7 @@ namespace vergil::launcher
+         DWORD callerPidValue = 0;
+         std::wstring callerSid;
+         std::wstring tokenFilePath;
++        std::wstring tokenIdentity;
+         std::wstring scope;
+         std::wstring commandLine;
+     };
+@@ -103,7 +104,7 @@ namespace vergil::launcher
+     // required self-contained runtime files, and RECURSIVELY every file/subdirectory in Elevated (V-03).
+     bool VerifyProtectedDeployment(const ProtectedPaths& paths, const std::wstring& currentExePath, std::wstring& error);
+ 
+-    // Strictly parses and validates the exact 5 IPC bootstrap arguments (--pipe, --caller-pid, --caller-sid, --token-file, --scope).
++    // Strictly parses and validates the exact 6 IPC bootstrap arguments (--pipe, --caller-pid, --caller-sid, --token-file, --token-id, --scope).
+     bool ValidateAndFormatWorkerArguments(
+         int argc,
+         const wchar_t* const* argv,
+@@ -113,18 +114,17 @@ namespace vergil::launcher
+ 
+     // Appends launcher-verified caller creation time and token object identity to the final worker command line.
+     std::wstring BuildFinalWorkerCommandLine(
+-        const std::wstring& fixedWorkerExe,
+         const ValidatedWorkerArgs& args,
+-        uint64_t callerCreationTime100ns,
+-        const std::wstring& tokenIdentityArg);
++        uint64_t callerCreationTime100ns);
+ 
+     // V-04: Opens the bootstrap token file with FILE_FLAG_OPEN_REPARSE_POINT, verifies type, single-link, bounded size,
+-    // canonical path, owner SID, and restrictive DACL on THAT SAME HANDLE, and outputs <volSerial8>:<fileIndex16>.
++    // canonical path, owner SID, and restrictive DACL on THAT SAME HANDLE, and checks the creation-time identity.
+     // Never deletes the file.
+-    bool VerifyAndIdentifyBootstrapTokenFile(
++    bool VerifyBootstrapTokenFile(
+         const std::wstring& tokenFilePath,
+         const std::wstring& expectedCallerSid,
+-        std::wstring& outTokenIdentityArg,
++        const std::wstring& expectedIdentity,
++        const std::wstring& callerLocalAppData,
+         std::wstring& error);
+ 
+     // V-13: Verifies that callerPid is a live, non-elevated process executing the expected protected desktop binary
+@@ -135,6 +135,7 @@ namespace vergil::launcher
+         const std::wstring& expectedDesktopExePath,
+         bool requireTrustedDesktopAcl,
+         uint64_t& outCreationTime100ns,
++        std::wstring& callerLocalAppData,
+         std::wstring& error);
+ 
+     // Builds a sorted UTF-16 double-NUL-terminated allowlisted environment block using only Windows API-derived system paths
+diff --git a/src/Vergil.Launcher/LauncherTests.cpp b/src/Vergil.Launcher/LauncherTests.cpp
+index 014d9a6..54bd862 100644
+--- a/src/Vergil.Launcher/LauncherTests.cpp
++++ b/src/Vergil.Launcher/LauncherTests.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <aclapi.h>
+ #include <sddl.h>
++#include <shellapi.h>
+ #include <cstdio>
+ #include <filesystem>
+ #include <fstream>
+@@ -166,14 +167,51 @@ namespace
+             L"--caller-pid", L"4242",
+             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
+             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
++            L"--token-id", L"12345678:0123456789abcdef",
+             L"--scope", L"readonly"
+         };
+-        Expect(vergil::launcher::ValidateAndFormatWorkerArguments(11, validArgv, worker, out, err),
+-            "Valid 5-pair IPC arguments with --scope readonly accepted");
++        Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err),
++            "Valid 6-pair IPC arguments with --scope readonly accepted");
+         Expect(out.commandLine.find(L"\"" + worker + L"\"") == 0,
+             "Rebuilt command line always targets fixed worker executable");
+         Expect(out.scope == L"readonly", "Parsed scope matches readonly");
+ 
++        for (const wchar_t* component : {L"O'Brien", L"R & D", L"Jane..Doe"})
++        {
++            std::wstring path = std::wstring(L"C:\\Users\\") + component + L"\\VERGIL\\ipc\\token-abc.tmp";
++            auto saved = validArgv[8];
++            validArgv[8] = path.c_str();
++            bool accepted = vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err);
++            int count = 0;
++            auto command = vergil::launcher::BuildFinalWorkerCommandLine(out, 42);
++            auto parsed = CommandLineToArgvW(command.c_str(), &count);
++            Expect(accepted && parsed && count == 15 && path == parsed[8] && out.tokenIdentity == parsed[12], "Legitimate token path survives argument round trip");
++            if (parsed) LocalFree(parsed);
++            validArgv[8] = saved;
++        }
++        auto originalPath = validArgv[8];
++        for (const wchar_t* unsafe : {L"C:\\VERGIL\\ipc\\token-a.tmp:s.tmp", L"C:\\VERGIL\\ipc\\token-a\\nested.tmp",
++                L"C:\\VERGIL\\ipc\\token-\"a.tmp", L"\\\\server\\VERGIL\\ipc\\token-a.tmp"})
++        {
++            validArgv[8] = unsafe;
++            Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err), "Unsafe token path rejected");
++        }
++        validArgv[8] = originalPath;
++        auto originalId = validArgv[10];
++        validArgv[10] = L"12345678:0123456789abcdeg";
++        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err), "Malformed creation identity rejected");
++        validArgv[10] = originalId;
++        auto originalSid = validArgv[6];
++        for (const wchar_t* account : {L"S-1-5-21-100-200-300-1001", L"S-1-5-21-400-500-600-1103",
++                L"S-1-12-1-110-220-330-4294967295"})
++        {
++            validArgv[6] = account;
++            Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err)
++                && out.callerSid == account, "Windows account SID accepted and forwarded intact");
++        }
++        validArgv[6] = L"BA";
++        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, validArgv, worker, out, err), "SDDL alias rejected on caller wire");
++        validArgv[6] = originalSid;
+         // Scoped maintenance tokens accepted
+         const wchar_t* validMaintArgv[] = {
+             L"Vergil.Launcher.exe",
+@@ -181,9 +219,10 @@ namespace
+             L"--caller-pid", L"4242",
+             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
+             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
++            L"--token-id", L"12345678:0123456789abcdef",
+             L"--scope", L"maint-sfc-scannow"
+         };
+-        Expect(vergil::launcher::ValidateAndFormatWorkerArguments(11, validMaintArgv, worker, out, err),
++        Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validMaintArgv, worker, out, err),
+             "Valid scoped maintenance argument maint-sfc-scannow accepted");
+ 
+         // Reject invalid scope
+@@ -193,13 +232,14 @@ namespace
+             L"--caller-pid", L"4242",
+             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
+             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
++            L"--token-id", L"12345678:0123456789abcdef",
+             L"--scope", L"full-admin-shell"
+         };
+-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, badScopeArgv, worker, out, err),
++        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, badScopeArgv, worker, out, err),
+             "Unauthorized --scope value rejected");
+ 
+-        // Reject missing --scope (legacy 9-arg call)
+-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(9, validArgv, worker, out, err),
++        // Reject missing --scope.
++        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, validArgv, worker, out, err),
+             "Missing --scope parameter rejected");
+ 
+         // Reject arbitrary executable flag
+@@ -209,9 +249,10 @@ namespace
+             L"--caller-pid", L"4242",
+             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
+             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
++            L"--token-id", L"12345678:0123456789abcdef",
+             L"--scope", L"readonly"
+         };
+-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, badFlagArgv, worker, out, err),
++        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, badFlagArgv, worker, out, err),
+             "Unknown --exe flag rejected");
+ 
+         // Reject path traversal in token-file
+@@ -221,9 +262,10 @@ namespace
+             L"--caller-pid", L"4242",
+             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
+             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\..\\token-abcdef123456.tmp",
++            L"--token-id", L"12345678:0123456789abcdef",
+             L"--scope", L"readonly"
+         };
+-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, traversalArgv, worker, out, err),
++        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, traversalArgv, worker, out, err),
+             "Path traversal in --token-file rejected");
+ 
+         // Reject bad pipe prefix
+@@ -233,9 +275,10 @@ namespace
+             L"--caller-pid", L"4242",
+             L"--caller-sid", L"S-1-5-21-3623811015-3361044348-30300820-1013",
+             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
++            L"--token-id", L"12345678:0123456789abcdef",
+             L"--scope", L"readonly"
+         };
+-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, badPipeArgv, worker, out, err),
++        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, badPipeArgv, worker, out, err),
+             "Invalid --pipe prefix rejected");
+ 
+         // Reject malformed SID
+@@ -245,9 +288,10 @@ namespace
+             L"--caller-pid", L"4242",
+             L"--caller-sid", L"S-1-5-INVALID;calc",
+             L"--token-file", L"C:\\Users\\demo\\AppData\\Local\\VERGIL\\ipc\\token-abcdef123456.tmp",
++            L"--token-id", L"12345678:0123456789abcdef",
+             L"--scope", L"readonly"
+         };
+-        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(11, badSidArgv, worker, out, err),
++        Expect(!vergil::launcher::ValidateAndFormatWorkerArguments(13, badSidArgv, worker, out, err),
+             "Malformed --caller-sid rejected");
+     }
+ 
+@@ -266,6 +310,22 @@ namespace
+         Expect(vergil::launcher::HasReparsePointInPath(L"C:\\NonExistentVergilDir_9999\\file.exe"),
+             "Non-existent path fails closed in reparse-point check");
+ 
++        wchar_t dep[MAX_PATH]{};
++        if (GetTempFileNameW(tempDir, L"v13", 0, dep))
++        {
++            Expect(vergil::launcher::VerifyCanonicalPathMatches(dep, dep, false, err), "Single-link dependency accepted");
++            std::wstring alias = std::wstring(dep) + L".alias";
++            bool linked = CreateHardLinkW(alias.c_str(), dep, nullptr) != FALSE;
++            Expect(linked, "Create disposable dependency hard link");
++            if (linked)
++            {
++                Expect(!vergil::launcher::VerifyCanonicalPathMatches(dep, dep, false, err), "Multiply linked dependency rejected");
++                DeleteFileW(alias.c_str());
++            }
++            DeleteFileW(dep);
++        }
++        else Expect(false, "Create disposable dependency");
++
+         // Build real Win32 SIDs and DACLs to test unified V-03 policy directly!
+         PSID adminSid = nullptr;
+         PSID systemSid = nullptr;
+@@ -360,10 +420,14 @@ namespace
+     {
+         wchar_t tempDir[MAX_PATH]{};
+         GetTempPathW(MAX_PATH, tempDir);
+-        std::wstring sandbox = std::wstring(tempDir) + L"vergil-native-v04-" + std::to_wstring(GetCurrentProcessId());
++        std::wstring sandbox = std::wstring(tempDir) + L"vergil-v04-O'Brien & Ana..Maria-" + std::to_wstring(GetCurrentProcessId());
+         std::wstring vergilDir = sandbox + L"\\VERGIL";
+         std::wstring ipcDir = vergilDir + L"\\ipc";
+-        CreateDirectoryW(sandbox.c_str(), nullptr);
++        if (!CreateDirectoryW(sandbox.c_str(), nullptr))
++        {
++            Expect(false, "Create unique token fixture directory");
++            return;
++        }
+         CreateDirectoryW(vergilDir.c_str(), nullptr);
+         CreateDirectoryW(ipcDir.c_str(), nullptr);
+ 
+@@ -390,25 +454,49 @@ namespace
+             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+             nullptr, nullptr, lockedDacl, nullptr);
+ 
+-        // 1. Valid 64-byte token file -> passes handle-bound check and outputs <vol:idx> WITHOUT deleting file!
+-        {
+-            std::ofstream ofs(validTokenFile, std::ios::binary);
+-            ofs << "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+-        }
+-        std::wstring tokenId, err;
+-        Expect(vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(validTokenFile, mySid, tokenId, err),
+-            "V-04: Native handle-bound token verification accepts valid protected token");
+-        Expect(tokenId.size() == 25 && tokenId[8] == L':',
+-            "V-04: Native token identity formatted as <volSerial8>:<fileIndex16>");
++        SECURITY_DESCRIPTOR sd{};
++        InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
++        SetSecurityDescriptorDacl(&sd, TRUE, lockedDacl, FALSE);
++        SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED);
++        SECURITY_ATTRIBUTES sa{sizeof(sa), &sd, FALSE};
++        auto createToken = [&](const std::wstring& file, DWORD size) -> std::wstring {
++            HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
++            if (h == INVALID_HANDLE_VALUE) return {};
++            std::string bytes(size, 'A');
++            DWORD written = 0;
++            BY_HANDLE_FILE_INFORMATION info{};
++            bool ok = WriteFile(h, bytes.data(), size, &written, nullptr) && written == size && GetFileInformationByHandle(h, &info);
++            CloseHandle(h);
++            if (!ok) return {};
++            wchar_t id[26]{};
++            swprintf_s(id, L"%08x:%08x%08x", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
++            return id;
++        };
++
++        // Match the identity captured independently on the creation handle.
++        std::wstring tokenId = createToken(validTokenFile, 64), err;
++        Expect(tokenId.size() == 25 && tokenId[8] == L':', "V-04: Creation identity formatted as <volSerial8>:<fileIndex16>");
++        bool verified = vergil::launcher::VerifyBootstrapTokenFile(validTokenFile, mySid, tokenId, sandbox, err);
++        if (!verified) std::fprintf(stderr, "V-04 verification: %ls\n", err.c_str());
++        Expect(verified, "V-04: Native handle-bound token verification accepts valid protected token");
++        Expect(!vergil::launcher::VerifyBootstrapTokenFile(validTokenFile, mySid, L"00000000:0000000000000001", sandbox, err)
++            && err.find(L"identity") != std::wstring::npos, "V-04: Incorrect creation identity rejected");
++        Expect(!vergil::launcher::VerifyBootstrapTokenFile(validTokenFile, mySid, tokenId, sandbox + L"other", err),
++            "V-04: Token outside authenticated caller directory rejected");
++        std::wstring moved = validTokenFile + L".old";
++        Expect(MoveFileW(validTokenFile.c_str(), moved.c_str()) != FALSE, "Move original fixture");
++        auto replacementId = createToken(validTokenFile, 64);
++        Expect(!replacementId.empty() && replacementId != tokenId &&
++            !vergil::launcher::VerifyBootstrapTokenFile(validTokenFile, mySid, tokenId, sandbox, err)
++            && err.find(L"identity") != std::wstring::npos, "V-04: Protected replacement at original path rejected");
++        DeleteFileW(moved.c_str());
+         Expect(GetFileAttributesW(validTokenFile.c_str()) != INVALID_FILE_ATTRIBUTES,
+             "V-04: Native launcher does NOT delete token file");
+ 
+         // 2. Oversized token file (>128 bytes) -> rejected WITHOUT deleting!
+-        {
+-            std::ofstream ofs(oversizedTokenFile, std::ios::binary);
+-            ofs << std::string(512, 'A');
+-        }
+-        Expect(!vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(oversizedTokenFile, mySid, tokenId, err),
++        auto oversizedId = createToken(oversizedTokenFile, 512);
++        Expect(!vergil::launcher::VerifyBootstrapTokenFile(oversizedTokenFile, mySid, oversizedId, sandbox, err)
++            && err.find(L"size") != std::wstring::npos,
+             "V-04: Native token verification rejects oversized token file");
+         Expect(GetFileAttributesW(oversizedTokenFile.c_str()) != INVALID_FILE_ATTRIBUTES,
+             "V-04: Native token verification does not delete rejected oversized file");
+@@ -421,14 +509,14 @@ namespace
+         InitSidExplicitAccess(badEa[1], worldSid, FILE_GENERIC_READ, GRANT_ACCESS, NO_INHERITANCE);
+         PACL badDacl = nullptr;
+         SetEntriesInAclW(2, badEa, nullptr, &badDacl);
+-        SetNamedSecurityInfoW(
+-            const_cast<LPWSTR>(validTokenFile.c_str()),
+-            SE_FILE_OBJECT,
+-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+-            nullptr, nullptr, badDacl, nullptr);
+-        Expect(!vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(validTokenFile, mySid, tokenId, err),
++        SetSecurityDescriptorDacl(&sd, TRUE, badDacl, FALSE);
++        std::wstring unsafePath = ipcDir + L"\\token-unsafe.tmp";
++        auto unsafeId = createToken(unsafePath, 64);
++        Expect(!unsafeId.empty() && !vergil::launcher::VerifyBootstrapTokenFile(unsafePath, mySid, unsafeId, sandbox, err)
++            && err.find(L"unauthorized principal") != std::wstring::npos,
+             "V-04: Native token verification rejects token readable by Everyone");
+ 
++        DeleteFileW(unsafePath.c_str());
+         if (badDacl) LocalFree(badDacl);
+         if (lockedDacl) LocalFree(lockedDacl);
+         if (worldSid) LocalFree(worldSid);
+@@ -448,23 +536,26 @@ namespace
+         wchar_t selfBuf[1024]{};
+         DWORD len = GetModuleFileNameW(nullptr, selfBuf, static_cast<DWORD>(std::size(selfBuf)));
+         std::wstring selfPath(selfBuf, len);
+-        std::wstring mySid, err;
++        std::wstring mySid, err, localAppData;
+         GetCurrentUserSidString(mySid);
+ 
+         // Verify current non-elevated test process against its own image path and SID (skipping Program Files ACL check for temp test binary)
+         uint64_t ctime = 0;
+         bool okSelf = vergil::launcher::VerifyCallerProcessIdentity(
+-            GetCurrentProcessId(), mySid, selfPath, false, ctime, err);
++            GetCurrentProcessId(), mySid, selfPath, false, ctime, localAppData, err);
+         Expect(okSelf && ctime > 0, "V-13: VerifyCallerProcessIdentity succeeds for matching non-elevated process & SID");
+ 
+         // Mismatched expected desktop image path -> REJECTED!
+         Expect(!vergil::launcher::VerifyCallerProcessIdentity(
+-            GetCurrentProcessId(), mySid, L"C:\\Program Files\\VERGIL\\Vergil.Desktop.exe", false, ctime, err),
++            GetCurrentProcessId(), mySid, L"C:\\Program Files\\VERGIL\\Vergil.Desktop.exe", false, ctime, localAppData, err),
+             "V-13: VerifyCallerProcessIdentity rejects unexpected caller executable image");
+ 
++        Expect(!vergil::launcher::VerifyCallerProcessIdentity(
++            GetCurrentProcessId(), L"S-1-12-1-110-220-330-4294967295", selfPath, false, ctime, localAppData, err)
++            && err.find(L"SID does not match") != std::wstring::npos, "Well-formed unrelated Entra SID fails live caller comparison");
+         // Mismatched SID -> REJECTED!
+         Expect(!vergil::launcher::VerifyCallerProcessIdentity(
+-            GetCurrentProcessId(), L"S-1-5-21-1111111111-2222222222-3333333333-1009", selfPath, false, ctime, err),
++            GetCurrentProcessId(), L"S-1-5-21-1111111111-2222222222-3333333333-1009", selfPath, false, ctime, localAppData, err),
+             "V-13: VerifyCallerProcessIdentity rejects mismatched caller SID");
+     }
+ 
+@@ -531,6 +622,32 @@ namespace
+             auto res = vergil::launcher::LaunchContainedWorker(dummyWorker, dummyCmd, dummyCwd, emptyEnv, ops);
+             Expect(!res.succeeded && res.exitCode == 112 && !resumeCalled && terminateCalled && closedHandles == 3,
+                 "V-15: Process assignment failure NEVER resumes worker, terminates process, and closes all handles (exit 112)");
++            for (DWORD wait : {DWORD(WAIT_TIMEOUT), DWORD(WAIT_FAILED), DWORD(WAIT_OBJECT_0)})
++            {
++                for (BOOL terminateOk : {FALSE, TRUE})
++                {
++                    closedHandles = 0;
++                    terminateCalled = false;
++                    bool waited = false;
++                    ops.terminateProcess = [&](HANDLE, UINT) -> BOOL {
++                        terminateCalled = true;
++                        SetLastError(ERROR_ACCESS_DENIED);
++                        return terminateOk;
++                    };
++                    ops.waitForSingleObject = [&](HANDLE, DWORD ms) -> DWORD {
++                        waited = terminateCalled && ms == 5000;
++                        SetLastError(ERROR_INVALID_HANDLE);
++                        return wait;
++                    };
++                    auto failure = vergil::launcher::LaunchContainedWorker(dummyWorker, dummyCmd, dummyCwd, emptyEnv, ops);
++                    bool confirmed = wait == WAIT_OBJECT_0;
++                    Expect(!failure.succeeded && failure.exitCode == (confirmed ? 112 : 117)
++                        && waited && !resumeCalled && closedHandles == 3
++                        && failure.error.find(confirmed ? L"exit confirmed" : L"termination unconfirmed") != std::wstring::npos
++                        && (failure.error.find(L"TerminateProcess failed") != std::wstring::npos) == !terminateOk,
++                        "Assignment failure reports termination request and observed process state independently");
++                }
++            }
+         }
+ 
+         // 4. Thread resumption failure -> MUST terminate & close all 3 handles, exit 113
+diff --git a/src/Vergil.Launcher/main.cpp b/src/Vergil.Launcher/main.cpp
+index e06df24..547bf64 100644
+--- a/src/Vergil.Launcher/main.cpp
++++ b/src/Vergil.Launcher/main.cpp
+@@ -91,7 +91,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+         return 104;
+     }
+ 
+-    // 5. Parse and strictly validate the exact 5 IPC bootstrap parameters (--pipe, --caller-pid, --caller-sid, --token-file, --scope).
++    // 5. Parse and strictly validate the exact 6 IPC bootstrap parameters (--pipe, --caller-pid, --caller-sid, --token-file, --token-id, --scope).
+     int argc = 0;
+     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+     if (argv == nullptr)
+@@ -114,6 +114,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+     }
+ 
+     // 6. V-13: Verify launching desktop process identity (installed Vergil.Desktop.exe, matching SID, non-elevated, creation time).
++    std::wstring callerLocalAppData;
+     uint64_t callerCreationTime100ns = 0;
+     if (!vergil::launcher::VerifyCallerProcessIdentity(
+             validated.callerPidValue,
+@@ -121,17 +122,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+             paths.desktopExe,
+             true,
+             callerCreationTime100ns,
++            callerLocalAppData,
+             error))
+     {
+         return 116;
+     }
+ 
+     // 7. V-04: Handle-bound verification of bootstrap token file (no reparse point, single-link, bounded size, owner/DACL, object identity).
+-    std::wstring tokenIdentityArg;
+-    if (!vergil::launcher::VerifyAndIdentifyBootstrapTokenFile(
++    if (!vergil::launcher::VerifyBootstrapTokenFile(
+             validated.tokenFilePath,
+             validated.callerSid,
+-            tokenIdentityArg,
++            validated.tokenIdentity,
++            callerLocalAppData,
+             error))
+     {
+         return 107;
+@@ -148,10 +150,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
+         sys32, winDir, pfDir, pf86Dir, progDataDir);
+ 
+     std::wstring finalCmdLine = vergil::launcher::BuildFinalWorkerCommandLine(
+-        paths.workerExe,
+         validated,
+-        callerCreationTime100ns,
+-        tokenIdentityArg);
++        callerCreationTime100ns);
+ 
+     // 9. V-15: Fail-closed contained launch inside Kill-On-Job-Close + Breakaway-OK Job Object.
+     //    Never resumes an uncontained worker; terminates and cleans up on any containment or resumption failure.
+diff --git a/tests/PowerShell/DeploymentDependencyLinks.Tests.ps1 b/tests/PowerShell/DeploymentDependencyLinks.Tests.ps1
+new file mode 100644
+index 0000000..198aa93
+--- /dev/null
++++ b/tests/PowerShell/DeploymentDependencyLinks.Tests.ps1
+@@ -0,0 +1,20 @@
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot '..\..\scripts\Install-Vergil.ps1')
++
++$file = [System.IO.Path]::GetTempFileName()
++$link = "$file.alias"
++$linkCreated = $false
++try {
++    [VergilInstallNative]::AssertSafeFilesystemObject($file, $false)
++    $null = New-Item -ItemType HardLink -Path $link -Target $file
++    $linkCreated = $true
++    try {
++        [VergilInstallNative]::AssertSafeFilesystemObject($file, $false)
++        throw 'Installer accepted a multiply linked dependency.'
++    } catch {
++        if ($_.Exception.Message -notmatch 'hard-linked file rejected') { throw }
++    }
++} finally {
++    if ($linkCreated) { Remove-Item -LiteralPath $link }
++    Remove-Item -LiteralPath $file
++}
+diff --git a/tests/Vergil.Tests/MaintenanceTests.cs b/tests/Vergil.Tests/MaintenanceTests.cs
+index 8fe6acc..37ec03b 100644
+--- a/tests/Vergil.Tests/MaintenanceTests.cs
++++ b/tests/Vergil.Tests/MaintenanceTests.cs
+@@ -305,6 +305,62 @@ public sealed class MaintenanceTests
+         }
+     }
+ 
++    [Fact]
++    public void ServicingAdmissionRejectsUnavailableEvidenceAndRetriesWithAnInertChild()
++    {
++        string directory = Directory.CreateTempSubdirectory("vergil-admission-").FullName;
++        bool unavailable = true;
++        int starts = 0;
++        var queries = new List<string>();
++        Process[] Enumerate(string name)
++        {
++            queries.Add(name);
++            if (unavailable && name == "dism") throw new UnauthorizedAccessException("fixture enumeration failed");
++            return [];
++        }
++
++        try
++        {
++            using var runner = new ElevatedDiagnosticRunner(
++                servicingLogDirectory: directory,
++                externalServicingActiveCheck: () => ElevatedDiagnosticRunner.IsExternalWindowsServicingRunning(Enumerate),
++                directoryProtector: new PassThroughFixtureProtector(),
++                detachedStarter: (_, _, cwd, outDir, id) =>
++                {
++                    Interlocked.Increment(ref starts);
++                    return ServicingProcessLauncher.StartForCaptureSharingTest(
++                        Path.Combine(cwd, @"WindowsPowerShell\v1.0\powershell.exe"),
++                        "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 2\"", cwd, outDir, id, requireBreakawayFromJob: false);
++                },
++                applyRestrictiveCaptureFileAcl: false);
++
++            var error = Assert.Throws<InvalidOperationException>(() => runner.StartJob(PrivilegedOperations.MaintSfcScanNow, null));
++            Assert.True(PreExecutionRejectionMarker.IsMarked(error));
++            Assert.IsType<UnauthorizedAccessException>(error.InnerException);
++            Assert.Contains("Retry", error.Message);
++            Assert.Equal(new[] { "sfc", "dism" }, queries);
++            Assert.Equal(0, Volatile.Read(ref starts));
++            Assert.Empty(Directory.GetFiles(directory));
++
++            unavailable = false;
++            var job = runner.StartJob(PrivilegedOperations.MaintSfcScanNow, null);
++            Assert.True(SpinWait.SpinUntil(() => runner.PollJob(job.JobId).DetachedProcessId.HasValue, 5000),
++                runner.PollJob(job.JobId).Error);
++            Assert.Equal(1, Volatile.Read(ref starts));
++            using var child = Process.GetProcessById(runner.PollJob(job.JobId).DetachedProcessId!.Value);
++            IntPtr childHandle = child.Handle;
++            runner.Dispose();
++            Assert.False(child.HasExited);
++            Assert.True(child.WaitForExit(8000));
++            Assert.True(GetExitCodeProcess(childHandle, out uint exitCode));
++            Assert.Equal(0u, exitCode);
++        }
++        finally
++        {
++            Directory.Delete(directory, recursive: true);
++        }
++    }
++
+     private sealed class PassThroughFixtureProtector : IServicingOutputDirectoryProtector
+     {
+         public VerifiedServicingDirectory EnsureAndValidateProtectedDirectory(string directory)
+@@ -411,7 +467,9 @@ public sealed class MaintenanceTests
+                                     STARTUPINFO si = new STARTUPINFO();
+                                     si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                                     PROCESS_INFORMATION pi;
+-                                    if (!CreateProcessW(@"C:\Windows\System32\ping.exe", "\"C:\\Windows\\System32\\ping.exe\" -n 5 127.0.0.1", IntPtr.Zero, IntPtr.Zero, false, 0x09000000u, IntPtr.Zero, @"C:\Windows\System32", ref si, out pi))
++                                    string app = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
++                                    string command = "\"" + app + "\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 3\"";
++                                    if (!CreateProcessW(app, command, IntPtr.Zero, IntPtr.Zero, false, 0x09000000u, IntPtr.Zero, Environment.SystemDirectory, ref si, out pi))
+                                         throw new InvalidOperationException("CreateProcessW failed: " + Marshal.GetLastWin32Error());
+                                     return pi.dwProcessId;
+                                 }
+diff --git a/tests/Vergil.Tests/SecurityHardening011ATests.cs b/tests/Vergil.Tests/SecurityHardening011ATests.cs
+index ee4ef06..c869d4f 100644
+--- a/tests/Vergil.Tests/SecurityHardening011ATests.cs
++++ b/tests/Vergil.Tests/SecurityHardening011ATests.cs
+@@ -226,6 +226,9 @@ public sealed class SecurityHardening011ATests
+         Assert.False(TrustedPrincipalPolicy.Evaluate(pfSnap, SecurityDescriptorScope.ApplicationOwned, @"C:\Program Files\VERGIL\Elevated").IsTrusted);
+     }
+ 
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
++    private static extern bool CreateHardLinkW(string newPath, string existingPath, IntPtr reserved);
++
+     [Fact]
+     public void V03_TrustedDeploymentValidator_ValidatesFullTree_AndRejectsUnsafeAncestorsDependenciesAndReparsePoints()
+     {
+@@ -265,6 +268,13 @@ public sealed class SecurityHardening011ATests
+             TrustedDeploymentCheckResult validRes = validator.ValidateElevatedExecutable(launcherPath);
+             Assert.True(validRes.IsTrusted, validRes.Reason);
+ 
++            string alias = Path.Combine(outsideDir, "dependency-alias");
++            Assert.True(CreateHardLinkW(alias, depDll, IntPtr.Zero));
++            TrustedDeploymentCheckResult linked = validator.ValidateElevatedExecutable(launcherPath);
++            Assert.False(linked.IsTrusted);
++            Assert.Contains("single-link", linked.Reason);
++            File.Delete(alias);
++
+             // 2. Writable privileged dependency (Vergil.Core.dll writable by unrelated user) -> REJECTED
+             reader.Overrides[depDll] = new SecurityDescriptorSnapshot(true, TrustedPrincipalPolicy.BuiltinAdministratorsSid, true,
+             [
+@@ -317,6 +327,97 @@ public sealed class SecurityHardening011ATests
+     // V-04 — Secure bootstrap token lifecycle
+     // =========================================================================
+ 
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
++    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
++        string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
++
++    [Theory]
++    [InlineData("metadata", true)]
++    [InlineData("write", true)]
++    [InlineData("flush", true)]
++    [InlineData("flush", false)]
++    public void V04_FailedCreationCleansOnlyTheOwnedHandle(string stage, bool grantDelete)
++    {
++        string owned = Path.Combine(Path.GetTempPath(), $"vergil-013b-{Guid.NewGuid():N}.tmp");
++        string unrelated = Path.GetTempFileName();
++        try
++        {
++            File.WriteAllText(unrelated, "sentinel");
++            void FailAt(string current)
++            {
++                if (current == stage) throw new IOException($"injected {stage} failure");
++            }
++
++            // The unrelated pathname represents a substitution. Only the original handle grants ownership.
++            using (var handle = CreateFileW(owned, 0x40000000u | (grantDelete ? 0x10000u : 0u),
++                0, IntPtr.Zero, 1, 0x80, IntPtr.Zero))
++            {
++                Assert.False(handle.IsInvalid);
++                var error = Assert.Throws<IOException>(() => WindowsBootstrapTokenStore.CompleteCreation(
++                    unrelated, handle, [0x41],
++                    _ => { FailAt("metadata"); return new FileObjectIdentity(1, 2); },
++                    (h, bytes) => { FailAt("write"); RandomAccess.Write(h, bytes, 0); },
++                    h => { FailAt("flush"); RandomAccess.FlushToDisk(h); }));
++                Assert.Contains($"injected {stage} failure", error.Message);
++                if (!grantDelete)
++                {
++                    Assert.Contains("cleanup failed", error.Message);
++                    Assert.IsType<IOException>(error.InnerException);
++                }
++            }
++            Assert.Equal(!grantDelete, File.Exists(owned));
++            Assert.Equal("sentinel", File.ReadAllText(unrelated));
++        }
++        finally
++        {
++            File.Delete(owned);
++            File.Delete(unrelated);
++        }
++    }
++
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public void V04_WorkerReadsOnlyValidContentFromThePinnedProtectedFile(bool valid)
++    {
++        string sandbox = Directory.CreateTempSubdirectory("vergil-worker-").FullName;
++        try
++        {
++            string ipc = Directory.CreateDirectory(Path.Combine(sandbox, "O'Brien & Ana..Maria", "VERGIL", "ipc")).FullName;
++            string path = Path.Combine(ipc, "token-fixture.tmp");
++            using var user = WindowsIdentity.GetCurrent();
++            SecurityIdentifier sid = user.User!;
++            var security = new FileSecurity();
++            security.SetAccessRuleProtection(true, false);
++            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
++            FileObjectIdentity identity;
++            using (var stream = new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.FullControl,
++                FileShare.None, 4096, FileOptions.None, security))
++            {
++                stream.Write(Encoding.ASCII.GetBytes(valid ? TestSecret : "malformed"));
++                Assert.True(WindowsFileMetadata.GetFileInformationByHandle(stream.SafeFileHandle, out var info));
++                identity = new(info.dwVolumeSerialNumber, ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow);
++            }
++            var result = BootstrapTokenReader.ReadAndValidateToken(path, sid, (identity.VolumeSerialNumber, identity.FileIndex));
++            if (valid)
++            {
++                Assert.True(result.Succeeded, result.Error);
++                Assert.Equal(TestSecret, result.Token);
++            }
++            else
++            {
++                Assert.False(result.Succeeded);
++                Assert.Equal(BootstrapTokenReadFailure.InvalidTokenFormat, result.FailureCode);
++            }
++            Assert.True(new WindowsBootstrapTokenStore(ipc).CleanupTokenFile(new(path, identity)).Cleaned);
++            Assert.False(File.Exists(path));
++        }
++        finally
++        {
++            Directory.Delete(sandbox, recursive: true);
++        }
++    }
++
+     [Fact]
+     public void V04_BootstrapTokenLifecycle_EnforcesAtomicAclHandleIdentityBoundedReadAndDesktopOnlyCleanup()
+     {
+@@ -437,6 +538,7 @@ public sealed class SecurityHardening011ATests
+             MonitoringModeStatus status = client.SetMode(new MonitoringModeChangeRequest(MonitoringMode.Advanced));
+             Assert.Equal(ElevationState.DeniedByUser, status.ElevationState);
+             Assert.Equal(1, cleanupFailStore.CleanupCalls);
++            Assert.Contains("--token-id 00000001:0000000000000002", denyLauncher.Arguments);
+             Assert.Contains(activitySink.Events, e => e.EventType == "elevation:tokenCleanupFailed");
+             // Never record authentication secrets in activity logs
+             foreach (var ev in activitySink.Events)
+@@ -1157,9 +1259,11 @@ public sealed class SecurityHardening011ATests
+     private sealed class CountingFakeLauncher(ElevatedLaunchOutcome outcome) : IElevatedProcessLauncher
+     {
+         public int Calls { get; private set; }
++        public string Arguments { get; private set; } = "";
+         public ElevatedLaunchResult LaunchElevated(string executablePath, string arguments)
+         {
+             Calls++;
++            Arguments = arguments;
+             return new ElevatedLaunchResult(outcome, null, outcome == ElevatedLaunchOutcome.DeniedByUser ? "Denied" : "Failed");
+         }
+     }

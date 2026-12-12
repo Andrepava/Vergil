@@ -1,0 +1,1504 @@
+diff --git a/src/Vergil.Core/Diagnostics/DiagnosticOutputClassifier.cs b/src/Vergil.Core/Diagnostics/DiagnosticOutputClassifier.cs
+index ae464eb..dcf0b89 100644
+--- a/src/Vergil.Core/Diagnostics/DiagnosticOutputClassifier.cs
++++ b/src/Vergil.Core/Diagnostics/DiagnosticOutputClassifier.cs
+@@ -28,42 +28,8 @@ public static partial class DiagnosticOutputClassifier
+     public static ClassifiedDiagnosticOutput ClassifySfcVerifyOnly(int exitCode, string? rawStdOut, string? rawStdErr)
+     {
+         string text = Combine(rawStdOut, rawStdErr);
+-        string lower = text.ToLowerInvariant();
+-
+-        // V-23: Mutually exclusive localized clean vs violation matchers.
+-        // Crucially, negated clean phrases (e.g., German "keine Integritätsverletzungen gefunden")
+-        // MUST NEVER trigger positive violation matching.
+-        bool explicitClean =
+-            lower.Contains("did not find any integrity violations", StringComparison.Ordinal) // en-US
+-            || lower.Contains("nessuna violazione di integrit", StringComparison.Ordinal) // it-IT
+-            || lower.Contains("keine integritätsverletzungen gefunden", StringComparison.Ordinal) // de-DE
+-            || lower.Contains("n'a trouvé aucune violation d'intégrité", StringComparison.Ordinal) // fr-FR
+-            || lower.Contains("aucune violation d'intégrité", StringComparison.Ordinal) // fr-FR variant
+-            || lower.Contains("no encontró ninguna infracción de integridad", StringComparison.Ordinal) // es-ES
+-            || lower.Contains("não encontrou nenhuma violação de integridade", StringComparison.Ordinal); // pt-BR/PT
+-
+-        bool explicitViolations =
+-            lower.Contains("found integrity violations", StringComparison.Ordinal) // en-US
+-            || lower.Contains("found corrupt files", StringComparison.Ordinal) // en-US variant
+-            || SfcItalianViolationRegex().IsMatch(lower) // it-IT (excludes "nessuna violazione")
+-            || SfcGermanViolationRegex().IsMatch(lower) // de-DE (excludes "keine Integritätsverletzungen gefunden")
+-            || SfcFrenchViolationRegex().IsMatch(lower) // fr-FR (excludes "aucune violation")
+-            || SfcSpanishViolationRegex().IsMatch(lower) // es-ES (excludes "ninguna infracción")
+-            || SfcPortugueseViolationRegex().IsMatch(lower); // pt (excludes "nenhuma violação")
+-
+-        bool couldNotPerform =
+-            lower.Contains("could not perform the requested operation", StringComparison.Ordinal)
+-            || lower.Contains("impossibile eseguire l'operazione richiesta", StringComparison.Ordinal)
+-            || lower.Contains("konnte den angeforderten vorgang nicht ausführen", StringComparison.Ordinal)
+-            || lower.Contains("n'a pas pu exécuter l'opération demandée", StringComparison.Ordinal)
+-            || lower.Contains("no pudo realizar la operación solicitada", StringComparison.Ordinal)
+-            || lower.Contains("não pôde executar a operação solicitada", StringComparison.Ordinal)
+-            || lower.Contains("must be an administrator", StringComparison.Ordinal)
+-            || (lower.Contains("amministratore", StringComparison.Ordinal) && lower.Contains("console", StringComparison.Ordinal))
+-            || (lower.Contains("administrator", StringComparison.Ordinal) && lower.Contains("konsole", StringComparison.Ordinal));
+-
+-        // 1. Explicit failure precedence: operational errors or nonzero exit codes never classify as Passed.
+-        if (couldNotPerform || exitCode != 0)
++        var outcome = SfcEvidence.Classify(exitCode, text);
++        if (outcome == SfcOutcome.Failed)
+         {
+             return new ClassifiedDiagnosticOutput(
+                 DiagnosticCheckStatus.Failed,
+@@ -77,22 +43,7 @@ public static partial class DiagnosticOutputClassifier
+                 ]);
+         }
+ 
+-        // 2. Conflicting signals (both clean and violation phrases present in output) -> conservative Inconclusive.
+-        if (explicitClean && explicitViolations)
+-        {
+-            return new ClassifiedDiagnosticOutput(
+-                DiagnosticCheckStatus.Inconclusive,
+-                "SFC /verifyonly output contained conflicting clean and integrity-violation statements.",
+-                [
+-                    new DiagnosticFinding(
+-                        "Conflicting SFC output detected",
+-                        "Captured output matched both clean and integrity-violation patterns. Review the captured output or C:\\Windows\\Logs\\CBS\\CBS.log directly.",
+-                        "Warning")
+-                ]);
+-        }
+-
+-        // 3. Confirmed integrity violations.
+-        if (explicitViolations)
++        if (outcome is SfcOutcome.Violations or SfcOutcome.Repaired or SfcOutcome.RemainingCorruption)
+         {
+             return new ClassifiedDiagnosticOutput(
+                 DiagnosticCheckStatus.FindingsDetected,
+@@ -106,8 +57,7 @@ public static partial class DiagnosticOutputClassifier
+                 ]);
+         }
+ 
+-        // 4. Confirmed clean result (exit code 0 + recognized clean phrase + no violations/errors).
+-        if (explicitClean)
++        if (outcome == SfcOutcome.Clean)
+         {
+             return new ClassifiedDiagnosticOutput(
+                 DiagnosticCheckStatus.Passed,
+@@ -120,13 +70,12 @@ public static partial class DiagnosticOutputClassifier
+                 ]);
+         }
+ 
+-        // 5. Conservative handling of unknown or unrecognized localized output: exit code 0 alone is never Passed.
+         return new ClassifiedDiagnosticOutput(
+             DiagnosticCheckStatus.Inconclusive,
+-            "SFC /verifyonly exited with code 0, but localized output could not be conclusively matched as clean.",
++            SfcEvidence.InconclusiveSummary(outcome),
+             [
+                 new DiagnosticFinding(
+-                    "Inconclusive localized SFC output",
++                    "Inconclusive SFC verification",
+                     "Review the captured command output excerpt or C:\\Windows\\Logs\\CBS\\CBS.log directly to confirm results.",
+                     "Warning")
+             ]);
+@@ -501,19 +450,4 @@ public static partial class DiagnosticOutputClassifier
+ 
+     [GeneratedRegex(@"component\s+store\s+cleanup\s+recommended\s*:\s*no", RegexOptions.IgnoreCase)]
+     private static partial Regex CleanupNoRegex();
+-
+-    [GeneratedRegex(@"(?<!nessuna\s+)violazioni?\s+di\s+integrit", RegexOptions.CultureInvariant)]
+-    private static partial Regex SfcItalianViolationRegex();
+-
+-    [GeneratedRegex(@"(?<!keine\s+)integritätsverletzungen\s+gefunden", RegexOptions.CultureInvariant)]
+-    private static partial Regex SfcGermanViolationRegex();
+-
+-    [GeneratedRegex(@"(?<!aucune\s+)violations?\s+d['’]intégrité", RegexOptions.CultureInvariant)]
+-    private static partial Regex SfcFrenchViolationRegex();
+-
+-    [GeneratedRegex(@"(?<!ninguna\s+)infracci(?:ón|ones)\s+de\s+integridad", RegexOptions.CultureInvariant)]
+-    private static partial Regex SfcSpanishViolationRegex();
+-
+-    [GeneratedRegex(@"(?<!nenhuma\s+)violaç(?:ão|ões)\s+de\s+integridade", RegexOptions.CultureInvariant)]
+-    private static partial Regex SfcPortugueseViolationRegex();
+ }
+diff --git a/src/Vergil.Core/Diagnostics/SfcEvidence.cs b/src/Vergil.Core/Diagnostics/SfcEvidence.cs
+new file mode 100644
+index 0000000..ebadd46
+--- /dev/null
++++ b/src/Vergil.Core/Diagnostics/SfcEvidence.cs
+@@ -0,0 +1,98 @@
++using System.Text.RegularExpressions;
++
++namespace Vergil.Core.Diagnostics;
++
++internal enum SfcOutcome { Failed, Unknown, Qualified, Conflicting, Clean, Violations, Repaired, RemainingCorruption }
++
++internal static partial class SfcEvidence
++{
++    internal static SfcOutcome Classify(int exitCode, string text)
++    {
++        string lower = Regex.Replace(text.ToLowerInvariant(), @"\s+", " ");
++        bool explicitClean =
++            lower.Contains("did not find any integrity violations", StringComparison.Ordinal) // en-US
++            || lower.Contains("nessuna violazione di integrit", StringComparison.Ordinal) // it-IT
++            || lower.Contains("keine integritätsverletzungen gefunden", StringComparison.Ordinal) // de-DE
++            || lower.Contains("n'a trouvé aucune violation d'intégrité", StringComparison.Ordinal) // fr-FR
++            || lower.Contains("aucune violation d'intégrité", StringComparison.Ordinal) // fr-FR variant
++            || lower.Contains("no encontró ninguna infracción de integridad", StringComparison.Ordinal) // es-ES
++            || lower.Contains("não encontrou nenhuma violação de integridade", StringComparison.Ordinal); // pt-BR/PT
++
++        bool explicitViolations =
++            lower.Contains("found integrity violations", StringComparison.Ordinal) // en-US
++            || lower.Contains("found corrupt files", StringComparison.Ordinal) // en-US variant
++            || SfcItalianViolationRegex().IsMatch(lower) // it-IT (excludes "nessuna violazione")
++            || SfcGermanViolationRegex().IsMatch(lower) // de-DE (excludes "keine Integritätsverletzungen gefunden")
++            || SfcFrenchViolationRegex().IsMatch(lower) // fr-FR (excludes "aucune violation")
++            || SfcSpanishViolationRegex().IsMatch(lower) // es-ES (excludes "ninguna infracción")
++            || SfcPortugueseViolationRegex().IsMatch(lower); // pt (excludes "nenhuma violação")
++
++        bool couldNotPerform =
++            lower.Contains("could not perform the requested operation", StringComparison.Ordinal)
++            || lower.Contains("could not start the repair service", StringComparison.Ordinal)
++            || lower.Contains("impossibile avviare il servizio di ripristino", StringComparison.Ordinal)
++            || lower.Contains("impossibile eseguire l'operazione richiesta", StringComparison.Ordinal)
++            || lower.Contains("konnte den angeforderten vorgang nicht ausführen", StringComparison.Ordinal)
++            || lower.Contains("n'a pas pu exécuter l'opération demandée", StringComparison.Ordinal)
++            || lower.Contains("no pudo realizar la operación solicitada", StringComparison.Ordinal)
++            || lower.Contains("não pôde executar a operação solicitada", StringComparison.Ordinal)
++            || lower.Contains("must be an administrator", StringComparison.Ordinal)
++            || (lower.Contains("amministratore", StringComparison.Ordinal) && lower.Contains("console", StringComparison.Ordinal))
++            || (lower.Contains("administrator", StringComparison.Ordinal) && lower.Contains("konsole", StringComparison.Ordinal));
++
++        bool unableToFixSome =
++            lower.Contains("unable to fix some of them", StringComparison.Ordinal)
++            || lower.Contains("remaining corrupted files", StringComparison.Ordinal)
++            || lower.Contains("file danneggiati rimanenti", StringComparison.Ordinal)
++            || lower.Contains("non è stato possibile ripristinare alcuni", StringComparison.Ordinal)
++            || lower.Contains("impossibile ripristinare alcuni", StringComparison.Ordinal)
++            || lower.Contains("einige der dateien konnten nicht repariert werden", StringComparison.Ordinal)
++            || lower.Contains("n'a pas pu réparer certains d'entre eux", StringComparison.Ordinal)
++            || lower.Contains("no pudo reparar algunos de ellos", StringComparison.Ordinal)
++            || lower.Contains("não conseguiu corrigir alguns deles", StringComparison.Ordinal);
++
++        bool repaired =
++            lower.Contains("successfully repaired them", StringComparison.Ordinal)
++            || lower.Contains("file danneggiati trovati e ripristinati", StringComparison.Ordinal)
++            || lower.Contains("erfolgreich repariert", StringComparison.Ordinal)
++            || lower.Contains("les a correctement réparés", StringComparison.Ordinal)
++            || lower.Contains("los reparó correctamente", StringComparison.Ordinal)
++            || lower.Contains("os reparou com êxito", StringComparison.Ordinal);
++
++        if (couldNotPerform || exitCode != 0)
++            return SfcOutcome.Failed;
++        if (lower.Contains("cannot guarantee the integrity", StringComparison.Ordinal)
++            || lower.Contains("non può garantire l'integrità", StringComparison.Ordinal)
++            || lower.Contains("integrity violations but cannot", StringComparison.Ordinal))
++            return SfcOutcome.Qualified;
++        if (explicitClean && (explicitViolations || repaired || unableToFixSome))
++            return SfcOutcome.Conflicting;
++        if (unableToFixSome) return SfcOutcome.RemainingCorruption;
++        if (repaired) return SfcOutcome.Repaired;
++        if (explicitViolations) return SfcOutcome.Violations;
++        return explicitClean ? SfcOutcome.Clean : SfcOutcome.Unknown;
++    }
++
++    internal static string InconclusiveSummary(SfcOutcome outcome) => outcome switch
++    {
++        SfcOutcome.Qualified => "Windows Resource Protection could not guarantee system integrity.",
++        SfcOutcome.Conflicting => "SFC reported conflicting clean and corruption results.",
++        SfcOutcome.Violations => "SFC detected integrity violations without confirming a repair.",
++        _ => "SFC output did not conclusively establish system integrity."
++    };
++
++    [GeneratedRegex(@"(?<!nessuna\s+)violazioni\s+(?:di\s+|dell['’])integrit", RegexOptions.CultureInvariant)]
++    private static partial Regex SfcItalianViolationRegex();
++
++    [GeneratedRegex(@"(?<!keine\s+)integritätsverletzungen\s+gefunden", RegexOptions.CultureInvariant)]
++    private static partial Regex SfcGermanViolationRegex();
++
++    [GeneratedRegex(@"(?<!aucune\s+)violations?\s+d['’]intégrité", RegexOptions.CultureInvariant)]
++    private static partial Regex SfcFrenchViolationRegex();
++
++    [GeneratedRegex(@"(?<!ninguna\s+)infracci(?:ón|ones)\s+de\s+integridad", RegexOptions.CultureInvariant)]
++    private static partial Regex SfcSpanishViolationRegex();
++
++    [GeneratedRegex(@"(?<!nenhuma\s+)violaç(?:ão|ões)\s+de\s+integridade", RegexOptions.CultureInvariant)]
++    private static partial Regex SfcPortugueseViolationRegex();
++}
+diff --git a/src/Vergil.Core/Maintenance/MaintenanceOutputClassifier.cs b/src/Vergil.Core/Maintenance/MaintenanceOutputClassifier.cs
+index 23688cc..b637d6e 100644
+--- a/src/Vergil.Core/Maintenance/MaintenanceOutputClassifier.cs
++++ b/src/Vergil.Core/Maintenance/MaintenanceOutputClassifier.cs
+@@ -126,43 +126,8 @@ public static partial class MaintenanceOutputClassifier
+     public static ClassifiedMaintenanceOutput ClassifySfcScanNow(int exitCode, string? stdOut, string? stdErr)
+     {
+         string text = Combine(stdOut, stdErr);
+-        string lower = text.ToLowerInvariant();
+-
+-        bool unableToFixSome =
+-            lower.Contains("unable to fix some of them", StringComparison.Ordinal)
+-            || lower.Contains("impossibile ripristinare alcuni", StringComparison.Ordinal)
+-            || lower.Contains("einige der dateien konnten nicht repariert werden", StringComparison.Ordinal)
+-            || lower.Contains("n'a pas pu réparer certains d'entre eux", StringComparison.Ordinal)
+-            || lower.Contains("no pudo reparar algunos de ellos", StringComparison.Ordinal)
+-            || lower.Contains("não conseguiu corrigir alguns deles", StringComparison.Ordinal);
+-
+-        bool repaired =
+-            lower.Contains("successfully repaired them", StringComparison.Ordinal)
+-            || (lower.Contains("ripristinati", StringComparison.Ordinal) && !unableToFixSome)
+-            || (lower.Contains("erfolgreich repariert", StringComparison.Ordinal) && !unableToFixSome)
+-            || (lower.Contains("les a correctement réparés", StringComparison.Ordinal) && !unableToFixSome)
+-            || (lower.Contains("los reparó correctamente", StringComparison.Ordinal) && !unableToFixSome)
+-            || (lower.Contains("os reparou com êxito", StringComparison.Ordinal) && !unableToFixSome);
+-
+-        bool clean =
+-            lower.Contains("did not find any integrity violations", StringComparison.Ordinal)
+-            || lower.Contains("nessuna violazione di integrit", StringComparison.Ordinal)
+-            || lower.Contains("keine integritätsverletzungen gefunden", StringComparison.Ordinal)
+-            || lower.Contains("n'a trouvé aucune violation d'intégrité", StringComparison.Ordinal)
+-            || lower.Contains("aucune violation d'intégrité", StringComparison.Ordinal)
+-            || lower.Contains("no encontró ninguna infracción de integridad", StringComparison.Ordinal)
+-            || lower.Contains("não encontrou nenhuma violação de integridade", StringComparison.Ordinal);
+-
+-        bool couldNotPerform =
+-            lower.Contains("could not perform the requested operation", StringComparison.Ordinal)
+-            || lower.Contains("impossibile eseguire l'operazione richiesta", StringComparison.Ordinal)
+-            || lower.Contains("konnte den angeforderten vorgang nicht ausführen", StringComparison.Ordinal)
+-            || lower.Contains("n'a pas pu exécuter l'opération demandée", StringComparison.Ordinal)
+-            || lower.Contains("no pudo realizar la operación solicitada", StringComparison.Ordinal)
+-            || lower.Contains("não pôde executar a operação solicitada", StringComparison.Ordinal);
+-
+-        // V-23: Explicit failure precedence first.
+-        if (couldNotPerform || exitCode != 0)
++        var outcome = SfcEvidence.Classify(exitCode, text);
++        if (outcome == SfcOutcome.Failed)
+         {
+             return new ClassifiedMaintenanceOutput(
+                 MaintenanceOperationStatus.Failed,
+@@ -171,17 +136,7 @@ public static partial class MaintenanceOutputClassifier
+                 Details: [string.IsNullOrWhiteSpace(text) ? $"SFC exited with code {exitCode}." : Truncate(text, 400)]);
+         }
+ 
+-        // Conflicting clean vs repair/corruption statements -> conservative Inconclusive.
+-        if (clean && (unableToFixSome || repaired))
+-        {
+-            return new ClassifiedMaintenanceOutput(
+-                MaintenanceOperationStatus.Inconclusive,
+-                RestartRecommended: false,
+-                Summary: "SFC /scannow output contained conflicting clean and corruption/repair statements.",
+-                Details: ["Review the captured command output excerpt or C:\\Windows\\Logs\\CBS\\CBS.log directly."]);
+-        }
+-
+-        if (unableToFixSome)
++        if (outcome == SfcOutcome.RemainingCorruption)
+         {
+             return new ClassifiedMaintenanceOutput(
+                 MaintenanceOperationStatus.PartiallyCompleted,
+@@ -194,7 +149,7 @@ public static partial class MaintenanceOutputClassifier
+                 ]);
+         }
+ 
+-        if (repaired)
++        if (outcome == SfcOutcome.Repaired)
+         {
+             return new ClassifiedMaintenanceOutput(
+                 MaintenanceOperationStatus.Completed,
+@@ -207,7 +162,7 @@ public static partial class MaintenanceOutputClassifier
+                 ]);
+         }
+ 
+-        if (clean)
++        if (outcome == SfcOutcome.Clean)
+         {
+             return new ClassifiedMaintenanceOutput(
+                 MaintenanceOperationStatus.Completed,
+@@ -219,7 +174,7 @@ public static partial class MaintenanceOutputClassifier
+         return new ClassifiedMaintenanceOutput(
+             MaintenanceOperationStatus.Inconclusive,
+             RestartRecommended: false,
+-            Summary: "SFC /scannow exited with code 0, but localized output could not be conclusively classified.",
++            Summary: SfcEvidence.InconclusiveSummary(outcome),
+             Details: ["Review the captured command output excerpt or C:\\Windows\\Logs\\CBS\\CBS.log directly."]);
+     }
+ 
+diff --git a/src/Vergil.Core/Persistence/TelemetryPersistenceExtractor.cs b/src/Vergil.Core/Persistence/TelemetryPersistenceExtractor.cs
+index de971de..fd58ab9 100644
+--- a/src/Vergil.Core/Persistence/TelemetryPersistenceExtractor.cs
++++ b/src/Vergil.Core/Persistence/TelemetryPersistenceExtractor.cs
+@@ -100,10 +100,13 @@ public static class TelemetryPersistenceExtractor
+                 }
+                 if (nvme.MediaErrorsAvailability == MetricAvailabilityState.Available && nvme.MediaErrors.HasValue && double.IsFinite(nvme.MediaErrors.Value) && nvme.MediaErrors.Value >= 0)
+                 {
++                    // Preserve acquisition precision in the stored display unit. Older plain "errors" rows
++                    // carry no precision declaration, including values rounded down to exactly 2^53.
++                    bool approximate = nvme.MediaErrorsIsApproximate || nvme.MediaErrors.Value > NvmeHealthTelemetry.MaxExactDoubleInteger;
+                     samples.Add(new PersistedTelemetrySample(
+                         ts, hwId, drive.Model, "Storage",
+                         $"disk:{drive.DriveIndex}:nvme:mediaErrors", "NvmeMediaErrors",
+-                        nvme.MediaErrors.Value, "errors", nvme.DataSource));
++                        nvme.MediaErrors.Value, approximate ? "errors (approximate)" : "errors (exact)", nvme.DataSource));
+                 }
+             }
+         }
+diff --git a/src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs b/src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs
+index 0224f18..bdd2669 100644
+--- a/src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs
++++ b/src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs
+@@ -3,8 +3,10 @@ using System.Diagnostics.Eventing.Reader;
+ using System.Globalization;
+ using System.IO;
+ using System.Management;
++using System.Runtime.InteropServices;
+ using System.Text;
+ using Microsoft.Win32;
++using Microsoft.Win32.SafeHandles;
+ using Vergil.Core.Contracts;
+ using Vergil.Core.Diagnostics;
+ using Vergil.Core.Notifications;
+@@ -626,8 +628,8 @@ public sealed class DiagnosticsService : IDiagnosticsService
+         {
+             using RegistryKey? activeKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName", writable: false);
+             using RegistryKey? pendingKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName", writable: false);
+-            string? activeName = activeKey?.GetValue("ComputerName")?.ToString();
+-            string? pendingName = pendingKey?.GetValue("ComputerName")?.ToString();
++            string? activeName = activeKey?.GetValue("ComputerName") as string;
++            string? pendingName = pendingKey?.GetValue("ComputerName") as string;
+             if (activeKey is null || pendingKey is null || string.IsNullOrWhiteSpace(activeName) || string.IsNullOrWhiteSpace(pendingName))
+             {
+                 renameObs = new RegistryIndicatorObservation(
+@@ -667,19 +669,9 @@ public sealed class DiagnosticsService : IDiagnosticsService
+                     RegistryIndicatorState.ObservationFailed,
+                     Error: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager key could not be opened.");
+             }
+-            else if (smKey.GetValue("PendingFileRenameOperations") is string[] ops)
+-            {
+-                pendingRenameCount = ops.Count(s => !string.IsNullOrWhiteSpace(s));
+-                pfroObs = pendingRenameCount > 0
+-                    ? new RegistryIndicatorObservation(
+-                        "Session Manager PendingFileRenameOperations",
+-                        RegistryIndicatorState.ObservedPresent,
+-                        $"{pendingRenameCount} path entry/entries queued for rename/delete on next boot.")
+-                    : new RegistryIndicatorObservation("Session Manager PendingFileRenameOperations", RegistryIndicatorState.ObservedAbsent);
+-            }
+             else
+             {
+-                pfroObs = new RegistryIndicatorObservation("Session Manager PendingFileRenameOperations", RegistryIndicatorState.ObservedAbsent);
++                (pfroObs, pendingRenameCount) = ReadPendingFileRenames(smKey.Handle);
+             }
+         }
+         catch (Exception ex)
+@@ -693,6 +685,67 @@ public sealed class DiagnosticsService : IDiagnosticsService
+         return new PendingRestartObservation(cbsPending, cbsInProgress, wuRequired, renameObs, pfroObs, pendingRenameCount);
+     }
+ 
++    // RegQueryValueEx returns the original type, byte count and status. RegistryKey.GetValue
++    // normalizes ill-terminated string data, losing the distinction between malformed and empty.
++    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    private static extern int RegQueryValueExW(SafeRegistryHandle key, string name, IntPtr reserved,
++        out RegistryValueKind type, [Out] byte[]? data, ref uint size);
++
++    private static (RegistryIndicatorObservation, int) ReadPendingFileRenames(SafeRegistryHandle key)
++    {
++        const string name = "PendingFileRenameOperations";
++        uint size = 0;
++        int status = RegQueryValueExW(key, name, IntPtr.Zero, out var type, null, ref size);
++        if (status != 0 || type != RegistryValueKind.MultiString || size == 0)
++            return ClassifyPendingFileRenames(status, type, []);
++
++        var data = new byte[size];
++        status = RegQueryValueExW(key, name, IntPtr.Zero, out type, data, ref size);
++        return ClassifyPendingFileRenames(status, type, status == 0 ? data.AsSpan(0, checked((int)size)) : []);
++    }
++
++    internal static (RegistryIndicatorObservation, int) ClassifyPendingFileRenames(
++        int status, RegistryValueKind type, ReadOnlySpan<byte> data)
++    {
++        const string name = "Session Manager PendingFileRenameOperations";
++        static (RegistryIndicatorObservation, int) Failed(string error) =>
++            (new(name, RegistryIndicatorState.ObservationFailed, Error: error), 0);
++        if (status == 2) // ERROR_FILE_NOT_FOUND querying the value in an already opened key
++            return (new(name, RegistryIndicatorState.ObservedAbsent, "Registry value absent."), 0);
++        if (status != 0)
++            return Failed($"Registry value query failed (Windows error {status}).");
++        if (type != RegistryValueKind.MultiString)
++            return Failed("Unexpected registry value type. Expected REG_MULTI_SZ.");
++
++        const string malformed = "Malformed REG_MULTI_SZ rename/delete data.";
++        if (data.IsEmpty || data.Length % 2 != 0) return Failed(malformed);
++        string text;
++        try { text = new UnicodeEncoding(false, false, true).GetString(data); }
++        catch (DecoderFallbackException) { return Failed(malformed); }
++        if (text is "\0" or "\0\0")
++            return (new(name, RegistryIndicatorState.ObservedAbsent, "Empty REG_MULTI_SZ."), 0);
++        if (!text.EndsWith("\0\0", StringComparison.Ordinal)) return Failed(malformed);
++
++        // MoveFileEx encodes source/destination pairs, including an empty destination for deletion.
++        // Consume pairs before interpreting a final NUL so an embedded deletion cannot truncate the list.
++        int pathCount = 0;
++        int offset = 0;
++        while (offset < text.Length - 1)
++        {
++            int sourceEnd = text.IndexOf('\0', offset);
++            if (sourceEnd < offset || text.AsSpan(offset, sourceEnd - offset).IsWhiteSpace()) return Failed(malformed);
++            int destinationStart = sourceEnd + 1;
++            int destinationEnd = text.IndexOf('\0', destinationStart);
++            if (destinationEnd < 0) return Failed(malformed);
++            if (destinationEnd > destinationStart && text.AsSpan(destinationStart, destinationEnd - destinationStart).IsWhiteSpace())
++                return Failed(malformed);
++            pathCount += destinationEnd == destinationStart ? 1 : 2;
++            offset = destinationEnd + 1;
++        }
++        return (new(name, RegistryIndicatorState.ObservedPresent, $"{pathCount} queued path entries."), pathCount);
++    }
++
+     /// <summary>
+     /// V-22: Evaluates pending-restart registry observations tracking observation coverage separately
+     /// from detected findings. Failed/inaccessible registry observations never produce Passed;
+@@ -1037,9 +1090,11 @@ public sealed class DiagnosticsService : IDiagnosticsService
+                     : $"Windows OS Health: {osHealth} (OS indicator only — full SMART telemetry unavailable)"
+             };
+ 
+-            if (drive.Temperature.Availability == MetricAvailabilityState.Available && drive.Temperature.Value.HasValue)
++            bool hasTemperature = drive.Temperature.Availability == MetricAvailabilityState.Available
++                && drive.Temperature.Value is > 0 and <= 150;
++            if (hasTemperature)
+             {
+-                details.Add($"Temp: {drive.Temperature.Value.Value:F0} °C ({drive.Temperature.DataSource})");
++                details.Add($"Temp: {drive.Temperature.Value:F0} °C ({drive.Temperature.DataSource})");
+                 if (drive.Temperature.DataSource.Contains("Elevated", StringComparison.OrdinalIgnoreCase)
+                     || drive.Temperature.DataSource.Contains("IOCTL", StringComparison.OrdinalIgnoreCase))
+                 {
+@@ -1239,12 +1294,11 @@ public sealed class DiagnosticsService : IDiagnosticsService
+             // configured storage temperature threshold, without classifying the drive as failed or critical
+             // unless a verified controller-reported thermal warning (e.g. NVMe CriticalWarning 0x02) is present.
+             if (!nvmeTempCritical
+-                && drive.Temperature.Availability == MetricAvailabilityState.Available
+-                && drive.Temperature.Value.HasValue
+-                && drive.Temperature.Value.Value >= advisoryTempThresholdC)
++                && hasTemperature
++                && drive.Temperature.Value >= advisoryTempThresholdC)
+             {
+                 driveTempAdvisory = true;
+-                details.Add($"Temperature advisory: {drive.Temperature.Value.Value:F0} °C meets or exceeds configured indicative threshold ({advisoryTempThresholdC} °C; indicative advisory only, not a verified device-specific failure limit)");
++                details.Add($"Temperature advisory: {drive.Temperature.Value:F0} °C meets or exceeds configured indicative threshold ({advisoryTempThresholdC} °C; indicative advisory only, not a verified device-specific failure limit)");
+             }
+ 
+             if (drive.SmartAvailability != MetricAvailabilityState.Available && !string.IsNullOrWhiteSpace(drive.SmartAvailabilityReason))
+@@ -1303,7 +1357,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
+     {
+         var flags = new List<string>();
+         if ((cw & 0x01) != 0) flags.Add("Available spare below threshold");
+-        if ((cw & 0x02) != 0) flags.Add("Temperature exceeded critical threshold");
++        if ((cw & 0x02) != 0) flags.Add("Controller-reported temperature threshold condition (over or under temperature)");
+         if ((cw & 0x04) != 0) flags.Add("NVM subsystem reliability degraded");
+         if ((cw & 0x08) != 0) flags.Add("Media in read-only mode");
+         if ((cw & 0x10) != 0) flags.Add("Volatile memory backup device failed");
+diff --git a/src/Vergil.Infrastructure/Notifications/NotificationService.cs b/src/Vergil.Infrastructure/Notifications/NotificationService.cs
+index 4ad8024..1a41377 100644
+--- a/src/Vergil.Infrastructure/Notifications/NotificationService.cs
++++ b/src/Vergil.Infrastructure/Notifications/NotificationService.cs
+@@ -139,11 +139,9 @@ public sealed class NotificationService : INotificationService
+ 
+                     if (_settings.SsdTempEnabled)
+                     {
+-                        // NVMe CriticalWarning bit 1 (0x02): controller reports temperature exceeded critical threshold.
+-                        bool nvmeControllerTempCritical = disk.NvmeHealth is not null
+-                            && disk.NvmeHealth.CriticalWarningAvailability == MetricAvailabilityState.Available
+-                            && disk.NvmeHealth.CriticalWarning.HasValue
+-                            && (disk.NvmeHealth.CriticalWarning.Value & 0x02) != 0;
++                        // NVMe CriticalWarning bit 1 covers either an over- or under-temperature threshold.
++                        bool? controllerWarning = disk.NvmeHealth is { CriticalWarningAvailability: MetricAvailabilityState.Available,
++                            CriticalWarning: byte warning } ? (warning & 0x02) != 0 : null;
+ 
+                         changed |= EvaluateThermalMetricLocked(
+                             key: $"thermal:ssd:{disk.DeviceId}",
+@@ -156,10 +154,8 @@ public sealed class NotificationService : INotificationService
+                             now: now,
+                             verifiedCriticalLimitC: null,
+                             verifiedCriticalLimitSource: null,
+-                            deviceReportedCriticalThermal: nvmeControllerTempCritical,
+-                            deviceReportedCriticalReason: nvmeControllerTempCritical
+-                                ? "NVMe controller reported CriticalWarning temperature threshold bit (0x02)"
+-                                : null);
++                            deviceReportedCriticalThermal: controllerWarning,
++                            isNvmeThreshold: true);
+                     }
+ 
+                     if (_settings.SmartWarningsEnabled)
+@@ -382,11 +378,13 @@ public sealed class NotificationService : INotificationService
+         DateTimeOffset now,
+         double? verifiedCriticalLimitC = null,
+         string? verifiedCriticalLimitSource = null,
+-        bool deviceReportedCriticalThermal = false,
+-        string? deviceReportedCriticalReason = null)
++        bool? deviceReportedCriticalThermal = false,
++        string? deviceReportedCriticalReason = null,
++        bool isNvmeThreshold = false)
+     {
+         // Strictly ignore unavailable, unsupported, access-denied, stale, or physically invalid sensor values.
+-        if (!IsValidTemperatureMetric(metric, out double tempC))
++        bool hasTemperature = IsValidTemperatureMetric(metric, out double tempC);
++        if (!hasTemperature && !(isNvmeThreshold && deviceReportedCriticalThermal.HasValue))
+         {
+             return false;
+         }
+@@ -397,8 +395,8 @@ public sealed class NotificationService : INotificationService
+             && verifiedCriticalLimitC.Value <= 150.0;
+ 
+         bool exceedsVerifiedDeviceLimit = hasVerifiedLimit && tempC >= verifiedCriticalLimitC!.Value;
+-        bool isVerifiedHardwareCritical = deviceReportedCriticalThermal || exceedsVerifiedDeviceLimit;
+-        bool exceedsUserThreshold = tempC >= thresholdC;
++        bool isVerifiedHardwareCritical = deviceReportedCriticalThermal == true || exceedsVerifiedDeviceLimit;
++        bool exceedsUserThreshold = hasTemperature && tempC >= thresholdC;
+ 
+         bool changed = false;
+ 
+@@ -422,26 +420,37 @@ public sealed class NotificationService : INotificationService
+                 }
+ 
+                 double rounded = Math.Round(tempC, 1);
+-                string limitDetail = exceedsVerifiedDeviceLimit
+-                    ? $"{Math.Round(verifiedCriticalLimitC!.Value, 1):0.0} °C ({verifiedCriticalLimitSource ?? "device-reported thermal limit"})"
+-                    : (deviceReportedCriticalReason ?? "verified device thermal warning");
++                var parameters = new Dictionary<string, string>(StringComparer.Ordinal) { ["device"] = deviceLabel };
++                if (hasTemperature)
++                    parameters["value"] = rounded.ToString("0.0", CultureInfo.InvariantCulture);
+ 
+-                var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
++                string criticalMessageKey;
++                string criticalMessage;
++                if (isNvmeThreshold)
+                 {
+-                    ["device"] = deviceLabel,
+-                    ["value"] = rounded.ToString("0.0", CultureInfo.InvariantCulture),
+-                    ["limit"] = limitDetail
+-                };
++                    criticalMessageKey = hasTemperature ? "notif.nvmeTemperature.measured" : "notif.nvmeTemperature.controller";
++                    criticalMessage = $"{deviceLabel}: the NVMe controller reports a temperature threshold condition."
++                        + (hasTemperature ? $" Measured temperature: {rounded:0.0} °C." : "");
++                }
++                else
++                {
++                    string limitDetail = exceedsVerifiedDeviceLimit
++                        ? $"{Math.Round(verifiedCriticalLimitC!.Value, 1):0.0} °C ({verifiedCriticalLimitSource ?? "device-reported thermal limit"})"
++                        : (deviceReportedCriticalReason ?? "verified device thermal warning");
++                    parameters["limit"] = limitDetail;
++                    criticalMessageKey = "notif.thermalHardwareCritical.message";
++                    criticalMessage = $"{deviceLabel} reached {rounded:0.0} °C and triggered a verified device thermal condition: {limitDetail}.";
++                }
+ 
+                 AddNotificationLocked(
+                     notificationKey: criticalKey,
+                     titleKey: "notif.thermalHardwareCritical.title",
+-                    messageKey: "notif.thermalHardwareCritical.message",
++                    messageKey: criticalMessageKey,
+                     parameters: parameters,
+                     category: NotificationCategory.Thermal,
+                     severity: NotificationSeverity.Critical,
+                     title: $"{deviceLabel}: device-reported critical thermal condition",
+-                    message: $"{deviceLabel} reached {rounded:0.0} °C and triggered a verified device thermal condition: {limitDetail}.",
++                    message: criticalMessage,
+                     createdAtUtc: now,
+                     recordActivity: true);
+                 changed = true;
+@@ -450,7 +459,7 @@ public sealed class NotificationService : INotificationService
+         else if (criticalState.IsActive)
+         {
+             bool belowVerifiedLimitHysteresis = !hasVerifiedLimit || tempC <= verifiedCriticalLimitC!.Value - ThermalHysteresisC;
+-            if (!deviceReportedCriticalThermal && belowVerifiedLimitHysteresis)
++            if (deviceReportedCriticalThermal == false && belowVerifiedLimitHysteresis)
+             {
+                 criticalState.IsActive = false;
+             }
+@@ -487,7 +496,7 @@ public sealed class NotificationService : INotificationService
+                 changed = true;
+             }
+         }
+-        else if (state.IsActive && tempC <= thresholdC - ThermalHysteresisC)
++        else if (hasTemperature && state.IsActive && tempC <= thresholdC - ThermalHysteresisC)
+         {
+             state.IsActive = false;
+         }
+diff --git a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+index e354b62..1a5e783 100644
+--- a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
++++ b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+@@ -1708,6 +1708,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+             long endMs = end.ToUnixTimeMilliseconds();
+ 
+             using SqliteConnection conn = OpenConfiguredConnection();
++            // All range queries share one WAL snapshot while new samples continue to arrive.
++            using var readSnapshot = conn.BeginTransaction(deferred: true);
+ 
+             // Load recent ticks so missing-data gaps are faithfully preserved across restarts.
+             var ticks = new List<long>();
+@@ -1819,6 +1821,18 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+             string? singleIntegratedId = integratedAdapterIds.Count == 1 ? integratedAdapterIds.First() : null;
+             string? singleDedicatedId = dedicatedAdapterIds.Count == 1 ? dedicatedAdapterIds.First() : null;
+ 
++            // Select one source for the compatibility primary series across the whole hydrated window.
++            string? primaryId = singleDedicatedId ?? singleIntegratedId
++                ?? dedicatedAdapterIds.Concat(integratedAdapterIds).Order(StringComparer.Ordinal).FirstOrDefault()
++                ?? gpuTempsByTick.Values.Concat(gpuUtilsByTick.Values).SelectMany(values => values.Keys)
++                    .Order(StringComparer.Ordinal).FirstOrDefault();
++            if (primaryId is null)
++            {
++                string role = valuesByTick.Values.Any(values => values.Keys.Any(k => k.StartsWith("gpu:dedicated:", StringComparison.Ordinal)))
++                    ? "dedicated" : "integrated";
++                primaryId = LegacyGpuSeriesPrefix + "role:" + role;
++            }
++
+             var result = new List<HistorySamplePoint>(ticks.Count + 8);
+             const long gapThresholdMs = 90_000; // > 90s between 30s ticks indicates downtime / restart gap
+ 
+@@ -1838,18 +1852,22 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+ 
+                 double? cpuT = GetOpt(map, "cpu:temperature:primary");
+                 double? cpuU = GetOpt(map, "cpu:utilization:total");
+-                double? igpuT = GetOpt(map, "gpu:integrated:temperature")
+-                    ?? (singleIntegratedId is not null && tByDevice is not null && tByDevice.TryGetValue(singleIntegratedId, out double? siT) ? siT : null);
+-                double? igpuU = GetOpt(map, "gpu:integrated:utilization")
+-                    ?? (singleIntegratedId is not null && uByDevice is not null && uByDevice.TryGetValue(singleIntegratedId, out double? siU) ? siU : null);
+-                double? dgpuT = GetOpt(map, "gpu:dedicated:temperature")
+-                    ?? (singleDedicatedId is not null && tByDevice is not null && tByDevice.TryGetValue(singleDedicatedId, out double? sdT) ? sdT : null);
+-                double? dgpuU = GetOpt(map, "gpu:dedicated:utilization")
+-                    ?? (singleDedicatedId is not null && uByDevice is not null && uByDevice.TryGetValue(singleDedicatedId, out double? sdU) ? sdU : null);
++                // Keep hydrated legacy role rows separate from current-session role and device samples.
++                foreach (var role in new[] { "integrated", "dedicated" })
++                {
++                    if (GetOpt(map, $"gpu:{role}:temperature") is double legacyTemp)
++                        (tByDevice ??= new(StringComparer.OrdinalIgnoreCase))[LegacyGpuSeriesPrefix + "role:" + role] = legacyTemp;
++                    if (GetOpt(map, $"gpu:{role}:utilization") is double legacyUtil)
++                        (uByDevice ??= new(StringComparer.OrdinalIgnoreCase))[LegacyGpuSeriesPrefix + "role:" + role] = legacyUtil;
++                }
++                double? igpuT = singleIntegratedId is null ? null : tByDevice?.GetValueOrDefault(singleIntegratedId);
++                double? igpuU = singleIntegratedId is null ? null : uByDevice?.GetValueOrDefault(singleIntegratedId);
++                double? dgpuT = singleDedicatedId is null ? null : tByDevice?.GetValueOrDefault(singleDedicatedId);
++                double? dgpuU = singleDedicatedId is null ? null : uByDevice?.GetValueOrDefault(singleDedicatedId);
+                 double? memU = GetOpt(map, "memory:utilization");
+ 
+-                double? primaryGpuT = dgpuT ?? igpuT ?? tByDevice?.Values.FirstOrDefault(v => v.HasValue);
+-                double? primaryGpuU = dgpuU ?? igpuU ?? uByDevice?.Values.FirstOrDefault(v => v.HasValue);
++                double? primaryGpuT = tByDevice?.GetValueOrDefault(primaryId);
++                double? primaryGpuU = uByDevice?.GetValueOrDefault(primaryId);
+ 
+                 result.Add(new HistorySamplePoint(
+                     Timestamp: DateTimeOffset.FromUnixTimeMilliseconds(tsMs),
+@@ -1904,6 +1922,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+             long endMs = end.ToUnixTimeMilliseconds();
+ 
+             using SqliteConnection conn = OpenConfiguredConnection();
++            // All range queries share one WAL snapshot while new samples continue to arrive.
++            using var readSnapshot = conn.BeginTransaction(deferred: true);
+ 
+             // 1. Discover latest tick timestamp in this window for exact V-25 Current semantics.
+             long? latestTickMs = QueryLatestTickTimestampMs(conn, cutoffMs, endMs);
+@@ -1958,13 +1978,24 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+             bool hasLegacyDedicated = HasSamplesForSensorPrefix(conn, "gpu:dedicated:", cutoffMs, endMs);
+             bool hasLegacyRoleGpuHistory = hasLegacyIntegrated || hasLegacyDedicated;
+ 
+-            string? igpuName = singleIntegratedId is not null
+-                ? gpuNamesByDeviceId[singleIntegratedId]
+-                : (hasLegacyIntegrated ? QueryLatestHardwareName(conn, "IntegratedGpu", cutoffMs, endMs) : null);
+-            string? dgpuName = singleDedicatedId is not null
+-                ? gpuNamesByDeviceId[singleDedicatedId]
+-                : (hasLegacyDedicated ? QueryLatestHardwareName(conn, "DedicatedGpu", cutoffMs, endMs) : null);
+-            string? primaryGpuName = dgpuName ?? igpuName ?? gpuNamesByDeviceId.Values.FirstOrDefault();
++            string? igpuName = hasLegacyIntegrated
++                ? QueryLatestHardwareName(conn, "gpu:integrated:", cutoffMs, endMs)
++                : singleIntegratedId is null ? null : gpuNamesByDeviceId[singleIntegratedId];
++            string? dgpuName = hasLegacyDedicated
++                ? QueryLatestHardwareName(conn, "gpu:dedicated:", cutoffMs, endMs)
++                : singleDedicatedId is null ? null : gpuNamesByDeviceId[singleDedicatedId];
++            // Select the compatibility primary series once per window for both metrics.
++            string? primaryId = singleDedicatedId ?? singleIntegratedId
++                ?? gpuNamesByDeviceId.Keys.Order(StringComparer.Ordinal).FirstOrDefault();
++            string primaryKey = hasLegacyDedicated || singleDedicatedId is not null ? "gpu:dedicated"
++                : hasLegacyIntegrated || singleIntegratedId is not null ? "gpu:integrated"
++                : primaryId is not null ? $"gpu:adapter:{primaryId}" : "gpu:dedicated";
++            string? primaryGpuName = primaryKey switch
++            {
++                "gpu:dedicated" => dgpuName,
++                "gpu:integrated" => igpuName,
++                _ => gpuNamesByDeviceId[primaryId!]
++            };
+ 
+             // 3. Query bucketed tick timestamps (preserving gaps when ticks are missing).
+             var bucketList = new List<long>();
+@@ -2082,22 +2113,28 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+ 
+                 double? cpuT = GetOpt(map, "cpu:temperature:primary");
+                 double? cpuU = GetOpt(map, "cpu:utilization:total");
+-                double? igpuT = GetOpt(map, "gpu:integrated:temperature")
+-                    ?? (singleIntegratedId is not null && tByDevice is not null && tByDevice.TryGetValue(singleIntegratedId, out double? siT) ? siT : null);
+-                double? igpuU = GetOpt(map, "gpu:integrated:utilization")
+-                    ?? (singleIntegratedId is not null && uByDevice is not null && uByDevice.TryGetValue(singleIntegratedId, out double? siU) ? siU : null);
+-                double? dgpuT = GetOpt(map, "gpu:dedicated:temperature")
+-                    ?? (singleDedicatedId is not null && tByDevice is not null && tByDevice.TryGetValue(singleDedicatedId, out double? sdT) ? sdT : null);
+-                double? dgpuU = GetOpt(map, "gpu:dedicated:utilization")
+-                    ?? (singleDedicatedId is not null && uByDevice is not null && uByDevice.TryGetValue(singleDedicatedId, out double? sdU) ? sdU : null);
++                double? igpuT = hasLegacyIntegrated || singleIntegratedId is null
++                    ? GetOpt(map, "gpu:integrated:temperature") : tByDevice?.GetValueOrDefault(singleIntegratedId);
++                double? igpuU = hasLegacyIntegrated || singleIntegratedId is null
++                    ? GetOpt(map, "gpu:integrated:utilization") : uByDevice?.GetValueOrDefault(singleIntegratedId);
++                double? dgpuT = hasLegacyDedicated || singleDedicatedId is null
++                    ? GetOpt(map, "gpu:dedicated:temperature") : tByDevice?.GetValueOrDefault(singleDedicatedId);
++                double? dgpuU = hasLegacyDedicated || singleDedicatedId is null
++                    ? GetOpt(map, "gpu:dedicated:utilization") : uByDevice?.GetValueOrDefault(singleDedicatedId);
+                 double? memU = GetOpt(map, "memory:utilization");
+ 
+                 points.Add(new HistorySamplePoint(
+                     Timestamp: DateTimeOffset.FromUnixTimeMilliseconds(b),
+                     CpuTemperature: cpuT,
+                     CpuUtilization: cpuU,
+-                    PrimaryGpuTemperature: dgpuT ?? igpuT ?? tByDevice?.Values.FirstOrDefault(v => v.HasValue),
+-                    PrimaryGpuUtilization: dgpuU ?? igpuU ?? uByDevice?.Values.FirstOrDefault(v => v.HasValue),
++                    PrimaryGpuTemperature: primaryKey switch
++                    {
++                        "gpu:dedicated" => dgpuT, "gpu:integrated" => igpuT, _ => tByDevice?.GetValueOrDefault(primaryId!)
++                    },
++                    PrimaryGpuUtilization: primaryKey switch
++                    {
++                        "gpu:dedicated" => dgpuU, "gpu:integrated" => igpuU, _ => uByDevice?.GetValueOrDefault(primaryId!)
++                    },
+                     MemoryUtilization: memU,
+                     IntegratedGpuTemperature: igpuT,
+                     IntegratedGpuUtilization: igpuU,
+@@ -2149,12 +2186,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                     ? stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey(singleDedicatedId, "utilization")] with { SensorKey = "gpu:dedicated:utilization" }
+                     : new MetricSessionStats("gpu:dedicated:utilization", "%", null, null, null, null, 0, dgpuName));
+ 
+-            stats["gpu:primary:temperature"] = stats["gpu:dedicated:temperature"].ValidSampleCount > 0
+-                ? stats["gpu:dedicated:temperature"] with { SensorKey = "gpu:primary:temperature" }
+-                : stats["gpu:integrated:temperature"] with { SensorKey = "gpu:primary:temperature" };
+-            stats["gpu:primary:utilization"] = stats["gpu:dedicated:utilization"].ValidSampleCount > 0
+-                ? stats["gpu:dedicated:utilization"] with { SensorKey = "gpu:primary:utilization" }
+-                : stats["gpu:integrated:utilization"] with { SensorKey = "gpu:primary:utilization" };
++            stats["gpu:primary:temperature"] = stats[primaryKey + ":temperature"] with { SensorKey = "gpu:primary:temperature" };
++            stats["gpu:primary:utilization"] = stats[primaryKey + ":utilization"] with { SensorKey = "gpu:primary:utilization" };
+ 
+             return new TelemetryHistoryResponse(
+                 Range: normalized,
+@@ -2246,17 +2279,17 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         return raw is long ts ? ts : null;
+     }
+ 
+-    private static string? QueryLatestHardwareName(SqliteConnection conn, string hardwareRole, long cutoffMs, long endMs)
++    private static string? QueryLatestHardwareName(SqliteConnection conn, string sensorPrefix, long cutoffMs, long endMs)
+     {
+         using var cmd = conn.CreateCommand();
+         cmd.CommandText = """
+             SELECT hardware_name
+             FROM telemetry_samples
+-            WHERE hardware_role = @role AND timestamp_ms >= @cutoff AND timestamp_ms <= @end
++            WHERE sensor_id LIKE @prefix AND timestamp_ms >= @cutoff AND timestamp_ms <= @end
+             ORDER BY timestamp_ms DESC
+             LIMIT 1;
+             """;
+-        cmd.Parameters.AddWithValue("@role", hardwareRole);
++        cmd.Parameters.AddWithValue("@prefix", sensorPrefix + "%");
+         cmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+         cmd.Parameters.AddWithValue("@end", endMs);
+         return cmd.ExecuteScalar() as string;
+diff --git a/src/vergil-ui/src/App.tsx b/src/vergil-ui/src/App.tsx
+index 37d7465..8826b00 100644
+--- a/src/vergil-ui/src/App.tsx
++++ b/src/vergil-ui/src/App.tsx
+@@ -409,8 +409,6 @@ export function App() {
+             isRangeAvailable={historyState.isRangeAvailable}
+             rangeUnavailableReason={historyState.errorMessage ?? historyState.unavailableReason}
+             rangeStats={historyState.stats}
+-            historyIntegratedGpuName={historyState.integratedGpuName}
+-            historyDedicatedGpuName={historyState.dedicatedGpuName}
+             recentEvents={recentEvents}
+           />
+         )}
+diff --git a/src/vergil-ui/src/components/TemperatureHistoryChart.tsx b/src/vergil-ui/src/components/TemperatureHistoryChart.tsx
+index b4ed296..eae2419 100644
+--- a/src/vergil-ui/src/components/TemperatureHistoryChart.tsx
++++ b/src/vergil-ui/src/components/TemperatureHistoryChart.tsx
+@@ -179,7 +179,7 @@ export function TemperatureHistoryChart({
+             <StatusBadge
+               label={
+                 hasAnyValidPoints
+-                  ? t('common.samplesCount', { count: formatNumberLocale(validSampleCount, 0, locale) })
++                  ? t(primaryStats ? 'common.samplesCount' : 'chart.plottedValues', { count: formatNumberLocale(validSampleCount, 0, locale) })
+                   : t('common.unavailable')
+               }
+               tone={hasAnyValidPoints ? 'normal' : 'neutral'}
+diff --git a/src/vergil-ui/src/i18n/domainLocalizer.ts b/src/vergil-ui/src/i18n/domainLocalizer.ts
+index b6a7002..0346bbb 100644
+--- a/src/vergil-ui/src/i18n/domainLocalizer.ts
++++ b/src/vergil-ui/src/i18n/domainLocalizer.ts
+@@ -283,6 +283,11 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
+     'No startup applications found': 'Nessuna applicazione all\'avvio trovata',
+     'No entries were found in standard Run keys or Startup folders.': 'Nessuna voce trovata nelle chiavi Run standard o nelle cartelle Avvio.',
+     'Windows Resource Protection did not find any integrity violations.': 'Protezione risorse di Windows: nessuna violazione di integrità trovata.',
++    'Windows Resource Protection could not guarantee system integrity.': 'Protezione risorse di Windows non può garantire l’integrità del sistema.',
++    'SFC reported conflicting clean and corruption results.': 'SFC ha segnalato risultati contraddittori sulla presenza di file danneggiati.',
++    'SFC detected integrity violations without confirming a repair.': 'SFC ha rilevato violazioni dell’integrità senza confermare il ripristino.',
++    'SFC output did not conclusively establish system integrity.': 'L’output di SFC non consente di confermare l’integrità del sistema.',
++    'Inconclusive SFC verification': 'Verifica SFC non conclusiva',
+     'Protected system files verified': 'File di sistema protetti verificati',
+     'SFC /verifyonly completed with exit code 0 and confirmed no integrity violations.': 'SFC /verifyonly completato con codice di uscita 0: confermata l\'assenza di violazioni di integrità.',
+     'Windows Resource Protection detected system file integrity violations (read-only verification).': 'Protezione risorse di Windows ha rilevato violazioni di integrità nei file di sistema (verifica in sola lettura).',
+diff --git a/src/vergil-ui/src/i18n/translations.ts b/src/vergil-ui/src/i18n/translations.ts
+index cdca5db..9676ebe 100644
+--- a/src/vergil-ui/src/i18n/translations.ts
++++ b/src/vergil-ui/src/i18n/translations.ts
+@@ -141,6 +141,9 @@ export const EN_TRANSLATIONS = {
+   'dashboard.tempEmptyWaiting': 'Waiting for first hardware monitoring sample...',
+   'dashboard.tempEmptyNoHost': 'Temperature history requires running inside VERGIL Desktop.',
+   'dashboard.tempEmptyStandard': 'No valid CPU or GPU temperature readings recorded in this range. Enable Advanced Monitoring with active GPU polling for supported NVML/ADL2 GPU temperatures.',
++  'dashboard.sessionGpuHistory': '{name} (current session)',
++  'dashboard.legacyRoleHistory': '{role} · unverified role history',
++  'dashboard.unverifiedHistory': 'Unverified historical series ({name})',
+   'dashboard.tempEmptyAdvanced': 'No valid CPU or GPU temperature readings recorded in this range. Supported GPU sensors require active GPU polling (NVML/ADL2); CPU package temperature is unavailable without kernel MSR drivers.',
+   'dashboard.batterySummary': 'Battery: {charge} · {state}',
+   'dashboard.batteryAcAdapter': 'AC Adapter: {status}',
+@@ -153,6 +156,7 @@ export const EN_TRANSLATIONS = {
+   'chart.rangeSession': 'Live session & restored history ({range})',
+   'chart.emptyDefault': 'No valid temperature readings available in this range. Missing or restricted sensors are excluded from statistics.',
+   'chart.unavailableRange': 'The {range} range requires local SQLite persistence.',
++  'chart.plottedValues': '{count} plotted values',
+   'chart.gapsNotice': 'Missing samples are preserved as visible gaps (never interpolated or fabricated).',
+   'chart.lastKnown': 'Last known',
+ 
+@@ -738,6 +742,8 @@ export const EN_TRANSLATIONS = {
+   'notif.gpuTemp.message': '{device} reached {value} °C (your configured notification threshold: {threshold} °C; not a verified hardware thermal limit).',
+   'notif.ssdTemp.title': 'Storage temperature threshold reached',
+   'notif.ssdTemp.message': '{device} reached {value} °C (your configured notification threshold: {threshold} °C; not a verified hardware thermal limit).',
++  'notif.nvmeTemperature.controller': 'The NVMe controller on {device} reports a temperature threshold condition.',
++  'notif.nvmeTemperature.measured': 'The NVMe controller on {device} reports a temperature threshold condition. Measured temperature: {value} °C.',
+   'notif.thermalHardwareCritical.title': 'Device-reported critical thermal condition: {device}',
+   'notif.thermalHardwareCritical.message': '{device} reached {value} °C and triggered a verified device thermal condition ({limit}).',
+   'notif.smartWarning.title': 'Storage health warning: {disk}',
+@@ -983,6 +989,9 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'dashboard.tempEmptyWaiting': 'In attesa del primo campione di monitoraggio hardware...',
+   'dashboard.tempEmptyNoHost': 'Lo storico delle temperature richiede l\'esecuzione in VERGIL Desktop.',
+   'dashboard.tempEmptyStandard': 'Nessuna lettura valida di temperatura CPU o GPU registrata in questo intervallo. Attiva il Monitoraggio Avanzato con polling GPU attivo per le temperature NVML/ADL2 supportate.',
++  'dashboard.sessionGpuHistory': '{name} (sessione corrente)',
++  'dashboard.legacyRoleHistory': '{role} · storico per ruolo non verificato',
++  'dashboard.unverifiedHistory': 'Serie storica non verificata ({name})',
+   'dashboard.tempEmptyAdvanced': 'Nessuna lettura valida di temperatura CPU o GPU registrata in questo intervallo. I sensori GPU richiedono il polling attivo (NVML/ADL2); la temperatura package CPU non è disponibile senza driver kernel MSR.',
+   'dashboard.batterySummary': 'Batteria: {charge} · {state}',
+   'dashboard.batteryAcAdapter': 'Alimentatore AC: {status}',
+@@ -995,6 +1004,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'chart.rangeSession': 'Sessione live e cronologia ripristinata ({range})',
+   'chart.emptyDefault': 'Nessuna lettura di temperatura valida disponibile in questo intervallo. I sensori mancanti o limitati sono esclusi dalle statistiche.',
+   'chart.unavailableRange': 'L\'intervallo {range} richiede la persistenza locale SQLite.',
++  'chart.plottedValues': '{count} valori nel grafico',
+   'chart.gapsNotice': 'I campioni mancanti sono preservati come interruzioni visibili (mai interpolati o fabbricati).',
+   'chart.lastKnown': 'Ultimo noto',
+ 
+@@ -1580,6 +1590,8 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'notif.gpuTemp.message': '{device} ha raggiunto {value} °C (soglia di notifica personale configurata: {threshold} °C; non un limite termico hardware verificato).',
+   'notif.ssdTemp.title': 'Soglia temperatura archiviazione raggiunta',
+   'notif.ssdTemp.message': '{device} ha raggiunto {value} °C (soglia di notifica personale configurata: {threshold} °C; non un limite termico hardware verificato).',
++  'notif.nvmeTemperature.controller': 'Il controller NVMe di {device} segnala una condizione di soglia termica.',
++  'notif.nvmeTemperature.measured': 'Il controller NVMe di {device} segnala una condizione di soglia termica. Temperatura misurata: {value} °C.',
+   'notif.thermalHardwareCritical.title': 'Condizione termica critica segnalata dal dispositivo: {device}',
+   'notif.thermalHardwareCritical.message': '{device} ha raggiunto {value} °C e ha attivato una condizione termica critica verificata dal dispositivo ({limit}).',
+   'notif.smartWarning.title': 'Avviso integrità disco: {disk}',
+diff --git a/src/vergil-ui/src/pages/DashboardPage.tsx b/src/vergil-ui/src/pages/DashboardPage.tsx
+index 07e1272..3a564fa 100644
+--- a/src/vergil-ui/src/pages/DashboardPage.tsx
++++ b/src/vergil-ui/src/pages/DashboardPage.tsx
+@@ -24,7 +24,7 @@ import { StatusBadge } from '../components/StatusBadge';
+ import { useI18n } from '../i18n/I18nContext';
+ import { localizeActivityEvent } from '../i18n/eventLocalizer';
+ import { shouldShowTemperatureChart } from '../utils/sensorCapabilities';
+-import { resolveRangeMetricStats } from '../utils/historyRequestController';
++import { getGpuAdapterSensorKey, isVerifiedPersistentGpuId, resolveRangeMetricStats } from '../utils/historyRequestController';
+ import {
+   formatDurationSeconds,
+   formatFrequency,
+@@ -46,8 +46,6 @@ interface DashboardPageProps {
+   isRangeAvailable: boolean;
+   rangeUnavailableReason?: string | null;
+   rangeStats: Record<string, MetricSessionStats>;
+-  historyIntegratedGpuName?: string | null;
+-  historyDedicatedGpuName?: string | null;
+   recentEvents: ActivityEventRecord[];
+ }
+ 
+@@ -62,8 +60,6 @@ export function DashboardPage({
+   isRangeAvailable,
+   rangeUnavailableReason,
+   rangeStats,
+-  historyIntegratedGpuName,
+-  historyDedicatedGpuName,
+   recentEvents
+ }: DashboardPageProps) {
+   const { t, language, locale, unitSystem } = useI18n();
+@@ -83,71 +79,55 @@ export function DashboardPage({
+   const battery = snapshot?.battery ?? null;
+ 
+   const cpuTempStats = resolveRangeMetricStats(rangeStats, 'cpu:temperature', isRangeAvailable);
+-  const igpuTempStats = resolveRangeMetricStats(rangeStats, 'gpu:integrated:temperature', isRangeAvailable);
+-  const dgpuTempStats = resolveRangeMetricStats(rangeStats, 'gpu:dedicated:temperature', isRangeAvailable);
++  const hasCpuTemp = isRangeAvailable && historyPoints.some(p => p.cpuTemperature != null);
++  const chartSeries = [];
++  if (shouldShowTemperatureChart(snapshot?.cpu.temperature, hasCpuTemp)) {
++    chartSeries.push({
++      key: 'cpuTemp', label: 'CPU', color: '#58A6FF', stats: cpuTempStats,
++      accessor: (p: HistorySamplePoint) => p.cpuTemperature
++    });
++  }
+ 
+-  const hasCpuTemp = isRangeAvailable && historyPoints.some((p) => p.cpuTemperature !== null);
+-  const hasDgpuTemp = isRangeAvailable && historyPoints.some((p) => (p.dedicatedGpuTemperature ?? null) !== null);
+-  const hasIgpuTemp = isRangeAvailable && historyPoints.some((p) => (p.integratedGpuTemperature ?? null) !== null);
+-
+-  const igpuName = integratedGpu?.name ?? historyIntegratedGpuName ?? igpuTempStats?.hardwareName ?? t('hw.gpu.kindIntegrated');
+-  const dgpuName = dedicatedGpu?.name ?? historyDedicatedGpuName ?? dgpuTempStats?.hardwareName ?? t('hw.gpu.kindDedicated');
+-
+-  const primaryTempStats = hasCpuTemp
+-    ? cpuTempStats
+-    : hasDgpuTemp
+-      ? dgpuTempStats
+-      : hasIgpuTemp
+-        ? igpuTempStats
+-        : cpuTempStats ?? dgpuTempStats ?? igpuTempStats;
+-
+-  const primaryTempStatsLabel = hasCpuTemp
+-    ? snapshot?.inventory.cpu.name ?? 'CPU'
+-    : hasDgpuTemp
+-      ? `dGPU (${dgpuName})`
+-      : hasIgpuTemp
+-        ? `iGPU (${igpuName})`
+-        : undefined;
+-
+-  const cpuTempSupported = shouldShowTemperatureChart(snapshot?.cpu.temperature, hasCpuTemp);
+-  const igpuTempSupported = Boolean(integratedGpu || hasIgpuTemp) && shouldShowTemperatureChart(integratedGpu?.temperature, hasIgpuTemp);
+-  const dgpuTempSupported = Boolean(dedicatedGpu || hasDgpuTemp) && shouldShowTemperatureChart(dedicatedGpu?.temperature, hasDgpuTemp);
++  // Each legend entry and its range statistics use the same history key.
++  const colors = ['#D29922', '#3FB950', '#BC8CFF', '#F778BA'];
++  const gpuKeys = new Set<string>();
++  if (isRangeAvailable) {
++    for (const point of historyPoints) {
++      for (const [id, value] of Object.entries(point.gpuTemperaturesByDeviceId ?? {})) {
++        if (value != null) gpuKeys.add(getGpuAdapterSensorKey(id, 'temperature'));
++      }
++    }
++    for (const key of ['gpu:integrated:temperature', 'gpu:dedicated:temperature']) {
++      const stats = resolveRangeMetricStats(rangeStats, key, true);
++      if (stats?.isLegacyRoleAggregate) gpuKeys.add(key);
++    }
++  }
+ 
+-  const chartSeries = [
+-    ...(cpuTempSupported
+-      ? [
+-          {
+-            key: 'cpuTemp',
+-            label: snapshot?.cpu.primaryTemperatureSource
+-              ? `CPU (${snapshot.cpu.primaryTemperatureSource})`
+-              : 'CPU',
+-            color: '#58A6FF',
+-            accessor: (p: HistorySamplePoint) => p.cpuTemperature
+-          }
+-        ]
+-      : []),
+-    ...(igpuTempSupported
+-      ? [
+-          {
+-            key: 'igpuTemp',
+-            label: `iGPU (${igpuName})`,
+-            color: '#3FB950',
+-            accessor: (p: HistorySamplePoint) => p.integratedGpuTemperature ?? null
+-          }
+-        ]
+-      : []),
+-    ...(dgpuTempSupported
+-      ? [
+-          {
+-            key: 'dgpuTemp',
+-            label: `dGPU (${dgpuName})`,
+-            color: '#D29922',
+-            accessor: (p: HistorySamplePoint) => p.dedicatedGpuTemperature ?? null
+-          }
+-        ]
+-      : [])
+-  ];
+-  const showDashboardTempChart = !snapshot || chartSeries.length > 0;
++  for (const [index, key] of [...gpuKeys].sort().entries()) {
++    const stats = resolveRangeMetricStats(rangeStats, key, isRangeAvailable);
++    const id = key.startsWith('gpu:adapter:') ? key.slice('gpu:adapter:'.length, -':temperature'.length) : null;
++    const role = key === 'gpu:integrated:temperature' || id === 'unverified-history:role:integrated' ? 'iGPU' : 'dGPU';
++    const name = stats?.hardwareName ?? id ?? role;
++    let label = name;
++    if (!id || id.startsWith('unverified-history:role:')) {
++      label = t('dashboard.legacyRoleHistory', { role });
++    } else if (id.startsWith('unverified-history:')) {
++      label = t('dashboard.unverifiedHistory', { name: name.replace(/^Unverified historical series \((.*)\)$/, '$1') });
++    } else if (!isVerifiedPersistentGpuId(id)) {
++      label = t('dashboard.sessionGpuHistory', { name });
++    }
++    if (id && [...gpuKeys].some(other => other !== key && rangeStats[other]?.hardwareName === name)) {
++      label += ` (#${index + 1})`;
++    }
++    chartSeries.push({
++      key, label, stats, color: colors[index % colors.length],
++      accessor: (p: HistorySamplePoint) => id !== null ? p.gpuTemperaturesByDeviceId?.[id] ?? null
++        : role === 'iGPU' ? p.integratedGpuTemperature ?? null : p.dedicatedGpuTemperature ?? null
++    });
++  }
++  const primary = chartSeries.find(series => series.stats && historyPoints.some(p => series.accessor(p) != null));
++  const showDashboardTempChart = !snapshot || chartSeries.length > 0
++    || snapshot.gpus.some(gpu => shouldShowTemperatureChart(gpu.temperature, false));
+ 
+   // Derive GPU acquisition mode strictly from actual per-adapter telemetry & active vendor polling state.
+   const anyActiveVendorGpu = Boolean(snapshot?.gpus.some((g) => !g.passiveMonitoringOnly));
+@@ -410,8 +390,8 @@ export function DashboardPage({
+           isRangeAvailable={isRangeAvailable}
+           unavailableReason={rangeUnavailableReason}
+           series={chartSeries}
+-          primaryStats={primaryTempStats}
+-          primaryStatsLabel={primaryTempStatsLabel}
++          primaryStats={primary?.stats}
++          primaryStatsLabel={primary?.label}
+           unit="°C"
+           emptyDataMessage={tempEmptyReason}
+         />
+diff --git a/src/vergil-ui/tests/dashboardGpuHistory.test.tsx b/src/vergil-ui/tests/dashboardGpuHistory.test.tsx
+new file mode 100644
+index 0000000..61a9cc9
+--- /dev/null
++++ b/src/vergil-ui/tests/dashboardGpuHistory.test.tsx
+@@ -0,0 +1,113 @@
++import assert from 'node:assert/strict';
++import { execFileSync } from 'node:child_process';
++import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join, resolve } from 'node:path';
++import { test } from 'node:test';
++import { renderToStaticMarkup } from 'react-dom/server';
++import { DashboardPage } from '../src/pages/DashboardPage';
++import { I18nProvider } from '../src/i18n/I18nContext';
++import type { TelemetryHistoryResponse, TelemetrySnapshotEnvelope } from '../src/types/telemetry';
++import { computeWindowStats, createHistoryRequestCoordinator, getGpuAdapterSensorKey } from '../src/utils/historyRequestController';
++
++test('replacement and reordered live GPUs cannot relabel persisted curves or range statistics', () => {
++  const id = 'gpu:pnp:fixture_a';
++  const unavailable = { value: null, availability: 'Unsupported' };
++  const makeGpu = (name: string) => ({
++    name, adapterKind: 'Dedicated', temperature: unavailable, utilization: unavailable,
++    dedicatedVramTotal: unavailable, passiveMonitoringOnly: true
++  });
++  const points = [75, 90].map((temperature, index) => ({
++    timestamp: new Date(Date.UTC(2026, 0, 1, 0, index * 5)).toISOString(),
++    cpuTemperature: null, cpuUtilization: null, memoryUtilization: null,
++    dedicatedGpuTemperature: index === 0 ? 55 : null, primaryGpuTemperature: null,
++    primaryGpuUtilization: null, gpuTemperaturesByDeviceId: { [id]: temperature }
++  }));
++  const stats = computeWindowStats(points, { [id]: 'Historical adapter A' });
++  Object.assign(stats[getGpuAdapterSensorKey(id, 'temperature')], { avg: 80, min: 70, validSampleCount: 3 });
++  stats['gpu:dedicated:temperature'].isLegacyRoleAggregate = true;
++  for (const names of [['Replacement B', 'Other C'], ['Other C', 'Replacement B'], []]) {
++    const snapshot = {
++      gpus: names.map(makeGpu), inventory: { os: {}, cpu: { name: 'Test CPU' } },
++      cpu: { temperature: unavailable, overallUtilization: unavailable, averageFrequency: unavailable },
++      storage: { logicalVolumes: [], physicalDrives: [] },
++      memory: { utilization: unavailable, usedMemory: unavailable },
++      capturedAtUtc: points[0].timestamp
++    } as unknown as TelemetrySnapshotEnvelope;
++    const html = renderToStaticMarkup(
++      <I18nProvider language="en" unitSystem="binary">
++        <DashboardPage snapshot={snapshot} onNavigate={() => {}} modeStatus={null} hostAvailable
++          selectedRange="24h" onSelectRange={() => {}} historyPoints={points}
++          isRangeAvailable rangeStats={stats} recentEvents={[]} />
++      </I18nProvider>
++    );
++    const chart = html.split('<section').find(section => section.includes('unverified role history'));
++    assert.ok(chart);
++    assert.doesNotMatch(chart, /Replacement B|Other C/);
++    assert.match(chart, /Historical adapter A/);
++    assert.match(chart, /80\.0°C/);
++    assert.match(chart, /3 sample\(s\)/i);
++    assert.match(chart, /r="3" fill=/); // isolated legacy bucket
++    assert.match(chart, /<path d="M[\d.,]+ L/); // two verified adapter buckets
++  }
++});
++
++test('one-hour Dashboard renders restored legacy and verified samples alongside the live replacement', async () => {
++  const directory = mkdtempSync(join(tmpdir(), 'vergil-restored-history-'));
++  const output = join(directory, 'session.json');
++  let fixture: { history: TelemetryHistoryResponse; snapshot: TelemetrySnapshotEnvelope };
++  try {
++    const project = 'tests/Vergil.Tests/Vergil.Tests.csproj';
++    execFileSync('dotnet', ['test', existsSync(project) ? project : resolve('../..', project), '--no-restore',
++      '-m:1', '-p:TargetPlatformMoniker=Windows%2CVersion=v7.0', '-p:BuildInParallel=false',
++      '-p:SkipFrontendBuild=true', '--filter', 'FullyQualifiedName~DashboardGpuHistory_ReopenedMixedBuckets'], {
++      env: { ...process.env, VERGIL_TEST_DASHBOARD_HISTORY: output }, stdio: 'inherit'
++    });
++    fixture = JSON.parse(readFileSync(output, 'utf8'));
++  } finally {
++    rmSync(output, { force: true });
++    rmdirSync(directory);
++  }
++
++  const controller = createHistoryRequestCoordinator(async () => fixture.history);
++  const state = await controller.requestRange('1h');
++  assert.equal(state.status, 'available');
++  const html = renderToStaticMarkup(
++    <I18nProvider language="en" unitSystem="binary">
++      <DashboardPage snapshot={fixture.snapshot} onNavigate={() => {}} modeStatus={null} hostAvailable
++        selectedRange={state.selectedRange} onSelectRange={() => {}} historyPoints={state.points}
++        isRangeAvailable={state.isRangeAvailable} rangeStats={state.stats} recentEvents={[]} />
++    </I18nProvider>
++  );
++  const chart = html.split('<section').find(section => section.includes('Temperature History (1h)'));
++  assert.ok(chart);
++  const legend = [...chart.matchAll(/background-color:(#[\da-f]+);[^"]*"[^>]*><\/span><span>([^<]+)<\/span>/gi)];
++  assert.deepEqual(legend.map(entry => entry[2]).sort(), ['Adapter A', 'Adapter B', 'dGPU · unverified role history']);
++  const strip = chart.split('vergil-stats-strip')[1].split('margin-left:auto')[0];
++  assert.match(strip, />Adapter A</);
++  for (const value of ['70.0°C', '80.0°C', '90.0°C']) assert.ok(strip.includes(value));
++  assert.match(chart, /3 sample\(s\)/);
++
++  // Decode the plotted samples using the chart's own axis ticks and legend colors.
++  const ticks = [...chart.matchAll(/<line x1="([\d.]+)" y1="([\d.]+)" x2="([\d.]+)"[^>]*><\/line><text[^>]*>(\d+)°C<\/text>/g)];
++  assert.ok(ticks.length >= 2);
++  const [, left, bottom, right, min] = ticks[0].map(Number);
++  const [, , top, , max] = ticks[ticks.length - 1].map(Number);
++  const minutes = (Date.parse(state.points.at(-1)!.timestamp) - Date.parse(state.points[0].timestamp)) / 60000;
++  const sample = (x: string, y: string) => [
++    Math.round((Number(x) - left) * minutes / (right - left)),
++    Math.round(min + (bottom - Number(y)) * (max - min) / (bottom - top))
++  ];
++  function checkCurve(label: string, connected: number[][], isolated: number[]) {
++    const color = legend.find(entry => entry[2] === label)![1];
++    const paths = [...chart!.matchAll(/<path d="([^"]+)" fill="none" stroke="([^"]+)"/g)].filter(m => m[2] === color);
++    const dots = [...chart!.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="3" fill="([^"]+)"/g)].filter(m => m[3] === color);
++    assert.equal(paths.length, 1, label);
++    assert.equal(dots.length, 1, label);
++    assert.deepEqual([...paths[0][1].matchAll(/[ML]([\d.]+),([\d.]+)/g)].map(m => sample(m[1], m[2])), connected, label);
++    assert.deepEqual(sample(dots[0][1], dots[0][2]), isolated, label);
++  }
++  checkCurve('dGPU · unverified role history', [[5, 50], [6, 60]], [0, 40]);
++  checkCurve('Adapter A', [[5, 70], [6, 80]], [10, 90]);
++  checkCurve('Adapter B', [[11, 45], [12, 47]], [14, 55]);
++});
+diff --git a/src/vergil-ui/tests/historyAndCapability011D.test.ts b/src/vergil-ui/tests/historyAndCapability011D.test.ts
+index 88c80d4..948e626 100644
+--- a/src/vergil-ui/tests/historyAndCapability011D.test.ts
++++ b/src/vergil-ui/tests/historyAndCapability011D.test.ts
+@@ -1,5 +1,6 @@
+ import { describe, it } from 'node:test';
+ import assert from 'node:assert/strict';
++import { translateMessage } from '../src/i18n/translations.ts';
+ import {
+   computeWindowStats,
+   createHistoryRequestCoordinator,
+@@ -664,3 +665,14 @@ it('displays the state reported for each pack while the system is charging', ()
+   ]);
+   assert.equal(batteryPackStatusLabel({ observationFailed: true, chargeState: 'Unknown' }), 'common.unavailable');
+ });
++
++
++it('renders NVMe threshold evidence with a measurement only when supplied in English and Italian', () => {
++  for (const language of ['en', 'it'] as const) {
++    const bitOnly = translateMessage(language, 'notif.nvmeTemperature.controller', { device: 'Fixture' });
++    assert.match(bitOnly, /NVMe/);
++    assert.match(bitOnly, /Fixture/);
++    assert.doesNotMatch(bitOnly, /°C|overheat|surriscald/i);
++    assert.match(translateMessage(language, 'notif.nvmeTemperature.measured', { device: 'Fixture', value: '65' }), /65 °C/);
++  }
++});
+diff --git a/tests/Vergil.Tests/DiagnosticsTests.cs b/tests/Vergil.Tests/DiagnosticsTests.cs
+index 006c2eb..e62d428 100644
+--- a/tests/Vergil.Tests/DiagnosticsTests.cs
++++ b/tests/Vergil.Tests/DiagnosticsTests.cs
+@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
+ using Vergil.Core.Contracts;
+ using Vergil.Core.Diagnostics;
+ using Vergil.Core.Messaging;
++using Vergil.Core.Maintenance;
+ using Vergil.Core.Persistence;
+ using Vergil.Core.Privilege;
+ using Vergil.Core.Security;
+@@ -66,6 +67,77 @@ public sealed class DiagnosticsTests
+         Assert.Contains("not allowlisted", res.Error ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+     }
+ 
++    [Theory]
++    [InlineData(2, 0, "", false, 0)] // confirmed missing
++    [InlineData(0, 7, "\0", false, 0)]
++    [InlineData(0, 7, "\0\0", false, 0)]
++    [InlineData(0, 7, "source\0destination\0\0", false, 2)]
++    // MoveFileExW specifies source\0\0 for deletion. Also exercise the extra REG_MULTI_SZ sequence terminator.
++    [InlineData(0, 7, "delete\0\0", false, 1)]
++    [InlineData(0, 7, "delete\0\0\0", false, 1)]
++    [InlineData(0, 7, "source\0destination\0delete\0\0", false, 3)]
++    [InlineData(0, 7, "source\0destination\0delete\0\0\0", false, 3)]
++    [InlineData(0, 7, "first\0\0second\0\0", false, 2)]
++    [InlineData(0, 7, "first\0\0second\0\0\0", false, 2)]
++    [InlineData(0, 7, "delete\0\0source\0destination\0\0", false, 3)]
++    [InlineData(0, 7, "delete\0\0source\0", true, 0)] // final source lacks a destination
++    [InlineData(0, 1, "\0", true, 0)] // REG_SZ
++    [InlineData(0, 7, "", true, 0)]
++    [InlineData(0, 7, "source\0destination", true, 0)]
++    [InlineData(0, 7, "\0destination\0\0", true, 0)]
++    [InlineData(5, 0, "", true, 0)] // access denied
++    [InlineData(234, 7, "", true, 0)] // value changed size during read
++    public void PendingRestart_FileRenameProviderStatusAndRawData(int status, int kind, string data, bool failed, int count)
++    {
++        var (item, observedCount) = DiagnosticsService.ClassifyPendingFileRenames(status,
++            (Microsoft.Win32.RegistryValueKind)kind, System.Text.Encoding.Unicode.GetBytes(data));
++        Assert.Equal(count, observedCount);
++        Assert.Equal(failed ? DiagnosticsService.RegistryIndicatorState.ObservationFailed : count > 0
++            ? DiagnosticsService.RegistryIndicatorState.ObservedPresent : DiagnosticsService.RegistryIndicatorState.ObservedAbsent, item.State);
++        var absent = new DiagnosticsService.RegistryIndicatorObservation("Clear", DiagnosticsService.RegistryIndicatorState.ObservedAbsent);
++        var observations = new DiagnosticsService.PendingRestartObservation(absent, absent, absent, absent, item, observedCount);
++        var (result, summary, findings) = DiagnosticsService.EvaluatePendingRestartObservation(observations);
++        Assert.Equal(failed ? DiagnosticCheckStatus.Inconclusive : DiagnosticCheckStatus.Passed, result);
++        if (count > 0)
++            Assert.Contains(findings, f => f.Severity == "Info" && f.Detail.Contains($"{count} path entry/entries"));
++        if (failed)
++        {
++            Assert.Contains("could not be observed", summary);
++            Assert.Contains(findings, f => f.Detail.Contains(item.Error!));
++        }
++        var pending = absent with { State = DiagnosticsService.RegistryIndicatorState.ObservedPresent };
++        Assert.Equal(DiagnosticCheckStatus.FindingsDetected,
++            DiagnosticsService.EvaluatePendingRestartObservation(observations with { WindowsUpdateRebootRequired = pending }).Status);
++    }
++
++    [Fact]
++    public void PendingRestart_BrokenUtf16IsUnreadable()
++    {
++        foreach (byte[] bytes in new byte[][] { [0], [0, 0xd8, 0, 0, 0, 0] })
++            Assert.Equal(DiagnosticsService.RegistryIndicatorState.ObservationFailed,
++                DiagnosticsService.ClassifyPendingFileRenames(0, Microsoft.Win32.RegistryValueKind.MultiString, bytes).Item1.State);
++    }
++
++    // Outcome sentences transcribed from the en-US and it-IT sfc.exe.mui resources, 10.0.26100.7019.
++    [Theory]
++    [InlineData("Windows Resource Protection did not find any integrity violations.", DiagnosticCheckStatus.Passed, MaintenanceOperationStatus.Completed)]
++    [InlineData("Windows Resource Protection did not find any integrity violations but cannot\r\nguarantee the integrity of the system because component metadata is corrupt.", DiagnosticCheckStatus.Inconclusive, MaintenanceOperationStatus.Inconclusive)]
++    [InlineData("Protezione risorse di Windows non ha trovato violazioni di integrità, ma non può\ngarantire l'integrità del sistema perché i metadati del componente sono danneggiati.", DiagnosticCheckStatus.Inconclusive, MaintenanceOperationStatus.Inconclusive)]
++    [InlineData("Protezione risorse di Windows: nessuna violazione di integrità trovata.", DiagnosticCheckStatus.Passed, MaintenanceOperationStatus.Completed)]
++    [InlineData("Protezione risorse di Windows: sono state rilevate violazioni dell'integrità.", DiagnosticCheckStatus.FindingsDetected, MaintenanceOperationStatus.Inconclusive)]
++    [InlineData("Protezione risorse di Windows: file danneggiati trovati e ripristinati.", DiagnosticCheckStatus.FindingsDetected, MaintenanceOperationStatus.Completed)]
++    [InlineData("È stato ripristinato il numero massimo di file consentito. Per ripristinare i file danneggiati\nrimanenti, eseguire di nuovo sfc.", DiagnosticCheckStatus.FindingsDetected, MaintenanceOperationStatus.PartiallyCompleted)]
++    [InlineData("Protezione risorse di Windows: non è stato possibile ripristinare alcuni dei file danneggiati trovati.", DiagnosticCheckStatus.FindingsDetected, MaintenanceOperationStatus.PartiallyCompleted)]
++    [InlineData("Windows Resource Protection did not find any integrity violations.\nWindows Resource Protection found integrity violations.", DiagnosticCheckStatus.Inconclusive, MaintenanceOperationStatus.Inconclusive)]
++    [InlineData("Windows Resource Protection could not start the repair service.", DiagnosticCheckStatus.Failed, MaintenanceOperationStatus.Failed)]
++    [InlineData("Protezione risorse di Windows: impossibile avviare il servizio di ripristino.", DiagnosticCheckStatus.Failed, MaintenanceOperationStatus.Failed)]
++    [InlineData("Verification 80% complete", DiagnosticCheckStatus.Inconclusive, MaintenanceOperationStatus.Inconclusive)]
++    public void SfcEvidenceAcrossBothOperations(string output, DiagnosticCheckStatus diagnostic, MaintenanceOperationStatus maintenance)
++    {
++        Assert.Equal(diagnostic, DiagnosticOutputClassifier.ClassifySfcVerifyOnly(0, output, null).Status);
++        Assert.Equal(maintenance, MaintenanceOutputClassifier.ClassifySfcScanNow(0, output, null).Status);
++    }
++
+     [Fact]
+     public void PrivilegedValidator_EnforcesStrictVolumeAndJobIdRules()
+     {
+diff --git a/tests/Vergil.Tests/TelemetryAndDiagnostics011DTests.cs b/tests/Vergil.Tests/TelemetryAndDiagnostics011DTests.cs
+index cb4a1c7..b145079 100644
+--- a/tests/Vergil.Tests/TelemetryAndDiagnostics011DTests.cs
++++ b/tests/Vergil.Tests/TelemetryAndDiagnostics011DTests.cs
+@@ -345,10 +345,106 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
+         Assert.False(string.IsNullOrWhiteSpace(ambigNoteB));
+     }
+ 
++    [Fact]
++    public async Task DashboardGpuHistory_ReopenedMixedBucketsKeepSeparateRawSamplePopulations()
++    {
++        const string id = "gpu:pnp:fixture_a";
++        const string roleKey = "gpu:dedicated:temperature";
++        string adapterKey = TelemetryHistoryTracker.GetGpuAdapterSensorKey(id, "temperature");
++        long bucket = DateTimeOffset.UtcNow.AddMinutes(-25).ToUnixTimeSeconds() / 300 * 300;
++        DateTimeOffset start = DateTimeOffset.FromUnixTimeSeconds(bucket);
++        string path = CreateDbPath("mixed-history.db");
++        using (var store = new SqlitePersistenceStore(path))
++        {
++            foreach (var (minute, legacy, verified) in new (int, double?, double?)[]
++                     { (0, 40, null), (5, 50, 70), (6, 60, 80), (10, null, 90) })
++            {
++                var ts = start.AddMinutes(minute);
++                var rows = new List<PersistedTelemetrySample>();
++                if (legacy.HasValue) rows.Add(new(ts, "old-role", "Legacy", "DedicatedGpu", roleKey, "Temperature", legacy.Value, "°C", "fixture"));
++                if (verified.HasValue) rows.Add(new(ts, id, "Adapter A", "DedicatedGpu", adapterKey, "Temperature", verified.Value, "°C", "fixture"));
++                store.EnqueueTelemetryBatch(ts, rows);
++            }
++            await store.FlushAsync();
++        }
++
++        using var reopened = new SqlitePersistenceStore(path);
++        var hist = reopened.QueryPersistedHistory("24h");
++        Assert.True(hist.IsAvailable);
++        Assert.Equal(new double?[] { 40, 55, null }, hist.Points.Select(p => p.DedicatedGpuTemperature));
++        Assert.Equal(new double?[] { null, 75, 90 }, hist.Points.Select(p => p.GpuTemperaturesByDeviceId?.GetValueOrDefault(id)));
++        Assert.Equal(hist.Points.Select(p => p.DedicatedGpuTemperature), hist.Points.Select(p => p.PrimaryGpuTemperature));
++        Assert.Equal(50d, hist.Stats["gpu:primary:temperature"].Avg);
++        var legacyStats = hist.Stats[roleKey];
++        Assert.True(legacyStats.IsLegacyRoleAggregate);
++        Assert.Equal((3, 40d, 50d, 60d), (legacyStats.ValidSampleCount, legacyStats.Min, legacyStats.Avg, legacyStats.Max));
++        var adapterStats = hist.Stats[adapterKey];
++        Assert.Equal((3, 70d, 80d, 90d), (adapterStats.ValidSampleCount, adapterStats.Min, adapterStats.Avg, adapterStats.Max));
++        var tracker = new TelemetryHistoryTracker();
++        var metadata = reopened.QueryPersistedHistory("1h");
++        tracker.HydrateFromPersistedPoints(reopened.LoadRecentHistoryPoints(TimeSpan.FromHours(1)),
++            metadata.IntegratedGpuName, metadata.DedicatedGpuName, metadata.PrimaryGpuName, metadata.GpuNamesByDeviceId);
++        var session = tracker.QueryRange("1h");
++        Assert.Equal(50d, session.Stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey("unverified-history:role:dedicated", "temperature")].Avg);
++        Assert.Equal(80d, session.Stats[adapterKey].Avg);
++
++        const string replacementId = "gpu:pnp:fixture_b";
++        const string legacyId = "unverified-history:role:dedicated";
++        var replacement = BuildGpuTelemetry(replacementId, "Adapter B", GpuAdapterKind.Dedicated, 45, 50,
++            start.AddMinutes(11), @"PCI\FIXTURE_B", "0000:01:00.0");
++        foreach (var (minute, value) in new (int, double?)[] { (11, 45), (12, 47), (13, null), (14, 55) })
++        {
++            var ts = start.AddMinutes(minute);
++            replacement = replacement with
++            {
++                Temperature = replacement.Temperature with
++                {
++                    Timestamp = ts, Value = value,
++                    Availability = value.HasValue ? MetricAvailabilityState.Available : MetricAvailabilityState.TemporarilyUnavailable
++                }
++            };
++            tracker.RecordSample(ts, null, null, replacement.Temperature, null, null,
++                dedicatedGpuTemperature: replacement.Temperature, dedicatedGpuName: replacement.Name,
++                primaryGpuName: replacement.Name, gpus: [replacement]);
++        }
++
++        var liveRange = tracker.QueryRange("1h");
++        Assert.True(liveRange.IsAvailable);
++        Assert.False(liveRange.IsPersisted);
++        Assert.False(liveRange.Stats[roleKey].IsLegacyRoleAggregate);
++        Assert.Equal("Adapter A", liveRange.Stats[adapterKey].HardwareName);
++        string replacementKey = TelemetryHistoryTracker.GetGpuAdapterSensorKey(replacementId, "temperature");
++        Assert.Equal("Adapter B", liveRange.Stats[replacementKey].HardwareName);
++
++        void CheckSeries(string seriesId, double?[] expected)
++        {
++            Assert.Equal(expected, liveRange.Points.Select(p => p.GpuTemperaturesByDeviceId?.GetValueOrDefault(seriesId)));
++            var values = expected.OfType<double>().ToArray();
++            var stats = liveRange.Stats[TelemetryHistoryTracker.GetGpuAdapterSensorKey(seriesId, "temperature")];
++            Assert.Equal((values.Length, values.Min(), Math.Round(values.Average(), 2), values.Max(), expected[^1]),
++                (stats.ValidSampleCount, stats.Min, stats.Avg, stats.Max, stats.Current));
++        }
++        CheckSeries(legacyId,      [40, null, 50, 60, null, null, null, null, null, null]);
++        CheckSeries(id,            [null, null, 70, 80, null, 90, null, null, null, null]);
++        CheckSeries(replacementId, [null, null, null, null, null, null, 45, 47, null, 55]);
++
++        // The rendered integration test supplies a fresh temporary file for this actual session response.
++        if (Environment.GetEnvironmentVariable("VERGIL_TEST_DASHBOARD_HISTORY") is { Length: > 0 } output)
++        {
++            var options = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
++            options.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
++            using var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write);
++            System.Text.Json.JsonSerializer.Serialize(file, new
++            {
++                history = liveRange, snapshot = BuildBaseSnapshot(start.AddMinutes(14), gpus: [replacement])
++            }, options);
++        }
++    }
++
+     [Fact]
+     public async Task V19_IndependentSessionAndPersistedHistories_DeviceReplacement_AndLegacyPreservation()
+     {
+-        DateTimeOffset t1 = new(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
++        DateTimeOffset t1 = DateTimeOffset.UtcNow.AddMinutes(-45);
+         DateTimeOffset t2 = t1.AddMinutes(5);
+         DateTimeOffset t3 = t1.AddMinutes(10);
+ 
+@@ -1001,6 +1097,96 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
+         Assert.Equal(DiagnosticCheckStatus.Passed, singlePassedVerdict);
+     }
+ 
++    [Fact]
++    public async Task NvmePrecision_SqliteReopenPreservesRawBoundaryAndLegacyUnqualifiedRows()
++    {
++        var ts = DateTimeOffset.UtcNow.AddMinutes(-10);
++        var info = new PhysicalDriveInfo("disk:0", 0, "Test drive", "SSD", "NVMe", 1000000, "NVMe");
++        string path = CreateDbPath("precision.db");
++        const ulong boundary = 1UL << 53;
++        using (var store = new SqlitePersistenceStore(path))
++        {
++            foreach (ulong count in new[] { 7UL, boundary, boundary + 1 })
++            {
++                var parsed = AdvancedSensorProvider.ParseNvmeHealthInfoLog(BuildNvmeHealthLog(mediaErrorsLow: count))!;
++                Assert.Equal(count > boundary, parsed.MediaErrorsIsApproximate);
++                var drive = BuildDrive(info, ts, ToElevatedReading(0, parsed));
++                var rows = TelemetryPersistenceExtractor.ExtractValidatedSamples(BuildBaseSnapshot(ts, drives: [drive]));
++                var row = Assert.Single(rows, r => r.MetricType == "NvmeMediaErrors");
++                Assert.Equal(count > boundary ? "errors (approximate)" : "errors (exact)", row.Unit);
++                store.EnqueueTelemetryBatch(ts, rows);
++                ts = ts.AddMinutes(1);
++            }
++            store.EnqueueTelemetryBatch(ts, [new(ts, "fixture", "Legacy", "Storage", "disk:0:nvme:mediaErrors",
++                "NvmeMediaErrors", boundary, "errors", "Legacy NVMe")]);
++            await store.FlushAsync();
++        }
++
++        using var reopened = new SqlitePersistenceStore(path);
++        Assert.True(reopened.IsHealthy, reopened.LastError);
++        using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Mode=ReadOnly");
++        conn.Open();
++        using var query = conn.CreateCommand();
++        query.CommandText = "SELECT value, unit FROM telemetry_samples WHERE metric_type='NvmeMediaErrors' ORDER BY timestamp_ms";
++        using var reader = query.ExecuteReader();
++        var rowsRead = new List<(double, string)>();
++        while (reader.Read()) rowsRead.Add((reader.GetDouble(0), reader.GetString(1)));
++        Assert.Equal(new (double, string)[] { (7, "errors (exact)"), (boundary, "errors (exact)"),
++            (boundary, "errors (approximate)"), (boundary, "errors") }, rowsRead);
++    }
++
++    [Fact]
++    public void NvmeThermalPolicy_BitOnlyRecoveryCooldownAndIndependentSettings()
++    {
++        var now = DateTimeOffset.UtcNow;
++        var info = new PhysicalDriveInfo("disk:0", 0, "Test drive", "SSD", "NVMe", 1000000, "NVMe");
++        PhysicalDriveTelemetry Drive(byte flags, ushort kelvin) => BuildDrive(info, now, ToElevatedReading(0,
++            AdvancedSensorProvider.ParseNvmeHealthInfoLog(BuildNvmeHealthLog(criticalWarning: flags, compositeKelvin: kelvin))!));
++        var settings = NotificationSettings.Default with { SsdTempEnabled = true, SmartWarningsEnabled = false,
++            SsdTempThresholdC = 60, CooldownSeconds = 300 };
++        var service = new NotificationService(settings, clock: () => now);
++        var clear = Drive(0, 0);
++        var bit = Drive(2, 0);
++        void Observe(PhysicalDriveTelemetry drive) => service.EvaluateTelemetry(BuildBaseSnapshot(now, drives: [drive]));
++        Observe(clear);
++        Observe(clear with { Temperature = clear.Temperature with { Availability = MetricAvailabilityState.Available, Value = double.NaN } });
++        Assert.Empty(service.GetSnapshot().Items);
++        Observe(bit);
++        var alert = Assert.Single(service.GetSnapshot().Items);
++        Assert.Equal(NotificationCategory.Thermal, alert.Category);
++        Assert.Equal("notif.nvmeTemperature.controller", alert.MessageKey);
++        Assert.False(alert.Parameters.ContainsKey("value"));
++        Assert.DoesNotContain("°C", alert.Message);
++        var diagnosis = RunSingleSyncDiagnostic(CreateDiagnosticsServiceWithSnapshot(BuildBaseSnapshot(now, drives: [bit])), DiagnosticCheckIds.StorageHealthSmart);
++        Assert.Contains(diagnosis.Findings, f => f.Detail.Contains("over or under temperature"));
++        now = now.AddSeconds(400);
++        Observe(bit with { NvmeHealth = null });
++        Observe(bit);
++        Assert.Single(service.GetSnapshot().Items);
++        Observe(clear);
++        Observe(Drive(2, 340));
++        Assert.Equal("notif.nvmeTemperature.measured", service.GetSnapshot().Items[0].MessageKey);
++        Assert.True(service.GetSnapshot().Items[0].Parameters.ContainsKey("value"));
++        Observe(clear);
++        Observe(bit);
++        Assert.Equal(2, service.GetSnapshot().Items.Count);
++
++        var thermal = new NotificationService(settings, clock: () => now);
++        void Numeric(ushort kelvin) => thermal.EvaluateTelemetry(BuildBaseSnapshot(now, drives: [Drive(0, kelvin)]));
++        Numeric(340);
++        now = now.AddSeconds(400);
++        Numeric(331); // 58 C: within the hysteresis band.
++        Numeric(340);
++        Assert.Single(thermal.GetSnapshot().Items);
++        Numeric(325);
++        Numeric(340);
++        Assert.Equal(2, thermal.GetSnapshot().Items.Count);
++
++        var smartOnly = new NotificationService(settings with { SsdTempEnabled = false, SmartWarningsEnabled = true }, clock: () => now);
++        smartOnly.EvaluateTelemetry(BuildBaseSnapshot(now, drives: [Drive(4, 340)]));
++        Assert.Equal(NotificationCategory.Storage, Assert.Single(smartOnly.GetSnapshot().Items).Category);
++    }
++
+     [Fact]
+     public void R3_NvmeMediaErrorsPrecisionDisclosure_ZeroOrdinaryExceedsDoublePrecisionAndNonzeroHigh64()
+     {

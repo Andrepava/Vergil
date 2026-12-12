@@ -1,0 +1,533 @@
+diff --git a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+index 71950e8..0679893 100644
+--- a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
++++ b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+@@ -745,9 +745,25 @@ public sealed class MaintenanceService : IMaintenanceService
+                 break;
+ 
+             case RecycleBinEmptyDisposition.AlreadyEmpty:
+-                status = MaintenanceOperationStatus.Skipped;
+-                deletionMetricsAvailable = true; // Verified live 0 remaining items + Shell E_UNEXPECTED (never inferred from preview).
+-                details.Add("Confirmed already empty via live Windows Shell response and post-operation inspection (not inferred from preview).");
++                if (emptyResult.HResult == WindowsRecycleBinProvider.HResultOk
++                    && emptyResult.PostQuerySucceeded
++                    && emptyResult.PostItemCount == 0)
++                {
++                    status = MaintenanceOperationStatus.Skipped;
++                    deletionMetricsAvailable = true; // Independently verified already empty (never inferred from preview or generic Shell errors).
++                    details.Add("Confirmed already empty via independent live verification (not inferred from preview or generic Shell errors).");
++                }
++                else if (emptyResult.PostQuerySucceeded && emptyResult.PostItemCount == 0)
++                {
++                    status = MaintenanceOperationStatus.Inconclusive;
++                    details.Add("Shell execution did not confirm an already-empty initial state; the empty post-operation observation reflects only the state after execution.");
++                }
++                else
++                {
++                    status = MaintenanceOperationStatus.Failed;
++                    failedCount = 1;
++                    details.Add("Already-empty disposition was not supported by post-operation Recycle Bin verification.");
++                }
+                 break;
+ 
+             case RecycleBinEmptyDisposition.Cancelled:
+@@ -757,7 +773,14 @@ public sealed class MaintenanceService : IMaintenanceService
+ 
+             case RecycleBinEmptyDisposition.IndeterminateOrPartial:
+                 status = MaintenanceOperationStatus.Inconclusive;
+-                details.Add("Completion could not be verified: native confirmation may have been declined, emptying may have been partial, or live contents may have changed concurrently.");
++                if (emptyResult.HResult == WindowsRecycleBinProvider.HResultUnexpected)
++                {
++                    details.Add("Shell execution returned generic error E_UNEXPECTED (0x8000FFFF); the empty post-operation observation reflects only the state after execution and does not establish whether the Recycle Bin was already empty beforehand or whether deletion occurred.");
++                }
++                else
++                {
++                    details.Add("Completion could not be verified: native confirmation may have been declined, emptying may have been partial, or live contents may have changed concurrently.");
++                }
+                 break;
+ 
+             default:
+diff --git a/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs b/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
+index dd4ad01..eb178db 100644
+--- a/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
++++ b/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
+@@ -264,7 +264,7 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+             if (postQuerySucceeded && postItemCount == 0)
+             {
+                 return new RecycleBinEmptyResult(
+-                    Disposition: RecycleBinEmptyDisposition.AlreadyEmpty,
++                    Disposition: RecycleBinEmptyDisposition.IndeterminateOrPartial,
+                     HResult: emptyHr,
+                     NativeConfirmationRequired: true,
+                     ShellFlagsUsed: flagsUsed,
+@@ -272,21 +272,37 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+                     PostItemCount: 0,
+                     PostSizeBytes: postSizeBytes ?? 0,
+                     PostQueryHResult: postQueryHr,
+-                    Message: "The live Windows Recycle Bin was already empty (confirmed by Windows Shell and post-operation check; 0 items remained).",
+-                    DiagnosticDetail: "SHEmptyRecycleBinW returned E_UNEXPECTED (0x8000FFFF) and post-operation SHQueryRecycleBinW confirmed 0 items.");
++                    Message: $"Windows Shell returned E_UNEXPECTED (HRESULT {hrHex}) while emptying the Recycle Bin. Independent post-operation inspection observed 0 remaining items, which reflects only the state after execution and does not prove that the Recycle Bin was already empty beforehand or that items were deleted.",
++                    DiagnosticDetail: $"SHEmptyRecycleBinW returned E_UNEXPECTED ({hrHex}); independent post-operation SHQueryRecycleBinW observed 0 remaining items ({postSizeBytes ?? 0} bytes). Cause and timing of the empty state are unverified.");
++            }
++
++            if (postQuerySucceeded && postItemCount > 0)
++            {
++                return new RecycleBinEmptyResult(
++                    Disposition: RecycleBinEmptyDisposition.Failed,
++                    HResult: emptyHr,
++                    NativeConfirmationRequired: true,
++                    ShellFlagsUsed: flagsUsed,
++                    PostQuerySucceeded: true,
++                    PostItemCount: postItemCount,
++                    PostSizeBytes: postSizeBytes,
++                    PostQueryHResult: postQueryHr,
++                    Message: $"Windows Shell failed to empty the Recycle Bin (E_UNEXPECTED, HRESULT {hrHex}). Post-operation inspection still observed {postItemCount.Value:N0} item(s) remaining in the Recycle Bin.",
++                    DiagnosticDetail: $"SHEmptyRecycleBinW returned E_UNEXPECTED ({hrHex}); post-operation SHQueryRecycleBinW observed {postItemCount.Value} item(s) ({postSizeBytes ?? 0} bytes).");
+             }
+ 
++            string postErrHex = postQueryHr.HasValue ? $"0x{unchecked((uint)postQueryHr.Value):X8}" : "unknown";
+             return new RecycleBinEmptyResult(
+                 Disposition: RecycleBinEmptyDisposition.Failed,
+                 HResult: emptyHr,
+                 NativeConfirmationRequired: true,
+                 ShellFlagsUsed: flagsUsed,
+-                PostQuerySucceeded: postQuerySucceeded,
+-                PostItemCount: postItemCount,
+-                PostSizeBytes: postSizeBytes,
++                PostQuerySucceeded: false,
++                PostItemCount: null,
++                PostSizeBytes: null,
+                 PostQueryHResult: postQueryHr,
+-                Message: $"Windows Shell failed to empty the Recycle Bin (HRESULT {hrHex}) and post-operation inspection did not confirm an empty bin.",
+-                DiagnosticDetail: $"SHEmptyRecycleBinW returned {hrHex}; postQuerySucceeded={postQuerySucceeded}, postItemCount={postItemCount?.ToString() ?? "unavailable"}.");
++                Message: $"Windows Shell failed to empty the Recycle Bin (E_UNEXPECTED, HRESULT {hrHex}), and post-operation Recycle Bin inspection was unavailable (HRESULT {postErrHex}).",
++                DiagnosticDetail: $"SHEmptyRecycleBinW returned E_UNEXPECTED ({hrHex}); post-operation SHQueryRecycleBinW failed ({postErrHex}).");
+         }
+ 
+         return new RecycleBinEmptyResult(
+diff --git a/src/vergil-ui/src/i18n/domainLocalizer.ts b/src/vergil-ui/src/i18n/domainLocalizer.ts
+index be8da9a..27238d1 100644
+--- a/src/vergil-ui/src/i18n/domainLocalizer.ts
++++ b/src/vergil-ui/src/i18n/domainLocalizer.ts
+@@ -340,7 +340,15 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
+     'CPU package power (RAPL MSR) requires kernel-level access on Intel processors; VERGIL does not install kernel drivers.': 'La potenza package CPU (RAPL MSR) richiede accesso kernel sui processori Intel; VERGIL non installa driver kernel.',
+     'Advanced Monitoring is active, but no driverless vendor API exposed CPU package temperature on this processor (MSR access requires kernel drivers that VERGIL does not install).': 'Il Monitoraggio Avanzato è attivo, ma nessuna API vendor senza driver ha esposto la temperatura package CPU su questo processore (l\'accesso MSR richiede driver kernel che VERGIL non installa).',
+     'Advanced Monitoring is active, but no driverless vendor API exposed CPU package power on this processor (MSR access requires kernel drivers that VERGIL does not install).': 'Il Monitoraggio Avanzato è attivo, ma nessuna API vendor senza driver ha esposto la potenza package CPU su questo processore (l\'accesso MSR richiede driver kernel che VERGIL non installa).',
+-    'Motherboard Super I/O and embedded controller fan RPM sensors are not exposed by standard Windows user-mode APIs. VERGIL does not install kernel drivers; ACPI platform thermal zones are shown when readable.': 'I sensori RPM delle ventole scheda madre Super I/O ed Embedded Controller non sono esposti dalle API utente standard di Windows. VERGIL non installa driver kernel; le zone termiche ACPI della piattaforma sono mostrate quando leggibili.'
++    'Motherboard Super I/O and embedded controller fan RPM sensors are not exposed by standard Windows user-mode APIs. VERGIL does not install kernel drivers; ACPI platform thermal zones are shown when readable.': 'I sensori RPM delle ventole scheda madre Super I/O ed Embedded Controller non sono esposti dalle API utente standard di Windows. VERGIL non installa driver kernel; le zone termiche ACPI della piattaforma sono mostrate quando leggibili.',
++    'Emptied the live Windows Recycle Bin after native Windows confirmation (post-operation check observed 0 remaining items; exact deleted item count and freed space are unavailable from Windows Shell).': 'Cestino Windows svuotato dopo la conferma nativa di Windows (la verifica post-operazione ha rilevato 0 elementi residui; il conteggio esatto degli elementi eliminati e lo spazio liberato non sono restituiti da Windows Shell).',
++    'Exact deleted item count and recovered space are unavailable because Windows Shell does not report verified per-item deletion measurements.': 'Il conteggio esatto degli elementi eliminati e lo spazio recuperato non sono disponibili perché Windows Shell non restituisce misure verificate per singolo elemento.',
++    'Confirmed already empty via independent live verification (not inferred from preview or generic Shell errors).': 'Confermato già vuoto tramite verifica live indipendente (non dedotto dall\'anteprima né da errori generici di Shell).',
++    'Shell execution did not confirm an already-empty initial state; the empty post-operation observation reflects only the state after execution.': 'L\'esecuzione Shell non ha confermato che il Cestino fosse già vuoto prima dell\'operazione; l\'osservazione post-operazione di Cestino vuoto riflette solo lo stato successivo all\'esecuzione.',
++    'Already-empty disposition was not supported by post-operation Recycle Bin verification.': 'La classificazione come già vuoto non è stata confermata dalla verifica post-operazione del Cestino.',
++    'Operation was cancelled in the native Windows Shell confirmation dialog and is not reported as completed.': 'L\'operazione è stata annullata nella finestra di conferma nativa di Windows Shell e non viene segnalata come completata.',
++    'Shell execution returned generic error E_UNEXPECTED (0x8000FFFF); the empty post-operation observation reflects only the state after execution and does not establish whether the Recycle Bin was already empty beforehand or whether deletion occurred.': 'L\'esecuzione Shell ha restituito l\'errore generico E_UNEXPECTED (0x8000FFFF); l\'osservazione post-operazione di Cestino vuoto riflette solo lo stato successivo all\'esecuzione e non stabilisce se il Cestino fosse già vuoto prima né se sia avvenuta un\'eliminazione.',
++    'Completion could not be verified: native confirmation may have been declined, emptying may have been partial, or live contents may have changed concurrently.': 'Impossibile verificare il completamento: la conferma nativa potrebbe essere stata rifiutata, lo svuotamento potrebbe essere stato parziale o il contenuto live potrebbe essere cambiato contemporaneamente.'
+   };
+ 
+   if (exactMap[s]) {
+@@ -501,6 +509,50 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
+     [
+       /^No driverless NVML\/ADL2 vendor sensor provider is available for (.+?) adapters; Windows DXGI\/PDH utilization and memory remain active\.$/i,
+       (_, vendor) => `Nessun provider sensori vendor NVML/ADL2 senza driver disponibile per adattatori ${vendor}; utilizzo e memoria Windows DXGI/PDH restano attivi.`
++    ],
++    [
++      /^Recycle Bin emptying was cancelled in the native Windows Shell confirmation dialog \(HRESULT (0x[0-9A-F]+)\)\.(?: Post-operation observation shows ([\d,.]+) item\(s\) currently in the Recycle Bin\.)?$/i,
++      (_, hr, count) =>
++        `Svuotamento del Cestino annullato nella finestra di conferma nativa di Windows Shell (HRESULT ${hr}).` +
++        (count ? ` L'osservazione post-operazione mostra attualmente ${count} elemento/i nel Cestino.` : '')
++    ],
++    [
++      /^Windows Shell returned S_OK, but post-operation inspection still observed ([\d,.]+) item\(s\) in the Recycle Bin\. The native confirmation dialog may have been declined, emptying may have been partial, or new items may have been recycled concurrently\.$/i,
++      (_, count) =>
++        `Windows Shell ha restituito S_OK, ma l'ispezione post-operazione ha rilevato ancora ${count} elemento/i nel Cestino. La finestra di conferma nativa potrebbe essere stata rifiutata, lo svuotamento potrebbe essere stato parziale o nuovi elementi potrebbero essere stati spostati nel Cestino contemporaneamente.`
++    ],
++    [
++      /^Windows Shell returned S_OK, but post-operation Recycle Bin verification failed \(HRESULT ([^)]+)\)\. Completion and deletion measurements could not be verified\.$/i,
++      (_, hr) =>
++        `Windows Shell ha restituito S_OK, ma la verifica post-operazione del Cestino non è riuscita (HRESULT ${hr}). Non è stato possibile verificare il completamento né le misure di eliminazione.`
++    ],
++    [
++      /^Windows Shell returned E_UNEXPECTED \(HRESULT (0x[0-9A-F]+)\) while emptying the Recycle Bin\. Independent post-operation inspection observed 0 remaining items, which reflects only the state after execution and does not prove that the Recycle Bin was already empty beforehand or that items were deleted\.$/i,
++      (_, hr) =>
++        `Windows Shell ha restituito E_UNEXPECTED (HRESULT ${hr}) durante lo svuotamento del Cestino. L'ispezione post-operazione indipendente ha rilevato 0 elementi residui, dato che riflette solo lo stato dopo l'esecuzione e non dimostra che il Cestino fosse già vuoto prima né che siano stati eliminati elementi.`
++    ],
++    [
++      /^Windows Shell failed to empty the Recycle Bin \(E_UNEXPECTED, HRESULT (0x[0-9A-F]+)\)\. Post-operation inspection still observed ([\d,.]+) item\(s\) remaining in the Recycle Bin\.$/i,
++      (_, hr, count) =>
++        `Windows Shell non è riuscito a svuotare il Cestino (E_UNEXPECTED, HRESULT ${hr}). L'ispezione post-operazione ha rilevato ancora ${count} elemento/i nel Cestino.`
++    ],
++    [
++      /^Windows Shell failed to empty the Recycle Bin \(E_UNEXPECTED, HRESULT (0x[0-9A-F]+)\), and post-operation Recycle Bin inspection was unavailable \(HRESULT ([^)]+)\)\.$/i,
++      (_, hr, postHr) =>
++        `Windows Shell non è riuscito a svuotare il Cestino (E_UNEXPECTED, HRESULT ${hr}) e l'ispezione post-operazione del Cestino non è disponibile (HRESULT ${postHr}).`
++    ],
++    [
++      /^Windows Shell failed to empty the Recycle Bin \(HRESULT (0x[0-9A-F]+)\)\.$/i,
++      (_, hr) => `Windows Shell non è riuscito a svuotare il Cestino (HRESULT ${hr}).`
++    ],
++    [
++      /^Live post-operation observation: ([\d,.]+) item\(s\) remaining(?: \(([^)]+)\))?\.$/i,
++      (_, count, size) =>
++        `Osservazione live post-operazione: ${count} elemento/i residui${size ? ` (${size})` : ''}.`
++    ],
++    [
++      /^Live post-operation observation unavailable \(HRESULT ([^)]+)\)\.$/i,
++      (_, hr) => `Osservazione live post-operazione non disponibile (HRESULT ${hr}).`
+     ]
+   ];
+ 
+diff --git a/src/vergil-ui/tests/recycleBinLocalization011F.test.ts b/src/vergil-ui/tests/recycleBinLocalization011F.test.ts
+new file mode 100644
+index 0000000..ed89101
+--- /dev/null
++++ b/src/vergil-ui/tests/recycleBinLocalization011F.test.ts
+@@ -0,0 +1,54 @@
++import { describe, it } from 'node:test';
++import assert from 'node:assert/strict';
++import { localizeRuntimeText } from '../src/i18n/domainLocalizer.ts';
++
++describe('Task 011F — Recycle Bin Outcome Runtime Localization (EN/IT)', () => {
++  it('localizes E_UNEXPECTED + verified empty post-observation without claiming already empty or deletion', () => {
++    const en =
++      'Windows Shell returned E_UNEXPECTED (HRESULT 0x8000FFFF) while emptying the Recycle Bin. Independent post-operation inspection observed 0 remaining items, which reflects only the state after execution and does not prove that the Recycle Bin was already empty beforehand or that items were deleted.';
++
++    assert.equal(localizeRuntimeText('en', en), en);
++
++    const itText = localizeRuntimeText('it', en);
++    assert.notEqual(itText, en);
++    assert.match(itText, /E_UNEXPECTED \(HRESULT 0x8000FFFF\)/);
++    assert.match(itText, /0 elementi residui/);
++    assert.match(itText, /non dimostra che il Cestino fosse già vuoto prima/i);
++  });
++
++  it('localizes E_UNEXPECTED + nonempty and E_UNEXPECTED + unavailable post-observation preserving HRESULTs and counts', () => {
++    const enNonEmpty =
++      'Windows Shell failed to empty the Recycle Bin (E_UNEXPECTED, HRESULT 0x8000FFFF). Post-operation inspection still observed 5 item(s) remaining in the Recycle Bin.';
++    const itNonEmpty = localizeRuntimeText('it', enNonEmpty);
++    assert.notEqual(itNonEmpty, enNonEmpty);
++    assert.match(itNonEmpty, /E_UNEXPECTED, HRESULT 0x8000FFFF/);
++    assert.match(itNonEmpty, /5 elemento\/i nel Cestino/);
++
++    const enUnavailable =
++      'Windows Shell failed to empty the Recycle Bin (E_UNEXPECTED, HRESULT 0x8000FFFF), and post-operation Recycle Bin inspection was unavailable (HRESULT 0x80070005).';
++    const itUnavailable = localizeRuntimeText('it', enUnavailable);
++    assert.notEqual(itUnavailable, enUnavailable);
++    assert.match(itUnavailable, /E_UNEXPECTED, HRESULT 0x8000FFFF/);
++    assert.match(itUnavailable, /HRESULT 0x80070005/);
++  });
++
++  it('localizes Completed, Cancelled, and post-operation detail notes accurately in Italian', () => {
++    const enCompleted =
++      'Emptied the live Windows Recycle Bin after native Windows confirmation (post-operation check observed 0 remaining items; exact deleted item count and freed space are unavailable from Windows Shell).';
++    const itCompleted = localizeRuntimeText('it', enCompleted);
++    assert.notEqual(itCompleted, enCompleted);
++    assert.match(itCompleted, /Cestino Windows svuotato/);
++
++    const enCancelled =
++      'Recycle Bin emptying was cancelled in the native Windows Shell confirmation dialog (HRESULT 0x800704C7). Post-operation observation shows 4 item(s) currently in the Recycle Bin.';
++    const itCancelled = localizeRuntimeText('it', enCancelled);
++    assert.notEqual(itCancelled, enCancelled);
++    assert.match(itCancelled, /annullato/i);
++    assert.match(itCancelled, /HRESULT 0x800704C7/);
++    assert.match(itCancelled, /4 elemento\/i/);
++
++    const enPostObs = 'Live post-operation observation: 0 item(s) remaining (0 B).';
++    const itPostObs = localizeRuntimeText('it', enPostObs);
++    assert.equal(itPostObs, 'Osservazione live post-operazione: 0 elemento/i residui (0 B).');
++  });
++});
+diff --git a/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs b/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
+index 6bb2ab7..ffc9731 100644
+--- a/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
++++ b/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
+@@ -283,19 +283,23 @@ public sealed class MaintenanceAndUpdates011CTests
+             Assert.Equal(unchecked((int)0x80070005), res.ExitCode);
+         }
+ 
+-        // 4. E_UNEXPECTED with live post-operation 0 items -> Skipped (confirmed live already empty, never inferred from preview)!
++        // 4. E_UNEXPECTED with live post-operation 0 items -> Inconclusive (NEVER AlreadyEmpty/Skipped or Completed)!
+         int seq4 = 0;
+-        var alreadyEmptyProvider = new WindowsRecycleBinProvider(
++        var unexpectedThenEmptyProvider = new WindowsRecycleBinProvider(
+             queryOverride: () => ++seq4 == 1 ? (0, 3, 2048) : (0, 0, 0),
+             emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultUnexpected);
+-        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: alreadyEmptyProvider))
++        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: unexpectedThenEmptyProvider))
+         {
+             MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+             Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, true, prev.RecycleBinPreview!.PreviewId)).Started);
+             await WaitForMaintenanceIdleAsync(svc);
+ 
+             MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+-            Assert.Equal(MaintenanceOperationStatus.Skipped, res.Status);
++            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
++            Assert.NotEqual(MaintenanceOperationStatus.Skipped, res.Status);
++            Assert.NotEqual(MaintenanceOperationStatus.Completed, res.Status);
++            Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
++            Assert.False(res.DeletionMetricsAvailable);
+             Assert.Equal(0, res.DeletedFileCount);
+             Assert.Equal(0, res.DeletedBytes);
+         }
+@@ -320,6 +324,231 @@ public sealed class MaintenanceAndUpdates011CTests
+         }
+     }
+ 
++    [Fact]
++    public async Task Task011F_RecycleBin_EUnexpectedWithVerifiedEmptyPostObservation_IsInconclusiveAndNeverAlreadyEmpty()
++    {
++        string dbPath = CreateTempDbPath("011f-eunexpected-empty.db");
++        try
++        {
++            using var store = new SqlitePersistenceStore(dbPath);
++            int querySeq = 0;
++            var provider = new WindowsRecycleBinProvider(
++                queryOverride: () => ++querySeq == 1 ? (0, 4, 4096) : (0, 0, 0),
++                emptyOverride: (_, _, flags) =>
++                {
++                    Assert.Equal(0u, flags & WindowsRecycleBinProvider.SherbNoConfirmationFlag);
++                    return WindowsRecycleBinProvider.HResultUnexpected;
++                });
++
++            // Direct provider classification check
++            RecycleBinEmptyResult direct = WindowsRecycleBinProvider.ClassifyShellOutcome(
++                emptyHr: WindowsRecycleBinProvider.HResultUnexpected,
++                flagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
++                postQuerySucceeded: true,
++                postItemCount: 0,
++                postSizeBytes: 0,
++                postQueryHr: WindowsRecycleBinProvider.HResultOk);
++
++            Assert.Equal(RecycleBinEmptyDisposition.IndeterminateOrPartial, direct.Disposition);
++            Assert.NotEqual(RecycleBinEmptyDisposition.AlreadyEmpty, direct.Disposition);
++            Assert.NotEqual(RecycleBinEmptyDisposition.Completed, direct.Disposition);
++            Assert.NotEqual(RecycleBinEmptyDisposition.Cancelled, direct.Disposition);
++            Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, direct.HResult);
++            Assert.True(direct.PostQuerySucceeded);
++            Assert.Equal(0, direct.PostItemCount);
++            Assert.Equal(0, direct.PostSizeBytes);
++            Assert.Equal(WindowsRecycleBinProvider.HResultOk, direct.PostQueryHResult);
++            Assert.Contains("0x8000FFFF", direct.Message, StringComparison.OrdinalIgnoreCase);
++            Assert.Contains("does not prove", direct.Message, StringComparison.OrdinalIgnoreCase);
++
++            // End-to-end MaintenanceService & activity log check
++            using var svc = new MaintenanceService(
++                new InertElevatedClient(),
++                persistenceStore: store,
++                activitySink: store,
++                recycleBinProvider: provider);
++
++            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++            Assert.True(prev.Ok);
++            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
++            await WaitForMaintenanceIdleAsync(svc);
++
++            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
++            Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
++            Assert.False(res.DeletionMetricsAvailable);
++            Assert.Equal(0, res.DeletedFileCount);
++            Assert.Equal(0, res.DeletedBytes);
++            Assert.Equal(0, res.FailedCount);
++            Assert.Contains("0x8000FFFF", res.Summary, StringComparison.OrdinalIgnoreCase);
++            Assert.Contains(res.Details, d => d.Contains("Live post-operation observation: 0 item(s) remaining", StringComparison.OrdinalIgnoreCase));
++            Assert.Contains(res.Details, d => d.Contains("0x8000FFFF", StringComparison.OrdinalIgnoreCase));
++
++            await store.FlushAsync();
++            ActivityLogPageResult activity = store.QueryActivityEvents(new ActivityLogQuery(Category: "maintenance", PageSize: 10));
++            Assert.Contains(activity.Items, e =>
++                e.EventType == "maintenance:finished"
++                && e.Result == ActivityResult.Warning
++                && e.Details is not null
++                && e.Details.Contains("DeletedFiles=unavailable", StringComparison.Ordinal)
++                && e.Details.Contains("DeletedBytes=unavailable", StringComparison.Ordinal));
++            Assert.DoesNotContain(activity.Items, e => e.EventType is "maintenance:completed" or "maintenance:skipped");
++        }
++        finally
++        {
++            CleanupDbPath(dbPath);
++        }
++    }
++
++    [Fact]
++    public async Task Task011F_RecycleBin_EUnexpectedWithNonEmptyPostObservation_IsFailedAndPreservesEvidence()
++    {
++        int querySeq = 0;
++        var provider = new WindowsRecycleBinProvider(
++            queryOverride: () => ++querySeq == 1 ? (0, 5, 8192) : (0, 5, 8192),
++            emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultUnexpected);
++
++        RecycleBinEmptyResult direct = WindowsRecycleBinProvider.ClassifyShellOutcome(
++            emptyHr: WindowsRecycleBinProvider.HResultUnexpected,
++            flagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
++            postQuerySucceeded: true,
++            postItemCount: 5,
++            postSizeBytes: 8192,
++            postQueryHr: WindowsRecycleBinProvider.HResultOk);
++
++        Assert.Equal(RecycleBinEmptyDisposition.Failed, direct.Disposition);
++        Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, direct.HResult);
++        Assert.True(direct.PostQuerySucceeded);
++        Assert.Equal(5, direct.PostItemCount);
++        Assert.Equal(8192, direct.PostSizeBytes);
++        Assert.Contains("0x8000FFFF", direct.Message, StringComparison.OrdinalIgnoreCase);
++        Assert.Contains("5", direct.Message, StringComparison.Ordinal);
++
++        using var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: provider);
++        MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++        Assert.True(prev.Ok);
++        Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
++        await WaitForMaintenanceIdleAsync(svc);
++
++        MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++        Assert.Equal(MaintenanceOperationStatus.Failed, res.Status);
++        Assert.Equal(1, res.FailedCount);
++        Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
++        Assert.False(res.DeletionMetricsAvailable);
++        Assert.Equal(0, res.DeletedFileCount);
++        Assert.Equal(0, res.DeletedBytes);
++        Assert.Contains("0x8000FFFF", res.Summary, StringComparison.OrdinalIgnoreCase);
++        Assert.Contains(res.Details, d => d.Contains("Live post-operation observation: 5 item(s) remaining", StringComparison.OrdinalIgnoreCase));
++    }
++
++    [Fact]
++    public async Task Task011F_RecycleBin_EUnexpectedWithUnavailablePostObservation_IsFailedAndPreservesBothHResults()
++    {
++        const int postQueryAccessDenied = unchecked((int)0x80070005);
++        int querySeq = 0;
++        var provider = new WindowsRecycleBinProvider(
++            queryOverride: () => ++querySeq == 1 ? (0, 2, 1024) : (postQueryAccessDenied, 0, 0),
++            emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultUnexpected);
++
++        RecycleBinEmptyResult direct = WindowsRecycleBinProvider.ClassifyShellOutcome(
++            emptyHr: WindowsRecycleBinProvider.HResultUnexpected,
++            flagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
++            postQuerySucceeded: false,
++            postItemCount: null,
++            postSizeBytes: null,
++            postQueryHr: postQueryAccessDenied);
++
++        Assert.Equal(RecycleBinEmptyDisposition.Failed, direct.Disposition);
++        Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, direct.HResult);
++        Assert.False(direct.PostQuerySucceeded);
++        Assert.Null(direct.PostItemCount);
++        Assert.Null(direct.PostSizeBytes);
++        Assert.Equal(postQueryAccessDenied, direct.PostQueryHResult);
++        Assert.Contains("0x8000FFFF", direct.Message, StringComparison.OrdinalIgnoreCase);
++        Assert.Contains("0x80070005", direct.Message, StringComparison.OrdinalIgnoreCase);
++
++        using var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: provider);
++        MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++        Assert.True(prev.Ok);
++        Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
++        await WaitForMaintenanceIdleAsync(svc);
++
++        MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++        Assert.Equal(MaintenanceOperationStatus.Failed, res.Status);
++        Assert.Equal(1, res.FailedCount);
++        Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
++        Assert.False(res.DeletionMetricsAvailable);
++        Assert.Equal(0, res.DeletedFileCount);
++        Assert.Equal(0, res.DeletedBytes);
++        Assert.Contains("0x8000FFFF", res.Summary, StringComparison.OrdinalIgnoreCase);
++        Assert.Contains("0x80070005", res.Summary, StringComparison.OrdinalIgnoreCase);
++        Assert.Contains(res.Details, d => d.Contains("0x80070005", StringComparison.OrdinalIgnoreCase));
++    }
++
++    [Fact]
++    public async Task Task011F_RecycleBin_LegitimateAlreadyEmptyPreservedWhenIndependentlySupported_AndRejectedOnEUnexpected()
++    {
++        // 1. Independently supported AlreadyEmpty (HResult == S_OK + verified 0 remaining items) -> Skipped
++        var independentlyEmptyProvider = new FixedDispositionRecycleBinProvider(
++            previewItems: 0,
++            previewBytes: 0,
++            emptyResult: new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.AlreadyEmpty,
++                HResult: WindowsRecycleBinProvider.HResultOk,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
++                PostQuerySucceeded: true,
++                PostItemCount: 0,
++                PostSizeBytes: 0,
++                PostQueryHResult: WindowsRecycleBinProvider.HResultOk,
++                Message: "The live Windows Recycle Bin was confirmed already empty by independent live verification."));
++
++        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: independentlyEmptyProvider))
++        {
++            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++            Assert.True(prev.Ok);
++            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
++            await WaitForMaintenanceIdleAsync(svc);
++
++            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++            Assert.Equal(MaintenanceOperationStatus.Skipped, res.Status);
++            Assert.Equal(WindowsRecycleBinProvider.HResultOk, res.ExitCode);
++            Assert.True(res.DeletionMetricsAvailable);
++            Assert.Equal(0, res.DeletedFileCount);
++            Assert.Equal(0, res.DeletedBytes);
++            Assert.Equal(0, res.FailedCount);
++        }
++
++        // 2. Defense-in-depth: even if a provider emits AlreadyEmpty with E_UNEXPECTED, MaintenanceService refuses Skipped!
++        var unsupportedAlreadyEmptyProvider = new FixedDispositionRecycleBinProvider(
++            previewItems: 2,
++            previewBytes: 1024,
++            emptyResult: new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.AlreadyEmpty,
++                HResult: WindowsRecycleBinProvider.HResultUnexpected,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
++                PostQuerySucceeded: true,
++                PostItemCount: 0,
++                PostSizeBytes: 0,
++                PostQueryHResult: WindowsRecycleBinProvider.HResultOk,
++                Message: "Unsupported already-empty claim from E_UNEXPECTED."));
++
++        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: unsupportedAlreadyEmptyProvider))
++        {
++            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++            Assert.True(prev.Ok);
++            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId)).Started);
++            await WaitForMaintenanceIdleAsync(svc);
++
++            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
++            Assert.NotEqual(MaintenanceOperationStatus.Skipped, res.Status);
++            Assert.False(res.DeletionMetricsAvailable);
++            Assert.Equal(WindowsRecycleBinProvider.HResultUnexpected, res.ExitCode);
++        }
++    }
++
+     [Fact]
+     public void V07_RecycleBin_ConfirmationCannotBeSuppressed_AndNativeOpenAlternativeRemainsFunctional()
+     {
+@@ -1607,6 +1836,29 @@ public sealed class MaintenanceAndUpdates011CTests
+         }
+     }
+ 
++    private sealed class FixedDispositionRecycleBinProvider(
++        long previewItems,
++        long previewBytes,
++        RecycleBinEmptyResult emptyResult) : IRecycleBinProvider
++    {
++        public RecycleBinPreview QueryPreview() =>
++            new(
++                Guid.NewGuid().ToString("N")[..12],
++                DateTimeOffset.UtcNow,
++                previewItems,
++                previewBytes,
++                IsAvailable: true,
++                UnavailableReason: null,
++                IsSnapshotEstimate: true,
++                DirectPurgeWithheld: false,
++                SnapshotDisclaimer: WindowsRecycleBinProvider.DefaultSnapshotDisclaimer);
++
++        public RecycleBinEmptyResult EmptyRecycleBin() => emptyResult;
++
++        public RecycleBinNativeOpenResult OpenNativeRecycleBin() =>
++            new(true, "Opened the native Windows Recycle Bin interface. VERGIL did not delete or empty any items.");
++    }
++
+     private sealed class InertElevatedClient : IElevatedDiagnosticsClient
+     {
+         public int StartCalls { get; private set; }

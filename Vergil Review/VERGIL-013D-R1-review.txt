@@ -1,0 +1,2857 @@
+diff --git a/src/Vergil.Core/Persistence/TelemetryPersistenceExtractor.cs b/src/Vergil.Core/Persistence/TelemetryPersistenceExtractor.cs
+index fb90c92..de971de 100644
+--- a/src/Vergil.Core/Persistence/TelemetryPersistenceExtractor.cs
++++ b/src/Vergil.Core/Persistence/TelemetryPersistenceExtractor.cs
+@@ -31,14 +31,17 @@ public static class TelemetryPersistenceExtractor
+         // (PnP Device Instance ID, PCI Bus+ID, or vendor Adapter UUID) is established.
+         // Adapters identified only by session-local LUID, enumeration index, name, or role retain independent
+         // live monitoring and in-memory session history without risking false cross-session attribution.
+-        foreach (GpuTelemetry gpu in snapshot.Gpus)
++        var inventory = snapshot.Inventory.Gpus.ToLookup(g => g.DeviceId, StringComparer.OrdinalIgnoreCase);
++        var owners = snapshot.Gpus.Select(gpu =>
+         {
+-            GpuDeviceInfo? inv = snapshot.Inventory.Gpus.FirstOrDefault(g => g.DeviceId.Equals(gpu.DeviceId, StringComparison.OrdinalIgnoreCase));
+-            if (!TryBuildVerifiedPersistentGpuHardwareId(gpu, inv, out string stableHwId))
+-            {
+-                continue;
+-            }
+-
++            var matches = inventory[gpu.DeviceId];
++            var inv = matches.Count() == 1 ? matches.First() : null;
++            return (Gpu: gpu, Id: TryBuildVerifiedPersistentGpuHardwareId(gpu, inv, out var key) ? key : null);
++        }).Where(candidate => candidate.Id is not null).ToLookup(candidate => candidate.Id!);
++        foreach (var group in owners.Where(group => group.Count() == 1))
++        {
++            var gpu = group.First().Gpu;
++            string stableHwId = group.Key;
+             string roleLabel = gpu.AdapterKind switch
+             {
+                 GpuAdapterKind.Integrated => "IntegratedGpu",
+@@ -235,35 +238,16 @@ public static class TelemetryPersistenceExtractor
+         GpuDeviceInfo? inv,
+         out string persistentHardwareId)
+     {
+-        // 1. Prefer the canonical persistent hardware identity assigned by GpuMonitor / inventory.
+-        if (GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.PersistentHardwareId))
+-        {
+-            persistentHardwareId = gpu.PersistentHardwareId!.Trim().ToLowerInvariant();
+-            return true;
+-        }
+-
+-        if (GpuIdentityKey.IsVerifiedPersistentHardwareId(inv?.PersistentHardwareId))
+-        {
+-            persistentHardwareId = inv!.PersistentHardwareId!.Trim().ToLowerInvariant();
+-            return true;
+-        }
+-
+-        // 2. Accept an already-canonical verified persistent DeviceId explicitly marked verified.
+-        if ((gpu.HasVerifiedPersistentIdentity || inv?.HasVerifiedIdentity == true)
+-            && GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.DeviceId))
+-        {
+-            persistentHardwareId = gpu.DeviceId.Trim().ToLowerInvariant();
+-            return true;
+-        }
+-
+-        // 3. Fallback solely to the shared canonical GpuIdentityKey builder (no independent key formatting).
+-        return GpuIdentityKey.TryBuildPersistentHardwareId(
+-            pnpDeviceId: !string.IsNullOrWhiteSpace(gpu.PnpDeviceId) ? gpu.PnpDeviceId : inv?.PnpDeviceId,
+-            pciBusId: !string.IsNullOrWhiteSpace(gpu.PciBusId) ? gpu.PciBusId : inv?.PciBusId,
+-            pciVendorId: inv?.PciVendorId,
+-            pciDeviceId: inv?.PciDeviceId,
+-            adapterUuid: !string.IsNullOrWhiteSpace(gpu.AdapterUuid) ? gpu.AdapterUuid : null,
+-            out persistentHardwareId);
++        persistentHardwareId = string.Empty;
++        if (inv is null || inv.IdentityConflict || inv.DeviceId != gpu.DeviceId) return false;
++        string? discovered = inv.HasVerifiedIdentity ? inv.PersistentHardwareId ?? inv.DeviceId : null;
++        string? sampled = gpu.HasVerifiedPersistentIdentity ? gpu.PersistentHardwareId ?? gpu.DeviceId : null;
++        if (discovered is not null && sampled is not null &&
++            !string.Equals(discovered, sampled, StringComparison.OrdinalIgnoreCase)) return false;
++        string? accepted = sampled ?? discovered;
++        if (!GpuIdentityKey.IsVerifiedPersistentHardwareId(accepted)) return false;
++        persistentHardwareId = accepted!.Trim().ToLowerInvariant();
++        return true;
+     }
+ 
+     public static bool IsVerifiedPersistentGpuHardwareId(string? hardwareId) =>
+diff --git a/src/Vergil.Core/Privilege/PrivilegedContracts.cs b/src/Vergil.Core/Privilege/PrivilegedContracts.cs
+index 81ebe1d..20275e7 100644
+--- a/src/Vergil.Core/Privilege/PrivilegedContracts.cs
++++ b/src/Vergil.Core/Privilege/PrivilegedContracts.cs
+@@ -435,7 +435,9 @@ public sealed record ElevatedStorageSmartReading(
+     double? NvmeAvailableSpareThresholdPercent = null,
+     double? NvmePercentageUsed = null,
+     double? NvmeMediaErrors = null,
+-    bool NvmeMediaErrorsApproximate = false);
++    bool NvmeMediaErrorsApproximate = false,
++    string? TemperatureSource = null,
++    string? PowerOnHoursSource = null);
+ 
+ public sealed record ElevatedFanReading(
+     string DeviceName,
+diff --git a/src/Vergil.Core/Services/HardwareMonitoringService.cs b/src/Vergil.Core/Services/HardwareMonitoringService.cs
+index 4e21054..348b500 100644
+--- a/src/Vergil.Core/Services/HardwareMonitoringService.cs
++++ b/src/Vergil.Core/Services/HardwareMonitoringService.cs
+@@ -282,6 +282,7 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
+                 Volatile.Read(ref _samplingIntervalMs),
+                 _historyTracker,
+                 cancellationToken);
++            _inventory = result.Snapshot.Inventory;
+             sw.Stop();
+ 
+             double durationMs = result.Snapshot.SamplingDurationMs > 0
+diff --git a/src/Vergil.Core/Telemetry/HardwareInventory.cs b/src/Vergil.Core/Telemetry/HardwareInventory.cs
+index 06c49ec..9bd9eaa 100644
+--- a/src/Vergil.Core/Telemetry/HardwareInventory.cs
++++ b/src/Vergil.Core/Telemetry/HardwareInventory.cs
+@@ -62,7 +62,8 @@ public sealed record GpuDeviceInfo(
+     uint? PciDeviceId = null,
+     uint? PciSubsystemId = null,
+     bool HasVerifiedIdentity = false,
+-    string? PersistentHardwareId = null);
++    string? PersistentHardwareId = null,
++    bool IdentityConflict = false);
+ 
+ /// <summary>
+ /// Canonical GPU session and verified persistent hardware identity helpers shared across
+@@ -106,6 +107,13 @@ public static class GpuIdentityKey
+         return false;
+     }
+ 
++    public static IEnumerable<string> IdentityClaims(string? pnp, string? bus, string? uuid = null)
++    {
++        if (TryBuildPersistentHardwareId(pnp, null, null, null, null, out var pnpKey)) yield return pnpKey;
++        if (TryBuildPersistentHardwareId(null, bus, null, null, null, out var busKey)) yield return busKey;
++        if (TryBuildPersistentHardwareId(null, null, null, null, uuid, out var uuidKey)) yield return uuidKey;
++    }
++
+     public static string BuildSessionHardwareId(string? luid, int fallbackIndex)
+     {
+         string luidSegment = SanitizeSegment(luid);
+@@ -179,7 +187,8 @@ public sealed record BatteryInventory(
+     string? Chemistry,
+     double? DesignCapacityMWh,
+     bool IsRelativeCapacity = false,
+-    int BatteryCount = 0);
++    int BatteryCount = 0,
++    bool PresenceUnknown = false);
+ 
+ public sealed record NetworkAdapterInfo(
+     string DeviceId,
+diff --git a/src/Vergil.Core/Telemetry/HardwareSnapshot.cs b/src/Vergil.Core/Telemetry/HardwareSnapshot.cs
+index 5d48876..5413eea 100644
+--- a/src/Vergil.Core/Telemetry/HardwareSnapshot.cs
++++ b/src/Vergil.Core/Telemetry/HardwareSnapshot.cs
+@@ -112,7 +112,9 @@ public sealed record PhysicalDriveTelemetry(
+     TelemetryMetric TotalDataRead,
+     TelemetryMetric TotalDataWritten,
+     IReadOnlyList<SmartAttributeTelemetry> SmartAttributes,
+-    NvmeHealthTelemetry? NvmeHealth = null);
++    NvmeHealthTelemetry? NvmeHealth = null,
++    string? WindowsHealthStatus = null,
++    bool IsNvme = false);
+ 
+ public sealed record LogicalVolumeTelemetry(
+     string VolumeId,
+@@ -172,7 +174,8 @@ public sealed record BatteryTelemetry(
+     IReadOnlyList<BatteryDeviceTelemetry>? Devices = null,
+     int DetectedBatteryCount = 0,
+     int ObservedBatteryCount = 0,
+-    bool HasIncompleteBatteryCoverage = false);
++    bool HasIncompleteBatteryCoverage = false,
++    bool PresenceUnknown = false);
+ 
+ public sealed record NetworkInterfaceTelemetry(
+     string DeviceId,
+diff --git a/src/Vergil.Elevated/AdvancedSensorProvider.cs b/src/Vergil.Elevated/AdvancedSensorProvider.cs
+index 0f7d48e..2d8f8f3 100644
+--- a/src/Vergil.Elevated/AdvancedSensorProvider.cs
++++ b/src/Vergil.Elevated/AdvancedSensorProvider.cs
+@@ -1,3 +1,4 @@
++using System.Buffers.Binary;
+ using System.Management;
+ using System.Runtime.InteropServices;
+ using Microsoft.Win32;
+@@ -19,7 +20,7 @@ internal sealed class AdvancedSensorProvider : IDisposable
+ {
+     private const uint IoCtlStorageQueryProperty = 0x002D1400;
+     private const uint StorageDeviceProtocolSpecificProperty = 50;
+-    private const uint StorageDeviceTemperatureProperty = 56;
++    private const uint StorageDeviceTemperatureProperty = 52;
+     private const uint PropertyStandardQuery = 0;
+ 
+     private const uint ProtocolTypeNvme = 3;
+@@ -214,9 +215,13 @@ internal sealed class AdvancedSensorProvider : IDisposable
+                     }
+ 
+                     // 2. Documented Win32 NVMe SMART / Health Information Log (Log Page 0x02) via IOCTL_STORAGE_QUERY_PROPERTY
++                    string tempSource = source;
++                    string hoursSource = source;
+                     NvmeSmartParsed? nvme = QueryNvmeHealthInfoLog(idx);
+                     if (nvme is not null)
+                     {
++                        if (!tempC.HasValue) tempSource = "Windows NVMe SMART IOCTL";
++                        if (!poh.HasValue) hoursSource = "Windows NVMe SMART IOCTL";
+                         tempC ??= nvme.TemperatureC;
+                         poh ??= nvme.PowerOnHours;
+                         // V-11: Preserve typed NVMe CriticalWarning, AvailableSpare, AvailableSpareThreshold,
+@@ -227,6 +232,7 @@ internal sealed class AdvancedSensorProvider : IDisposable
+                     // 3. Fallback temperature via documented Win32 IOCTL_STORAGE_QUERY_PROPERTY (StorageDeviceTemperatureProperty)
+                     if (!tempC.HasValue)
+                     {
++                        tempSource = "Windows Storage Temperature IOCTL";
+                         tempC = QueryStorageTemperatureIoctl(idx);
+                         if (tempC.HasValue && nvme is null)
+                         {
+@@ -250,7 +256,8 @@ internal sealed class AdvancedSensorProvider : IDisposable
+                             NvmeAvailableSpareThresholdPercent: nvme?.AvailableSpareThresholdPercent,
+                             NvmePercentageUsed: nvme?.PercentageUsed,
+                             NvmeMediaErrors: nvme?.MediaErrors,
+-                            NvmeMediaErrorsApproximate: nvme?.MediaErrorsIsApproximate ?? false);
++                            NvmeMediaErrorsApproximate: nvme?.MediaErrorsIsApproximate ?? false,
++                            TemperatureSource: tempSource, PowerOnHoursSource: hoursSource);
+                     }
+                 }
+             }
+@@ -269,14 +276,15 @@ internal sealed class AdvancedSensorProvider : IDisposable
+                     PowerOnHours: nvme0?.PowerOnHours,
+                     ReadErrorsTotal: null,
+                     WriteErrorsTotal: null,
+-                    DataSource: "Vergil.Elevated (Windows NVMe SMART IOCTL)",
++                    DataSource: nvme0 is null ? "Windows Storage Temperature IOCTL" : "Windows NVMe SMART IOCTL",
+                     HasNvmeHealthLog: nvme0 is not null,
+                     NvmeCriticalWarning: nvme0?.CriticalWarning,
+                     NvmeAvailableSparePercent: nvme0?.AvailableSparePercent,
+                     NvmeAvailableSpareThresholdPercent: nvme0?.AvailableSpareThresholdPercent,
+                     NvmePercentageUsed: nvme0?.PercentageUsed,
+                     NvmeMediaErrors: nvme0?.MediaErrors,
+-                    NvmeMediaErrorsApproximate: nvme0?.MediaErrorsIsApproximate ?? false);
++                    NvmeMediaErrorsApproximate: nvme0?.MediaErrorsIsApproximate ?? false,
++                    TemperatureSource: nvme0?.TemperatureC is null ? "Windows Storage Temperature IOCTL" : "Windows NVMe SMART IOCTL");
+             }
+         }
+ 
+@@ -439,12 +447,18 @@ internal sealed class AdvancedSensorProvider : IDisposable
+                 }
+ 
+                 // Output begins with STORAGE_PROTOCOL_DATA_DESCRIPTOR (Version:4, Size:4, then STORAGE_PROTOCOL_SPECIFIC_DATA at offset 8).
+-                if (bytesReturned < headerSize + protoSize + 208)
++                if (bytesReturned < headerSize + protoSize + 208 || bytesReturned > totalBufferSize
++                    || Marshal.ReadInt32(buffer) != headerSize + protoSize
++                    || Marshal.ReadInt32(buffer, 4) != headerSize + protoSize)
+                 {
+                     return null;
+                 }
+ 
+                 var outProto = Marshal.PtrToStructure<StorageProtocolSpecificData>(IntPtr.Add(buffer, headerSize));
++                if (outProto.ProtocolType != ProtocolTypeNvme || outProto.DataType != NvmeDataTypeLogPage
++                    || outProto.ProtocolDataOffset < protoSize
++                    || (ulong)headerSize + outProto.ProtocolDataOffset + outProto.ProtocolDataLength > bytesReturned)
++                    return null;
+                 int dataStart = headerSize + (int)outProto.ProtocolDataOffset;
+                 int dataLen = (int)outProto.ProtocolDataLength;
+                 if (dataStart < headerSize + protoSize || dataLen < 208 || dataStart + dataLen > totalBufferSize)
+@@ -471,6 +485,41 @@ internal sealed class AdvancedSensorProvider : IDisposable
+         }
+     }
+ 
++    // winioctl.h: TemperatureInfo starts at byte 24. Version includes one ANYSIZE_ARRAY entry.
++    private const int TemperatureHeaderSize = 24;
++    private const int TemperatureEntrySize = 16;
++    private const int TemperatureDescriptorVersion = TemperatureHeaderSize + TemperatureEntrySize;
++
++    internal static double? ParseStorageTemperature(uint propertyId, ReadOnlySpan<byte> data)
++    {
++        if (propertyId != StorageDeviceTemperatureProperty || data.Length < TemperatureDescriptorVersion
++            || BinaryPrimitives.ReadUInt32LittleEndian(data) != TemperatureDescriptorVersion)
++            return null;
++
++        uint size = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
++        int count = BinaryPrimitives.ReadUInt16LittleEndian(data[12..]);
++        if (count == 0 || size > data.Length || size < TemperatureHeaderSize + count * TemperatureEntrySize)
++            return null;
++
++        var indices = new HashSet<ushort>();
++        int selectedIndex = int.MaxValue;
++        short? temperature = null;
++        for (int i = 0; i < count; i++)
++        {
++            var entry = data[(TemperatureHeaderSize + i * TemperatureEntrySize)..];
++            ushort index = BinaryPrimitives.ReadUInt16LittleEndian(entry);
++            if (!indices.Add(index)) return null;
++            short value = BinaryPrimitives.ReadInt16LittleEndian(entry[2..]);
++            // Prefer the composite (index zero), then the lowest reporting sensor index.
++            if (value is >= 1 and <= 120 && index < selectedIndex)
++            {
++                selectedIndex = index;
++                temperature = value;
++            }
++        }
++        return temperature;
++    }
++
+     private static double? QueryStorageTemperatureIoctl(int driveIndex)
+     {
+         IntPtr handle = CreateFile(
+@@ -497,29 +546,25 @@ internal sealed class AdvancedSensorProvider : IDisposable
+             };
+ 
+             int inSize = Marshal.SizeOf<StoragePropertyQuery>();
+-            const int outSize = 512;
++            const int headerSize = 8;
+             IntPtr pIn = Marshal.AllocHGlobal(inSize);
+-            IntPtr pOut = Marshal.AllocHGlobal(outSize);
++            IntPtr pOut = Marshal.AllocHGlobal(headerSize);
+             try
+             {
+                 Marshal.StructureToPtr(query, pIn, false);
+-                if (!DeviceIoControl(handle, IoCtlStorageQueryProperty, pIn, (uint)inSize, pOut, outSize, out uint bytesReturned, IntPtr.Zero))
+-                {
++                if (!DeviceIoControl(handle, IoCtlStorageQueryProperty, pIn, (uint)inSize, pOut, headerSize, out uint returned, IntPtr.Zero)
++                    || returned != headerSize || Marshal.ReadInt32(pOut) != TemperatureDescriptorVersion)
+                     return null;
+-                }
+-
+-                if (bytesReturned >= 44)
+-                {
+-                    ushort infoCount = (ushort)Marshal.ReadInt16(pOut, 12);
+-                    if (infoCount > 0)
+-                    {
+-                        short tempC = Marshal.ReadInt16(pOut, 42);
+-                        if (tempC >= 1 && tempC <= 120)
+-                        {
+-                            return tempC;
+-                        }
+-                    }
+-                }
++                int size = Marshal.ReadInt32(pOut, 4);
++                if (size < TemperatureDescriptorVersion || size > TemperatureHeaderSize + ushort.MaxValue * TemperatureEntrySize)
++                    return null;
++                pOut = Marshal.ReAllocHGlobal(pOut, size);
++                if (!DeviceIoControl(handle, IoCtlStorageQueryProperty, pIn, (uint)inSize, pOut, (uint)size, out returned, IntPtr.Zero)
++                    || returned > size)
++                    return null;
++                byte[] descriptor = new byte[returned];
++                Marshal.Copy(pOut, descriptor, 0, descriptor.Length);
++                return ParseStorageTemperature(query.PropertyId, descriptor);
+             }
+             finally
+             {
+diff --git a/src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs b/src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs
+index 9539cee..0224f18 100644
+--- a/src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs
++++ b/src/Vergil.Infrastructure/Diagnostics/DiagnosticsService.cs
+@@ -1028,12 +1028,13 @@ public sealed class DiagnosticsService : IDiagnosticsService
+                 smartUnavailableCount++;
+             }
+ 
++            string osHealth = drive.WindowsHealthStatus ?? "Unavailable";
+             var details = new List<string>
+             {
+                 $"Media: {drive.MediaType}",
+                 hasSmartCoverage
+-                    ? $"Windows OS Health: {drive.HealthSummary}"
+-                    : $"Windows OS Health: {drive.HealthSummary} (OS indicator only — full SMART telemetry unavailable)"
++                    ? $"Windows OS Health: {osHealth}"
++                    : $"Windows OS Health: {osHealth} (OS indicator only — full SMART telemetry unavailable)"
+             };
+ 
+             if (drive.Temperature.Availability == MetricAvailabilityState.Available && drive.Temperature.Value.HasValue)
+@@ -1066,6 +1067,12 @@ public sealed class DiagnosticsService : IDiagnosticsService
+             if (drive.NvmeHealth is NvmeHealthTelemetry nvme)
+             {
+                 usedElevatedSmart = true;
++                foreach (var attr in drive.SmartAttributes.Where(a => a.Id is "RERR" or "WERR"
++                    && a.Availability == MetricAvailabilityState.Available && a.Value > 0))
++                {
++                    driveWarning = true;
++                    details.Add($"{attr.Name} = {attr.Value:F0}");
++                }
+ 
+                 if (nvme.CriticalWarningAvailability == MetricAvailabilityState.Available && nvme.CriticalWarning.HasValue)
+                 {
+@@ -1178,7 +1185,12 @@ public sealed class DiagnosticsService : IDiagnosticsService
+             }
+             else
+             {
+-                // Non-NVMe / SATA / WMI reliability path.
++                if (drive.IsNvme)
++                {
++                    drivePartialCoverage = true;
++                    details.Add("NVMe controller health log unavailable.");
++                }
++                // Independent Windows reliability evidence remains actionable.
+                 bool hasNonTempHealthIndicator = false;
+ 
+                 if (drive.Health.Availability == MetricAvailabilityState.Available && drive.Health.Value.HasValue)
+@@ -1244,7 +1256,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
+             bool hasAnyFinding = driveWarning || driveTempAdvisory;
+             if (hasAnyFinding) warningCount++;
+             if (driveTempAdvisory && !hasHealthWarning) tempAdvisoryOnlyCount++;
+-            if (drivePartialCoverage) partialCoverageCount++;
++            if (drivePartialCoverage && hasSmartCoverage) partialCoverageCount++;
+ 
+             string? recommendation = hasHealthWarning
+                 ? "Back up important data and review full SMART attributes in the Storage section."
+@@ -1274,7 +1286,7 @@ public sealed class DiagnosticsService : IDiagnosticsService
+                     : $"Inspected {drives.Count} physical drive(s): {warningCount} drive(s) reported health, SMART, or temperature findings."))
+             : (smartUnavailableCount > 0 || partialCoverageCount > 0)
+                 ? $"Inspected {drives.Count} physical drive(s): no warnings were reported among observed indicators, but full SMART/NVMe health coverage was incomplete for {smartUnavailableCount + partialCoverageCount} drive(s) (partial coverage — does not confirm full health verification)."
+-                : $"Inspected {drives.Count} physical drive(s): Windows OS health and supported SMART/NVMe health indicators reported normal status.";
++                : $"Inspected {drives.Count} physical drive(s): supported storage health indicators reported normal status.";
+ 
+         return CreateSimpleResult(
+             runGroupId, def,
+@@ -1471,6 +1483,10 @@ public sealed class DiagnosticsService : IDiagnosticsService
+         EvaluateBatteryHealth(BatteryTelemetry? bat, BatteryInventory? inv)
+     {
+         bool hasBattery = bat?.HasBattery ?? inv?.HasBattery ?? false;
++        if (bat?.PresenceUnknown == true || (bat is null && (inv is null || inv.PresenceUnknown || inv.HasBattery)))
++            return (DiagnosticCheckStatus.Inconclusive, "Battery presence or telemetry is unavailable.",
++                [new DiagnosticFinding("Battery observation unavailable", "Windows battery evidence is pending.", "Info")]);
++
+         if (!hasBattery || bat is null)
+         {
+             return (
+@@ -1605,6 +1621,13 @@ public sealed class DiagnosticsService : IDiagnosticsService
+     {
+         TelemetrySnapshotEnvelope? snap = _monitoringService.GetLatestSnapshot();
+         bool hasBattery = snap?.Battery.HasBattery ?? snap?.Inventory.Battery.HasBattery ?? false;
++        if (snap is null || snap.Battery.PresenceUnknown)
++        {
++            sw.Stop();
++            return CreateSimpleResult(runGroupId, def, DiagnosticCheckStatus.Inconclusive, started, DateTimeOffset.UtcNow,
++                usedElevation: false, exitCode: null, dataSource: "Windows battery providers",
++                summary: "Battery presence is currently unknown.", findings: [], durationMsOverride: sw.ElapsedMilliseconds);
++        }
+         if (!hasBattery)
+         {
+             sw.Stop();
+diff --git a/src/Vergil.Infrastructure/Hardware/BatteryMonitor.cs b/src/Vergil.Infrastructure/Hardware/BatteryMonitor.cs
+index 9e33d39..85746f0 100644
+--- a/src/Vergil.Infrastructure/Hardware/BatteryMonitor.cs
++++ b/src/Vergil.Infrastructure/Hardware/BatteryMonitor.cs
+@@ -29,7 +29,9 @@ internal sealed class BatteryMonitor
+         double? CycleCount,
+         double? PowerRateW,
+         bool HasUnknownOrUnsupportedRate,
+-        uint PowerState);
++        uint? PowerState,
++        bool UnitsKnown = true,
++        string Source = BatteryIoctlSource);
+ 
+     internal sealed record BatteryObservationFailure(
+         string DeviceId,
+@@ -48,132 +50,163 @@ internal sealed class BatteryMonitor
+         bool EnumerationIncomplete,
+         string? EnumerationFailureReason,
+         IReadOnlyList<BatteryIoctlReading> ObservedDevices,
+-        IReadOnlyList<BatteryObservationFailure> FailedDevices)
++        IReadOnlyList<BatteryObservationFailure> FailedDevices,
++        bool WmiPopulationUnverified = false,
++        bool WmiStaticPopulationComplete = false)
+     {
+         public bool HasIncompleteCoverage =>
+-            EnumerationIncomplete
++            EnumerationIncomplete || WmiPopulationUnverified
+             || FailedDevices.Count > 0
+             || DetectedInterfaceCount > ObservedDevices.Count;
+     }
+ 
++    private static readonly BatteryEnumerationSnapshot EmptyEnumeration = new(0, false, null, [], []);
++    private static readonly TimeSpan MetadataInterval = TimeSpan.FromSeconds(30);
++    private DateTimeOffset _nextUnknownProbe;
++    private BatteryMetadata? _metadata;
++    private int _knownWin32Count;
++    private DateTimeOffset _metadataReadAt;
++    private readonly Func<BatteryEnumerationSnapshot> _readInterfaces;
++    private readonly Func<BatteryEnumerationSnapshot> _readWmi;
++    private readonly Func<(bool Ok, NativeMethods.SystemPowerStatus Status)> _readPower;
++
++    internal sealed record BatteryMetadata(int Count, string? Name, string? Chemistry, double? DesignMWh, bool EnumerationComplete = true);
++    private readonly Func<BatteryMetadata> _readMetadata;
++
++    internal BatteryMonitor(Func<(bool, NativeMethods.SystemPowerStatus)>? readPower = null,
++        Func<BatteryEnumerationSnapshot>? readInterfaces = null, Func<BatteryEnumerationSnapshot>? readWmi = null,
++        Func<BatteryMetadata>? readMetadata = null)
++    {
++        _readPower = readPower ?? (() => (NativeMethods.GetSystemPowerStatus(out var status), status));
++        _readInterfaces = readInterfaces ?? QueryAllBatteryIoctls;
++        _readWmi = readWmi ?? ReadWmiBatteries;
++        _readMetadata = readMetadata ?? ReadBatteryMetadata;
++    }
++
++    private static bool? Presence(bool ok, byte flag) =>
++        !ok || flag == 255 ? null : flag == 128 ? false : (flag & ~15) == 0 ? true : null;
++
+     public BatteryInventory DiscoverInventory()
+     {
+-        bool hasBattery = false;
+-        if (NativeMethods.GetSystemPowerStatus(out var status))
++        var (ok, status) = _readPower();
++        bool? present = Presence(ok, status.BatteryFlag);
++        var now = DateTimeOffset.UtcNow;
++        _metadata = null;
++        _knownWin32Count = 0;
++        _nextUnknownProbe = DateTimeOffset.MinValue;
++        return AcquireInventory(present, 0, now, out _);
++    }
++
++    private BatteryEnumerationSnapshot ReadPacks()
++    {
++        var native = _readInterfaces();
++        return native.DetectedInterfaceCount == 0 && !native.HasIncompleteCoverage ? _readWmi() : native;
++    }
++
++    private BatteryInventory AcquireInventory(bool? presence, int previousCount, DateTimeOffset now,
++        out BatteryEnumerationSnapshot enumeration)
++    {
++        if (presence == false)
+         {
+-            // BatteryFlag == 128 means no system battery; 255 means unknown status.
+-            hasBattery = (status.BatteryFlag & 128) == 0 && status.BatteryFlag != 255;
++            _metadata = null;
++            _knownWin32Count = 0;
++            _nextUnknownProbe = DateTimeOffset.MinValue;
++            enumeration = EmptyEnumeration;
++            return new(false, null, null, null, null);
+         }
+ 
+-        string? name = null;
+-        string? chemistry = null;
+-        double? designMWh = null;
+-        bool isRelative = false;
+-        int batteryCount = 0;
+-
+-        if (hasBattery)
++        enumeration = ReadPacks();
++        bool refresh = _metadata is null || now - _metadataReadAt >= MetadataInterval;
++        if (refresh)
+         {
+-            BatteryEnumerationSnapshot enumeration = QueryAllBatteryIoctls();
+-            IReadOnlyList<BatteryIoctlReading> ioctls = enumeration.ObservedDevices;
+-            batteryCount = Math.Max(enumeration.DetectedInterfaceCount, ioctls.Count + enumeration.FailedDevices.Count);
++            _metadata = _readMetadata();
++            _knownWin32Count = _metadata.EnumerationComplete ? _metadata.Count : Math.Max(_knownWin32Count, _metadata.Count);
++            _metadataReadAt = now;
++        }
++        var metadata = _metadata!;
++        var packs = enumeration.ObservedDevices;
++        if (packs.Count > 0) presence = true;
++        _nextUnknownProbe = presence is null ? now + MetadataInterval : DateTimeOffset.MinValue;
++        if (metadata.Count > 0) presence = true;
++
++        // A fresh Win32 census can corroborate the population after a WMI query fails.
++        // Between censuses require a completed static-data sweep identifying every observed pack too.
++        bool populationCorroborated = metadata.EnumerationComplete && metadata.Count > 0 && metadata.Count == packs.Count
++            && (refresh || (packs.Count >= previousCount && enumeration.WmiStaticPopulationComplete));
++        if (enumeration.WmiPopulationUnverified && populationCorroborated)
++            enumeration = enumeration with { WmiPopulationUnverified = false };
++
++        int count = Math.Max(_knownWin32Count, Math.Max(enumeration.DetectedInterfaceCount,
++            packs.Count + enumeration.FailedDevices.Count));
++        if (enumeration.HasIncompleteCoverage || (packs.Count == 0 && metadata.Count == 0))
++            count = Math.Max(count, previousCount);
++
++        return BuildInventory(presence, count, enumeration, metadata, refresh);
++    }
+ 
+-            if (!enumeration.HasIncompleteCoverage && ioctls.Count == 1)
+-            {
+-                var single = ioctls[0];
+-                isRelative = single.IsCapacityRelative;
+-                // V-20: Only populate DesignCapacityMWh when BATTERY_CAPACITY_RELATIVE is NOT set!
+-                designMWh = !single.IsCapacityRelative ? single.DesignCapacityRaw : null;
+-                chemistry = DecodeIoctlChemistry(single.Chemistry);
+-            }
+-            else if (ioctls.Count >= 1)
+-            {
+-                isRelative = ioctls.Any(b => b.IsCapacityRelative);
+-                // R2: Only sum design capacity when enumeration is complete and all detected packs are absolute mWh.
+-                if (!enumeration.HasIncompleteCoverage && !isRelative && ioctls.All(b => b.DesignCapacityRaw.HasValue))
+-                {
+-                    designMWh = ioctls.Sum(b => b.DesignCapacityRaw!.Value);
+-                }
+-                chemistry = DecodeIoctlChemistry(ioctls.FirstOrDefault(b => !string.IsNullOrWhiteSpace(b.Chemistry))?.Chemistry);
+-            }
++    private static BatteryInventory BuildInventory(bool? presence, int count,
++        BatteryEnumerationSnapshot enumeration, BatteryMetadata metadata, bool freshMetadata)
++    {
++        var packs = enumeration.ObservedDevices;
++        bool singleMetadata = metadata.EnumerationComplete && metadata.Count == 1 && count == 1;
++        double? design = singleMetadata && (packs.Count == 0 || freshMetadata || !enumeration.HasIncompleteCoverage)
++            ? metadata.DesignMWh : null;
++        if (packs.Count > 0 && !enumeration.HasIncompleteCoverage && packs.Count == count
++            && packs.All(p => p.UnitsKnown && !p.IsCapacityRelative && p.DesignCapacityRaw is > 0 and <= 1_000_000))
++            design = packs.Sum(p => p.DesignCapacityRaw!.Value);
++
++        bool relative = packs.Any(p => p.IsCapacityRelative);
++        return new BatteryInventory(
++            HasBattery: presence == true,
++            DeviceId: presence == true ? DeviceId : null,
++            Name: singleMetadata ? metadata.Name : null,
++            Chemistry: DecodeIoctlChemistry(packs.FirstOrDefault(p => p.Chemistry is not null)?.Chemistry)
++                ?? (singleMetadata ? metadata.Chemistry : null),
++            DesignCapacityMWh: relative ? null : design,
++            IsRelativeCapacity: relative,
++            BatteryCount: presence == true ? Math.Max(1, count) : count,
++            PresenceUnknown: presence is null);
++    }
+ 
+-            try
++    private static BatteryMetadata ReadBatteryMetadata()
++    {
++        int count = 0;
++        try
++        {
++            using var searcher = new ManagementObjectSearcher("SELECT Name, Chemistry, DesignCapacity FROM Win32_Battery");
++            using var rows = searcher.Get();
++            string? name = null, chemistry = null;
++            double? design = null;
++            foreach (ManagementObject row in rows.OfType<ManagementObject>())
+             {
+-                using var searcher = new ManagementObjectSearcher("SELECT Name, Chemistry, DesignCapacity FROM Win32_Battery");
+-                int wmiCount = 0;
+-                foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
++                using (row)
+                 {
+-                    using (obj)
+-                    {
+-                        wmiCount++;
+-                        name ??= obj["Name"]?.ToString()?.Trim();
+-                        if (string.IsNullOrWhiteSpace(chemistry) && obj["Chemistry"] is ushort chemCode)
+-                        {
+-                            string decoded = DecodeWmiChemistry(chemCode);
+-                            if (decoded != "Unknown")
+-                            {
+-                                chemistry = decoded;
+-                            }
+-                        }
+-                        if (!designMWh.HasValue && !isRelative && !enumeration.HasIncompleteCoverage && ioctls.Count == 0 && obj["DesignCapacity"] is uint dc && dc > 0)
+-                        {
+-                            designMWh = dc;
+-                        }
+-                    }
++                    count++;
++                    name = row["Name"] as string;
++                    chemistry = row["Chemistry"] is ushort code ? DecodeWmiChemistry(code) : null;
++                    design = row["DesignCapacity"] is uint capacity and > 0 and <= 1_000_000 ? capacity : null;
+                 }
+-                batteryCount = Math.Max(batteryCount, wmiCount);
+-            }
+-            catch
+-            {
+-                // Optional WMI metadata.
+             }
++            return count == 1 ? new(count, name, chemistry, design) : new(count, null, null, null);
+         }
+-
+-        return new BatteryInventory(
+-            HasBattery: hasBattery,
+-            DeviceId: hasBattery ? DeviceId : null,
+-            Name: name,
+-            Chemistry: chemistry,
+-            DesignCapacityMWh: designMWh,
+-            IsRelativeCapacity: isRelative,
+-            BatteryCount: hasBattery ? Math.Max(1, batteryCount) : 0);
++        catch (ManagementException) { }
++        catch (UnauthorizedAccessException) { }
++        catch (COMException) { }
++        return new(count, null, null, null, EnumerationComplete: false);
+     }
+ 
+-    public BatteryTelemetry Sample(BatteryInventory inventory, DateTimeOffset timestamp)
++    public BatteryTelemetry Sample(BatteryInventory inventory, DateTimeOffset timestamp, out BatteryInventory current)
+     {
+-        bool powerOk = NativeMethods.GetSystemPowerStatus(out var status);
+-        if (!inventory.HasBattery)
++        var (ok, status) = _readPower();
++        bool? present = Presence(ok, status.BatteryFlag);
++        if (present is null && timestamp < _nextUnknownProbe)
+         {
+-            return BuildTelemetry(inventory, powerOk, status, Array.Empty<BatteryIoctlReading>(), timestamp);
++            current = inventory.HasBattery || inventory.PresenceUnknown ? inventory : inventory with { PresenceUnknown = true };
++            return BuildTelemetry(current, ok, status, EmptyEnumeration, timestamp);
+         }
+ 
+-        BatteryEnumerationSnapshot enumeration = QueryAllBatteryIoctls();
+-        double? wmiDesign = null;
+-        double? wmiFull = null;
+-        double? wmiCycles = null;
+-        double? wmiRateW = null;
+-
+-        // Only query fallback root\WMI single-battery classes when zero interfaces were detected and
+-        // enumeration did not fail on a multi-battery system (never mixing unattributed WMI values with partial IOCTLs).
+-        if (enumeration.DetectedInterfaceCount == 0
+-            && !enumeration.HasIncompleteCoverage
+-            && inventory.BatteryCount <= 1
+-            && !inventory.IsRelativeCapacity)
+-        {
+-            wmiDesign = QueryRootWmiUInt("BatteryStaticData", "DesignedCapacity");
+-            wmiFull = QueryRootWmiUInt("BatteryFullChargedCapacity", "FullChargedCapacity");
+-            wmiCycles = QueryRootWmiUInt("BatteryCycleCount", "CycleCount");
+-            var (wmiChargeMw, wmiDischargeMw) = QueryRootWmiBatteryRates();
+-            if (wmiChargeMw.HasValue && wmiChargeMw.Value > 0)
+-            {
+-                wmiRateW = wmiChargeMw.Value / 1000.0;
+-            }
+-            else if (wmiDischargeMw.HasValue && wmiDischargeMw.Value > 0)
+-            {
+-                wmiRateW = -(wmiDischargeMw.Value / 1000.0);
+-            }
+-        }
+-
+-        return BuildTelemetry(inventory, powerOk, status, enumeration, timestamp, wmiDesign, wmiFull, wmiCycles, wmiRateW);
++        current = AcquireInventory(present, inventory.BatteryCount, timestamp, out var enumeration);
++        return BuildTelemetry(current, ok, status, enumeration, timestamp);
+     }
+ 
+     internal static BatteryTelemetry BuildTelemetry(
+@@ -181,11 +214,7 @@ internal sealed class BatteryMonitor
+         bool powerOk,
+         NativeMethods.SystemPowerStatus status,
+         IReadOnlyList<BatteryIoctlReading> ioctlDevices,
+-        DateTimeOffset timestamp,
+-        double? wmiFallbackDesignMWh = null,
+-        double? wmiFallbackFullMWh = null,
+-        double? wmiFallbackCycles = null,
+-        double? wmiFallbackPowerRateW = null) =>
++        DateTimeOffset timestamp) =>
+         BuildTelemetry(
+             inventory,
+             powerOk,
+@@ -196,11 +225,7 @@ internal sealed class BatteryMonitor
+                 EnumerationFailureReason: null,
+                 ObservedDevices: ioctlDevices,
+                 FailedDevices: Array.Empty<BatteryObservationFailure>()),
+-            timestamp,
+-            wmiFallbackDesignMWh,
+-            wmiFallbackFullMWh,
+-            wmiFallbackCycles,
+-            wmiFallbackPowerRateW);
++            timestamp);
+ 
+     /// <summary>
+     /// V-20 &amp; R2: Deterministic battery telemetry builder honoring BATTERY_CAPACITY_RELATIVE, unknown-value sentinels,
+@@ -212,11 +237,7 @@ internal sealed class BatteryMonitor
+         bool powerOk,
+         NativeMethods.SystemPowerStatus status,
+         BatteryEnumerationSnapshot enumeration,
+-        DateTimeOffset timestamp,
+-        double? wmiFallbackDesignMWh = null,
+-        double? wmiFallbackFullMWh = null,
+-        double? wmiFallbackCycles = null,
+-        double? wmiFallbackPowerRateW = null)
++        DateTimeOffset timestamp)
+     {
+         string acStatus = powerOk
+             ? status.ACLineStatus switch
+@@ -229,30 +250,34 @@ internal sealed class BatteryMonitor
+ 
+         if (!inventory.HasBattery)
+         {
+-            const string desktopReason = "No compatible battery hardware detected (desktop or AC-only system).";
++            string desktopReason = inventory.PresenceUnknown ? "Battery presence is currently unknown."
++                : "No compatible battery hardware detected (desktop or AC-only system).";
++            var availability = inventory.PresenceUnknown ? MetricAvailabilityState.TemporarilyUnavailable : MetricAvailabilityState.Unsupported;
+             return new BatteryTelemetry(
+                 HasBattery: false,
+                 AcAdapterStatus: acStatus,
+-                ChargeState: "NotPresent",
+-                ChargePercent: TelemetryMetric.Unavailable(DeviceId, "battery:charge", "BatteryCharge", "%", timestamp, PowerStatusSource, MetricAvailabilityState.Unsupported, desktopReason),
+-                DesignCapacity: TelemetryMetric.Unavailable(DeviceId, "battery:capacity:design", "BatteryCapacity", "mWh", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
+-                FullChargeCapacity: TelemetryMetric.Unavailable(DeviceId, "battery:capacity:full", "BatteryCapacity", "mWh", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
+-                BatteryWear: TelemetryMetric.Unavailable(DeviceId, "battery:wear", "BatteryWear", "%", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
+-                ChargeCycles: TelemetryMetric.Unavailable(DeviceId, "battery:cycles", "BatteryCycles", "cycles", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
+-                EstimatedRemainingTime: TelemetryMetric.Unavailable(DeviceId, "battery:remainingTime", "BatteryRemainingTime", "s", timestamp, PowerStatusSource, MetricAvailabilityState.Unsupported, desktopReason),
+-                PowerRate: TelemetryMetric.Unavailable(DeviceId, "battery:power", "Power", "W", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, desktopReason),
++                ChargeState: inventory.PresenceUnknown ? "Unknown" : "NotPresent",
++                ChargePercent: TelemetryMetric.FromReading(DeviceId, "battery:charge", "BatteryCharge",
++                    inventory.PresenceUnknown && powerOk && status.BatteryLifePercent <= 100 ? status.BatteryLifePercent : null,
++                    "%", timestamp, PowerStatusSource, 0, 100, availability, desktopReason),
++                DesignCapacity: TelemetryMetric.Unavailable(DeviceId, "battery:capacity:design", "BatteryCapacity", "mWh", timestamp, BatteryIoctlSource, availability, desktopReason),
++                FullChargeCapacity: TelemetryMetric.Unavailable(DeviceId, "battery:capacity:full", "BatteryCapacity", "mWh", timestamp, BatteryIoctlSource, availability, desktopReason),
++                BatteryWear: TelemetryMetric.Unavailable(DeviceId, "battery:wear", "BatteryWear", "%", timestamp, BatteryIoctlSource, availability, desktopReason),
++                ChargeCycles: TelemetryMetric.Unavailable(DeviceId, "battery:cycles", "BatteryCycles", "cycles", timestamp, BatteryIoctlSource, availability, desktopReason),
++                EstimatedRemainingTime: TelemetryMetric.Unavailable(DeviceId, "battery:remainingTime", "BatteryRemainingTime", "s", timestamp, PowerStatusSource, availability, desktopReason),
++                PowerRate: TelemetryMetric.Unavailable(DeviceId, "battery:power", "Power", "W", timestamp, BatteryIoctlSource, availability, desktopReason),
+                 IsRelativeCapacity: false,
+                 MeasurementLimitationNote: null,
+                 Devices: Array.Empty<BatteryDeviceTelemetry>(),
+                 DetectedBatteryCount: 0,
+                 ObservedBatteryCount: 0,
+-                HasIncompleteBatteryCoverage: false);
++                HasIncompleteBatteryCoverage: false, PresenceUnknown: inventory.PresenceUnknown);
+         }
+ 
+         IReadOnlyList<BatteryIoctlReading> ioctlDevices = enumeration.ObservedDevices;
+         int detectedCount = Math.Max(
+             Math.Max(enumeration.DetectedInterfaceCount, ioctlDevices.Count + enumeration.FailedDevices.Count),
+-            inventory.BatteryCount > 1 ? inventory.BatteryCount : 0);
++            inventory.BatteryCount);
+         int observedCount = ioctlDevices.Count;
+         bool hasIncompleteCoverage = enumeration.HasIncompleteCoverage
+             || (detectedCount > 0 && detectedCount > observedCount);
+@@ -262,8 +287,8 @@ internal sealed class BatteryMonitor
+         var deviceTelemetries = new List<BatteryDeviceTelemetry>(ioctlDevices.Count + enumeration.FailedDevices.Count);
+         foreach (BatteryIoctlReading dev in ioctlDevices)
+         {
+-            string capUnit = dev.IsCapacityRelative ? "relative" : "mWh";
+-            double maxCapValid = dev.IsCapacityRelative ? 100_000_000 : 1_000_000;
++            string capUnit = !dev.UnitsKnown ? "unknown" : dev.IsCapacityRelative ? "relative" : "mWh";
++            double maxCapValid = !dev.UnitsKnown ? uint.MaxValue - 1d : dev.IsCapacityRelative ? 100_000_000 : 1_000_000;
+ 
+             double? devChargePct = ComputeCompatibleRatioPercent(
+                 numerator: dev.RemainingCapacityRaw,
+@@ -283,16 +308,16 @@ internal sealed class BatteryMonitor
+                 denominatorDeviceId: dev.DeviceId,
+                 isWearRatio: true);
+ 
+-            string devChargeState = DetermineChargeState(powerOk, status, devChargePct, dev.PowerState);
+-            string rateMissingReason = dev.IsCapacityRelative
++            string devChargeState = PackChargeState(dev.PowerState);
++            string rateMissingReason = !dev.UnitsKnown ? "Capacity and rate units are unknown." : dev.IsCapacityRelative
+                 ? "Battery firmware reports relative capacity units (BATTERY_CAPACITY_RELATIVE); absolute power rate (W) is unsupported."
+                 : (dev.HasUnknownOrUnsupportedRate
+-                    ? "Battery firmware reported BATTERY_UNKNOWN_RATE (0x80000000); instantaneous power rate is unavailable."
++                    ? "The provider did not report a supported instantaneous power rate."
+                     : "Instantaneous battery charge/discharge power is not exposed.");
+ 
+             var devPowerMetric = dev.IsCapacityRelative || !dev.PowerRateW.HasValue
+-                ? TelemetryMetric.Unavailable(dev.DeviceId, $"{dev.DeviceId}:power", "Power", "W", timestamp, BatteryIoctlSource, MetricAvailabilityState.Unsupported, rateMissingReason)
+-                : TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:power", "Power", dev.PowerRateW, "W", timestamp, BatteryIoctlSource, -500, 500, MetricAvailabilityState.Unsupported, rateMissingReason);
++                ? TelemetryMetric.Unavailable(dev.DeviceId, $"{dev.DeviceId}:power", "Power", "W", timestamp, dev.Source, MetricAvailabilityState.Unsupported, rateMissingReason)
++                : TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:power", "Power", dev.PowerRateW, "W", timestamp, dev.Source, -500, 500, MetricAvailabilityState.Unsupported, rateMissingReason);
+ 
+             deviceTelemetries.Add(new BatteryDeviceTelemetry(
+                 DeviceId: dev.DeviceId,
+@@ -301,11 +326,11 @@ internal sealed class BatteryMonitor
+                 IsRelativeCapacity: dev.IsCapacityRelative,
+                 CapacityUnit: capUnit,
+                 ChargeState: devChargeState,
+-                ChargePercent: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:charge", "BatteryCharge", devChargePct, "%", timestamp, BatteryIoctlSource, 0, 100, MetricAvailabilityState.Unsupported, "Remaining and full-charge capacities are required to compute per-battery charge percentage."),
+-                DesignCapacity: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:capacity:design", "BatteryCapacity", dev.DesignCapacityRaw, capUnit, timestamp, BatteryIoctlSource, 1, maxCapValid, MetricAvailabilityState.Unsupported, "Design capacity is not exposed by battery firmware."),
+-                FullChargeCapacity: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:capacity:full", "BatteryCapacity", dev.FullChargeCapacityRaw, capUnit, timestamp, BatteryIoctlSource, 1, maxCapValid, MetricAvailabilityState.Unsupported, "Full charge capacity is not exposed by battery firmware."),
+-                BatteryWear: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:wear", "BatteryWear", devWearPct, "%", timestamp, BatteryIoctlSource, 0, 100, MetricAvailabilityState.Unsupported, "Battery wear requires compatible design and full charge capacity readings from the same battery."),
+-                ChargeCycles: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:cycles", "BatteryCycles", dev.CycleCount, "cycles", timestamp, BatteryIoctlSource, 1, 100_000, MetricAvailabilityState.Unsupported, "Battery cycle count is not exposed by ACPI firmware."),
++                ChargePercent: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:charge", "BatteryCharge", devChargePct, "%", timestamp, dev.Source, 0, 100, MetricAvailabilityState.Unsupported, "Remaining and full-charge capacities are required to compute per-battery charge percentage."),
++                DesignCapacity: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:capacity:design", "BatteryCapacity", dev.DesignCapacityRaw, capUnit, timestamp, dev.Source, 1, maxCapValid, MetricAvailabilityState.Unsupported, "Design capacity is not exposed by battery firmware."),
++                FullChargeCapacity: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:capacity:full", "BatteryCapacity", dev.FullChargeCapacityRaw, capUnit, timestamp, dev.Source, 1, maxCapValid, MetricAvailabilityState.Unsupported, "Full charge capacity is not exposed by battery firmware."),
++                BatteryWear: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:wear", "BatteryWear", devWearPct, "%", timestamp, dev.Source, 0, 100, MetricAvailabilityState.Unsupported, "Battery wear requires compatible design and full charge capacity readings from the same battery."),
++                ChargeCycles: TelemetryMetric.FromReading(dev.DeviceId, $"{dev.DeviceId}:cycles", "BatteryCycles", dev.CycleCount, "cycles", timestamp, dev.Source, 1, 100_000, MetricAvailabilityState.Unsupported, "Battery cycle count is not exposed by ACPI firmware."),
+                 PowerRate: devPowerMetric,
+                 ObservationFailed: false,
+                 ObservationFailureReason: null));
+@@ -340,7 +365,7 @@ internal sealed class BatteryMonitor
+         else if (!hasIncompleteCoverage && observedCount == 1 && deviceTelemetries[0].ChargePercent.Availability == MetricAvailabilityState.Available)
+         {
+             systemChargePct = deviceTelemetries[0].ChargePercent.Value;
+-            chargeSource = BatteryIoctlSource;
++            chargeSource = deviceTelemetries[0].ChargePercent.DataSource;
+         }
+ 
+         double? remainingSec = null;
+@@ -349,18 +374,11 @@ internal sealed class BatteryMonitor
+             remainingSec = status.BatteryLifeTime;
+         }
+ 
+-        uint? summaryPowerState = (!hasIncompleteCoverage && ioctlDevices.Count == 1) ? ioctlDevices[0].PowerState : null;
+-        if (ioctlDevices.Count > 1 || (hasIncompleteCoverage && ioctlDevices.Count >= 1))
+-        {
+-            if (ioctlDevices.Any(d => (d.PowerState & NativeMethods.BatteryCharging) != 0))
+-            {
+-                summaryPowerState = NativeMethods.BatteryCharging;
+-            }
+-            else if (ioctlDevices.Any(d => (d.PowerState & NativeMethods.BatteryDischarging) != 0))
+-            {
+-                summaryPowerState = NativeMethods.BatteryDischarging;
+-            }
+-        }
++        // A complete set of agreeing pack observations can supply a fallback when Windows
++        // does not report a system charge state. A mixed or partial set cannot.
++        var packStates = deviceTelemetries.Select(d => d.ChargeState).Distinct().ToArray();
++        uint? summaryPowerState = !hasIncompleteCoverage && packStates.Length == 1
++            ? ioctlDevices[0].PowerState : null;
+         string chargeState = DetermineChargeState(powerOk, status, systemChargePct, summaryPowerState);
+ 
+         bool isRelativeSummary = false;
+@@ -382,10 +400,17 @@ internal sealed class BatteryMonitor
+         {
+             // R2: Partial multi-battery or incomplete enumeration coverage MUST NEVER emit subset aggregates
+             // as if they were complete system-wide capacity, wear, cycle, or power totals.
++            if (detectedCount == 1 && inventory.DesignCapacityMWh.HasValue)
++            {
++                // Refreshed inventory may independently establish a single Win32 battery's design.
++                summaryDesign = inventory.DesignCapacityMWh;
++                capSource = BatteryWmiSource;
++            }
+             isRelativeSummary = ioctlDevices.Any(d => d.IsCapacityRelative);
+             summaryCapUnit = isRelativeSummary ? "relative" : "mWh";
+             summaryMissingState = MetricAvailabilityState.TemporarilyUnavailable;
+             string detail = enumeration.EnumerationFailureReason
++                ?? (enumeration.WmiPopulationUnverified ? "A battery WMI query failed before pack coverage was established." : null)
+                 ?? $"Observed {observedCount} of {Math.Max(detectedCount, observedCount + enumeration.FailedDevices.Count)} detected battery pack(s); {enumeration.FailedDevices.Count} pack(s) could not be queried.";
+             capUnavailableReason = $"Partial battery observation coverage ({detail}): aggregate system capacity is withheld so an observed subset is not presented as complete.";
+             wearUnavailableReason = $"Partial battery observation coverage ({detail}): aggregate system wear is withheld; inspect individual observed packs below.";
+@@ -395,6 +420,8 @@ internal sealed class BatteryMonitor
+         else if (observedCount == 1)
+         {
+             BatteryDeviceTelemetry single = deviceTelemetries[0];
++            capSource = single.DesignCapacity.DataSource;
++            powerSource = single.PowerRate.DataSource;
+             isRelativeSummary = single.IsRelativeCapacity;
+             summaryCapUnit = single.CapacityUnit;
+             summaryDesign = single.DesignCapacity.Value;
+@@ -414,27 +441,24 @@ internal sealed class BatteryMonitor
+         else if (observedCount > 1)
+         {
+             var observedTelemetries = deviceTelemetries.Where(d => !d.ObservationFailed).ToList();
++            capSource = observedTelemetries[0].DesignCapacity.DataSource;
++            powerSource = observedTelemetries[0].PowerRate.DataSource;
+             bool anyRelative = observedTelemetries.Any(d => d.IsRelativeCapacity);
+             isRelativeSummary = anyRelative;
+-            bool allAbsoluteWithCapacities = !anyRelative
+-                && observedTelemetries.All(d =>
+-                    d.DesignCapacity.Availability == MetricAvailabilityState.Available
+-                    && d.FullChargeCapacity.Availability == MetricAvailabilityState.Available);
+-
+-            if (allAbsoluteWithCapacities)
+-            {
+-                summaryCapUnit = "mWh";
+-                summaryDesign = observedTelemetries.Sum(d => d.DesignCapacity.Value!.Value);
+-                summaryFull = observedTelemetries.Sum(d => d.FullChargeCapacity.Value!.Value);
+-                summaryWear = ComputeCompatibleRatioPercent(
+-                    summaryFull, "mWh", "system:aggregate",
+-                    summaryDesign, "mWh", "system:aggregate",
+-                    isWearRatio: true);
+-                limitationNote = $"Multiple batteries detected ({observedTelemetries.Count}); aggregate absolute capacities (mWh) combine compatible packs alongside individual per-battery readings and system-wide power status.";
++            bool allAbsolute = observedTelemetries.All(d => d.CapacityUnit == "mWh");
++            if (allAbsolute)
++            {
++                if (observedTelemetries.All(d => d.DesignCapacity.Availability == MetricAvailabilityState.Available))
++                    summaryDesign = observedTelemetries.Sum(d => d.DesignCapacity.Value!.Value);
++                if (observedTelemetries.All(d => d.FullChargeCapacity.Availability == MetricAvailabilityState.Available))
++                    summaryFull = observedTelemetries.Sum(d => d.FullChargeCapacity.Value!.Value);
++                summaryWear = ComputeCompatibleRatioPercent(summaryFull, "mWh", "system:aggregate",
++                    summaryDesign, "mWh", "system:aggregate", isWearRatio: true);
++                limitationNote = $"Multiple batteries detected ({observedTelemetries.Count}); totals require a compatible reading from every pack.";
+             }
+             else
+             {
+-                summaryCapUnit = anyRelative ? "relative" : "mWh";
++                summaryCapUnit = anyRelative ? "relative" : "unknown";
+                 wearUnavailableReason = "Multiple batteries have relative or incomplete capacity measurements; aggregate capacity and wear cannot combine incompatible operands. Inspect individual battery details.";
+                 limitationNote = $"Multiple batteries detected ({observedTelemetries.Count}) with relative or incomplete capacity metadata; incompatible pack measurements are kept strictly separate while system-wide charge and AC status remain active.";
+             }
+@@ -450,17 +474,10 @@ internal sealed class BatteryMonitor
+         }
+         else
+         {
+-            // Zero IOCTL batteries detected and enumeration was not incomplete: use WMI fallback only for single-battery absolute systems.
++            // Win32_Battery.DesignCapacity has documented mWh units. It is an independent
++            // inventory observation and cannot be an operand for wear from another provider.
+             capSource = BatteryWmiSource;
+-            powerSource = BatteryWmiSource;
+-            summaryDesign = !inventory.IsRelativeCapacity ? (wmiFallbackDesignMWh ?? inventory.DesignCapacityMWh) : null;
+-            summaryFull = !inventory.IsRelativeCapacity ? wmiFallbackFullMWh : null;
+-            summaryWear = ComputeCompatibleRatioPercent(
+-                summaryFull, "mWh", DeviceId,
+-                summaryDesign, "mWh", DeviceId,
+-                isWearRatio: true);
+-            summaryCycles = wmiFallbackCycles;
+-            summaryPowerW = wmiFallbackPowerRateW;
++            summaryDesign = inventory.DesignCapacityMWh;
+             if (inventory.BatteryCount > 1)
+             {
+                 hasIncompleteCoverage = true;
+@@ -468,7 +485,7 @@ internal sealed class BatteryMonitor
+             }
+         }
+ 
+-        double maxSummaryCapValid = isRelativeSummary ? 100_000_000 : 1_000_000;
++        double maxSummaryCapValid = summaryCapUnit == "unknown" ? uint.MaxValue - 1d : isRelativeSummary ? 100_000_000 : 1_000_000;
+ 
+         return new BatteryTelemetry(
+             HasBattery: true,
+@@ -525,6 +542,11 @@ internal sealed class BatteryMonitor
+             return null;
+         }
+ 
++        double maxCapacity = numeratorUnit == "relative" ? 100_000_000 : 1_000_000;
++        if (numeratorUnit is not ("relative" or "mWh") || numerator > maxCapacity || denominator > maxCapacity
++            || (isWearRatio && numerator <= 0) || (!isWearRatio && numerator > denominator))
++            return null;
++
+         double ratio = numerator.Value / denominator.Value;
+         double pct = isWearRatio
+             ? (1.0 - ratio) * 100.0
+@@ -555,15 +577,16 @@ internal sealed class BatteryMonitor
+ 
+         if (hasInfo)
+         {
+-            if (bi.DesignedCapacity > 0 && bi.DesignedCapacity != NativeMethods.BatteryUnknownCapacity)
++            uint maxCapacity = isRelative ? 100_000_000u : 1_000_000u;
++            if (bi.DesignedCapacity > 0 && bi.DesignedCapacity <= maxCapacity)
+             {
+                 designRaw = bi.DesignedCapacity;
+             }
+-            if (bi.FullChargedCapacity > 0 && bi.FullChargedCapacity != NativeMethods.BatteryUnknownCapacity)
++            if (bi.FullChargedCapacity > 0 && bi.FullChargedCapacity <= maxCapacity)
+             {
+                 fullRaw = bi.FullChargedCapacity;
+             }
+-            if (bi.CycleCount > 0)
++            if (bi.CycleCount is > 0 and < uint.MaxValue)
+             {
+                 cycles = bi.CycleCount;
+             }
+@@ -576,12 +599,12 @@ internal sealed class BatteryMonitor
+         double? remRaw = null;
+         double? rateW = null;
+         bool unknownRate = false;
+-        uint powerState = 0;
++        uint? powerState = null;
+ 
+         if (hasStatus)
+         {
+             powerState = bs.PowerState;
+-            if (bs.Capacity != NativeMethods.BatteryUnknownCapacity)
++            if (hasInfo && bs.Capacity != NativeMethods.BatteryUnknownCapacity)
+             {
+                 remRaw = bs.Capacity;
+             }
+@@ -613,7 +636,19 @@ internal sealed class BatteryMonitor
+             CycleCount: cycles,
+             PowerRateW: rateW,
+             HasUnknownOrUnsupportedRate: unknownRate,
+-            PowerState: powerState);
++            PowerState: powerState, UnitsKnown: hasInfo);
++    }
++
++    private static string PackChargeState(uint? state)
++    {
++        if (state is null || (state.Value & ~0x0Fu) != 0) return "Unknown";
++        return (state.Value & (NativeMethods.BatteryCharging | NativeMethods.BatteryDischarging)) switch
++        {
++            NativeMethods.BatteryCharging => "Charging",
++            NativeMethods.BatteryDischarging => "Discharging",
++            0 => "Idle",
++            _ => "Unknown"
++        };
+     }
+ 
+     internal static string DetermineChargeState(
+@@ -622,33 +657,14 @@ internal sealed class BatteryMonitor
+         double? chargePct,
+         uint? ioctlPowerState)
+     {
+-        if (ioctlPowerState.HasValue)
++        if (Presence(powerOk, status.BatteryFlag) == true)
+         {
+-            if ((ioctlPowerState.Value & NativeMethods.BatteryCharging) != 0) return "Charging";
+-            if ((ioctlPowerState.Value & NativeMethods.BatteryDischarging) != 0) return "Discharging";
++            if ((status.BatteryFlag & 8) != 0) return "Charging";
++            if (status.ACLineStatus == 0) return "Discharging";
++            if (status.ACLineStatus == 1) return chargePct >= 99 ? "Full" : "Not Charging";
+         }
+ 
+-        if (!powerOk)
+-        {
+-            return "Unknown";
+-        }
+-
+-        if ((status.BatteryFlag & 8) != 0)
+-        {
+-            return "Charging";
+-        }
+-
+-        if (status.ACLineStatus == 0)
+-        {
+-            return "Discharging";
+-        }
+-
+-        if (status.ACLineStatus == 1)
+-        {
+-            return chargePct >= 99 ? "Full" : "Not Charging";
+-        }
+-
+-        return "Unknown";
++        return PackChargeState(ioctlPowerState);
+     }
+ 
+     /// <summary>
+@@ -824,8 +840,8 @@ internal sealed class BatteryMonitor
+                                     4,
+                                     pOut,
+                                     4,
+-                                    out _,
+-                                    IntPtr.Zero))
++                                    out uint tagBytes,
++                                    IntPtr.Zero) || tagBytes != 4)
+                             {
+                                 int tagErr = Marshal.GetLastWin32Error();
+                                 return new BatteryInterfaceProbeOutcome(true, false, null, null, $"IOCTL_BATTERY_QUERY_TAG failed (Win32 error {tagErr}).");
+@@ -852,8 +868,8 @@ internal sealed class BatteryMonitor
+                                 (uint)Marshal.SizeOf<NativeMethods.BatteryQueryInformation>(),
+                                 pOut,
+                                 (uint)Marshal.SizeOf<NativeMethods.BatteryInformation>(),
+-                                out _,
+-                                IntPtr.Zero);
++                                out uint infoBytes,
++                                IntPtr.Zero) && infoBytes == Marshal.SizeOf<NativeMethods.BatteryInformation>();
+                             if (hasInfo)
+                             {
+                                 bi = Marshal.PtrToStructure<NativeMethods.BatteryInformation>(pOut);
+@@ -870,8 +886,8 @@ internal sealed class BatteryMonitor
+                                 (uint)Marshal.SizeOf<NativeMethods.BatteryWaitStatus>(),
+                                 pOut,
+                                 (uint)Marshal.SizeOf<NativeMethods.BatteryStatus>(),
+-                                out _,
+-                                IntPtr.Zero);
++                                out uint statusBytes,
++                                IntPtr.Zero) && statusBytes == Marshal.SizeOf<NativeMethods.BatteryStatus>();
+                             if (hasStatus)
+                             {
+                                 bs = Marshal.PtrToStructure<NativeMethods.BatteryStatus>(pOut);
+@@ -910,53 +926,128 @@ internal sealed class BatteryMonitor
+         }
+     }
+ 
+-    private static double? QueryRootWmiUInt(string className, string propertyName)
++    internal sealed record WmiBatteryRow(string Class, string? Instance, uint? Tag, uint? Capabilities = null,
++        uint? Capacity = null, uint? Cycles = null, uint? ChargeRate = null, uint? DischargeRate = null,
++        uint? PowerState = null);
++
++    private static BatteryEnumerationSnapshot ReadWmiBatteries()
++    {
++        var scope = new ManagementScope(@"\\.\root\WMI");
++        return ReadWmiBatteries((name, properties) => ReadWmiRows(scope, name, properties));
++    }
++
++    internal static BatteryEnumerationSnapshot ReadWmiBatteries(Func<string, string, IEnumerable<WmiBatteryRow>> queryRows)
+     {
+-        try
++        var rows = new List<WmiBatteryRow>();
++        bool queryFailed = false;
++        bool staticQueryComplete = false;
++        foreach (var (name, properties) in new[] {
++            ("BatteryStaticData", "Capabilities, DesignedCapacity"),
++            ("BatteryFullChargedCapacity", "FullChargedCapacity"),
++            ("BatteryCycleCount", "CycleCount"),
++            ("BatteryStatus", "RemainingCapacity, ChargeRate, DischargeRate, Charging, Discharging")
++        })
+         {
+-            var scope = new ManagementScope(@"\\.\root\WMI");
+-            scope.Connect();
+-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery($"SELECT {propertyName} FROM {className}"));
+-            foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
++            int initialCount = rows.Count;
++            try
+             {
+-                using (obj)
+-                {
+-                    object? raw = obj[propertyName];
+-                    if (raw is uint u && u > 0) return u;
+-                    if (raw is int i && i > 0) return i;
+-                    if (raw is ulong ul && ul > 0) return ul;
+-                }
++                rows.AddRange(queryRows(name, properties));
++                if (name == "BatteryStaticData") staticQueryComplete = true;
+             }
++            catch (ManagementException ex) when (rows.Count == initialCount
++                && ex.ErrorCode is ManagementStatus.InvalidClass or ManagementStatus.NotSupported)
++            {
++                // An unsupported class supplies no metric. Other classes can still enumerate the packs.
++            }
++            catch (ManagementException) { queryFailed = true; }
++            catch (UnauthorizedAccessException) { queryFailed = true; }
++            catch (COMException) { queryFailed = true; }
+         }
+-        catch
+-        {
+-            // Root\WMI battery classes may be unavailable under standard user privileges.
+-        }
+-        return null;
++        return JoinWmiBatteries(rows, queryFailed, staticQueryComplete);
+     }
+ 
+-    private static (double? ChargeMw, double? DischargeMw) QueryRootWmiBatteryRates()
++    private static IEnumerable<WmiBatteryRow> ReadWmiRows(ManagementScope scope, string name, string properties)
+     {
+-        try
++        using var query = new ManagementObjectSearcher(scope,
++            new ObjectQuery($"SELECT InstanceName, Tag, Active, {properties} FROM {name}"));
++        using var result = query.Get();
++        foreach (ManagementObject row in result.OfType<ManagementObject>())
+         {
+-            var scope = new ManagementScope(@"\\.\root\WMI");
+-            scope.Connect();
+-            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT ChargeRate, DischargeRate FROM BatteryStatus"));
+-            foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
++            using (row)
+             {
+-                using (obj)
++                if (row["Active"] is false) continue;
++                string? id = row["InstanceName"] as string;
++                object? Optional(string key)
+                 {
+-                    double? charge = obj["ChargeRate"] is int c && c > 0 ? c : (obj["ChargeRate"] is uint cu && cu > 0 ? cu : null);
+-                    double? discharge = obj["DischargeRate"] is int d && d > 0 ? d : (obj["DischargeRate"] is uint du && du > 0 ? du : null);
+-                    return (charge, discharge);
++                    try { return row[key]; }
++                    catch (ManagementException ex) when (ex.ErrorCode == ManagementStatus.NotFound) { return null; }
+                 }
++                uint? Field(string key) => Optional(key) switch { uint u => u, int i when i >= 0 => (uint)i, _ => null };
++                uint? tag = Field("Tag");
++                yield return name switch
++                {
++                    "BatteryStaticData" => new(name, id, tag, Field("Capabilities"), Field("DesignedCapacity")),
++                    "BatteryFullChargedCapacity" => new(name, id, tag, Capacity: Field("FullChargedCapacity")),
++                    "BatteryCycleCount" => new(name, id, tag, Cycles: Field("CycleCount")),
++                    _ => new(name, id, tag, Capacity: Field("RemainingCapacity"), ChargeRate: Field("ChargeRate"),
++                        DischargeRate: Field("DischargeRate"), PowerState:
++                            WmiPackPowerState(Optional("Charging") as bool?, Optional("Discharging") as bool?))
++                };
+             }
+         }
+-        catch
++    }
++
++    internal static uint? WmiPackPowerState(bool? charging, bool? discharging)
++    {
++        if (charging == true || discharging == true)
++            return (charging == true ? NativeMethods.BatteryCharging : 0)
++                | (discharging == true ? NativeMethods.BatteryDischarging : 0);
++        return charging == false && discharging == false ? 0u : null;
++    }
++
++    internal static BatteryEnumerationSnapshot JoinWmiBatteries(IReadOnlyList<WmiBatteryRow> rows,
++        bool queryFailed = false, bool staticPopulationComplete = false)
++    {
++        var packs = new List<BatteryIoctlReading>();
++        bool incomplete = rows.Any(r => string.IsNullOrWhiteSpace(r.Instance) || r.Tag is null or 0);
++        var groups = rows.Where(r => !string.IsNullOrWhiteSpace(r.Instance))
++            .GroupBy(r => r.Instance!, StringComparer.OrdinalIgnoreCase).OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
++        int count = 0;
++        foreach (var group in groups)
+         {
+-            // Optional WMI rate.
++            count++;
++            if (group.Any(r => r.Tag is null or 0) || group.Select(r => r.Tag).Distinct().Count() != 1)
++            {
++                incomplete = true;
++                continue;
++            }
++            WmiBatteryRow? Unique(string name)
++            {
++                var matches = group.Where(r => r.Class == name).ToArray();
++                return matches.Length == 1 ? matches[0] : null;
++            }
++            var info = Unique("BatteryStaticData");
++            staticPopulationComplete &= info is not null;
++            var status = Unique("BatteryStatus");
++            bool known = info?.Capabilities is uint capabilities && capabilities != uint.MaxValue;
++            bool relative = known && (info!.Capabilities & NativeMethods.BatteryCapacityRelative) != 0;
++            static uint? Capacity(uint? value) => value < uint.MaxValue ? value : null;
++            double? watts = null;
++            if (known && !relative && status is not null)
++            {
++                uint? charge = status.ChargeRate, discharge = status.DischargeRate;
++                if (charge is > 0 and < int.MaxValue && discharge is null or 0) watts = charge / 1000d;
++                if (discharge is > 0 and < int.MaxValue && charge is null or 0) watts = -discharge / 1000d;
++                if (charge == 0 && discharge == 0) watts = 0;
++            }
++            // Instance names and tags remain inside acquisition. Only a display ordinal leaves this method.
++            packs.Add(new BatteryIoctlReading($"battery:wmi:{count}", $"Battery #{count}", null,
++                info?.Capabilities ?? 0, relative, Capacity(info?.Capacity), Capacity(Unique("BatteryFullChargedCapacity")?.Capacity),
++                Capacity(status?.Capacity), Unique("BatteryCycleCount")?.Cycles, watts, !watts.HasValue,
++                status?.PowerState, known, BatteryWmiSource));
+         }
+-        return (null, null);
++        return new(count, incomplete, incomplete ? "Battery WMI instance identity was unavailable or inconsistent." : null,
++            packs, [], WmiPopulationUnverified: queryFailed, WmiStaticPopulationComplete: staticPopulationComplete);
+     }
+ 
+     private static string? DecodeIoctlChemistry(string? raw)
+diff --git a/src/Vergil.Infrastructure/Hardware/GpuMonitor.cs b/src/Vergil.Infrastructure/Hardware/GpuMonitor.cs
+index 2277088..ee3e93e 100644
+--- a/src/Vergil.Infrastructure/Hardware/GpuMonitor.cs
++++ b/src/Vergil.Infrastructure/Hardware/GpuMonitor.cs
+@@ -161,35 +161,13 @@ internal sealed class GpuMonitor
+         bool isHybridGpuSystem = hasIntegrated && hasDedicated;
+ 
+         var gpus = new List<GpuDeviceInfo>(discovered.Count);
+-        var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+         for (int i = 0; i < discovered.Count; i++)
+         {
+             var g = discovered[i];
+             string note = BuildLimitationNote(g.Kind, isHybridGpuSystem);
+ 
+-            string? verifiedPersistentId = null;
+-            bool hasVerified = false;
+-            string stableId;
+-
+-            if (GpuIdentityKey.TryBuildPersistentHardwareId(g.PnpDeviceId, g.PciBusId, g.PciVendorId, g.PciDeviceId, adapterUuid: null, out string candidatePersistent)
+-                && usedIds.Add(candidatePersistent))
+-            {
+-                stableId = candidatePersistent;
+-                verifiedPersistentId = candidatePersistent;
+-                hasVerified = true;
+-            }
+-            else
+-            {
+-                stableId = GpuIdentityKey.BuildSessionHardwareId(g.Luid, i);
+-                if (!usedIds.Add(stableId))
+-                {
+-                    stableId = $"{stableId}:{i}";
+-                    usedIds.Add(stableId);
+-                }
+-            }
+-
+             gpus.Add(new GpuDeviceInfo(
+-                DeviceId: stableId,
++                DeviceId: GpuIdentityKey.BuildSessionHardwareId(g.Luid, i),
+                 Name: g.Name,
+                 Vendor: g.Vendor,
+                 AdapterKind: g.Kind,
+@@ -204,12 +182,34 @@ internal sealed class GpuMonitor
+                 PciBusId: g.PciBusId,
+                 PciVendorId: g.PciVendorId,
+                 PciDeviceId: g.PciDeviceId,
+-                PciSubsystemId: g.PciSubsystemId,
+-                HasVerifiedIdentity: hasVerified,
+-                PersistentHardwareId: verifiedPersistentId));
++                PciSubsystemId: g.PciSubsystemId));
+         }
+ 
+-        return (gpus, isHybridGpuSystem);
++        lock (_identitySync) _sessionVerifiedPersistentIds.Clear();
++        return (AssignInventoryIdentities(gpus), isHybridGpuSystem);
++    }
++
++    internal static IReadOnlyList<GpuDeviceInfo> AssignInventoryIdentities(IReadOnlyList<GpuDeviceInfo> candidates)
++    {
++        var duplicates = candidates.SelectMany(g => GpuIdentityKey.IdentityClaims(g.PnpDeviceId, g.PciBusId))
++            .GroupBy(key => key).Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet();
++        return candidates.Select((gpu, index) =>
++        {
++            bool conflict = GpuIdentityKey.IdentityClaims(gpu.PnpDeviceId, gpu.PciBusId).Any(duplicates.Contains);
++            string? persistent = GpuIdentityKey.TryBuildPersistentHardwareId(gpu.PnpDeviceId, gpu.PciBusId,
++                gpu.PciVendorId, gpu.PciDeviceId, null, out var key) && !conflict ? key : null;
++            bool uniqueLuid = gpu.Luid is not null && candidates.Count(other =>
++                string.Equals(other.Luid, gpu.Luid, StringComparison.OrdinalIgnoreCase)) == 1;
++            return gpu with
++            {
++                DeviceId = persistent ?? (uniqueLuid ? GpuIdentityKey.BuildSessionHardwareId(gpu.Luid, index)
++                    : $"gpu:session:instance:{Guid.NewGuid():N}"),
++                Luid = uniqueLuid ? gpu.Luid : null,
++                HasVerifiedIdentity = persistent is not null,
++                PersistentHardwareId = persistent,
++                IdentityConflict = conflict
++            };
++        }).ToArray();
+     }
+ 
+     internal static string BuildStableDeviceId(
+@@ -421,6 +421,10 @@ internal sealed class GpuMonitor
+                 ? TelemetryMetric.FromReading(gpu.DeviceId, $"{gpu.DeviceId}:fan", "FanSpeed", elev.FanSpeedRpm, "RPM", timestamp, elev.DataSource, 0, 20000, fanMissingState, fanReason)
+                 : BuildUnavailableVendorMetric(gpu, "fan", "FanSpeed", "RPM", timestamp, fanMissingState, fanReason);
+ 
++            if (ambiguityNote is not null)
++            {
++                lock (_identitySync) _sessionVerifiedPersistentIds.Remove(gpu.DeviceId);
++            }
+             var (persistentHardwareId, resolvedPnp, resolvedPciBus, resolvedUuid) = ResolveCanonicalPersistentIdentity(gpu, elev, inventory);
+             bool hasVerifiedPersistentId = !string.IsNullOrWhiteSpace(persistentHardwareId);
+ 
+@@ -464,8 +468,10 @@ internal sealed class GpuMonitor
+         string? resolvedPciBus = gpu.PciBusId ?? elev?.PciBusId;
+         string? resolvedUuid = elev?.AdapterUuid;
+ 
++        if (gpu.IdentityConflict) return (null, resolvedPnp, resolvedPciBus, null);
++
+         // 1. Inventory already established a verified persistent hardware identity at discovery: keep it canonical.
+-        if (GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.PersistentHardwareId))
++        if (gpu.HasVerifiedIdentity && GpuIdentityKey.IsVerifiedPersistentHardwareId(gpu.PersistentHardwareId))
+         {
+             return (gpu.PersistentHardwareId!.Trim().ToLowerInvariant(), resolvedPnp, resolvedPciBus, resolvedUuid);
+         }
+@@ -475,11 +481,6 @@ internal sealed class GpuMonitor
+             return (gpu.DeviceId.Trim().ToLowerInvariant(), resolvedPnp, resolvedPciBus, resolvedUuid);
+         }
+ 
+-        if (GpuIdentityKey.TryBuildPersistentHardwareId(gpu.PnpDeviceId, gpu.PciBusId, gpu.PciVendorId, gpu.PciDeviceId, adapterUuid: null, out string invPersistent))
+-        {
+-            return (invPersistent, resolvedPnp, resolvedPciBus, resolvedUuid);
+-        }
+-
+         // 2. Session-local inventory adapter enriched mid-session by a reliably matched elevated provider reading:
+         //    derive the single canonical persistent key and remember it for this session DeviceId so toggling
+         //    Advanced Monitoring off and back on preserves consistent persistent attribution without splitting DeviceId.
+@@ -509,6 +510,12 @@ internal sealed class GpuMonitor
+                     // unless an upgrade from lower-priority key shouldn't split persisted history; keep first verified key.
+                     if (_sessionVerifiedPersistentIds.TryGetValue(gpu.DeviceId, out var existing))
+                     {
++                        if (Different(existing.PnpDeviceId, resolvedPnp) || Different(existing.PciBusId, resolvedPciBus)
++                            || Different(existing.AdapterUuid, resolvedUuid))
++                        {
++                            _sessionVerifiedPersistentIds.Remove(gpu.DeviceId);
++                            return (null, resolvedPnp, resolvedPciBus, resolvedUuid);
++                        }
+                         return (
+                             existing.PersistentId,
+                             resolvedPnp ?? existing.PnpDeviceId,
+@@ -551,6 +558,26 @@ internal sealed class GpuMonitor
+             return (null, null);
+         }
+ 
++        if (gpu.IdentityConflict)
++            return (null, "Conflicting inventory identity. Vendor readings cannot be attributed to this adapter.");
++
++        var (match, note) = FindElevatedCandidate(readings, gpu, allInventory);
++        if (match is null) return (null, note);
++        var claims = GpuIdentityKey.IdentityClaims(match.PnpDeviceId, match.PciBusId, match.AdapterUuid).ToHashSet();
++        if (HasContradictingHardwareId(gpu, match)
++            || allInventory.Any(other => !ReferenceEquals(other, gpu) &&
++                (GpuIdentityKey.IdentityClaims(other.PnpDeviceId, other.PciBusId).Any(claims.Contains)
++                 || ReferenceEquals(FindElevatedCandidate(readings, other, allInventory).Match, match)))
++            || readings.Any(other => !ReferenceEquals(other, match) &&
++                GpuIdentityKey.IdentityClaims(other.PnpDeviceId, other.PciBusId, other.AdapterUuid).Any(claims.Contains)))
++            return (null, "Conflicting provider identity. Vendor readings cannot be attributed to this adapter.");
++
++        return (match, null);
++    }
++
++    private static (ElevatedGpuSensorReading? Match, string? AmbiguityNote) FindElevatedCandidate(
++        IReadOnlyList<ElevatedGpuSensorReading> readings, GpuDeviceInfo gpu, IReadOnlyList<GpuDeviceInfo> allInventory)
++    {
+         // Tier 1: Exact PnP Device Instance ID match
+         if (!string.IsNullOrWhiteSpace(gpu.PnpDeviceId))
+         {
+@@ -650,6 +677,9 @@ internal sealed class GpuMonitor
+         return (null, null);
+     }
+ 
++    private static bool Different(string? first, string? second) =>
++        first is not null && second is not null && !string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
++
+     private static bool HasContradictingHardwareId(GpuDeviceInfo gpu, ElevatedGpuSensorReading reading)
+     {
+         if (!string.IsNullOrWhiteSpace(gpu.PnpDeviceId)
+@@ -666,7 +696,8 @@ internal sealed class GpuMonitor
+             return true;
+         }
+ 
+-        return false;
++        return (gpu.PciVendorId.HasValue && reading.PciVendorId.HasValue && gpu.PciVendorId != reading.PciVendorId)
++            || (gpu.PciDeviceId.HasValue && reading.PciDeviceId.HasValue && gpu.PciDeviceId != reading.PciDeviceId);
+     }
+ 
+     private static TelemetryMetric BuildUnavailableVendorMetric(
+@@ -961,7 +992,8 @@ internal sealed class GpuMonitor
+                 && w.PciDeviceId == current.PciDeviceId).ToList();
+             if (dxgiCount == 1 && wmiMatches.Count == 1)
+             {
+-                return wmiMatches[0];
++                var match = wmiMatches[0];
++                return current.PciSubsystemId.HasValue && match.PciSubsystemId.HasValue && current.PciSubsystemId != match.PciSubsystemId ? null : match;
+             }
+             if (dxgiCount > 1 || wmiMatches.Count > 1)
+             {
+@@ -985,7 +1017,11 @@ internal sealed class GpuMonitor
+             || current.Name.Contains(w.Name, StringComparison.OrdinalIgnoreCase)).ToList();
+         if (dxgiNameCount == 1 && wmiNameMatches.Count == 1)
+         {
+-            return wmiNameMatches[0];
++            var match = wmiNameMatches[0];
++            if ((current.PciVendorId.HasValue && match.PciVendorId.HasValue && current.PciVendorId != match.PciVendorId)
++                || (current.PciDeviceId.HasValue && match.PciDeviceId.HasValue && current.PciDeviceId != match.PciDeviceId))
++                return null;
++            return match;
+         }
+ 
+         return null;
+diff --git a/src/Vergil.Infrastructure/Hardware/StorageMonitor.cs b/src/Vergil.Infrastructure/Hardware/StorageMonitor.cs
+index 874b010..9d9d26a 100644
+--- a/src/Vergil.Infrastructure/Hardware/StorageMonitor.cs
++++ b/src/Vergil.Infrastructure/Hardware/StorageMonitor.cs
+@@ -244,12 +244,19 @@ internal sealed class StorageMonitor
+         double? writeMiBs,
+         DateTimeOffset timestamp)
+     {
+-        double? tempVal = elevSmart?.TemperatureC ?? wmiTempC;
++        bool useElevatedTemperature = elevSmart?.TemperatureC is >= 1 and <= 120;
++        double? tempVal = useElevatedTemperature ? elevSmart!.TemperatureC : wmiTempC;
+         double? pohVal = elevSmart?.PowerOnHours ?? wmiPowerOnHours;
+         double? rErrVal = elevSmart?.ReadErrorsTotal ?? wmiReadErrorsTotal;
+         double? wErrVal = elevSmart?.WriteErrorsTotal ?? wmiWriteErrorsTotal;
+         string smartSource = elevSmart is not null ? elevSmart.DataSource : ReliabilityWmiSource;
+ 
++        bool isNvme = drive.BusType?.Equals("NVMe", StringComparison.OrdinalIgnoreCase) == true
++            || drive.InterfaceType.Equals("NVMe", StringComparison.OrdinalIgnoreCase)
++            || drive.MediaType.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || elevSmart?.HasNvmeHealthLog == true;
++        const string nvmeSource = "Windows NVMe SMART / Health Information Log";
++        string temperatureSource = useElevatedTemperature ? elevSmart!.TemperatureSource ?? smartSource : ReliabilityWmiSource;
++        string hoursSource = elevSmart?.PowerOnHours is null ? ReliabilityWmiSource : elevSmart.PowerOnHoursSource ?? smartSource;
+         MetricAvailabilityState smartMissingState = smartAccessDenied
+             ? MetricAvailabilityState.AccessDenied
+             : MetricAvailabilityState.Unsupported;
+@@ -265,16 +272,16 @@ internal sealed class StorageMonitor
+             MetricAvailabilityState cwAvail = elevSmart.NvmeCriticalWarning.HasValue
+                 ? MetricAvailabilityState.Available
+                 : MetricAvailabilityState.Unsupported;
+-            MetricAvailabilityState spareAvail = elevSmart.NvmeAvailableSparePercent.HasValue
++            MetricAvailabilityState spareAvail = elevSmart.NvmeAvailableSparePercent is >= 0 and <= 100
+                 ? MetricAvailabilityState.Available
+                 : MetricAvailabilityState.Unsupported;
+-            MetricAvailabilityState spareThrAvail = elevSmart.NvmeAvailableSpareThresholdPercent.HasValue
++            MetricAvailabilityState spareThrAvail = elevSmart.NvmeAvailableSpareThresholdPercent is >= 0 and <= 100
+                 ? MetricAvailabilityState.Available
+                 : MetricAvailabilityState.Unsupported;
+-            MetricAvailabilityState usedAvail = elevSmart.NvmePercentageUsed.HasValue
++            MetricAvailabilityState usedAvail = elevSmart.NvmePercentageUsed is >= 0 and <= 255
+                 ? MetricAvailabilityState.Available
+                 : MetricAvailabilityState.Unsupported;
+-            MetricAvailabilityState mediaErrAvail = elevSmart.NvmeMediaErrors.HasValue
++            MetricAvailabilityState mediaErrAvail = elevSmart.NvmeMediaErrors is >= 0 and <= double.MaxValue
+                 ? MetricAvailabilityState.Available
+                 : MetricAvailabilityState.Unsupported;
+ 
+@@ -299,7 +306,7 @@ internal sealed class StorageMonitor
+                 PercentageUsedAvailability: usedAvail,
+                 MediaErrors: elevSmart.NvmeMediaErrors,
+                 MediaErrorsAvailability: mediaErrAvail,
+-                DataSource: smartSource,
++                DataSource: nvmeSource,
+                 IsPartialCoverage: partial,
+                 CoverageNote: partial ? $"Unavailable NVMe health field(s): {string.Join(", ", missingFields)}." : null,
+                 MediaErrorsIsApproximate: mediaErrorsApprox);
+@@ -312,7 +319,7 @@ internal sealed class StorageMonitor
+             tempVal,
+             "°C",
+             timestamp,
+-            smartSource,
++            temperatureSource,
+             minValid: 1,
+             maxValid: 120,
+             missingState: smartMissingState,
+@@ -320,7 +327,9 @@ internal sealed class StorageMonitor
+ 
+         // Endurance-based remaining life: clamp [0..100] when PercentageUsed exceeds 100 (e.g. 120, 255)
+         // while keeping full PercentageUsed value preserved in NvmeHealth and SMART attributes.
+-        double? wearVal = elevSmart?.NvmePercentageUsed ?? elevSmart?.WearPercent ?? wmiWearPercent;
++        bool useNvmeWear = nvmeHealth?.PercentageUsedAvailability == MetricAvailabilityState.Available;
++        double? wearVal = useNvmeWear ? nvmeHealth!.PercentageUsed : elevSmart?.WearPercent is >= 0 and <= 100
++            ? elevSmart.WearPercent : wmiWearPercent;
+         double? remainingLife = wearVal is double wear && wear >= 0 && wear <= 255
+             ? Math.Clamp(100.0 - wear, 0.0, 100.0)
+             : null;
+@@ -332,7 +341,7 @@ internal sealed class StorageMonitor
+             remainingLife,
+             "%",
+             timestamp,
+-            smartSource,
++            useNvmeWear ? nvmeSource : ReliabilityWmiSource,
+             minValid: 0,
+             maxValid: 100,
+             missingState: smartMissingState,
+@@ -391,6 +400,9 @@ internal sealed class StorageMonitor
+             }
+         }
+ 
++        if (isNvme && (nvmeHealth is null || nvmeHealth.IsPartialCoverage) && healthSummary == "Healthy")
++            healthSummary = "Partial Coverage";
++
+         var hoursMetric = TelemetryMetric.FromReading(
+             drive.DeviceId,
+             $"{drive.DeviceId}:operatingHours",
+@@ -398,7 +410,7 @@ internal sealed class StorageMonitor
+             pohVal,
+             "h",
+             timestamp,
+-            smartSource,
++            hoursSource,
+             minValid: 0,
+             maxValid: 1_000_000,
+             missingState: smartMissingState,
+@@ -449,9 +461,9 @@ internal sealed class StorageMonitor
+             "Lifetime host writes require raw NVMe/SMART controller access.");
+ 
+         var smartAttrs = new List<SmartAttributeTelemetry>();
+-        if (tempVal.HasValue)
++        if (tempMetric.Availability == MetricAvailabilityState.Available && tempVal.HasValue)
+         {
+-            smartAttrs.Add(new SmartAttributeTelemetry("TEMP", "Drive Temperature", Math.Round(tempVal.Value, 1), "°C", smartSource, MetricAvailabilityState.Available));
++            smartAttrs.Add(new SmartAttributeTelemetry("TEMP", "Drive Temperature", Math.Round(tempVal.Value, 1), "°C", temperatureSource, MetricAvailabilityState.Available));
+         }
+ 
+         if (nvmeHealth is not null)
+@@ -463,7 +475,7 @@ internal sealed class StorageMonitor
+                     "NVMe Critical Warning",
+                     nvmeHealth.CriticalWarning.Value,
+                     "",
+-                    smartSource,
++                    nvmeSource,
+                     MetricAvailabilityState.Available,
+                     nvmeHealth.CriticalWarning.Value != 0 ? $"Bitmask 0x{nvmeHealth.CriticalWarning.Value:X2}" : null));
+             }
+@@ -474,7 +486,7 @@ internal sealed class StorageMonitor
+                     "NVMe Available Spare",
+                     Math.Round(nvmeHealth.AvailableSparePercent.Value, 1),
+                     "%",
+-                    smartSource,
++                    nvmeSource,
+                     MetricAvailabilityState.Available,
+                     nvmeHealth.AvailableSpareThresholdPercent.HasValue
+                         ? $"Controller threshold: {nvmeHealth.AvailableSpareThresholdPercent.Value:0}%"
+@@ -487,7 +499,7 @@ internal sealed class StorageMonitor
+                     "NVMe Available Spare Threshold",
+                     Math.Round(nvmeHealth.AvailableSpareThresholdPercent.Value, 1),
+                     "%",
+-                    smartSource,
++                    nvmeSource,
+                     MetricAvailabilityState.Available));
+             }
+             if (nvmeHealth.PercentageUsedAvailability == MetricAvailabilityState.Available && nvmeHealth.PercentageUsed.HasValue)
+@@ -497,7 +509,7 @@ internal sealed class StorageMonitor
+                     "NVMe Percentage Used",
+                     Math.Round(nvmeHealth.PercentageUsed.Value, 0),
+                     "%",
+-                    smartSource,
++                    nvmeSource,
+                     MetricAvailabilityState.Available,
+                     nvmeHealth.PercentageUsed.Value >= 100
+                         ? "Endurance consumption estimate reached/exceeded (does not alone confirm device failure)"
+@@ -513,27 +525,27 @@ internal sealed class StorageMonitor
+                     "NVMe Media Errors",
+                     nvmeHealth.MediaErrors.Value,
+                     "",
+-                    smartSource,
++                    nvmeSource,
+                     MetricAvailabilityState.Available,
+                     mediaReason));
+             }
+         }
+         else if (wearVal.HasValue)
+         {
+-            smartAttrs.Add(new SmartAttributeTelemetry("WEAR", "Media Wear Level", Math.Round(wearVal.Value, 1), "%", smartSource, MetricAvailabilityState.Available));
++            smartAttrs.Add(new SmartAttributeTelemetry("WEAR", "Media Wear Level", Math.Round(wearVal.Value, 1), "%", ReliabilityWmiSource, MetricAvailabilityState.Available));
+         }
+ 
+         if (pohVal.HasValue)
+         {
+-            smartAttrs.Add(new SmartAttributeTelemetry("POH", "Power-On Hours", Math.Round(pohVal.Value, 0), "h", smartSource, MetricAvailabilityState.Available));
++            smartAttrs.Add(new SmartAttributeTelemetry("POH", "Power-On Hours", Math.Round(pohVal.Value, 0), "h", hoursSource, MetricAvailabilityState.Available));
+         }
+         if (rErrVal.HasValue)
+         {
+-            smartAttrs.Add(new SmartAttributeTelemetry("RERR", "Read Errors Total", rErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
++            smartAttrs.Add(new SmartAttributeTelemetry("RERR", "Read Errors Total", rErrVal.Value, "", ReliabilityWmiSource, MetricAvailabilityState.Available));
+         }
+         if (wErrVal.HasValue)
+         {
+-            smartAttrs.Add(new SmartAttributeTelemetry("WERR", "Write Errors Total", wErrVal.Value, "", smartSource, MetricAvailabilityState.Available));
++            smartAttrs.Add(new SmartAttributeTelemetry("WERR", "Write Errors Total", wErrVal.Value, "", ReliabilityWmiSource, MetricAvailabilityState.Available));
+         }
+ 
+         MetricAvailabilityState smartAvailability = smartAttrs.Count > 0
+@@ -569,7 +581,8 @@ internal sealed class StorageMonitor
+             TotalDataRead: totalReadMetric,
+             TotalDataWritten: totalWrittenMetric,
+             SmartAttributes: smartAttrs,
+-            NvmeHealth: nvmeHealth);
++            NvmeHealth: nvmeHealth,
++            WindowsHealthStatus: wmiHealthSummary, IsNvme: isNvme);
+     }
+ 
+     private static LogicalVolumeTelemetry UnavailableVolume(LogicalVolumeInfo vol, DateTimeOffset timestamp, string reason) =>
+@@ -670,7 +683,7 @@ internal sealed class StorageMonitor
+                     string model = (obj["FriendlyName"]?.ToString() ?? $"Physical Drive {idx}").Trim();
+                     ushort mediaCode = obj["MediaType"] is ushort mc ? mc : (ushort)0;
+                     ushort busCode = obj["BusType"] is ushort bc ? bc : (ushort)0;
+-                    ushort healthCode = obj["HealthStatus"] is ushort hc ? hc : (ushort)0;
++                    ushort? healthCode = obj["HealthStatus"] as ushort?;
+                     long? size = obj["Size"] is ulong sz && sz > 0 ? (long)sz : null;
+ 
+                     map[idx] = new MsftDiskInfo(
+@@ -704,7 +717,7 @@ internal sealed class StorageMonitor
+                 using (disk)
+                 {
+                     if (!int.TryParse(disk["DeviceId"]?.ToString(), out int idx)) continue;
+-                    ushort healthCode = disk["HealthStatus"] is ushort hc ? hc : (ushort)0;
++                    ushort? healthCode = disk["HealthStatus"] as ushort?;
+                     string healthSummary = DecodeHealthStatus(healthCode);
+ 
+                     double? tempC = null;
+@@ -840,8 +853,9 @@ internal sealed class StorageMonitor
+         _ => "Unknown"
+     };
+ 
+-    private static string DecodeHealthStatus(ushort code) => code switch
++    internal static string DecodeHealthStatus(ushort? code) => code switch
+     {
++        null => "Unavailable",
+         0 => "Healthy",
+         1 => "Warning",
+         2 => "Unhealthy",
+diff --git a/src/Vergil.Infrastructure/Hardware/WindowsHardwareTelemetryProvider.cs b/src/Vergil.Infrastructure/Hardware/WindowsHardwareTelemetryProvider.cs
+index e9e7117..420f3bf 100644
+--- a/src/Vergil.Infrastructure/Hardware/WindowsHardwareTelemetryProvider.cs
++++ b/src/Vergil.Infrastructure/Hardware/WindowsHardwareTelemetryProvider.cs
+@@ -120,8 +120,9 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
+             () => new CoolingTelemetry(Array.Empty<CoolingSensorTelemetry>(), Array.Empty<CoolingSensorTelemetry>(), "Cooling sensor read failed."),
+             ref sensorErrorCount);
+ 
++        var batteryInventory = inventory.Battery;
+         BatteryTelemetry battery = SafeCollect(
+-            () => _batteryMonitor.Sample(inventory.Battery, now),
++            () => _batteryMonitor.Sample(inventory.Battery, now, out batteryInventory),
+             () => new BatteryTelemetry(
+                 inventory.Battery.HasBattery, "Unknown", "Unknown",
+                 TelemetryMetric.Unavailable("battery:0", "battery:charge", "BatteryCharge", "%", now, "BatteryMonitor", MetricAvailabilityState.Error),
+@@ -130,8 +131,10 @@ public sealed class WindowsHardwareTelemetryProvider : IHardwareTelemetryProvide
+                 TelemetryMetric.Unavailable("battery:0", "battery:wear", "BatteryWear", "%", now, "BatteryMonitor", MetricAvailabilityState.Error),
+                 TelemetryMetric.Unavailable("battery:0", "battery:cycles", "BatteryCycles", "cycles", now, "BatteryMonitor", MetricAvailabilityState.Error),
+                 TelemetryMetric.Unavailable("battery:0", "battery:remainingTime", "BatteryRemainingTime", "s", now, "BatteryMonitor", MetricAvailabilityState.Error),
+-                TelemetryMetric.Unavailable("battery:0", "battery:power", "Power", "W", now, "BatteryMonitor", MetricAvailabilityState.Error)),
++                TelemetryMetric.Unavailable("battery:0", "battery:power", "Power", "W", now, "BatteryMonitor", MetricAvailabilityState.Error),
++                PresenceUnknown: !inventory.Battery.HasBattery),
+             ref sensorErrorCount);
++        inventory = inventory with { Battery = batteryInventory };
+ 
+         NetworkTelemetry network = SafeCollect(
+             () => _networkMonitor.Sample(now, ref sensorErrorCount),
+diff --git a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+index 4588f80..e354b62 100644
+--- a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
++++ b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+@@ -1651,7 +1651,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                 pHwId.Value = s.HardwareId;
+                 pHwName.Value = s.HardwareName;
+                 pHwRole.Value = s.HardwareRole;
+-                pSensorId.Value = s.SensorId;
++                // Pre-013D rows lack whole-inventory identity verification. Keep their stored keys intact.
++                pSensorId.Value = VerifiedStorageSensorId(s.SensorId);
+                 pMetricType.Value = s.MetricType;
+                 pVal.Value = s.Value;
+                 pUnit.Value = s.Unit;
+@@ -1757,6 +1758,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                         )
+                         OR sensor_id LIKE 'gpu:adapter:%:temperature'
+                         OR sensor_id LIKE 'gpu:adapter:%:utilization'
++                        OR sensor_id LIKE 'gpu:verified-adapter:%:temperature'
++                        OR sensor_id LIKE 'gpu:verified-adapter:%:utilization'
+                       )
+                     ORDER BY timestamp_ms ASC;
+                     """;
+@@ -1779,7 +1782,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                         {
+                             continue;
+                         }
+-                        if (hwRole.Equals("IntegratedGpu", StringComparison.OrdinalIgnoreCase)) integratedAdapterIds.Add(keyId);
++                        if (sid.StartsWith("gpu:adapter:", StringComparison.Ordinal)) keyId = LegacyGpuSeriesPrefix + keyId;
++                        else if (hwRole.Equals("IntegratedGpu", StringComparison.OrdinalIgnoreCase)) integratedAdapterIds.Add(keyId);
+                         else if (hwRole.Equals("DedicatedGpu", StringComparison.OrdinalIgnoreCase)) dedicatedAdapterIds.Add(keyId);
+ 
+                         if (metricSuffix == "temperature")
+@@ -1910,11 +1914,11 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+             using (var adapterCmd = conn.CreateCommand())
+             {
+                 adapterCmd.CommandText = """
+-                    SELECT hardware_id, hardware_name, hardware_role, MAX(timestamp_ms)
++                    SELECT hardware_id, hardware_name, hardware_role, sensor_id LIKE 'gpu:adapter:%' AS legacy, MAX(timestamp_ms)
+                     FROM telemetry_samples
+                     WHERE timestamp_ms >= @cutoff AND timestamp_ms <= @end
+-                      AND sensor_id LIKE 'gpu:adapter:%'
+-                    GROUP BY hardware_id, hardware_role;
++                      AND (sensor_id LIKE 'gpu:verified-adapter:%' OR sensor_id LIKE 'gpu:adapter:%')
++                    GROUP BY hardware_id, hardware_role, legacy;
+                     """;
+                 adapterCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+                 adapterCmd.Parameters.AddWithValue("@end", endMs);
+@@ -1927,8 +1931,13 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                     // R1 (V-19): Only expose verified persistent hardware identities as cross-session per-adapter history.
+                     if (TelemetryPersistenceExtractor.IsVerifiedPersistentGpuHardwareId(hwId))
+                     {
+-                        gpuNamesByDeviceId[hwId] = hwName;
+-                        gpuRolesByDeviceId[hwId] = hwRole;
++                        if (reader.GetBoolean(3))
++                            gpuNamesByDeviceId[LegacyGpuSeriesPrefix + hwId] = $"Unverified historical series ({hwName})";
++                        else
++                        {
++                            gpuNamesByDeviceId[hwId] = hwName;
++                            gpuRolesByDeviceId[hwId] = hwRole;
++                        }
+                     }
+                 }
+             }
+@@ -2001,6 +2010,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                         )
+                         OR sensor_id LIKE 'gpu:adapter:%:temperature'
+                         OR sensor_id LIKE 'gpu:adapter:%:utilization'
++                        OR sensor_id LIKE 'gpu:verified-adapter:%:temperature'
++                        OR sensor_id LIKE 'gpu:verified-adapter:%:utilization'
+                       )
+                     GROUP BY b, sensor_id
+                     ORDER BY b ASC;
+@@ -2021,6 +2032,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                         {
+                             continue;
+                         }
++                        if (sid.StartsWith("gpu:adapter:", StringComparison.Ordinal)) adapterId = LegacyGpuSeriesPrefix + adapterId;
+                         if (metricSuffix == "temperature")
+                         {
+                             if (!gpuTempsByBucket.TryGetValue(b, out var tMap))
+@@ -2176,9 +2188,17 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         }
+     }
+ 
++    private const string LegacyGpuSeriesPrefix = "unverified-history:";
++
++    private static string VerifiedStorageSensorId(string sensorId) =>
++        sensorId.StartsWith("gpu:adapter:", StringComparison.Ordinal)
++            ? "gpu:verified-adapter:" + sensorId["gpu:adapter:".Length..]
++            : sensorId;
++
+     private static bool TryParseGpuAdapterSensorId(string sensorId, out string adapterId, out string metricSuffix)
+     {
+-        const string prefix = "gpu:adapter:";
++        string prefix = sensorId.StartsWith("gpu:verified-adapter:", StringComparison.Ordinal)
++            ? "gpu:verified-adapter:" : "gpu:adapter:";
+         adapterId = string.Empty;
+         metricSuffix = string.Empty;
+         if (!sensorId.StartsWith(prefix, StringComparison.Ordinal))
+@@ -2254,13 +2274,16 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         string? hardwareId = null,
+         bool isLegacyRoleAggregate = false)
+     {
++        string storageSensorId = hardwareId?.StartsWith(LegacyGpuSeriesPrefix, StringComparison.Ordinal) == true
++            ? dbSensorId.Replace("gpu:adapter:" + LegacyGpuSeriesPrefix, "gpu:adapter:", StringComparison.Ordinal)
++            : VerifiedStorageSensorId(dbSensorId);
+         using var aggCmd = conn.CreateCommand();
+         aggCmd.CommandText = """
+             SELECT COUNT(*), MIN(value), AVG(value), MAX(value)
+             FROM telemetry_samples
+             WHERE sensor_id = @sid AND timestamp_ms >= @cutoff AND timestamp_ms <= @end;
+             """;
+-        aggCmd.Parameters.AddWithValue("@sid", dbSensorId);
++        aggCmd.Parameters.AddWithValue("@sid", storageSensorId);
+         aggCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+         aggCmd.Parameters.AddWithValue("@end", endMs);
+ 
+@@ -2297,7 +2320,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                 ORDER BY timestamp_ms DESC
+                 LIMIT 1;
+                 """;
+-            lastCmd.Parameters.AddWithValue("@sid", dbSensorId);
++            lastCmd.Parameters.AddWithValue("@sid", storageSensorId);
+             lastCmd.Parameters.AddWithValue("@cutoff", cutoffMs);
+             lastCmd.Parameters.AddWithValue("@end", endMs);
+             using var reader = lastCmd.ExecuteReader();
+diff --git a/src/vergil-ui/src/components/hardware/GpuHardwareView.tsx b/src/vergil-ui/src/components/hardware/GpuHardwareView.tsx
+index 98ab439..58903a8 100644
+--- a/src/vergil-ui/src/components/hardware/GpuHardwareView.tsx
++++ b/src/vergil-ui/src/components/hardware/GpuHardwareView.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from 'react';
++import { useEffect, useState } from 'react';
+ import { Activity, ChevronDown, ChevronRight, Fan, Gauge, HardDrive, Thermometer, Zap } from 'lucide-react';
+ import type {
+   GpuAdapterKind,
+@@ -13,7 +13,7 @@ import { StatusBadge } from '../StatusBadge';
+ import { useI18n } from '../../i18n/I18nContext';
+ import { localizeRuntimeText } from '../../i18n/domainLocalizer';
+ import { adaptiveGridClass, getGpuCapabilitySummary } from '../../utils/sensorCapabilities';
+-import { resolveSelectedGpuBinding } from '../../utils/historyRequestController';
++import { resolveGpuVerifiedPersistentId, resolveSelectedGpuBinding } from '../../utils/historyRequestController';
+ import {
+   availabilityLabel,
+   availabilityTone,
+@@ -44,7 +44,10 @@ export function GpuHardwareView({
+   rangeStats
+ }: GpuHardwareViewProps) {
+   const { t, language, locale, unitSystem } = useI18n();
+-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
++  const selectionKey = (gpu: typeof snapshot.gpus[number]) =>
++    resolveGpuVerifiedPersistentId(gpu, snapshot.inventory.gpus.find(inv => inv.deviceId === gpu.deviceId)) ?? gpu.deviceId;
++  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(() =>
++    snapshot.gpus.length === 1 ? selectionKey(snapshot.gpus[0]) : null);
+   const [advancedOpen, setAdvancedOpen] = useState(false);
+ 
+   const gpus = snapshot.gpus;
+@@ -56,6 +59,13 @@ export function GpuHardwareView({
+     return t('hw.gpu.kindUnknown');
+   };
+ 
++  const binding = resolveSelectedGpuBinding(gpus, invList, selectedDeviceId, historyPoints,
++    rangeStats, selectedRange, isRangeAvailable, snapshot.sessionStats);
++  const verifiedSelection = binding?.verifiedPersistentId;
++  useEffect(() => {
++    if (verifiedSelection) setSelectedDeviceId(verifiedSelection);
++  }, [verifiedSelection]);
++
+   if (gpus.length === 0 || invList.length === 0) {
+     return (
+       <section className="vergil-panel">
+@@ -63,14 +73,19 @@ export function GpuHardwareView({
+           <h2 className="vergil-panel-title">{t('hw.gpu.noAdaptersTitle')}</h2>
+           <StatusBadge label={t('common.unavailable')} tone="neutral" />
+         </div>
+-        <div className="vergil-empty-state">{t('hw.gpu.noAdaptersBody')}</div>
++        <div className="vergil-empty-state">{t(selectedDeviceId ? 'hw.gpu.selectionUnavailable' : 'hw.gpu.noAdaptersBody')}</div>
+       </section>
+     );
+   }
+ 
+-  // R1 + R2 (V-19 / V-25 / 011D-R2): Bind selection strictly to stable session GpuTelemetry.deviceId,
+-  // resolve persisted ranges via canonical verified persistentHardwareId, and isolate selected-range
+-  // statistics strictly to rangeStats (never silently falling back to sessionStats).
++  if (!binding) {
++    return <section className="vergil-panel">
++      <p>{t(selectedDeviceId ? 'hw.gpu.selectionUnavailable' : 'hw.gpu.selectAdapter')}</p>
++      {gpus.map(item => <button key={item.deviceId} className="vergil-tab"
++        onClick={() => setSelectedDeviceId(selectionKey(item))}>{item.name} {item.pciBusId}</button>)}
++    </section>;
++  }
++
+   const {
+     gpu,
+     inv,
+@@ -79,16 +94,7 @@ export function GpuHardwareView({
+     hasAdapterTempData,
+     adapterTempStats,
+     hasVerifiedPersistentIdentity
+-  } = resolveSelectedGpuBinding(
+-    gpus,
+-    invList,
+-    selectedDeviceId,
+-    historyPoints,
+-    rangeStats,
+-    selectedRange,
+-    isRangeAvailable,
+-    snapshot.sessionStats
+-  );
++  } = binding;
+ 
+   const vramPercent =
+     gpu.dedicatedVramUsed.availability === 'Available' &&
+@@ -144,7 +150,7 @@ export function GpuHardwareView({
+                   aria-selected={item.deviceId === gpu.deviceId}
+                   className={`vergil-tab ${item.deviceId === gpu.deviceId ? 'active' : ''}`}
+                   style={{ padding: '4px 10px', fontSize: '12px' }}
+-                  onClick={() => setSelectedDeviceId(item.deviceId)}
++                  onClick={() => setSelectedDeviceId(selectionKey(item))}
+                 >
+                   GPU {idx}: {kindLabel(item.adapterKind)}
+                   {item.pciBusId ? ` (${item.pciBusId})` : ''}
+diff --git a/src/vergil-ui/src/components/hardware/MemoryStorageViews.tsx b/src/vergil-ui/src/components/hardware/MemoryStorageViews.tsx
+index 4e2aba4..8826763 100644
+--- a/src/vergil-ui/src/components/hardware/MemoryStorageViews.tsx
++++ b/src/vergil-ui/src/components/hardware/MemoryStorageViews.tsx
+@@ -1,3 +1,4 @@
++import { storageEvidence } from '../../utils/sensorCapabilities';
+ import { useState } from 'react';
+ import {
+   Activity,
+@@ -242,7 +243,8 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
+ 
+   const safeIdx = drives.length > 0 ? Math.min(selectedDriveIdx, drives.length - 1) : 0;
+   const activeDrive = drives[safeIdx];
+-  const activeInvDrive = invDrives[safeIdx];
++  const activeInvDrive = invDrives.find(drive => drive.deviceId === activeDrive?.deviceId);
++  const evidence = activeDrive ? storageEvidence(activeDrive) : null;
+ 
+   const osHealthTone = (summary: string): BadgeTone => {
+     if (summary === 'Healthy') return 'normal';
+@@ -306,10 +308,12 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
+             label={t('hw.storage.winHealthLabel')}
+             subtitle={t('hw.storage.winHealthSub')}
+             icon={<ShieldCheck size={15} />}
+-            customValue={activeDrive.healthSummary}
++            customValue={evidence?.windowsStatus ?? t('common.unavailable')}
+             customBadgeLabel={t('hw.storage.winHealthBadge')}
+-            customBadgeTone={osHealthTone(activeDrive.healthSummary)}
+-            footerText={t('hw.storage.winHealthFooter')}
++            customBadgeTone={osHealthTone(evidence?.windowsStatus ?? t('common.unavailable'))}
++            footerText={activeDrive.nvmeHealth
++              ? t('hw.storage.combinedHealth', { status: activeDrive.healthSummary })
++              : t('hw.storage.winHealthFooter')}
+             tooltipText={t('hw.storage.winHealthTooltip')}
+           />
+           <TelemetryMetricCard
+@@ -444,8 +448,10 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
+             </div>
+             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+               <StatusBadge
+-                label={`SMART: ${availabilityLabel(activeDrive.smartAvailability, language)}`}
+-                tone={availabilityTone(activeDrive.smartAvailability)}
++                label={evidence?.controllerStatus
++                  ? `NVMe SMART · ${t(`hw.storage.controller.${evidence.controllerStatus}`)}`
++                  : `Windows Storage · ${availabilityLabel(activeDrive.smartAvailability, language)}`}
++                tone={evidence?.controllerStatus && evidence.controllerStatus !== 'available' ? 'neutral' : availabilityTone(activeDrive.smartAvailability)}
+               />
+               <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                 {advancedOpen ? t('common.collapse') : t('common.expand')}
+@@ -484,12 +490,13 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
+                   </div>
+                   <div className="vergil-kv-item">
+                     <span className="vergil-kv-label">{t('hw.storage.colWinStatus')}</span>
+-                    <span className="vergil-kv-value">{activeDrive.healthSummary} (MSFT_PhysicalDisk)</span>
++                    <span className="vergil-kv-value">{evidence?.windowsStatus ?? t('common.unavailable')} (MSFT_PhysicalDisk)</span>
+                   </div>
+                   <div className="vergil-kv-item">
+                     <span className="vergil-kv-label">{t('hw.storage.colSmartStatus')}</span>
+                     <span className="vergil-kv-value">
+                       {availabilityLabel(activeDrive.smartAvailability, language)}
++                      {evidence?.controllerStatus && <> · NVMe SMART: {t(`hw.storage.controller.${evidence.controllerStatus}`)}</>}
+                       {activeDrive.smartAvailabilityReason ? ` — ${activeDrive.smartAvailabilityReason}` : ''}
+                     </span>
+                   </div>
+@@ -527,7 +534,7 @@ export function StorageHardwareView({ snapshot }: { snapshot: TelemetrySnapshotE
+                           />
+                         </td>
+                         <td style={{ color: 'var(--text-secondary)', fontSize: '12px' }}>
+-                          {attr.reason ?? attr.dataSource}
++                          {[attr.dataSource, attr.reason].filter(Boolean).join(' · ')}
+                         </td>
+                       </tr>
+                     ))}
+diff --git a/src/vergil-ui/src/components/hardware/SystemPeripheralViews.tsx b/src/vergil-ui/src/components/hardware/SystemPeripheralViews.tsx
+index 6cdd903..3f63fc5 100644
+--- a/src/vergil-ui/src/components/hardware/SystemPeripheralViews.tsx
++++ b/src/vergil-ui/src/components/hardware/SystemPeripheralViews.tsx
+@@ -18,7 +18,7 @@ import { TelemetryMetricCard } from '../TelemetryMetricCard';
+ import { StatusBadge } from '../StatusBadge';
+ import { useI18n } from '../../i18n/I18nContext';
+ import { localizeRuntimeText } from '../../i18n/domainLocalizer';
+-import { adaptiveGridClass, getCoolingCapabilitySummary } from '../../utils/sensorCapabilities';
++import { adaptiveGridClass, batteryPackStatusLabel, getCoolingCapabilitySummary } from '../../utils/sensorCapabilities';
+ import {
+   availabilityLabel,
+   availabilityTone,
+@@ -185,6 +185,14 @@ export function PowerHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnv
+   const battery = snapshot.battery;
+   const inv = snapshot.inventory.battery;
+ 
++  if (battery.presenceUnknown) {
++    return <section className="vergil-panel"><h2>{t('hardware.tab.battery')}</h2>
++      <p>{t('hw.power.presenceUnknown')}</p>
++      <p>{t('hw.power.acPower')} · {battery.acAdapterStatus}</p>
++      {battery.chargePercent.availability === 'Available' && <p>{formatMetricWithUnit(battery.chargePercent, 0, unitSystem, locale)}</p>}
++    </section>;
++  }
++
+   if (!battery.hasBattery) {
+     return (
+       <>
+@@ -369,7 +377,7 @@ export function PowerHardwareView({ snapshot }: { snapshot: TelemetrySnapshotEnv
+                         {dev.observationFailed && dev.observationFailureReason ? ` · ${dev.observationFailureReason}` : ''}
+                       </div>
+                     </td>
+-                    <td>{dev.observationFailed ? t('common.unavailable') : dev.chargeState}</td>
++                    <td>{t(batteryPackStatusLabel(dev))}</td>
+                     <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.designCapacity, 0, unitSystem, locale)}</td>
+                     <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.fullChargeCapacity, 0, unitSystem, locale)}</td>
+                     <td className="font-mono tabular-nums">{formatMetricWithUnit(dev.batteryWear, 1, unitSystem, locale)}</td>
+diff --git a/src/vergil-ui/src/i18n/translations.ts b/src/vergil-ui/src/i18n/translations.ts
+index d1773df..cdca5db 100644
+--- a/src/vergil-ui/src/i18n/translations.ts
++++ b/src/vergil-ui/src/i18n/translations.ts
+@@ -210,6 +210,8 @@ export const EN_TRANSLATIONS = {
+ 
+   // Hardware - GPU
+   'hw.gpu.noAdaptersTitle': 'Graphics Adapters',
++  'hw.gpu.selectionUnavailable': 'The selected adapter is unavailable.',
++  'hw.gpu.selectAdapter': 'Select a graphics adapter.',
+   'hw.gpu.noAdaptersBody': 'No hardware graphics adapters were detected via DXGI or WMI.',
+   'hw.gpu.kindIntegrated': 'Integrated',
+   'hw.gpu.kindDedicated': 'Dedicated',
+@@ -294,10 +296,11 @@ export const EN_TRANSLATIONS = {
+   'hw.storage.winHealthLabel': 'Windows Health',
+   'hw.storage.winHealthSub': 'OS storage status only',
+   'hw.storage.winHealthBadge': 'OS reported',
++  'hw.storage.combinedHealth': 'Windows and controller health · {status}',
+   'hw.storage.winHealthFooter': 'Not a full SMART check',
+   'hw.storage.winHealthTooltip': 'Windows MSFT_PhysicalDisk.HealthStatus reports high-level OS health only and does not confirm all SMART attributes are normal.',
+   'hw.storage.lifeLabel': 'Remaining Life',
+-  'hw.storage.lifeSub': 'SMART wear estimate',
++  'hw.storage.lifeSub': 'Reported wear estimate',
+   'hw.storage.lifeUnavailable': 'SMART wear unavailable',
+   'hw.storage.tempLabel': 'Drive Temperature',
+   'hw.storage.tempUnavailable': 'SMART temp unavailable',
+@@ -322,7 +325,10 @@ export const EN_TRANSLATIONS = {
+   'hw.storage.colRawCap': 'Raw Capacity (Decimal / Binary)',
+   'hw.storage.colHours': 'Operating Hours',
+   'hw.storage.colWinStatus': 'Windows Health Status',
+-  'hw.storage.colSmartStatus': 'SMART Telemetry',
++  'hw.storage.colSmartStatus': 'Storage reliability data',
++  'hw.storage.controller.available': 'Available',
++  'hw.storage.controller.partial': 'Partial coverage',
++  'hw.storage.controller.unavailable': 'Unavailable',
+   'hw.storage.colAttrId': 'ID',
+   'hw.storage.colAttrName': 'Attribute',
+   'hw.storage.colAttrVal': 'Value',
+@@ -342,6 +348,10 @@ export const EN_TRANSLATIONS = {
+   'hw.cooling.acpiEmpty': 'No readable Windows ACPI thermal zones reported.',
+   'hw.cooling.acpiSub': 'Platform ACPI zone (not CPU package)',
+ 
++  'hw.power.packCharging': 'Charging',
++  'hw.power.packDischarging': 'Discharging',
++  'hw.power.packIdle': 'Idle',
++  'hw.power.presenceUnknown': 'Battery presence is currently unknown.',
+   'hw.power.desktopTitle': 'Power Configuration',
+   'hw.power.desktopSub': 'AC-only desktop system detected',
+   'hw.power.acPower': 'AC Power',
+@@ -1042,6 +1052,8 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+ 
+   // Hardware - GPU
+   'hw.gpu.noAdaptersTitle': 'Schede Grafiche',
++  'hw.gpu.selectionUnavailable': 'La scheda selezionata non è disponibile.',
++  'hw.gpu.selectAdapter': 'Seleziona una scheda grafica.',
+   'hw.gpu.noAdaptersBody': 'Nessuna scheda grafica hardware rilevata tramite DXGI o WMI.',
+   'hw.gpu.kindIntegrated': 'Integrata',
+   'hw.gpu.kindDedicated': 'Dedicata',
+@@ -1126,10 +1138,11 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'hw.storage.winHealthLabel': 'Stato Windows',
+   'hw.storage.winHealthSub': 'Solo stato archiviazione SO',
+   'hw.storage.winHealthBadge': 'Riportato dal SO',
++  'hw.storage.combinedHealth': 'Stato Windows e controller · {status}',
+   'hw.storage.winHealthFooter': 'Non è una verifica SMART completa',
+   'hw.storage.winHealthTooltip': 'Windows MSFT_PhysicalDisk.HealthStatus riporta solo lo stato generale del SO e non garantisce che tutti gli attributi SMART siano normali.',
+   'hw.storage.lifeLabel': 'Vita Residua',
+-  'hw.storage.lifeSub': 'Stima usura SMART',
++  'hw.storage.lifeSub': 'Stima di usura riportata',
+   'hw.storage.lifeUnavailable': 'Usura SMART non disponibile',
+   'hw.storage.tempLabel': 'Temperatura Unità',
+   'hw.storage.tempUnavailable': 'Temp SMART non disponibile',
+@@ -1154,7 +1167,10 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'hw.storage.colRawCap': 'Capacità Grezza (Decimale / Binaria)',
+   'hw.storage.colHours': 'Ore di Funzionamento',
+   'hw.storage.colWinStatus': 'Stato Integrità Windows',
+-  'hw.storage.colSmartStatus': 'Telemetria SMART',
++  'hw.storage.colSmartStatus': 'Dati di affidabilità',
++  'hw.storage.controller.available': 'Disponibile',
++  'hw.storage.controller.partial': 'Copertura parziale',
++  'hw.storage.controller.unavailable': 'Non disponibile',
+   'hw.storage.colAttrId': 'ID',
+   'hw.storage.colAttrName': 'Attributo',
+   'hw.storage.colAttrVal': 'Valore',
+@@ -1174,6 +1190,10 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'hw.cooling.acpiEmpty': 'Nessuna zona termica ACPI leggibile segnalata da Windows.',
+   'hw.cooling.acpiSub': 'Zona ACPI di piattaforma (non package CPU)',
+ 
++  'hw.power.packCharging': 'In carica',
++  'hw.power.packDischarging': 'In scarica',
++  'hw.power.packIdle': 'Inattiva',
++  'hw.power.presenceUnknown': 'La presenza della batteria è al momento sconosciuta.',
+   'hw.power.desktopTitle': 'Configurazione Alimentazione',
+   'hw.power.desktopSub': 'Sistema desktop alimentato solo da rete AC',
+   'hw.power.acPower': 'Alimentazione AC',
+diff --git a/src/vergil-ui/src/pages/DashboardPage.tsx b/src/vergil-ui/src/pages/DashboardPage.tsx
+index a3bcff6..07e1272 100644
+--- a/src/vergil-ui/src/pages/DashboardPage.tsx
++++ b/src/vergil-ui/src/pages/DashboardPage.tsx
+@@ -165,6 +165,7 @@ export function DashboardPage({
+ 
+   const powerBadgeLabel = (() => {
+     if (!snapshot) return `${t('hardware.tab.battery')}: ${t('common.unavailable')}`;
++    if (battery?.presenceUnknown) return t('hw.power.presenceUnknown');
+     if (battery?.hasBattery) {
+       const pct =
+         battery.chargePercent.availability === 'Available' && battery.chargePercent.value !== null
+diff --git a/src/vergil-ui/src/pages/HardwarePage.tsx b/src/vergil-ui/src/pages/HardwarePage.tsx
+index c8225dd..f5ee2b5 100644
+--- a/src/vergil-ui/src/pages/HardwarePage.tsx
++++ b/src/vergil-ui/src/pages/HardwarePage.tsx
+@@ -105,7 +105,7 @@ export function HardwarePage({
+   }));
+ 
+   const visibleTabs = snapshot
+-    ? localizedTabs.filter((tab) => tab.id !== 'power' || hasBattery || activeTab === 'power')
++    ? localizedTabs.filter((tab) => tab.id !== 'power' || hasBattery || snapshot.battery.presenceUnknown || activeTab === 'power')
+     : localizedTabs;
+ 
+   return (
+diff --git a/src/vergil-ui/src/types/telemetry.ts b/src/vergil-ui/src/types/telemetry.ts
+index 3ac2514..d35861a 100644
+--- a/src/vergil-ui/src/types/telemetry.ts
++++ b/src/vergil-ui/src/types/telemetry.ts
+@@ -71,6 +71,7 @@ export interface MemoryInventory {
+ }
+ 
+ export interface GpuDeviceInfo {
++  identityConflict?: boolean;
+   deviceId: string;
+   name: string;
+   vendor: string;
+@@ -118,6 +119,7 @@ export interface StorageInventory {
+ 
+ export interface BatteryInventory {
+   hasBattery: boolean;
++  presenceUnknown?: boolean;
+   deviceId: string | null;
+   name: string | null;
+   chemistry: string | null;
+@@ -250,6 +252,8 @@ export interface PhysicalDriveTelemetry {
+   temperature: TelemetryMetric;
+   health: TelemetryMetric;
+   healthSummary: string;
++  windowsHealthStatus?: string | null;
++  isNvme?: boolean;
+   smartAvailability: MetricAvailabilityState;
+   smartAvailabilityReason?: string | null;
+   operatingHours: TelemetryMetric;
+@@ -310,6 +314,7 @@ export interface BatteryDeviceTelemetry {
+ 
+ export interface BatteryTelemetry {
+   hasBattery: boolean;
++  presenceUnknown?: boolean;
+   acAdapterStatus: string;
+   chargeState: string;
+   chargePercent: TelemetryMetric;
+diff --git a/src/vergil-ui/src/utils/historyRequestController.ts b/src/vergil-ui/src/utils/historyRequestController.ts
+index 8c90177..1cb6cee 100644
+--- a/src/vergil-ui/src/utils/historyRequestController.ts
++++ b/src/vergil-ui/src/utils/historyRequestController.ts
+@@ -57,16 +57,12 @@ export function resolveGpuVerifiedPersistentId(
+   gpu: GpuTelemetry,
+   inv?: GpuDeviceInfo | null
+ ): string | null {
+-  if (isVerifiedPersistentGpuId(gpu.persistentHardwareId)) {
+-    return gpu.persistentHardwareId!.trim().toLowerCase();
+-  }
+-  if (isVerifiedPersistentGpuId(inv?.persistentHardwareId)) {
+-    return inv!.persistentHardwareId!.trim().toLowerCase();
+-  }
+-  if ((gpu.hasVerifiedPersistentIdentity || inv?.hasVerifiedIdentity) && isVerifiedPersistentGpuId(gpu.deviceId)) {
+-    return gpu.deviceId.trim().toLowerCase();
+-  }
+-  return null;
++  if (!inv || inv.deviceId !== gpu.deviceId || inv.identityConflict) return null;
++  const discovered = inv.hasVerifiedIdentity ? inv.persistentHardwareId ?? inv.deviceId : null;
++  const sampled = gpu.hasVerifiedPersistentIdentity ? gpu.persistentHardwareId ?? gpu.deviceId : null;
++  if (discovered && sampled && discovered !== sampled) return null;
++  const key = sampled ?? discovered;
++  return isVerifiedPersistentGpuId(key) ? key!.trim().toLowerCase() : null;
+ }
+ 
+ /**
+@@ -107,16 +103,17 @@ export function resolveSelectedGpuBinding(
+   isRangeAvailable = true,
+   sessionStats?: Record<string, MetricSessionStats>
+ ) {
+-  const selectedIdx = selectedDeviceId ? gpus.findIndex((g) => g.deviceId === selectedDeviceId) : 0;
+-  const effectiveIdx = selectedIdx >= 0 ? selectedIdx : 0;
+-  const gpu = gpus[effectiveIdx];
+-  const inv =
+-    invList.find((i) => i.deviceId === gpu.deviceId) ??
+-    (gpu.pnpDeviceId ? invList.find((i) => i.pnpDeviceId === gpu.pnpDeviceId) : undefined) ??
+-    (gpu.pciBusId ? invList.find((i) => i.pciBusId === gpu.pciBusId) : undefined) ??
+-    invList[effectiveIdx] ??
+-    invList[0];
+-
++  const matches = gpus.filter(gpu => {
++    const inv = invList.find(item => item.deviceId === gpu.deviceId);
++    return selectedDeviceId !== null && (isVerifiedPersistentGpuId(selectedDeviceId)
++      ? resolveGpuVerifiedPersistentId(gpu, inv) === selectedDeviceId
++      : gpu.deviceId === selectedDeviceId);
++  });
++  if (matches.length !== 1) return null;
++  const gpu = matches[0];
++  const inventories = invList.filter(item => item.deviceId === gpu.deviceId);
++  if (inventories.length !== 1) return null;
++  const inv = inventories[0];
+   const verifiedPersistentId = resolveGpuVerifiedPersistentId(gpu, inv);
+   const hasVerifiedPersistentIdentity = verifiedPersistentId !== null;
+   const persistedRange = isPersistedHistoryRange(selectedRange);
+diff --git a/src/vergil-ui/src/utils/sensorCapabilities.ts b/src/vergil-ui/src/utils/sensorCapabilities.ts
+index fa82f76..2c1486d 100644
+--- a/src/vergil-ui/src/utils/sensorCapabilities.ts
++++ b/src/vergil-ui/src/utils/sensorCapabilities.ts
+@@ -1,4 +1,4 @@
+-import type { CoolingTelemetry, CpuTelemetry, GpuTelemetry, TelemetryMetric } from '../types/telemetry';
++import type { BatteryDeviceTelemetry, CoolingTelemetry, CpuTelemetry, GpuTelemetry, PhysicalDriveTelemetry, TelemetryMetric } from '../types/telemetry';
+ 
+ /**
+  * Capability-aware hardware rendering rules.
+@@ -132,3 +132,21 @@ export function getCoolingCapabilitySummary(cooling: CoolingTelemetry) {
+     unsupportedFans
+   };
+ }
++
++export function storageEvidence(drive: Pick<PhysicalDriveTelemetry, 'windowsHealthStatus' | 'nvmeHealth' | 'isNvme'>) {
++  return {
++    windowsStatus: drive.windowsHealthStatus ?? null,
++    controllerStatus: drive.nvmeHealth ? (drive.nvmeHealth.isPartialCoverage ? 'partial' : 'available')
++      : drive.isNvme ? 'unavailable' : null
++  } as const;
++}
++
++export function batteryPackStatusLabel(pack: Pick<BatteryDeviceTelemetry, 'observationFailed' | 'chargeState'>) {
++  if (pack.observationFailed) return 'common.unavailable';
++  switch (pack.chargeState) {
++    case 'Charging': return 'hw.power.packCharging';
++    case 'Discharging': return 'hw.power.packDischarging';
++    case 'Idle': return 'hw.power.packIdle';
++    default: return 'common.unknown';
++  }
++}
+diff --git a/src/vergil-ui/tests/historyAndCapability011D.test.ts b/src/vergil-ui/tests/historyAndCapability011D.test.ts
+index fa71dce..88c80d4 100644
+--- a/src/vergil-ui/tests/historyAndCapability011D.test.ts
++++ b/src/vergil-ui/tests/historyAndCapability011D.test.ts
+@@ -8,7 +8,7 @@ import {
+   resolveRangeMetricStats,
+   resolveSelectedGpuBinding
+ } from '../src/utils/historyRequestController.ts';
+-import { getCoolingCapabilitySummary, getGpuCapabilitySummary } from '../src/utils/sensorCapabilities.ts';
++import { batteryPackStatusLabel, getCoolingCapabilitySummary, getGpuCapabilitySummary, storageEvidence } from '../src/utils/sensorCapabilities.ts';
+ import type {
+   CoolingTelemetry,
+   GpuDeviceInfo,
+@@ -381,6 +381,11 @@ describe('Task 011D-R1 R1 — Frontend GPU Selection Identity Consistency', () =
+     assert.equal(bindB.hasVerifiedPersistentIdentity, false);
+     assert.equal(bindB.adapterTempAccessor(pts[0]), 48);
+     assert.equal(bindB.adapterTempStats?.current, 48);
++    assert.equal(resolveSelectedGpuBinding([gpus[0]], invList, idA, pts, stats), null);
++    assert.equal(resolveSelectedGpuBinding(gpus, [invList[1]], idA, pts, stats), null);
++    assert.equal(resolveSelectedGpuBinding(gpus, [{ ...invList[0], identityConflict: true }], idA, pts, stats), null);
++    // A range response contains all adapters. The accessor retains the identity captured for this series.
++    assert.equal(bindA.adapterTempAccessor(makePoint(pts[0].timestamp, 55, { [idB]: 48 })), null);
+   });
+ 
+   it('011D-R2 R1: uses stable session deviceId on session ranges and canonical persistentHardwareId on persisted ranges', () => {
+@@ -641,3 +646,21 @@ describe('Task 011D-R2 R2 — Selected-Range Statistics Isolation', () => {
+     assert.equal(cpu24h?.lastKnownValue, 47);
+   });
+ });
++
++it('displays the Windows status independently of NVMe log coverage', () => {
++  assert.deepEqual(storageEvidence({ windowsHealthStatus: 'Healthy', isNvme: true }), {
++    windowsStatus: 'Healthy', controllerStatus: 'unavailable'
++  });
++  assert.deepEqual(storageEvidence({ windowsHealthStatus: null, nvmeHealth: { isPartialCoverage: true } as any }), {
++    windowsStatus: null, controllerStatus: 'partial'
++  });
++  assert.equal(storageEvidence({ windowsHealthStatus: 'Warning', isNvme: false }).controllerStatus, null);
++});
++
++it('displays the state reported for each pack while the system is charging', () => {
++  const battery = { chargeState: 'Charging', devices: ['Charging', 'Discharging', 'Idle', 'Unknown'].map(chargeState => ({ chargeState })) };
++  assert.deepEqual(battery.devices.map(batteryPackStatusLabel), [
++    'hw.power.packCharging', 'hw.power.packDischarging', 'hw.power.packIdle', 'common.unknown'
++  ]);
++  assert.equal(batteryPackStatusLabel({ observationFailed: true, chargeState: 'Unknown' }), 'common.unavailable');
++});
+diff --git a/tests/Vergil.Tests/TelemetryAndDiagnostics011DTests.cs b/tests/Vergil.Tests/TelemetryAndDiagnostics011DTests.cs
+index 8f03165..cb4a1c7 100644
+--- a/tests/Vergil.Tests/TelemetryAndDiagnostics011DTests.cs
++++ b/tests/Vergil.Tests/TelemetryAndDiagnostics011DTests.cs
+@@ -839,7 +839,8 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
+     [Fact]
+     public async Task R1_GpuPersistentVsSessionLocalIdentity_PreventsCrossSessionAttributionForUnverifiedIds()
+     {
+-        DateTimeOffset t1 = new(2026, 12, 3, 10, 0, 0, TimeSpan.Zero);
++        // The reopen below applies the production seven-day retention window.
++        DateTimeOffset t1 = DateTimeOffset.UtcNow.AddMinutes(-10);
+         DateTimeOffset t2 = t1.AddMinutes(5);
+ 
+         // 1. Verified persistent GPU identity retains history across sessions (SQLite reopen).
+@@ -1118,7 +1119,8 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
+     [Fact]
+     public async Task R1_011DR2_MidSessionIdentityEnrichmentAndModeToggle_PreservesContinuousSessionHistoryAndCanonicalKeys()
+     {
+-        DateTimeOffset t1 = new(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
++        // Reopening the store enforces retention against the actual UTC clock.
++        DateTimeOffset t1 = DateTimeOffset.UtcNow.AddMinutes(-10);
+         DateTimeOffset t2 = t1.AddSeconds(30);
+         DateTimeOffset t3 = t1.AddSeconds(60);
+         DateTimeOffset t4 = t1.AddSeconds(90);
+@@ -1271,6 +1273,21 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
+             await store1.FlushAsync();
+         }
+ 
++        // A pre-013D series with the identical hardware key remains readable under unverified provenance.
++        using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}"))
++        {
++            conn.Open();
++            using var seed = conn.CreateCommand();
++            seed.CommandText = """
++                INSERT INTO telemetry_samples(timestamp_utc,timestamp_ms,hardware_id,hardware_name,hardware_role,
++                    sensor_id,metric_type,value,unit,data_source)
++                SELECT timestamp_utc,timestamp_ms,hardware_id,hardware_name,hardware_role,
++                    replace(sensor_id,'gpu:verified-adapter:', 'gpu:adapter:'),metric_type,99,unit,data_source
++                FROM telemetry_samples WHERE sensor_id LIKE 'gpu:verified-adapter:%:temperature' LIMIT 1;
++                """;
++            Assert.Equal(1, seed.ExecuteNonQuery());
++        }
++
+         using (var store2 = new SqlitePersistenceStore(dbPath))
+         {
+             var persistedResp = store2.QueryPersistedHistory("24h", t4.AddMinutes(1));
+@@ -1280,13 +1297,16 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
+             Assert.Equal(2, persistedTemp.ValidSampleCount);
+             Assert.Equal(68.0, persistedTemp.Min);
+             Assert.Equal(74.0, persistedTemp.Max);
++            var prior = TelemetryHistoryTracker.GetGpuAdapterSensorKey("unverified-history:" + expectedCanonicalPersistentId, "temperature");
++            Assert.Equal(99, persistedResp.Stats[prior].Max);
+         }
+     }
+ 
+     [Fact]
+     public async Task R1_011DR2_IdenticalAdaptersRetainIndependentHistories_AndUnverifiedCannotInheritPersistedHistory()
+     {
+-        DateTimeOffset t1 = new(2026, 12, 3, 13, 0, 0, TimeSpan.Zero);
++        // Reopening the store enforces retention against the actual UTC clock.
++        DateTimeOffset t1 = DateTimeOffset.UtcNow.AddMinutes(-10);
+         DateTimeOffset t2 = t1.AddSeconds(30);
+ 
+         // Two physically identical GPUs with distinct verified persistent identities
+@@ -1379,6 +1399,447 @@ public sealed class TelemetryAndDiagnostics011DTests : IDisposable
+         }
+     }
+ 
++    private static readonly BatteryMonitor.BatteryEnumerationSnapshot NoInterfaces = new(0, false, null, [], []);
++    private static readonly NativeMethods.SystemPowerStatus Present = new() { BatteryFlag = 1, BatteryLifePercent = 65 };
++
++    private static IEnumerable<BatteryMonitor.WmiBatteryRow> FixtureRows(string name, int count)
++    {
++        for (int i = 1; i <= count; i++)
++        {
++            string instance = $"fixture-pack-{i}";
++            switch (name)
++            {
++                case "BatteryStaticData": yield return new(name, instance, (uint)i, 0, 50000); break;
++                case "BatteryFullChargedCapacity": yield return new(name, instance, (uint)i, Capacity: 40000); break;
++                case "BatteryStatus": yield return new(name, instance, (uint)i, Capacity: 20000); break;
++            }
++        }
++    }
++
++    [Theory]
++    [InlineData(0)]
++    [InlineData(2)]
++    public void BatteryReview_InterruptedWmiEnumerationRetainsPacksAndWithholdsSubset(int independentCount)
++    {
++        IEnumerable<BatteryMonitor.WmiBatteryRow> Read(string name, string properties)
++        {
++            foreach (var row in FixtureRows(name, 1)) yield return row;
++            if (name == "BatteryStaticData") throw new UnauthorizedAccessException("Fixture interruption");
++        }
++
++        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
++            () => BatteryMonitor.ReadWmiBatteries(Read), () => new(independentCount, null, null, null));
++        var inventory = monitor.DiscoverInventory();
++        Assert.Null(inventory.DesignCapacityMWh);
++        var telemetry = monitor.Sample(inventory, DateTimeOffset.UtcNow, out inventory);
++        Assert.True(telemetry.HasIncompleteBatteryCoverage);
++        Assert.Equal(Math.Max(1, independentCount), telemetry.DetectedBatteryCount);
++        Assert.Equal(20, Assert.Single(telemetry.Devices!).BatteryWear.Value);
++        Assert.Null(telemetry.BatteryWear.Value);
++        Assert.Null(telemetry.DesignCapacity.Value);
++        Assert.Equal(65, telemetry.ChargePercent.Value);
++    }
++
++    private sealed class BatteryCycleProvider(BatteryMonitor monitor) : IHardwareTelemetryProvider
++    {
++        private readonly DateTimeOffset _start = DateTimeOffset.UtcNow;
++        public BatteryInventory? InputInventory { get; private set; }
++
++        public HardwareInventory DiscoverInventory(CancellationToken token) =>
++            BuildBaseSnapshot(_start).Inventory with { Battery = monitor.DiscoverInventory() };
++
++        public FullMonitoringCycleResult CollectSample(HardwareInventory inventory, long sampleSequence,
++            int samplingIntervalMs, TelemetryHistoryTracker tracker, CancellationToken token)
++        {
++            InputInventory = inventory.Battery;
++            var now = _start.AddSeconds(sampleSequence * 2);
++            var battery = monitor.Sample(inventory.Battery, now, out var current);
++            var snapshot = BuildBaseSnapshot(now) with { Inventory = inventory with { Battery = current }, Battery = battery };
++            return new(snapshot, new(now, 0, 0, []));
++        }
++
++        public void Dispose() { }
++    }
++
++    [Fact]
++    public async Task BatteryReview_PresentPopulationAndDesignRecoverDuringSampling()
++    {
++        int count = 0, metadataReads = 0;
++        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
++            () => BatteryMonitor.ReadWmiBatteries((name, _) => FixtureRows(name, count)),
++            () => { metadataReads++; return new(0, null, null, null); });
++        var provider = new BatteryCycleProvider(monitor);
++        await using var service = new Vergil.Core.Services.HardwareMonitoringService(provider);
++        var snapshot = (await service.ExecuteSingleCycleAsync(default))!;
++        Assert.True(snapshot.Inventory.Battery.HasBattery);
++        Assert.Null(snapshot.Inventory.Battery.DesignCapacityMWh);
++        foreach (int packs in new[] { 1, 2, 2, 1 })
++        {
++            count = packs;
++            var previous = snapshot.Inventory.Battery;
++            snapshot = (await service.ExecuteSingleCycleAsync(default))!;
++            Assert.Same(previous, provider.InputInventory);
++            Assert.Same(snapshot, service.GetLatestSnapshot());
++            var inventory = snapshot.Inventory.Battery;
++            var telemetry = snapshot.Battery;
++            Assert.Equal(packs, inventory.BatteryCount);
++            Assert.Equal(packs, telemetry.ObservedBatteryCount);
++            Assert.Equal(50000d * packs, inventory.DesignCapacityMWh);
++            Assert.Equal(inventory.DesignCapacityMWh, telemetry.DesignCapacity.Value);
++            Assert.Equal(20, telemetry.BatteryWear.Value);
++            Assert.False(telemetry.HasIncompleteBatteryCoverage);
++        }
++        Assert.Equal(1, metadataReads);
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public void BatteryReview_OptionalCyclesDoNotInvalidateCorroboratedCapacity(bool providerDenied)
++    {
++        IEnumerable<BatteryMonitor.WmiBatteryRow> Read(string name, string properties)
++        {
++            if (name == "BatteryCycleCount" && providerDenied) throw new UnauthorizedAccessException("Fixture denial");
++            return FixtureRows(name, 2);
++        }
++        var result = BatteryMonitor.ReadWmiBatteries(Read);
++        Assert.Equal(providerDenied, result.WmiPopulationUnverified);
++        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
++            () => result, () => new(2, null, null, null));
++        var inventory = monitor.DiscoverInventory();
++        var telemetry = monitor.Sample(inventory, DateTimeOffset.UtcNow, out inventory);
++        Assert.False(telemetry.HasIncompleteBatteryCoverage);
++        Assert.Equal(100000, inventory.DesignCapacityMWh);
++        Assert.Equal(80000, telemetry.FullChargeCapacity.Value);
++        Assert.Equal(20, telemetry.BatteryWear.Value);
++        Assert.All(telemetry.Devices!, p => Assert.Null(p.ChargeCycles.Value));
++    }
++
++    [Fact]
++    public void BatteryReview_MissingOptionalPropertyPreservesPackPopulation()
++    {
++        var enumeration = BatteryMonitor.ReadWmiBatteries((name, _) => name == "BatteryCycleCount"
++            ? [new(name, "fixture-pack-1", 1, Cycles: null)] : FixtureRows(name, 2));
++        Assert.False(enumeration.HasIncompleteCoverage);
++        var telemetry = BatteryMonitor.BuildTelemetry(new BatteryInventory(true, "battery:0", null, null, null),
++            true, Present, enumeration, DateTimeOffset.UtcNow);
++        Assert.Equal(2, telemetry.ObservedBatteryCount);
++        Assert.Equal(20, telemetry.BatteryWear.Value);
++        Assert.All(telemetry.Devices!, pack => Assert.Null(pack.ChargeCycles.Value));
++    }
++
++    [Fact]
++    public void BatteryReview_Win32OnlyDesignAndPresenceSurviveAdditionalQueryFailure()
++    {
++        int metadataReads = 0, packReads = 0;
++        var monitor = new BatteryMonitor(() => (true, new() { BatteryFlag = 255, BatteryLifePercent = 65 }),
++            () => { packReads++; return NoInterfaces; },
++            () => BatteryMonitor.ReadWmiBatteries((_, _) => throw new UnauthorizedAccessException("Fixture denial")),
++            () => { metadataReads++; return new(1, "Fixture battery", null, 50000); });
++        var inventory = monitor.DiscoverInventory();
++        var now = DateTimeOffset.UtcNow;
++        foreach (int seconds in new[] { 2, 4, 31, 33 })
++        {
++            var telemetry = monitor.Sample(inventory, now.AddSeconds(seconds), out inventory);
++            Assert.True(inventory.HasBattery);
++            Assert.Equal(50000, telemetry.DesignCapacity.Value);
++            Assert.Null(telemetry.BatteryWear.Value);
++            Assert.Equal(65, telemetry.ChargePercent.Value);
++        }
++        Assert.Equal(2, packReads);
++        Assert.Equal(2, metadataReads);
++    }
++
++    [Fact]
++    public void BatteryReview_PreviousTwoPackCountSurvivesUncorroboratedProviderLoss()
++    {
++        bool fail = false;
++        IEnumerable<BatteryMonitor.WmiBatteryRow> Read(string name, string properties)
++        {
++            if (fail && name == "BatteryStatus") throw new UnauthorizedAccessException("Fixture denial");
++            return FixtureRows(name, fail ? 1 : 2);
++        }
++        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
++            () => BatteryMonitor.ReadWmiBatteries(Read), () => new(0, null, null, null));
++        var inventory = monitor.DiscoverInventory();
++        Assert.Equal(2, inventory.BatteryCount);
++        fail = true;
++        var telemetry = monitor.Sample(inventory, DateTimeOffset.UtcNow.AddSeconds(35), out inventory);
++        Assert.Equal(2, inventory.BatteryCount);
++        Assert.Null(inventory.DesignCapacityMWh);
++        Assert.True(telemetry.HasIncompleteBatteryCoverage);
++        Assert.Equal(1, telemetry.ObservedBatteryCount);
++        Assert.Null(telemetry.BatteryWear.Value);
++        Assert.Equal(20, Assert.Single(telemetry.Devices!).BatteryWear.Value);
++    }
++
++    [Fact]
++    public void BatteryReview_FailedWin32CensusCannotShrinkKnownPopulation()
++    {
++        BatteryMonitor.BatteryMetadata metadata = new(2, null, null, null);
++        var monitor = new BatteryMonitor(() => (true, Present), () => NoInterfaces,
++            () => BatteryMonitor.ReadWmiBatteries((name, _) => FixtureRows(name, 1)), () => metadata);
++        var inventory = monitor.DiscoverInventory();
++        var now = DateTimeOffset.UtcNow;
++        metadata = new(0, null, null, null, EnumerationComplete: false);
++        var incomplete = monitor.Sample(inventory, now.AddSeconds(31), out inventory);
++        Assert.True(incomplete.HasIncompleteBatteryCoverage);
++        Assert.Equal(2, inventory.BatteryCount);
++        Assert.Null(inventory.DesignCapacityMWh);
++        Assert.Null(incomplete.BatteryWear.Value);
++        metadata = new(1, "Fixture battery", null, 50000);
++        var complete = monitor.Sample(inventory, now.AddSeconds(62), out inventory);
++        Assert.Equal(1, inventory.BatteryCount);
++        Assert.Equal("Fixture battery", inventory.Name);
++        Assert.Equal(20, complete.BatteryWear.Value);
++    }
++
++    [Theory]
++    [InlineData(false, false, 12000, null)]
++    [InlineData(false, false, -12000, null)]
++    [InlineData(true, false, 12000, 12d)]
++    [InlineData(true, false, -12000, -12d)]
++    [InlineData(true, true, -12000, null)]
++    [InlineData(true, false, int.MinValue, null)]
++    public void BatteryReview_NativeRateNeedsAbsoluteUnitEvidence(bool infoOk, bool relative, int rate, double? watts)
++    {
++        var info = new NativeMethods.BatteryInformation { Capabilities = relative ? NativeMethods.BatteryCapacityRelative : 0,
++            DesignedCapacity = 100, FullChargedCapacity = 80 };
++        var status = new NativeMethods.BatteryStatus { Capacity = 40, Rate = rate,
++            PowerState = rate < 0 ? NativeMethods.BatteryDischarging : NativeMethods.BatteryCharging };
++        var reading = BatteryMonitor.ParseIoctlStructures("fixture", "Fixture pack", infoOk, info, true, status)!;
++        Assert.Equal(watts, reading.PowerRateW);
++        var inventory = new BatteryInventory(true, "battery:0", null, null, null);
++        var telemetry = BatteryMonitor.BuildTelemetry(inventory, true, Present, [reading], DateTimeOffset.UtcNow);
++        var pack = Assert.Single(telemetry.Devices!);
++        Assert.Equal(watts, pack.PowerRate.Value);
++        Assert.Equal(watts, telemetry.PowerRate.Value);
++        Assert.Equal(rate < 0 ? "Discharging" : "Charging", pack.ChargeState);
++        Assert.Equal(65, telemetry.ChargePercent.Value);
++        if (relative) Assert.Equal(50, pack.ChargePercent.Value);
++    }
++
++    [Fact]
++    public void D4_WmiStatusRetainsIndependentChargeEvidence()
++    {
++        Assert.Equal(NativeMethods.BatteryCharging, BatteryMonitor.WmiPackPowerState(true, null));
++        Assert.Equal(NativeMethods.BatteryDischarging, BatteryMonitor.WmiPackPowerState(null, true));
++        Assert.Equal(0u, BatteryMonitor.WmiPackPowerState(false, false));
++        Assert.Null(BatteryMonitor.WmiPackPowerState(false, null));
++    }
++
++    [Theory]
++    [InlineData(0, "Idle")]
++    [InlineData(1, "Idle")]
++    [InlineData(2, "Discharging")]
++    [InlineData(4, "Charging")]
++    [InlineData(6, "Unknown")]
++    [InlineData(null, "Unknown")]
++    public void D4_SystemChargingAndIndividualPackStates(int? flags, string expected)
++    {
++        var info = new NativeMethods.BatteryInformation { DesignedCapacity = 50000, FullChargedCapacity = 42000 };
++        var first = BatteryMonitor.ParseIoctlStructures("pack-a", "Fixture A", true, info, true,
++            new() { PowerState = NativeMethods.BatteryCharging })!;
++        var second = BatteryMonitor.ParseIoctlStructures("pack-b", "Fixture B", true, info, flags.HasValue,
++            new() { PowerState = (uint)(flags ?? 0) })!;
++        var inventory = new BatteryInventory(true, "battery:0", null, null, null);
++        var status = new NativeMethods.SystemPowerStatus { BatteryFlag = 8, ACLineStatus = 1 };
++        var multi = BatteryMonitor.BuildTelemetry(inventory, true, status, [first, second], DateTimeOffset.UtcNow);
++        Assert.Equal("Charging", multi.ChargeState);
++        Assert.Equal("Charging", multi.Devices![0].ChargeState);
++        Assert.Equal(expected, multi.Devices[1].ChargeState);
++        var single = BatteryMonitor.BuildTelemetry(inventory, true, status, [second], DateTimeOffset.UtcNow);
++        Assert.Equal(expected, Assert.Single(single.Devices!).ChargeState);
++        Assert.Equal("Charging", single.ChargeState);
++    }
++
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public void D3_WmiBatteriesJoinOnlyMatchingPacks(bool reverse)
++    {
++        BatteryMonitor.WmiBatteryRow[] rows = [
++            new("BatteryStaticData", "pack-a", 1, 0, 50000),
++            new("BatteryStaticData", "pack-b", 2, NativeMethods.BatteryCapacityRelative, 100),
++            new("BatteryFullChargedCapacity", "pack-b", 2, Capacity: 70),
++            new("BatteryFullChargedCapacity", "pack-a", 1, Capacity: 45000),
++            new("BatteryStatus", "pack-a", 1, Capacity: 22500, ChargeRate: 12000, DischargeRate: 0),
++            new("BatteryStatus", "pack-b", 2, Capacity: 35, DischargeRate: 10)
++        ];
++        var inventory = new BatteryInventory(true, "battery:0", null, null, null);
++        BatteryTelemetry Sample(IEnumerable<BatteryMonitor.WmiBatteryRow> fixture) =>
++            BatteryMonitor.BuildTelemetry(inventory, true, new() { BatteryLifePercent = 62 },
++                BatteryMonitor.JoinWmiBatteries(fixture.ToArray()), DateTimeOffset.UtcNow);
++        var both = Sample(reverse ? rows.Reverse() : rows);
++        var abs = both.Devices!.Single(d => d.CapacityUnit == "mWh");
++        var rel = both.Devices!.Single(d => d.CapacityUnit == "relative");
++        Assert.Equal(10, abs.BatteryWear.Value);
++        Assert.Equal(12, abs.PowerRate.Value);
++        Assert.Equal(30, rel.BatteryWear.Value);
++        Assert.Equal(50, rel.ChargePercent.Value);
++        Assert.Null(rel.PowerRate.Value);
++        Assert.Null(both.BatteryWear.Value);
++        Assert.Equal(62, both.ChargePercent.Value);
++        Assert.Null(Sample([rows[0], rows[2]]).BatteryWear.Value);
++        Assert.Null(Sample([rows[0], rows[3] with { Tag = 9 }]).BatteryWear.Value);
++        Assert.Null(Sample([rows[0], rows[0], rows[3]]).BatteryWear.Value);
++        Assert.Null(Sample([rows[0] with { Instance = null }, rows[3]]).BatteryWear.Value);
++        Assert.Null(Sample([rows[0] with { Capacity = uint.MaxValue }, rows[3]]).BatteryWear.Value);
++        var unknown = Sample([rows[0] with { Capabilities = null }, rows[3], rows[4],
++            new("BatteryCycleCount", "pack-a", 1, Cycles: 81)]);
++        Assert.Null(unknown.PowerRate.Value);
++        Assert.Null(unknown.BatteryWear.Value);
++        Assert.Equal(45000, unknown.FullChargeCapacity.Value);
++        Assert.Equal("unknown", unknown.FullChargeCapacity.Unit);
++        Assert.Equal(81, unknown.ChargeCycles.Value);
++        var partial = Sample([rows[0], rows[3], rows[1] with { Capabilities = 0, Capacity = 30000 }]);
++        Assert.Equal(80000, partial.DesignCapacity.Value);
++        Assert.Null(partial.FullChargeCapacity.Value);
++        Assert.Null(partial.BatteryWear.Value);
++        Assert.Equal(62, unknown.ChargePercent.Value);
++        Assert.Null(Sample([rows[0], rows[4] with { ChargeRate = 0x80000000 }]).PowerRate.Value);
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public void D3_UnknownPresenceRetriesAndRecovers(bool initialPowerOk)
++    {
++        byte flag = 255;
++        bool powerOk = initialPowerOk;
++        int reads = 0;
++        var empty = new BatteryMonitor.BatteryEnumerationSnapshot(0, false, null, [], []);
++        var monitor = new BatteryMonitor(() => (powerOk, new() { BatteryFlag = flag, BatteryLifePercent = 72 }),
++            () => { reads++; return empty; }, () => empty, () => new(0, null, null, null));
++        var inventory = monitor.DiscoverInventory();
++        var now = DateTimeOffset.UtcNow;
++        Assert.True(inventory.PresenceUnknown);
++        for (int tick = 0; tick < 10; tick++)
++        {
++            var pending = monitor.Sample(inventory, now.AddSeconds(tick * 2), out inventory);
++            Assert.True(pending.PresenceUnknown);
++            Assert.Equal(initialPowerOk ? 72d : (double?)null, pending.ChargePercent.Value);
++            Assert.Equal(DiagnosticCheckStatus.Inconclusive, DiagnosticsService.EvaluateBatteryHealth(pending, inventory).Status);
++        }
++        Assert.Equal(1, reads);
++        monitor.Sample(inventory, now.AddSeconds(31), out inventory);
++        Assert.Equal(2, reads);
++        powerOk = true;
++        flag = 8;
++        var present = monitor.Sample(inventory, now.AddSeconds(33), out inventory);
++        Assert.True(present.HasBattery);
++        Assert.True(inventory.HasBattery);
++        Assert.False(present.PresenceUnknown);
++        Assert.Equal(72, present.ChargePercent.Value);
++        flag = 128;
++        var absent = monitor.Sample(inventory, now.AddSeconds(35), out inventory);
++        Assert.False(absent.HasBattery);
++        Assert.False(absent.PresenceUnknown);
++        Assert.Equal(DiagnosticCheckStatus.Unavailable, DiagnosticsService.EvaluateBatteryHealth(absent, inventory).Status);
++        Assert.Equal(3, reads);
++    }
++
++    [Theory]
++    [InlineData("NVMe", null, 0, DiagnosticCheckStatus.Inconclusive)]
++    [InlineData("NVMe", 0, 0, DiagnosticCheckStatus.Inconclusive)]
++    [InlineData("NVMe", 1, 0, DiagnosticCheckStatus.FindingsDetected)]
++    [InlineData("NVMe", null, 3, DiagnosticCheckStatus.FindingsDetected)]
++    [InlineData("SATA", 0, 0, DiagnosticCheckStatus.Passed)]
++    public void D2_WindowsStatusAndControllerCoverage(string bus, int? status, double errors, DiagnosticCheckStatus expected)
++    {
++        var now = DateTimeOffset.UtcNow;
++        string os = StorageMonitor.DecodeHealthStatus((ushort?)status);
++        Assert.Equal(status switch { 0 => "Healthy", 1 => "Warning", _ => "Unavailable" }, os);
++        var info = new PhysicalDriveInfo("disk:0", 0, "Fixture disk", "SSD", bus, null, bus);
++        var drive = StorageMonitor.BuildPhysicalDriveTelemetry(info, 36, null, null, errors, null, os,
++            false, null, null, null, now);
++        Assert.Equal(36, drive.Temperature.Value);
++        Assert.Equal(os, drive.WindowsHealthStatus);
++        Assert.Null(drive.NvmeHealth);
++        Assert.Equal(expected, RunSingleSyncDiagnostic(CreateDiagnosticsServiceWithSnapshot(
++            BuildBaseSnapshot(now, drives: [drive])), DiagnosticCheckIds.StorageHealthSmart).Status);
++    }
++
++    [Fact]
++    public void D2_InvalidControllerMeasurementPreservesIndependentWindowsEvidence()
++    {
++        var now = DateTimeOffset.UtcNow;
++        var info = new PhysicalDriveInfo("disk:0", 0, "Fixture disk", "SSD", "NVMe", null, "NVMe");
++        var elevated = new ElevatedStorageSmartReading(0, 999, null, null, null, null, "Fixture",
++            HasNvmeHealthLog: true, NvmeCriticalWarning: 4, NvmePercentageUsed: 300);
++        var drive = StorageMonitor.BuildPhysicalDriveTelemetry(info, 36, 10, null, null, null, "Healthy",
++            false, elevated, null, null, now);
++        Assert.Equal(36, drive.Temperature.Value);
++        Assert.Equal(90, drive.Health.Value);
++        Assert.Equal("Healthy", drive.WindowsHealthStatus);
++        Assert.Equal("Unhealthy", drive.HealthSummary);
++        Assert.True(drive.NvmeHealth!.IsPartialCoverage);
++        Assert.DoesNotContain("NVMe", drive.Temperature.DataSource);
++        Assert.DoesNotContain("NVMe", drive.Health.DataSource);
++        Assert.Equal(DiagnosticCheckStatus.FindingsDetected, RunSingleSyncDiagnostic(CreateDiagnosticsServiceWithSnapshot(
++            BuildBaseSnapshot(now, drives: [drive])), DiagnosticCheckIds.StorageHealthSmart).Status);
++    }
++
++    [Fact]
++    public void D2_TemperatureDescriptorUsesSdkLayoutAndReturnedLength()
++    {
++        byte[] descriptor = new byte[56];
++        BitConverter.GetBytes(40).CopyTo(descriptor, 0);
++        BitConverter.GetBytes(40).CopyTo(descriptor, 4);
++        descriptor[12] = 1;
++        descriptor[26] = 37;
++        Assert.Equal(37, AdvancedSensorProvider.ParseStorageTemperature(52, descriptor.AsSpan(0, 40)));
++        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(56, descriptor));
++        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor.AsSpan(0, 12)));
++        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor.AsSpan(0, 39)));
++        descriptor[12] = 2;
++        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
++        descriptor[4] = 56;
++        descriptor[40] = 1;
++        descriptor[42] = 61;
++        Assert.Equal(37, AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
++        BitConverter.GetBytes(short.MinValue).CopyTo(descriptor, 26);
++        Assert.Equal(61, AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
++        descriptor[42] = 255;
++        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
++        descriptor[12] = 0;
++        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
++        descriptor[12] = 2;
++        descriptor[0] = 8;
++        Assert.Null(AdvancedSensorProvider.ParseStorageTemperature(52, descriptor));
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public async Task D1_CollidingInventoryCannotRegainIdentity(bool reverse)
++    {
++        var a = new GpuDeviceInfo("", "Fixture A", "NVIDIA", GpuAdapterKind.Dedicated, "luid_a", null,
++            null, null, null, true, PnpDeviceId: "fixture-a", PciBusId: "0000:01:00.0");
++        var b = a with { Name = "Fixture B", Luid = "luid_b", PnpDeviceId = "fixture_a", PciBusId = "0000:02:00.0" };
++        var inventory = GpuMonitor.AssignInventoryIdentities(reverse ? [b, a] : [a, b]);
++        Assert.All(inventory, gpu => Assert.True(gpu.IdentityConflict));
++        var now = DateTimeOffset.UtcNow;
++        var advanced = new AdvancedSensorSnapshotPayload(now, false, null, null, null, null, null,
++            [new ElevatedGpuSensorReading(a.Name, a.Vendor, true, false, 70, null, null, null, null, null,
++                null, "Fixture", PnpDeviceId: a.PnpDeviceId, PciBusId: a.PciBusId)], [], [], []);
++        var sampled = new GpuMonitor().SampleCore(inventory, now, advanced,
++            new Dictionary<string, (double?, double?)>(), new Dictionary<string, double> { ["luid_a"] = 20, ["luid_b"] = 80 });
++        Assert.All(sampled, gpu =>
++        {
++            Assert.Null(gpu.PersistentHardwareId);
++            Assert.Null(gpu.Temperature.Value);
++            Assert.Equal(gpu.Name == a.Name ? 20d : 80d, gpu.Utilization.Value);
++        });
++        Assert.Equal(2, sampled.Select(g => g.DeviceId).Distinct().Count());
++        var rows = TelemetryPersistenceExtractor.ExtractValidatedSamples(BuildSnapshotWithInventory(now, inventory, sampled));
++        Assert.DoesNotContain(rows, row => row.SensorId.StartsWith("gpu:"));
++        using var store = new SqlitePersistenceStore(CreateDbPath("collision.db"));
++        store.EnqueueTelemetryBatch(now, rows);
++        await store.FlushAsync();
++        Assert.Empty(store.QueryPersistedHistory("24h", now).GpuNamesByDeviceId!);
++    }
++
+     // =========================================================================
+     // Test helpers
+     // =========================================================================

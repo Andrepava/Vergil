@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>VERGIL — Hardware Monitoring</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overscroll-behavior: none;
+    }
+    .font-mono-code {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #21262D;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #30363D;
+    }
+    .app-drag-region {
+      -webkit-app-region: drag;
+    }
+    .app-no-drag {
+      -webkit-app-region: no-drag;
+    }
+  </style>
+<meta content="web_dashboard" name="shell-type"/>
+</head>
+<body class="bg-[#0D1117] text-[#C9D1D9] antialiased select-none h-screen overflow-hidden flex flex-col">
+<!-- Desktop App Window Chrome / Header -->
+<header class="h-10 bg-[#0D1117] border-b border-[#21262D] flex items-center justify-between px-3 select-none app-drag-region shrink-0 z-50">
+<!-- Window Title & Drag region -->
+<div class="flex items-center gap-2 app-no-drag">
+<div class="flex items-center gap-1.5 pl-1 text-[12px] font-medium text-[#8B949E]">
+<svg class="w-3.5 h-3.5 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-width="2.5" viewbox="0 0 24 24">
+<path d="M4 4L12 20L20 4" stroke-linecap="round" stroke-linejoin="round"></path>
+<path d="M9 12L12 17L15 12" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+<span class="tracking-wide text-[#E6EDF3] font-semibold">VERGIL</span>
+</div>
+</div>
+<!-- Quick Search Command bar -->
+<div class="flex items-center app-no-drag">
+<button class="flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#161B22] border border-[#30363D] hover:border-[#8B949E]/50 text-[#8B949E] text-[12px] transition-colors w-72 justify-between group">
+<div class="flex items-center gap-2">
+<svg class="w-3.5 h-3.5 text-[#8B949E] group-hover:text-[#C9D1D9] transition-colors" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<circle cx="11" cy="11" r="8"></circle>
+<path d="m21 21-4.3-4.3"></path>
+</svg>
+<span class="group-hover:text-[#C9D1D9] transition-colors text-[12px]">Search or jump to...</span>
+</div>
+<kbd class="px-1.5 py-0.5 rounded bg-[#21262D] border border-[#30363D] text-[10px] text-[#8B949E] font-medium font-mono-code leading-none">Ctrl K</kbd>
+</button>
+</div>
+<!-- Window System Buttons -->
+<div class="flex items-center h-full -mr-3 app-no-drag">
+<button aria-label="Notifications" class="h-10 w-9 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+<path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+</svg>
+</button>
+<button aria-label="Minimize" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3 h-3" fill="currentColor" viewbox="0 0 24 24">
+<rect height="2" rx="1" width="16" x="4" y="11"></rect>
+</svg>
+</button>
+<button aria-label="Maximize" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors">
+<svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<rect height="16" rx="2" width="16" x="4" y="4"></rect>
+</svg>
+</button>
+<button aria-label="Close" class="h-10 w-11 inline-flex items-center justify-center text-[#8B949E] hover:text-white hover:bg-[#DA3633] transition-colors">
+<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M18 6 6 18M6 6l12 12" stroke-linecap="round"></path>
+</svg>
+</button>
+</div>
+</header>
+<!-- Main Body Layout -->
+<div class="flex-1 flex overflow-hidden">
+<!-- Sidebar -->
+<aside class="w-[240px] bg-[#0D1117] border-r border-[#21262D] flex flex-col justify-between shrink-0 select-none">
+<div class="flex flex-col">
+<!-- Logo & Branding -->
+<div class="px-4 pt-4 pb-3 flex items-center gap-3">
+<div class="w-8 h-8 rounded-lg bg-[#161B22] border border-[#30363D] flex items-center justify-center shrink-0 shadow-sm">
+<svg class="w-5 h-5 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-width="2.3" viewbox="0 0 24 24">
+<path d="M4 4L12 20L20 4" stroke-linecap="round" stroke-linejoin="round"></path>
+<path d="M8.5 11.5L12 16.5L15.5 11.5" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+</div>
+<div class="flex flex-col min-w-0">
+<span class="text-[13px] font-bold text-[#F0F6FC] tracking-tight leading-tight">VERGIL</span>
+<span class="text-[10px] text-[#8B949E] truncate leading-normal">Hardware Monitoring &amp; System Management</span>
+</div>
+</div>
+<!-- Navigation Menu -->
+<nav class="px-2 pt-2 space-y-0.5">
+<!-- 1. Dashboard -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<rect height="9" rx="1" width="7" x="3" y="3"></rect>
+<rect height="5" rx="1" width="7" x="14" y="3"></rect>
+<rect height="9" rx="1" width="7" x="14" y="12"></rect>
+<rect height="5" rx="1" width="7" x="3" y="16"></rect>
+</svg>
+<span>Dashboard</span>
+</a>
+<!-- 2. Hardware (Active State) -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-medium bg-[#1C2128] text-[#F0F6FC] transition-colors group" href="#">
+<svg class="w-4 h-4 text-[#58A6FF]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<rect height="16" rx="2" width="16" x="4" y="4"></rect>
+<rect height="6" rx="1" width="6" x="9" y="9"></rect>
+<path d="M15 2v2M9 2v2M15 20v2M9 20v2M20 15h2M20 9h2M2 15h2M2 9h2"></path>
+</svg>
+<span class="flex-1">Hardware</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#58A6FF]"></span>
+</a>
+<!-- 3. Diagnostics -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+</svg>
+<span>Diagnostics</span>
+</a>
+<!-- 4. Maintenance -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path>
+</svg>
+<span>Maintenance</span>
+</a>
+<!-- 5. Security & Updates -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"></path>
+<path d="m9 12 2 2 4-4"></path>
+</svg>
+<span>Security &amp; Updates</span>
+</a>
+<!-- 6. Activity Log -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"></path>
+</svg>
+<span>Activity Log</span>
+</a>
+<!-- 7. Settings -->
+<a class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-[13px] font-normal text-[#8B949E] hover:text-[#F0F6FC] hover:bg-[#161B22] transition-colors" href="#">
+<svg class="w-4 h-4 text-[#8B949E]" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewbox="0 0 24 24">
+<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
+<circle cx="12" cy="12" r="3"></circle>
+</svg>
+<span>Settings</span>
+</a>
+</nav>
+</div>
+<!-- Sidebar Footer Status Indicator -->
+<div class="px-4 py-3 border-t border-[#21262D]">
+<div class="flex items-center gap-2">
+<span class="relative flex h-2 w-2">
+<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#3FB950] opacity-75"></span>
+<span class="relative inline-flex rounded-full h-2 w-2 bg-[#3FB950]"></span>
+</span>
+<span class="text-[11px] text-[#8B949E] font-medium">Monitoring active</span>
+</div>
+</div>
+</aside>
+<!-- Main Content Area: Strict Vertical Architecture -->
+<main class="flex-1 bg-[#0D1117] flex flex-col overflow-y-auto px-7 py-5">
+<div class="max-w-[1240px] w-full mx-auto flex flex-col gap-5 select-none pb-8">
+<!-- ROW 1: Page Header & Clean Horizontal Sub-Navigation Tabs -->
+<section class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-1 border-b border-[#21262D]/60">
+<h1 class="text-[22px] font-semibold text-[#E6EDF3] tracking-tight">Hardware</h1>
+<!-- Horizontal Component Navigation Tabs (No hardware metrics or badges) -->
+<div class="flex items-center gap-1 overflow-x-auto bg-[#161B22] p-1 rounded-lg border border-[#30363D]">
+<!-- CPU (Active) -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#21262D] text-[#58A6FF] text-[13px] font-medium transition-colors shadow-sm">
+<span class="material-symbols-outlined text-[16px]">memory</span>
+<span>CPU</span>
+</button>
+<!-- GPU -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 rounded-md hover:bg-[#21262D]/60 text-[#8B949E] hover:text-[#E6EDF3] text-[13px] font-medium transition-colors">
+<span class="material-symbols-outlined text-[16px]">developer_board</span>
+<span>GPU</span>
+</button>
+<!-- Memory -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 rounded-md hover:bg-[#21262D]/60 text-[#8B949E] hover:text-[#E6EDF3] text-[13px] font-medium transition-colors">
+<span class="material-symbols-outlined text-[16px]">memory_alt</span>
+<span>Memory</span>
+</button>
+<!-- Storage -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 rounded-md hover:bg-[#21262D]/60 text-[#8B949E] hover:text-[#E6EDF3] text-[13px] font-medium transition-colors">
+<span class="material-symbols-outlined text-[16px]">hard_drive</span>
+<span>Storage</span>
+</button>
+<!-- Cooling -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 rounded-md hover:bg-[#21262D]/60 text-[#8B949E] hover:text-[#E6EDF3] text-[13px] font-medium transition-colors">
+<span class="material-symbols-outlined text-[16px]">mode_fan</span>
+<span>Cooling</span>
+</button>
+<!-- Power -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 rounded-md hover:bg-[#21262D]/60 text-[#8B949E] hover:text-[#E6EDF3] text-[13px] font-medium transition-colors">
+<span class="material-symbols-outlined text-[16px]">bolt</span>
+<span>Power</span>
+</button>
+<!-- Network -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 rounded-md hover:bg-[#21262D]/60 text-[#8B949E] hover:text-[#E6EDF3] text-[13px] font-medium transition-colors">
+<span class="material-symbols-outlined text-[16px]">lan</span>
+<span>Network</span>
+</button>
+<!-- Processes -->
+<button class="flex items-center gap-1.5 px-3 py-1.5 rounded-md hover:bg-[#21262D]/60 text-[#8B949E] hover:text-[#E6EDF3] text-[13px] font-medium transition-colors">
+<span class="material-symbols-outlined text-[16px]">view_timeline</span>
+<span>Processes</span>
+</button>
+</div>
+</section>
+<!-- ROW 2: Processor Identification (Clean, Calm, Readable) -->
+<section class="flex flex-col gap-0.5">
+<h2 class="text-[22px] font-semibold text-[#E6EDF3] tracking-tight">AMD Ryzen 9 7950X</h2>
+<p class="text-[13px] text-[#8B949E]">16 Physical Cores · 32 Logical Processors</p>
+</section>
+<!-- ROW 3: Primary Metric Cards (Exactly 4 equally sized cards in a 4-column grid) -->
+<section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+<!-- Card 1: Temperature -->
+<div class="bg-[#161B22] border border-[#30363D] rounded-lg p-5 flex flex-col justify-between shadow-sm">
+<span class="text-[12px] font-medium text-[#8B949E] uppercase tracking-wider">Temperature</span>
+<div class="my-2 flex items-baseline gap-1.5">
+<span class="text-[30px] font-bold text-[#E6EDF3] tabular-nums tracking-tight">49.2</span>
+<span class="text-[18px] font-medium text-[#8B949E]">°C</span>
+</div>
+<span class="text-[12px] text-[#8B949E]">Package sensor</span>
+</div>
+<!-- Card 2: Utilization -->
+<div class="bg-[#161B22] border border-[#30363D] rounded-lg p-5 flex flex-col justify-between shadow-sm">
+<span class="text-[12px] font-medium text-[#8B949E] uppercase tracking-wider">Utilization</span>
+<div class="my-2 flex items-baseline gap-1.5">
+<span class="text-[30px] font-bold text-[#E6EDF3] tabular-nums tracking-tight">19.4</span>
+<span class="text-[18px] font-medium text-[#8B949E]">%</span>
+</div>
+<span class="text-[12px] text-[#8B949E]">Across all threads</span>
+</div>
+<!-- Card 3: Frequency -->
+<div class="bg-[#161B22] border border-[#30363D] rounded-lg p-5 flex flex-col justify-between shadow-sm">
+<span class="text-[12px] font-medium text-[#8B949E] uppercase tracking-wider">Frequency</span>
+<div class="my-2 flex items-baseline gap-1.5">
+<span class="text-[30px] font-bold text-[#E6EDF3] tabular-nums tracking-tight">4.85</span>
+<span class="text-[18px] font-medium text-[#8B949E]">GHz</span>
+</div>
+<span class="text-[12px] text-[#8B949E]">Average active clock</span>
+</div>
+<!-- Card 4: Power -->
+<div class="bg-[#161B22] border border-[#30363D] rounded-lg p-5 flex flex-col justify-between shadow-sm">
+<span class="text-[12px] font-medium text-[#8B949E] uppercase tracking-wider">Power</span>
+<div class="my-2 flex items-baseline gap-1.5">
+<span class="text-[30px] font-bold text-[#E6EDF3] tabular-nums tracking-tight">78.6</span>
+<span class="text-[18px] font-medium text-[#8B949E]">W</span>
+</div>
+<span class="text-[12px] text-[#8B949E]">Package power draw</span>
+</div>
+</section>
+<!-- ROW 4: Temperature History (Full-width panel) -->
+<section class="bg-[#161B22] border border-[#30363D] rounded-lg p-5 flex flex-col gap-4 shadow-sm">
+<!-- Header Row inside panel -->
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+<div class="flex items-center gap-4">
+<h3 class="text-[15px] font-semibold text-[#E6EDF3]">Temperature history</h3>
+<!-- Time range selector pills -->
+<div class="flex items-center bg-[#0D1117] rounded-md p-0.5 border border-[#30363D] text-[11px] font-medium">
+<button class="px-2.5 py-1 rounded text-[#8B949E] hover:text-[#E6EDF3] transition-colors">5m</button>
+<button class="px-2.5 py-1 rounded text-[#8B949E] hover:text-[#E6EDF3] transition-colors">15m</button>
+<button class="px-2.5 py-1 rounded bg-[#21262D] text-[#58A6FF] font-semibold shadow-sm transition-colors">1h</button>
+<button class="px-2.5 py-1 rounded text-[#8B949E] hover:text-[#E6EDF3] transition-colors">24h</button>
+<button class="px-2.5 py-1 rounded text-[#8B949E] hover:text-[#E6EDF3] transition-colors">7d</button>
+</div>
+</div>
+<!-- Summary metric chips -->
+<div class="flex flex-wrap items-center gap-4 text-[12px] text-[#8B949E]">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#58A6FF]"></span>
+<span>Current: <strong class="text-[#E6EDF3] font-medium tabular-nums">49.2°C</strong></span>
+</div>
+<span class="text-[#30363D]">|</span>
+<div>Min: <strong class="text-[#E6EDF3] font-medium tabular-nums">38.5°C</strong></div>
+<span class="text-[#30363D]">|</span>
+<div>Avg: <strong class="text-[#E6EDF3] font-medium tabular-nums">52.1°C</strong></div>
+<span class="text-[#30363D]">|</span>
+<div>Max: <strong class="text-[#E6EDF3] font-medium tabular-nums">74.0°C</strong></div>
+</div>
+</div>
+<!-- Clean Full-Width SVG Line Chart -->
+<div class="relative w-full h-52 bg-[#0D1117] rounded-md border border-[#21262D] p-3 flex flex-col justify-between overflow-hidden">
+<!-- Y-Axis Grid Lines & Clear Labels -->
+<div class="absolute inset-0 px-3 py-3 pointer-events-none flex flex-col justify-between">
+<div class="w-full flex items-center justify-between text-[11px] text-[#8B949E] font-mono-code">
+<div class="w-full border-b border-[#21262D] border-dashed mr-3"></div>
+<span class="tabular-nums shrink-0">80°C</span>
+</div>
+<div class="w-full flex items-center justify-between text-[11px] text-[#8B949E] font-mono-code">
+<div class="w-full border-b border-[#21262D] border-dashed mr-3"></div>
+<span class="tabular-nums shrink-0">60°C</span>
+</div>
+<div class="w-full flex items-center justify-between text-[11px] text-[#8B949E] font-mono-code">
+<div class="w-full border-b border-[#21262D] border-dashed mr-3"></div>
+<span class="tabular-nums shrink-0">40°C</span>
+</div>
+</div>
+<!-- SVG Data Plot Area -->
+<svg class="w-full h-full relative z-10" preserveaspectratio="none" viewbox="0 0 600 130">
+<defs>
+<lineargradient id="chartGradient" x1="0" x2="0" y1="0" y2="1">
+<stop offset="0%" stop-color="#58A6FF" stop-opacity="0.25"></stop>
+<stop offset="100%" stop-color="#58A6FF" stop-opacity="0.0"></stop>
+</lineargradient>
+</defs>
+<!-- Filled area underneath -->
+<polygon fill="url(#chartGradient)" points="0,95 50,92 100,98 150,70 200,82 250,52 300,64 350,85 400,72 450,60 500,76 550,80 600,74 600,130 0,130"></polygon>
+<!-- Trend Line -->
+<path d="M0,95 Q25,93 50,92 T100,98 T150,70 T200,82 T250,52 T300,64 T350,85 T400,72 T450,60 T500,76 T550,80 T600,74" fill="none" stroke="#58A6FF" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"></path>
+<!-- Current Node -->
+<circle cx="600" cy="74" fill="#58A6FF" r="3.5"></circle>
+</svg>
+<!-- X-Axis Timeline Labels -->
+<div class="flex items-center justify-between text-[11px] text-[#8B949E] font-mono-code pt-1 border-t border-[#21262D] z-10">
+<span>-60m</span>
+<span>-45m</span>
+<span>-30m</span>
+<span>-15m</span>
+<span>Now</span>
+</div>
+</div>
+</section>
+<!-- ROW 5: Core Utilization (Full-width panel with 16 Physical Cores) -->
+<section class="bg-[#161B22] border border-[#30363D] rounded-lg p-5 flex flex-col gap-4 shadow-sm">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2.5">
+<h3 class="text-[15px] font-semibold text-[#E6EDF3]">Core utilization</h3>
+<span class="text-[11px] font-medium text-[#8B949E] bg-[#21262D] px-2 py-0.5 rounded border border-[#30363D]">16 Physical Cores</span>
+</div>
+<button class="text-[12px] font-medium text-[#58A6FF] hover:underline flex items-center gap-1 transition-colors">
+<span>View logical processors (32)</span>
+<span>→</span>
+</button>
+</div>
+<!-- Clean 8 cols x 2 rows Grid -->
+<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
+<!-- Core 01 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 01</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">42%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 42%"></div>
+</div>
+</div>
+<!-- Core 02 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 02</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">18%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 18%"></div>
+</div>
+</div>
+<!-- Core 03 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 03</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">12%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 12%"></div>
+</div>
+</div>
+<!-- Core 04 -->
+<div class="bg-[#0D1117] border border-[#30363D] rounded-md p-2.5 flex flex-col justify-between gap-1.5 bg-[#161B22]/50">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#58A6FF] font-medium">Core 04</span>
+<span class="text-[#58A6FF] font-semibold tabular-nums">65%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 65%"></div>
+</div>
+</div>
+<!-- Core 05 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 05</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">8%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 8%"></div>
+</div>
+</div>
+<!-- Core 06 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 06</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">14%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 14%"></div>
+</div>
+</div>
+<!-- Core 07 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 07</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">26%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 26%"></div>
+</div>
+</div>
+<!-- Core 08 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 08</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">5%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 5%"></div>
+</div>
+</div>
+<!-- Core 09 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 09</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">31%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 31%"></div>
+</div>
+</div>
+<!-- Core 10 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 10</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">11%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 11%"></div>
+</div>
+</div>
+<!-- Core 11 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 11</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">4%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 4%"></div>
+</div>
+</div>
+<!-- Core 12 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 12</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">19%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 19%"></div>
+</div>
+</div>
+<!-- Core 13 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 13</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">9%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 9%"></div>
+</div>
+</div>
+<!-- Core 14 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 14</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">22%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 22%"></div>
+</div>
+</div>
+<!-- Core 15 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 15</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">6%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 6%"></div>
+</div>
+</div>
+<!-- Core 16 -->
+<div class="bg-[#0D1117] border border-[#21262D] rounded-md p-2.5 flex flex-col justify-between gap-1.5">
+<div class="flex items-center justify-between text-[11px]">
+<span class="text-[#8B949E] font-medium">Core 16</span>
+<span class="text-[#E6EDF3] font-semibold tabular-nums">15%</span>
+</div>
+<div class="w-full bg-[#21262D] h-1.5 rounded-full overflow-hidden">
+<div class="bg-[#58A6FF] h-full rounded-full" style="width: 15%"></div>
+</div>
+</div>
+</div>
+</section>
+<!-- ROW 6: Advanced Processor Details (Collapsed Expandable Panel) -->
+<section class="bg-[#161B22] border border-[#30363D] rounded-lg overflow-hidden shadow-sm">
+<details class="group">
+<summary class="flex items-center justify-between p-4 cursor-pointer hover:bg-[#21262D]/40 transition-colors list-none">
+<div class="flex items-center gap-3">
+<svg class="w-4 h-4 text-[#8B949E] transition-transform duration-200 group-open:rotate-90 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewbox="0 0 24 24">
+<path d="M9 18l6-6-6-6" stroke-linecap="round" stroke-linejoin="round"></path>
+</svg>
+<div class="flex flex-col">
+<span class="text-[14px] font-semibold text-[#E6EDF3]">Advanced processor details</span>
+<span class="text-[12px] text-[#8B949E]">Architecture, cache topology, instruction sets and thermal limits</span>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<span class="hidden sm:inline-block px-2.5 py-0.5 rounded bg-[#21262D] text-[11px] font-mono-code text-[#8B949E] border border-[#30363D]">Zen 4 · 5nm TSMC</span>
+<span class="text-[12px] text-[#8B949E] group-open:hidden">Expand</span>
+<span class="text-[12px] text-[#8B949E] hidden group-open:inline">Collapse</span>
+</div>
+</summary>
+<!-- Expanded Content Details -->
+<div class="px-5 pb-5 pt-2 border-t border-[#21262D] grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-2 text-[12px]">
+<div class="py-1.5 flex items-center justify-between border-b border-[#21262D]/60">
+<span class="text-[#8B949E]">Architecture</span>
+<span class="text-[#E6EDF3] font-mono-code">Zen 4 (Raphael, 5nm TSMC)</span>
+</div>
+<div class="py-1.5 flex items-center justify-between border-b border-[#21262D]/60">
+<span class="text-[#8B949E]">Socket</span>
+<span class="text-[#E6EDF3] font-mono-code">AM5 (LGA 1718)</span>
+</div>
+<div class="py-1.5 flex items-center justify-between border-b border-[#21262D]/60">
+<span class="text-[#8B949E]">Microcode Revision</span>
+<span class="text-[#E6EDF3] font-mono-code tabular-nums">0x0A601206</span>
+</div>
+<div class="py-1.5 flex items-center justify-between border-b border-[#21262D]/60">
+<span class="text-[#8B949E]">L1 Cache</span>
+<span class="text-[#E6EDF3] font-mono-code tabular-nums">1,024 KB (16 × 32 KB I + D)</span>
+</div>
+<div class="py-1.5 flex items-center justify-between border-b border-[#21262D]/60">
+<span class="text-[#8B949E]">L2 Cache</span>
+<span class="text-[#E6EDF3] font-mono-code tabular-nums">16 MB (16 × 1 MB)</span>
+</div>
+<div class="py-1.5 flex items-center justify-between border-b border-[#21262D]/60">
+<span class="text-[#8B949E]">L3 Cache</span>
+<span class="text-[#E6EDF3] font-mono-code tabular-nums">64 MB (2 × 32 MB CCDs)</span>
+</div>
+<div class="py-1.5 flex items-center justify-between border-b border-[#21262D]/60">
+<span class="text-[#8B949E]">TjMax (Thermal Limit)</span>
+<span class="text-[#E6EDF3] font-mono-code tabular-nums">95.0°C</span>
+</div>
+<div class="py-1.5 flex items-center justify-between border-b border-[#21262D]/60">
+<span class="text-[#8B949E]">PROCHOT Status</span>
+<span class="text-[#3FB950] font-mono-code">Clear (Inactive)</span>
+</div>
+<div class="py-1.5 flex items-center justify-between md:col-span-2">
+<span class="text-[#8B949E]">Instruction Sets</span>
+<span class="text-[#E6EDF3] font-mono-code">x86-64, AVX-512, SSE4.2, AES, AMD-V, SVM</span>
+</div>
+</div>
+</details>
+</section>
+</div>
+</main>
+</div>
+</body></html>

@@ -1,0 +1,1701 @@
+diff --git a/src/Vergil.Core/Contracts/IHardwareMonitoringService.cs b/src/Vergil.Core/Contracts/IHardwareMonitoringService.cs
+index d1cacfe..7a0167b 100644
+--- a/src/Vergil.Core/Contracts/IHardwareMonitoringService.cs
++++ b/src/Vergil.Core/Contracts/IHardwareMonitoringService.cs
+@@ -1,4 +1,5 @@
+ using Vergil.Core.Telemetry;
++using Vergil.Core.Persistence;
+ 
+ namespace Vergil.Core.Contracts;
+ 
+@@ -41,4 +42,7 @@ public interface IHardwareMonitoringService : IAsyncDisposable, IDisposable
+     TelemetryHistoryResponse GetHistory(string range);
+ 
+     void ClearSessionHistory();
++
++    Task<ClearDataResult> ClearTelemetryHistoryAsync(IPersistenceStore store, TimeSpan? timeout, CancellationToken cancellationToken) =>
++        store.ClearTelemetryHistoryAsync(timeout, cancellationToken, ClearSessionHistory);
+ }
+diff --git a/src/Vergil.Core/Persistence/PersistenceContracts.cs b/src/Vergil.Core/Persistence/PersistenceContracts.cs
+index 0af8f42..447b9ca 100644
+--- a/src/Vergil.Core/Persistence/PersistenceContracts.cs
++++ b/src/Vergil.Core/Persistence/PersistenceContracts.cs
+@@ -280,6 +280,9 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
+     StorageStatistics GetStorageStatistics();
+     ClearDataResult ClearTelemetryHistory();
+     ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) => ClearTelemetryHistory();
++    // Admission happens before this method returns its task. The writer owns onCommitted,
++    // including when the caller's deadline expires during an executing clear.
++    Task<ClearDataResult> ClearTelemetryHistoryAsync(TimeSpan? timeout, CancellationToken cancellationToken, Action onCommitted);
+     ClearDataResult ClearActivityLog();
+     ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) => ClearActivityLog();
+     int EnforceRetention(DateTimeOffset? nowUtc = null);
+diff --git a/src/Vergil.Core/Security/SecurityUpdateContracts.cs b/src/Vergil.Core/Security/SecurityUpdateContracts.cs
+index c1d8b4d..260f951 100644
+--- a/src/Vergil.Core/Security/SecurityUpdateContracts.cs
++++ b/src/Vergil.Core/Security/SecurityUpdateContracts.cs
+@@ -134,7 +134,7 @@ public sealed record DurableSoftwareUpdateOperationRecord(
+ 
+ public sealed record SoftwareUpdateReconcileResponse(
+     bool Attempted,
+-    int RemainingUnresolvedCount,
++    int? RemainingUnresolvedCount,
+     int ResolvedCount,
+     string Message);
+ 
+@@ -246,7 +246,8 @@ public sealed record SecurityAndUpdatesStateSnapshot(
+     WinGetDiscoveryResult? LatestWinGetDiscovery,
+     SecurityOperationProgress Progress,
+     IReadOnlyList<SecurityOperationResult> RecentResults,
+-    IReadOnlyList<DurableSoftwareUpdateOperationRecord>? UnresolvedWinGetOperations = null);
++    IReadOnlyList<DurableSoftwareUpdateOperationRecord>? UnresolvedWinGetOperations = null,
++    string? WinGetBacklogReadError = null);
+ 
+ public sealed record SecurityActionStartResponse(
+     bool Started,
+diff --git a/src/Vergil.Core/Services/HardwareMonitoringService.cs b/src/Vergil.Core/Services/HardwareMonitoringService.cs
+index 8f8f0bb..4e21054 100644
+--- a/src/Vergil.Core/Services/HardwareMonitoringService.cs
++++ b/src/Vergil.Core/Services/HardwareMonitoringService.cs
+@@ -211,6 +211,21 @@ public sealed class HardwareMonitoringService : IHardwareMonitoringService
+         _historyTracker.Clear();
+     }
+ 
++    public async Task<ClearDataResult> ClearTelemetryHistoryAsync(IPersistenceStore store, TimeSpan? timeout, CancellationToken cancellationToken)
++    {
++        // A sampling cycle appends to session history and then enqueues persistence. Capture
++        // both boundaries between cycles, releasing the gate as soon as the clear is queued.
++        await _sampleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
++        Task<ClearDataResult> pending;
++        try
++        {
++            pending = store.ClearTelemetryHistoryAsync(timeout, cancellationToken, _historyTracker.CaptureClearBoundary());
++        }
++        finally { _sampleGate.Release(); }
++
++        return await pending.ConfigureAwait(false);
++    }
++
+     private void TryHydrateHistoryFromPersistence()
+     {
+         if (_hydratedFromStore || _persistenceStore is null)
+diff --git a/src/Vergil.Core/Settings/SettingsContracts.cs b/src/Vergil.Core/Settings/SettingsContracts.cs
+index 7a9df75..e463ca7 100644
+--- a/src/Vergil.Core/Settings/SettingsContracts.cs
++++ b/src/Vergil.Core/Settings/SettingsContracts.cs
+@@ -122,7 +122,7 @@ public enum StartupEntryOwnership
+ /// Validated startup registration state for the current executable path.
+ /// </summary>
+ public sealed record StartupRegistrationStatus(
+-    bool IsRegistered,
++    bool? IsRegistered,
+     bool IsCurrentPathEligible,
+     string CurrentExecutablePath,
+     string? IneligibleReason = null,
+diff --git a/src/Vergil.Core/Telemetry/TelemetryHistory.cs b/src/Vergil.Core/Telemetry/TelemetryHistory.cs
+index 30f6790..f570086 100644
+--- a/src/Vergil.Core/Telemetry/TelemetryHistory.cs
++++ b/src/Vergil.Core/Telemetry/TelemetryHistory.cs
+@@ -174,6 +174,24 @@ public sealed class TelemetryHistoryTracker
+         }
+     }
+ 
++    internal Action CaptureClearBoundary()
++    {
++        LinkedListNode<HistorySamplePoint>? last;
++        lock (_sync) { last = _points.Last; }
++        return () =>
++        {
++            lock (_sync)
++            {
++                // A bounded timeline or a previous clear may already have evicted this point.
++                if (last?.List is null) return;
++                while (_points.First != last) _points.RemoveFirst();
++                _points.RemoveFirst();
++                if (_points.First is { } first) _sessionStartedUtc = first.Value.Timestamp;
++                else Clear();
++            }
++        };
++    }
++
+     public HistorySamplePoint RecordSample(
+         DateTimeOffset timestamp,
+         TelemetryMetric? cpuTemperature,
+diff --git a/src/Vergil.Desktop/MainWindow.xaml.cs b/src/Vergil.Desktop/MainWindow.xaml.cs
+index 7f3fc0a..5205016 100644
+--- a/src/Vergil.Desktop/MainWindow.xaml.cs
++++ b/src/Vergil.Desktop/MainWindow.xaml.cs
+@@ -39,7 +39,7 @@ public partial class MainWindow : Window
+     private readonly IDefenderStatusProvider _defenderProvider;
+     private readonly IHardwareMonitoringService _monitoringService;
+     private readonly IDiagnosticsService _diagnosticsService;
+-    private readonly IMaintenanceService _maintenanceService;
++    private readonly MaintenanceService _maintenanceService;
+     private readonly ISecurityUpdateService _securityUpdateService;
+     private readonly IServicingOperationCoordinator _servicingCoordinator;
+     private readonly IUiThreadDispatcher _uiDispatcher;
+@@ -659,7 +659,7 @@ public partial class MainWindow : Window
+         }
+     }
+ 
+-    private void OnClosed(object? sender, EventArgs e)
++    private async void OnClosed(object? sender, EventArgs e)
+     {
+         _isClosing = true;
+         _isWebViewReady = false;
+@@ -667,38 +667,22 @@ public partial class MainWindow : Window
+         _monitoringService.SnapshotUpdated -= OnSnapshotUpdated;
+         _notificationService.NotificationsChanged -= OnNotificationsChanged;
+ 
+-        // R-011B-04 & R-011B-03:
+-        // 1. Cancel UI callbacks & bridge admission before bounded drain (zero UI-dispatcher deadlock).
+-        // 2. Dispose owned services immediately when idle, or defer disposal until active non-cancellable
+-        //    handlers exit so running background handlers never access already-disposed services.
+-        // 3. Consume PersistenceShutdownResult truthfully instead of discarding unclean shutdowns.
+-        HostServiceTeardownResult teardown = DesktopHostComposition.ExecuteProductionTeardown(
+-            bridgeDispatcher: _bridgeDispatcher,
+-            orderedHostServices:
+-            [
+-                _securityUpdateService,
+-                _maintenanceService,
+-                _diagnosticsService,
+-                _monitoringService,
+-                _modeController
+-            ],
+-            persistenceStore: _persistenceStore,
+-            beforeDrainCancelUi: () =>
++        await DesktopHostComposition.ExecuteProductionExitAsync(
++            _bridgeDispatcher, _maintenanceService,
++            [_securityUpdateService, _maintenanceService, _diagnosticsService, _monitoringService, _modeController],
++            _persistenceStore, result =>
+             {
+-                try { _windowShutdownCts.Cancel(); } catch { }
+-            });
+-
+-        if (teardown.DeferredDisposalArmed)
+-        {
+-            System.Diagnostics.Trace.TraceWarning(
+-                "[VERGIL] UI teardown completed within bounded timeout while background work remained active; service disposal was deferred until active handlers exit.");
+-        }
+-
+-        _trayController.Dispose();
+-        _windowShutdownCts.Dispose();
+-        AppWebView.Dispose();
+-
+-        System.Windows.Application.Current?.Shutdown(0);
++                _trayController.Dispose();
++                _windowShutdownCts.Dispose();
++                AppWebView.Dispose();
++                if (!result.CleanShutdown)
++                {
++                    string message = result.Error ?? "Local storage did not confirm completion of all writes.";
++                    System.Diagnostics.Trace.TraceError(message);
++                    System.Windows.MessageBox.Show(message, "VERGIL shutdown", MessageBoxButton.OK, MessageBoxImage.Warning);
++                }
++                System.Windows.Application.Current?.Shutdown(result.CleanShutdown ? 0 : 1);
++            }, _windowShutdownCts.Cancel);
+     }
+ 
+     [DllImport("dwmapi.dll", PreserveSig = true)]
+diff --git a/src/Vergil.Desktop/Services/WebViewBridgeDispatcher.cs b/src/Vergil.Desktop/Services/WebViewBridgeDispatcher.cs
+index 3ac44b4..e46e7fc 100644
+--- a/src/Vergil.Desktop/Services/WebViewBridgeDispatcher.cs
++++ b/src/Vergil.Desktop/Services/WebViewBridgeDispatcher.cs
+@@ -85,12 +85,6 @@ public sealed record ValidatedWebMessage(
+     string? RequestId,
+     string? ImmediateErrorResponseJson = null);
+ 
+-public sealed record HostServiceTeardownResult(
+-    bool AllBackgroundWorkDrained,
+-    bool ServicesDisposedImmediately,
+-    bool DeferredDisposalArmed,
+-    PersistenceShutdownResult? PersistenceShutdown);
+-
+ /// <summary>
+ /// Bounded, typed, cancellation-aware bridge request dispatcher for WebView2 messages (V-24 / R-011B-04).
+ /// - Validates and parses every incoming message ONCE through WebViewHostSecurity before routing.
+@@ -98,9 +92,8 @@ public sealed record HostServiceTeardownResult(
+ /// - Routes strictly by validated HostBridgeActionKind (never raw JSON substring matching).
+ /// - Bounds concurrent background reads and strictly serializes state-changing mutations.
+ /// - Rejects duplicate concurrent non-idempotent mutating requests to prevent duplicate execution.
+-/// - Closes admission, cancels queued work and UI callbacks before teardown, drains boundedly, and
+-///   defers disposal of underlying services until any active non-cancellable handler exits so active
+-///   handlers can NEVER access already-disposed dependencies.
++/// - Closes admission, cancels queued work and UI callbacks before teardown, signals completion when
++///   the last active handler releases its dependencies.
+ /// </summary>
+ public sealed class WebViewBridgeDispatcher : IDisposable
+ {
+@@ -116,17 +109,14 @@ public sealed class WebViewBridgeDispatcher : IDisposable
+     private readonly int _maxPendingReads;
+     private readonly int _maxPendingMutations;
+     private readonly CancellationTokenSource _shutdownCts = new();
+-    private readonly ManualResetEventSlim _activeExecutionIdle = new(initialState: true);
++    private readonly TaskCompletionSource _handlersDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+     private readonly object _sync = new();
+     private readonly HashSet<string> _inFlightMutatingKeys = new(StringComparer.Ordinal);
+-    private readonly HashSet<Task> _inFlightTasks = new();
+ 
+     private int _pendingReads;
+     private int _pendingMutations;
+     private int _activeExecutingHandlers;
+     private bool _acceptingWork = true;
+-    private Action? _deferredServiceDisposal;
+-    private int _serviceDisposalExecuted;
+     private int _disposed;
+ 
+     public WebViewBridgeDispatcher(
+@@ -268,7 +258,7 @@ public sealed class WebViewBridgeDispatcher : IDisposable
+                 return Task.CompletedTask;
+             }
+ 
+-            return TrackBackgroundTask(RunBackgroundReadAsync(validated));
++            return RunBackgroundReadAsync(validated);
+         }
+ 
+         // BackgroundMutating lane: prevent duplicate concurrent execution & bound pending queue.
+@@ -307,31 +297,7 @@ public sealed class WebViewBridgeDispatcher : IDisposable
+             }
+         }
+ 
+-        return TrackBackgroundTask(RunBackgroundMutationAsync(validated, dedupeKey));
+-    }
+-
+-    private Task TrackBackgroundTask(Task task)
+-    {
+-        lock (_sync)
+-        {
+-            _inFlightTasks.Add(task);
+-        }
+-
+-        _ = task.ContinueWith(
+-            static (completed, state) =>
+-            {
+-                var self = (WebViewBridgeDispatcher)state!;
+-                lock (self._sync)
+-                {
+-                    self._inFlightTasks.Remove(completed);
+-                }
+-            },
+-            this,
+-            CancellationToken.None,
+-            TaskContinuationOptions.ExecuteSynchronously,
+-            TaskScheduler.Default);
+-
+-        return task;
++        return RunBackgroundMutationAsync(validated, dedupeKey);
+     }
+ 
+     private bool TryEnterActiveExecution()
+@@ -344,33 +310,19 @@ public sealed class WebViewBridgeDispatcher : IDisposable
+             }
+ 
+             _activeExecutingHandlers++;
+-            _activeExecutionIdle.Reset();
+             return true;
+         }
+     }
+ 
+     private void ExitActiveExecution()
+     {
+-        Action? deferredToRun = null;
+         lock (_sync)
+         {
+-            _activeExecutingHandlers = Math.Max(0, _activeExecutingHandlers - 1);
+-            if (_activeExecutingHandlers == 0)
++            if (--_activeExecutingHandlers == 0 && !_acceptingWork)
+             {
+-                _activeExecutionIdle.Set();
+-                if (_deferredServiceDisposal is not null)
+-                {
+-                    deferredToRun = _deferredServiceDisposal;
+-                    _deferredServiceDisposal = null;
+-                }
++                _handlersDrained.TrySetResult();
+             }
+         }
+-
+-        if (deferredToRun is not null && Interlocked.Exchange(ref _serviceDisposalExecuted, 1) == 0)
+-        {
+-            // Run deferred service teardown on a background thread once the last active handler exits.
+-            _ = Task.Run(deferredToRun);
+-        }
+     }
+ 
+     private async Task RunBackgroundReadAsync(ValidatedWebMessage validated)
+@@ -509,137 +461,36 @@ public sealed class WebViewBridgeDispatcher : IDisposable
+         }
+     }
+ 
+-    /// <summary>
+-    /// R-011B-04: Safe, bounded, deadlock-free shutdown with ownership-aware service disposal.
+-    /// 1. Atomically closes admission so no new request or queued mutation can start.
+-    /// 2. Cancels UI callbacks (beforeDrainCancelUi) and queued/cancellable handlers BEFORE waiting,
+-    ///    preventing UI-dispatcher deadlocks when a background handler was awaiting a UI dialog.
+-    /// 3. Waits up to <paramref name="drainTimeout"/> for currently executing handlers to finish.
+-    /// 4. If all active handlers drained, executes <paramref name="disposeOwnedServices"/> immediately;
+-    ///    if non-cancellable work is still active, defers disposal until the last active handler exits
+-    ///    so running background handlers can NEVER access already-disposed services.
+-    /// </summary>
+-    public HostServiceTeardownResult ShutdownAndDisposeOwnedServices(
+-        TimeSpan drainTimeout,
+-        Func<PersistenceShutdownResult?> disposeOwnedServices,
+-        Action? beforeDrainCancelUi = null)
++    public async Task CloseAdmissionAndDrainAsync()
+     {
+-        ArgumentNullException.ThrowIfNull(disposeOwnedServices);
+-
+         lock (_sync)
+         {
+             _acceptingWork = false;
+-        }
+-        Interlocked.Exchange(ref _disposed, 1);
+-
+-        try { beforeDrainCancelUi?.Invoke(); } catch { }
+-        try { _shutdownCts.Cancel(); } catch { }
+-
+-        TimeSpan effectiveTimeout = drainTimeout < TimeSpan.Zero ? TimeSpan.Zero : drainTimeout;
+-        bool drained = _activeExecutionIdle.Wait(effectiveTimeout);
+-
+-        bool disposeNow = false;
+-        lock (_sync)
+-        {
++            Interlocked.Exchange(ref _disposed, 1);
+             if (_activeExecutingHandlers == 0)
+             {
+-                drained = true;
+-                disposeNow = Interlocked.Exchange(ref _serviceDisposalExecuted, 1) == 0;
+-            }
+-            else
+-            {
+-                drained = false;
+-                _deferredServiceDisposal = () =>
+-                {
+-                    try { _ = disposeOwnedServices(); } catch { }
+-                };
+-            }
+-        }
+-
+-        if (disposeNow)
+-        {
+-            PersistenceShutdownResult? persistenceResult = null;
+-            try
+-            {
+-                persistenceResult = disposeOwnedServices();
+-            }
+-            catch (Exception ex)
+-            {
+-                Trace.TraceWarning($"[VERGIL] Owned service disposal encountered an error: {ex.Message}");
++                _handlersDrained.TrySetResult();
+             }
+-
+-            return new HostServiceTeardownResult(
+-                AllBackgroundWorkDrained: true,
+-                ServicesDisposedImmediately: true,
+-                DeferredDisposalArmed: false,
+-                PersistenceShutdown: persistenceResult);
+         }
+-
+-        return new HostServiceTeardownResult(
+-            AllBackgroundWorkDrained: drained,
+-            ServicesDisposedImmediately: false,
+-            DeferredDisposalArmed: true,
+-            PersistenceShutdown: null);
++        try { await _shutdownCts.CancelAsync().ConfigureAwait(false); }
++        finally { await _handlersDrained.Task.ConfigureAwait(false); }
+     }
+ 
+     public async Task<bool> ShutdownAsync(TimeSpan timeout)
+     {
+-        lock (_sync)
+-        {
+-            _acceptingWork = false;
+-        }
+-        Interlocked.Exchange(ref _disposed, 1);
+-        try { _shutdownCts.Cancel(); } catch { }
+-
+-        Task[] snapshot;
+-        lock (_sync)
+-        {
+-            snapshot = _inFlightTasks.ToArray();
+-        }
+-
+-        if (snapshot.Length == 0)
+-        {
+-            return true;
+-        }
+-
+         try
+         {
+-            await Task.WhenAll(snapshot).WaitAsync(timeout).ConfigureAwait(false);
++            await CloseAdmissionAndDrainAsync().WaitAsync(timeout).ConfigureAwait(false);
+             return true;
+         }
+         catch (TimeoutException)
+         {
+             return false;
+         }
+-        catch
+-        {
+-            return true;
+-        }
+     }
+ 
+-    public void Dispose()
+-    {
+-        lock (_sync)
+-        {
+-            _acceptingWork = false;
+-        }
+-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+-        {
+-            return;
+-        }
+-
+-        try { _shutdownCts.Cancel(); } catch { }
++    public void Dispose() => _ = CloseAdmissionAndDrainAsync();
+ 
+-        // Bounded non-deadlocking wait on active execution idle signal (never waiting indefinitely on UI thread).
+-        try
+-        {
+-            _activeExecutionIdle.Wait(TimeSpan.FromSeconds(2));
+-        }
+-        catch
+-        {
+-            // Bounded shutdown drain; never hang UI teardown indefinitely.
+-        }
+-    }
+ }
+ 
+ /// <summary>
+@@ -677,73 +528,60 @@ public static class DesktopHostComposition
+             requireDurableServicingPersistence: true);
+     }
+ 
+-    public static HostServiceTeardownResult ExecuteProductionTeardown(
++    public static async Task ExecuteProductionExitAsync(
+         WebViewBridgeDispatcher bridgeDispatcher,
++        MaintenanceService? maintenanceService,
+         IReadOnlyList<IDisposable> orderedHostServices,
+         IPersistenceStore persistenceStore,
+-        Action? beforeDrainCancelUi = null,
+-        Action<PersistenceShutdownResult>? onUncleanPersistenceShutdown = null,
+-        TimeSpan? bridgeDrainTimeout = null,
++        Action<PersistenceShutdownResult> finishExit,
++        Action? cancelUi = null,
+         TimeSpan? persistenceShutdownTimeout = null)
+     {
+-        ArgumentNullException.ThrowIfNull(bridgeDispatcher);
+-        ArgumentNullException.ThrowIfNull(orderedHostServices);
+-        ArgumentNullException.ThrowIfNull(persistenceStore);
++        Task handlers = bridgeDispatcher.CloseAdmissionAndDrainAsync();
++        Task maintenance = maintenanceService?.CloseAdmissionAndDrainAsync() ?? Task.CompletedTask;
++        var errors = new List<string>();
++        try { cancelUi?.Invoke(); }
++        catch (Exception ex) { errors.Add(ex.Message); }
+ 
+-        TimeSpan effectiveBridgeTimeout = bridgeDrainTimeout ?? TimeSpan.FromSeconds(2);
+-        TimeSpan effectivePersistenceTimeout = persistenceShutdownTimeout ?? TimeSpan.FromSeconds(2);
++        // The continuation invoking finishExit belongs to the caller's UI context.
++        PersistenceShutdownResult result = await Task.Run(async () =>
++        {
++            try { await Task.WhenAll(handlers, maintenance).ConfigureAwait(false); }
++            catch (Exception ex) { errors.Add(ex.Message); }
+ 
+-        return bridgeDispatcher.ShutdownAndDisposeOwnedServices(
+-            effectiveBridgeTimeout,
+-            disposeOwnedServices: () =>
++            foreach (IDisposable service in orderedHostServices)
+             {
+-                foreach (IDisposable service in orderedHostServices)
+-                {
+-                    try { service.Dispose(); } catch { }
+-                }
+-
+-                // R-011B-03: Record shutdown intent without assuming flush completion, then inspect actual
+-                // PersistenceShutdownResult rather than discarding unclean shutdown outcomes.
+-                PersistenceWriteResult shutdownEventWrite = persistenceStore.TryRecordEvent(new ActivityEventCreateRequest(
+-                    ActivityCategory.System,
+-                    ActivitySeverity.Info,
+-                    "app:shutdown",
+-                    "VERGIL shutting down",
+-                    "Stopping desktop services and flushing local SQLite storage.",
+-                    ActivityResult.Info));
+-                if (!shutdownEventWrite.Succeeded)
+-                {
+-                    Trace.TraceWarning($"[VERGIL] Shutdown activity event could not be queued: {shutdownEventWrite.Error}");
+-                }
++                try { service.Dispose(); }
++                catch (Exception ex) { errors.Add(ex.Message); }
++            }
+ 
+-                PersistenceShutdownResult shutdownResult;
+-                try
+-                {
+-                    shutdownResult = persistenceStore.ShutdownAsync(effectivePersistenceTimeout).GetAwaiter().GetResult();
+-                }
+-                catch (Exception ex)
+-                {
+-                    shutdownResult = new PersistenceShutdownResult(
+-                        CleanShutdown: false,
+-                        TimedOut: false,
+-                        FailedWriteCount: 1,
+-                        UnflushedReliableCount: 0,
+-                        DroppedTelemetryBatches: persistenceStore.DroppedTelemetryBatchCount,
+-                        Error: $"Persistence shutdown threw: {ex.Message}");
+-                }
++            try
++            {
++                PersistenceWriteResult intent = persistenceStore.TryRecordEvent(new ActivityEventCreateRequest(
++                    ActivityCategory.System, ActivitySeverity.Info, "app:shutdown", "VERGIL shutting down",
++                    "Stopping desktop services and flushing local SQLite storage.", ActivityResult.Info));
++                if (!intent.Succeeded) errors.Add(intent.Error ?? "Shutdown event was rejected.");
++            }
++            catch (Exception ex) { errors.Add(ex.Message); }
+ 
+-                if (!shutdownResult.CleanShutdown)
+-                {
+-                    Trace.TraceWarning(
+-                        $"[VERGIL] Unclean SQLite persistence shutdown: timedOut={shutdownResult.TimedOut}, " +
+-                        $"failedWrites={shutdownResult.FailedWriteCount}, unflushedReliable={shutdownResult.UnflushedReliableCount}, " +
+-                        $"error={shutdownResult.Error}");
+-                    try { onUncleanPersistenceShutdown?.Invoke(shutdownResult); } catch { }
+-                }
++            PersistenceShutdownResult shutdown;
++            try
++            {
++                shutdown = await persistenceStore.ShutdownAsync(persistenceShutdownTimeout ?? Timeout.InfiniteTimeSpan)
++                    .ConfigureAwait(false);
++            }
++            catch (Exception ex)
++            {
++                shutdown = new PersistenceShutdownResult(false, false, 1, 0,
++                    persistenceStore.DroppedTelemetryBatchCount, ex.Message);
++            }
+ 
+-                try { persistenceStore.Dispose(); } catch { }
+-                return shutdownResult;
+-            },
+-            beforeDrainCancelUi: beforeDrainCancelUi);
++            try { persistenceStore.Dispose(); }
++            catch (Exception ex) { errors.Add(ex.Message); }
++            if (errors.Count == 0) return shutdown;
++            if (shutdown.Error is not null) errors.Add(shutdown.Error);
++            return shutdown with { CleanShutdown = false, Error = string.Join(" | ", errors) };
++        });
++        finishExit(result);
+     }
+ }
+diff --git a/src/Vergil.Desktop/Services/WebViewHostSecurity.cs b/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
+index 51580b3..eaab48e 100644
+--- a/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
++++ b/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
+@@ -881,12 +881,9 @@ public sealed class WebViewHostSecurity
+ 
+     private ClearDataResult ClearTelemetryBoth(CancellationToken cancellationToken)
+     {
+-        ClearDataResult result = _persistenceStore!.ClearTelemetryHistory(timeout: null, cancellationToken);
+-        if (result.Cleared)
+-        {
+-            _monitoringService?.ClearSessionHistory();
+-        }
+-        return result;
++        return _monitoringService is null
++            ? _persistenceStore!.ClearTelemetryHistory(timeout: null, cancellationToken)
++            : _monitoringService.ClearTelemetryHistoryAsync(_persistenceStore!, null, cancellationToken).GetAwaiter().GetResult();
+     }
+ 
+     private string HandleGetDiagnosticsState(string? requestId)
+@@ -1375,9 +1372,9 @@ public sealed class WebViewHostSecurity
+         SoftwareUpdateReconcileResponse result = _securityUpdateService.ReconcileSoftwareUpdates();
+         return SerializeResponse(new HostBridgeResponse(
+             Action: HostBridgeActions.ReconcileSoftwareUpdates,
+-            Ok: result.Attempted,
++            Ok: result.Attempted && result.RemainingUnresolvedCount.HasValue,
+             Payload: result,
+-            Error: result.Attempted ? null : result.Message,
++            Error: result.Attempted && result.RemainingUnresolvedCount.HasValue ? null : result.Message,
+             RequestId: requestId));
+     }
+ 
+@@ -1438,7 +1435,8 @@ public sealed class WebViewHostSecurity
+ 
+         AppSettings current = _settingsStore.GetCurrent();
+         StartupRegistrationStatus rawStartupStatus = _startupRegistrar?.GetStatus()
+-            ?? new StartupRegistrationStatus(false, false, string.Empty, "Startup registrar is not available.");
++            ?? new StartupRegistrationStatus(null, false, string.Empty, EntryOwnership: StartupEntryOwnership.Unreadable,
++                RegistryReadError: "Startup registrar is not available.");
+ 
+         // V-29: Detect and report discrepancies between persisted settings and live HKCU Run state
+         // without silently hiding mismatches or overwriting unrelated registry entries.
+@@ -1512,7 +1510,8 @@ public sealed class WebViewHostSecurity
+         AppSettings merged = AppSettingsValidator.Merge(previous, update);
+         string? startupError = null;
+         StartupRegistrationStatus startupStatus = _startupRegistrar?.GetStatus()
+-            ?? new StartupRegistrationStatus(false, false, string.Empty, "Startup registrar is not available.");
++            ?? new StartupRegistrationStatus(null, false, string.Empty, EntryOwnership: StartupEntryOwnership.Unreadable,
++                RegistryReadError: "Startup registrar is not available.");
+         StartupRegistrationUpdateResult? regResult = null;
+ 
+         bool startupActionRequested = update.StartWithWindows.HasValue
+@@ -1522,7 +1521,7 @@ public sealed class WebViewHostSecurity
+         {
+             if (_startupRegistrar is null)
+             {
+-                merged = merged with { StartWithWindows = false };
++                merged = merged with { StartWithWindows = previous.StartWithWindows };
+                 startupError = "Windows startup registration is unavailable in this host.";
+             }
+             else
+@@ -1532,7 +1531,7 @@ public sealed class WebViewHostSecurity
+                 if (!regResult.Succeeded)
+                 {
+                     // V-29: Never claim activation or persist requested startup state when registration failed.
+-                    merged = merged with { StartWithWindows = startupStatus.IsRegistered };
++                    merged = merged with { StartWithWindows = startupStatus.IsRegistered ?? previous.StartWithWindows };
+                     startupError = regResult.ErrorMessage ?? "Windows startup registration could not be updated.";
+                 }
+             }
+@@ -1660,7 +1659,7 @@ public sealed class WebViewHostSecurity
+             };
+         }
+ 
+-        if (settings.StartWithWindows && !rawStatus.IsRegistered)
++        if (settings.StartWithWindows && rawStatus.IsRegistered == false)
+         {
+             string reason = rawStatus.IsCurrentPathEligible
+                 ? "Saved settings have Start with Windows enabled, but no matching VERGIL entry is registered in HKCU Run."
+@@ -1672,7 +1671,7 @@ public sealed class WebViewHostSecurity
+             };
+         }
+ 
+-        if (!settings.StartWithWindows && rawStatus.IsRegistered)
++        if (!settings.StartWithWindows && rawStatus.IsRegistered == true)
+         {
+             return rawStatus with
+             {
+@@ -1682,7 +1681,7 @@ public sealed class WebViewHostSecurity
+         }
+ 
+         if (settings.StartWithWindows
+-            && rawStatus.IsRegistered
++            && rawStatus.IsRegistered == true
+             && rawStatus.RegisteredStartMinimized.HasValue
+             && rawStatus.RegisteredStartMinimized.Value != settings.StartMinimized)
+         {
+diff --git a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+index 341d11f..1ffb9ab 100644
+--- a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
++++ b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+@@ -52,6 +52,8 @@ public sealed class MaintenanceService : IMaintenanceService
+     private IReadOnlyList<string>? _approvedTempRoots;
+     private RecycleBinPreview? _latestRecycleBinPreview;
+     private bool _disposed;
++    private volatile bool _exitRequested;
++    private Task _acceptedOperation = Task.CompletedTask;
+ 
+     public IReadOnlyList<DetachedServicingReconciliationRecord> GetUnresolvedDetachedOperations()
+     {
+@@ -247,6 +249,11 @@ public sealed class MaintenanceService : IMaintenanceService
+     {
+         ArgumentNullException.ThrowIfNull(request);
+ 
++        if (_exitRequested)
++        {
++            return new MaintenanceExecuteResponse(false, request.OperationId, "Maintenance is shutting down.");
++        }
++
+         if (string.IsNullOrWhiteSpace(request.OperationId) || !MaintenanceOperationIds.AllAllowed.Contains(request.OperationId))
+         {
+             return new MaintenanceExecuteResponse(false, request.OperationId ?? string.Empty, "Maintenance operation is not in the VERGIL allowlist.");
+@@ -428,7 +435,7 @@ public sealed class MaintenanceService : IMaintenanceService
+             {
+                 ObjectDisposedException.ThrowIf(_disposed, this);
+ 
+-                if (_progress.IsRunning)
++                if (_exitRequested || _progress.IsRunning)
+                 {
+                     if (durableIntent is not null)
+                     {
+@@ -436,7 +443,8 @@ public sealed class MaintenanceService : IMaintenanceService
+                         _activeOperationInstanceIds.Remove(durableIntent.OperationInstanceId);
+                     }
+                     servicingLease?.Dispose();
+-                    return new MaintenanceExecuteResponse(false, request.OperationId, "Another maintenance operation is already running.");
++                    return new MaintenanceExecuteResponse(false, request.OperationId, _exitRequested
++                        ? "Maintenance is shutting down." : "Another maintenance operation is already running.");
+                 }
+ 
+                 if (request.OperationId == MaintenanceOperationIds.TempFilesCleanup)
+@@ -517,6 +525,7 @@ public sealed class MaintenanceService : IMaintenanceService
+                     ProgressPercent: def.IsServicingOperation ? null : 0,
+                     StatusMessage: $"Starting {def.DisplayName}...",
+                     StartedAtUtc: DateTimeOffset.UtcNow);
++                _acceptedOperation = Task.Run(() => RunOperationAsync(def, tempCandidatesSnapshot, tempRootsSnapshot, rbPreviewSnapshot, durableIntent, servicingLease));
+             }
+         }
+         catch
+@@ -530,7 +539,6 @@ public sealed class MaintenanceService : IMaintenanceService
+             throw;
+         }
+ 
+-        _ = Task.Run(() => RunOperationAsync(def, tempCandidatesSnapshot, tempRootsSnapshot, rbPreviewSnapshot, durableIntent, servicingLease));
+         return new MaintenanceExecuteResponse(true, def.OperationId, $"Started {def.DisplayName}.");
+     }
+ 
+@@ -999,19 +1007,25 @@ public sealed class MaintenanceService : IMaintenanceService
+                 ? $"Detached servicing process PID {job.DetachedProcessId} started."
+                 : "Worker accepted servicing job; awaiting detached process identity."
+         };
+-        _ = TryCommitDurableServicingTransition(durableRecord);
++        bool handoffPersisted = TryCommitDurableServicingTransition(durableRecord).Succeeded;
+ 
+         UpdateProgress(null, $"Running {def.DisplayName} (Windows servicing — cannot be force-cancelled)...");
+ 
+         ElevatedDiagnosticJobStatusPayload? finalStatus = null;
+         ElevatedDiagnosticJobStatusPayload? lastObservedStatus = null;
+         string? pollError = null;
+-        bool persistedProcessIdentity = initialIdentityKnown;
++        bool persistedProcessIdentity = initialIdentityKnown && handoffPersisted;
+ 
+         using (startResult.Session)
+         {
+             while (true)
+             {
++                if (_exitRequested && handoffPersisted)
++                {
++                    pollError = "Desktop exiting after durable servicing handoff. Completion requires reconciliation.";
++                    break;
++                }
++
+                 bool polled = startResult.Session.TryPollJob(job.JobId, out ElevatedDiagnosticJobStatusPayload? status, out string? err);
+ 
+                 if (!polled || status is null)
+@@ -1039,8 +1053,8 @@ public sealed class MaintenanceService : IMaintenanceService
+                         IsResolved = false,
+                         Reason = $"Detached servicing process PID {status.DetachedProcessId.Value} active."
+                     };
+-                    _ = TryCommitDurableServicingTransition(durableRecord);
+-                    persistedProcessIdentity = true;
++                    persistedProcessIdentity = TryCommitDurableServicingTransition(durableRecord).Succeeded;
++                    handoffPersisted |= persistedProcessIdentity;
+                 }
+ 
+                 if (status.PendingReconciliation)
+@@ -2287,11 +2301,28 @@ public sealed class MaintenanceService : IMaintenanceService
+         StatusMessage: "Ready. Select an operation to preview or review before confirming.",
+         StartedAtUtc: null);
+ 
++    public Task CloseAdmissionAndDrainAsync()
++    {
++        _exitRequested = true;
++        // An admitting handler can hold the state lock while persisting a transition.
++        // Observe its registered task off the UI thread after that critical section.
++        return Task.Run(() =>
++        {
++            lock (_stateLock) { return _acceptedOperation; }
++        });
++    }
++
+     public void Dispose()
+     {
++        Task accepted;
+         lock (_stateLock)
+         {
++            _exitRequested = true;
+             _disposed = true;
++            accepted = _acceptedOperation;
+         }
++
++        // The desktop awaits the same task asynchronously before disposing owned services.
++        accepted.GetAwaiter().GetResult();
+     }
+ }
+diff --git a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+index 7493b60..790a0d4 100644
+--- a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
++++ b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+@@ -57,6 +57,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         public required long Seq { get; set; }
+         public required ControlWorkKind Kind { get; init; }
+         public TaskCompletionSource<PersistenceFlushResult>? FlushTcs { get; init; }
++        public Action? OnClearCommitted { get; init; }
+         public TaskCompletionSource<ClearDataResult>? ClearTcs { get; init; }
+         public TaskCompletionSource<PersistenceWriteResult>? DurableWriteTcs { get; init; }
+         public TaskCompletionSource<int>? RetentionTcs { get; init; }
+@@ -1150,15 +1151,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                     }
+                     else if (nextWork is TelemetryWorkItem telemetry)
+                     {
+-                        try
+-                        {
+-                            _beforeOperationHook?.Invoke("write:telemetry");
+-                            WriteTelemetryBatchSync(telemetry.TickTimestampUtc, telemetry.Samples);
+-                        }
+-                        catch (Exception ex)
+-                        {
+-                            HandleWriterItemFailure("Telemetry batch write failed", ex, isReliableFailure: false);
+-                        }
++                        ProcessTelemetryBatch(telemetry);
+                     }
+                     else if (nextWork is ControlWorkItem control)
+                     {
+@@ -1191,6 +1184,19 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         }
+     }
+ 
++    private void ProcessTelemetryBatch(TelemetryWorkItem telemetry)
++    {
++        try
++        {
++            _beforeOperationHook?.Invoke("write:telemetry");
++            WriteTelemetryBatchSync(telemetry.TickTimestampUtc, telemetry.Samples);
++        }
++        catch (Exception ex)
++        {
++            HandleWriterItemFailure("Telemetry batch write failed", ex, isReliableFailure: false);
++        }
++    }
++
+     private (object? Work, List<TelemetryWorkItem>? SupersededTelemetry) DequeueNextOrderedWork()
+     {
+         lock (_queueSync)
+@@ -1353,6 +1359,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+             case ControlWorkKind.ClearTelemetry:
+             {
+                 ClearDataResult res = ExecuteClearTelemetrySync();
++                if (res.Cleared && control.OnClearCommitted is not null)
++                {
++                    try { control.OnClearCommitted(); }
++                    catch (Exception ex)
++                    {
++                        HandleWriterItemFailure("Session history invalidation after committed telemetry clear failed", ex, isReliableFailure: true);
++                        res = res with { Message = $"{res.Message} Session history invalidation failed: {ex.Message}" };
++                    }
++                }
+                 PersistenceFailureNotice? failNotice = null;
+                 lock (_queueSync)
+                 {
+@@ -1367,7 +1382,10 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                 {
+                     NotifyPersistenceFailureNonRecursive(failNotice);
+                 }
+-                _ = supersededTelemetry;
++                if (!res.Cleared && supersededTelemetry is not null)
++                {
++                    foreach (TelemetryWorkItem batch in supersededTelemetry) ProcessTelemetryBatch(batch);
++                }
+                 control.ClearTcs?.TrySetResult(res);
+                 return false;
+             }
+@@ -3536,19 +3554,23 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         ClearTelemetryHistory(DefaultSyncControlTimeout, CancellationToken.None);
+ 
+     public ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) =>
+-        EnqueueAndWaitClear(ControlWorkKind.ClearTelemetry, "telemetry", timeout ?? DefaultSyncControlTimeout, cancellationToken);
++        EnqueueAndWaitClearAsync(ControlWorkKind.ClearTelemetry, "telemetry", timeout ?? DefaultSyncControlTimeout, cancellationToken).GetAwaiter().GetResult();
++
++    public Task<ClearDataResult> ClearTelemetryHistoryAsync(TimeSpan? timeout, CancellationToken cancellationToken, Action onCommitted) =>
++        EnqueueAndWaitClearAsync(ControlWorkKind.ClearTelemetry, "telemetry", timeout ?? DefaultSyncControlTimeout, cancellationToken, onCommitted);
+ 
+     public ClearDataResult ClearActivityLog() =>
+         ClearActivityLog(DefaultSyncControlTimeout, CancellationToken.None);
+ 
+     public ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) =>
+-        EnqueueAndWaitClear(ControlWorkKind.ClearActivity, "activity", timeout ?? DefaultSyncControlTimeout, cancellationToken);
++        EnqueueAndWaitClearAsync(ControlWorkKind.ClearActivity, "activity", timeout ?? DefaultSyncControlTimeout, cancellationToken).GetAwaiter().GetResult();
+ 
+-    private ClearDataResult EnqueueAndWaitClear(
++    private async Task<ClearDataResult> EnqueueAndWaitClearAsync(
+         ControlWorkKind kind,
+         string target,
+         TimeSpan timeout,
+-        CancellationToken cancellationToken)
++        CancellationToken cancellationToken,
++        Action? onCommitted = null)
+     {
+         if (Volatile.Read(ref _disposed) != 0)
+         {
+@@ -3589,6 +3611,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                     Seq = seq,
+                     Kind = kind,
+                     ClearTcs = tcs,
++                    OnClearCommitted = onCommitted,
+                     ClearState = ClearOperationState.Queued,
+                     CountedInBoundedControl = true
+                 };
+@@ -3605,7 +3628,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+ 
+         try
+         {
+-            return tcs.Task.WaitAsync(effectiveTimeout, cancellationToken).GetAwaiter().GetResult();
++            return await tcs.Task.WaitAsync(effectiveTimeout, cancellationToken).ConfigureAwait(false);
+         }
+         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+         {
+@@ -4259,7 +4282,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         CancellationToken cancellationToken = default)
+     {
+         TimeSpan effectiveTimeout = timeout ?? DefaultShutdownTimeout;
+-        if (effectiveTimeout <= TimeSpan.Zero)
++        if (effectiveTimeout != Timeout.InfiniteTimeSpan && effectiveTimeout <= TimeSpan.Zero)
+         {
+             effectiveTimeout = TimeSpan.FromMilliseconds(100);
+         }
+diff --git a/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs b/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
+index 33af279..c83b8bd 100644
+--- a/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
++++ b/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
+@@ -897,6 +897,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         DirectExecutionWithheld: false);
+     private WinGetDiscoveryResult? _latestWinGetDiscovery;
+     private SecurityOperationProgress _progress = IdleProgress();
++    private string? _backlogReadError;
+     private bool _disposed;
+ 
+     public SecurityUpdateService(
+@@ -951,12 +952,12 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         lock (_stateLock)
+         {
+             bool batchActive = _progress.IsRunning || _activeUpdateInstanceIds.Count > 0;
+-            IReadOnlyList<DurableSoftwareUpdateOperationRecord> unresolved = batchActive
++            IReadOnlyList<DurableSoftwareUpdateOperationRecord> unresolved = batchActive || _backlogReadError is not null
+                 ? _unresolvedUpdateOperations
+                     .Select(r => r with
+                     {
+                         RecoveryEligible = false,
+-                        RecoveryBlockedReason = "Interrupted update lock recovery is unavailable while a WinGet update batch is actively executing."
++                        RecoveryBlockedReason = _backlogReadError ?? "Interrupted update lock recovery is unavailable while a WinGet update batch is actively executing."
+                     })
+                     .ToList()
+                 : _unresolvedUpdateOperations.ToList();
+@@ -968,7 +969,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 LatestWinGetDiscovery: _latestWinGetDiscovery,
+                 Progress: _progress,
+                 RecentResults: _recentResults.ToList(),
+-                UnresolvedWinGetOperations: unresolved);
++                UnresolvedWinGetOperations: unresolved,
++                WinGetBacklogReadError: _backlogReadError);
+         }
+     }
+ 
+@@ -1298,25 +1300,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+     /// Inspects tracked process/descendant identities and probes fresh installed package versions;
+     /// never automatically retries updates or forcibly terminates processes.
+     /// </summary>
+-    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates()
+-    {
+-        int beforeCount = GetUnresolvedSoftwareUpdateOperations().Count;
++    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates() =>
+         ReconcileSoftwareUpdatesInternal(allowPackageProbe: true);
+-        int afterCount = GetUnresolvedSoftwareUpdateOperations().Count;
+-        int resolved = Math.Max(0, beforeCount - afterCount);
+-
+-        string message = afterCount == 0
+-            ? (resolved > 0
+-                ? $"Reconciled and verified {resolved} previously unresolved WinGet update operation(s). Software updates are now available."
+-                : "No unresolved WinGet update operations remain.")
+-            : $"{afterCount} WinGet update operation(s) remain unresolved (PendingReconciliation or active installer detected). Additional WinGet updates remain blocked until trustworthy terminal evidence is verified.";
+-
+-        return new SoftwareUpdateReconcileResponse(
+-            Attempted: true,
+-            RemainingUnresolvedCount: afterCount,
+-            ResolvedCount: resolved,
+-            Message: message);
+-    }
+ 
+     private sealed record RecoveryEligibilityAssessment(
+         bool Eligible,
+@@ -1405,7 +1390,9 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         using (recoveryLease)
+         {
+             // Step 1: Fresh backend reconciliation strictly before eligibility evaluation and user authorization.
+-            ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
++            var initial = ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
++            if (initial.RemainingUnresolvedCount is null)
++                return new InterruptedUpdateRecoveryResponse(false, false, trimmedId, null, false, false, initial.Message);
+ 
+             DurableSoftwareUpdateOperationRecord? targetRecord;
+             lock (_stateLock)
+@@ -1509,7 +1496,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+ 
+             lock (_reconciliationSync)
+             {
+-                ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
++                var refreshed = ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
++                if (refreshed.RemainingUnresolvedCount is null)
++                    return new InterruptedUpdateRecoveryResponse(false, false, trimmedId, targetRecord.PackageId,
++                        preCheck.RebootEvidenceRequired, preCheck.RebootEvidenceEstablished, refreshed.Message);
+ 
+                 DurableSoftwareUpdateOperationRecord? latestRecord;
+                 lock (_stateLock)
+@@ -1857,7 +1847,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+             UpdatedDescendants: updatedDescendants);
+     }
+ 
+-    private void ReconcileSoftwareUpdatesInternal(bool allowPackageProbe)
++    private SoftwareUpdateReconcileResponse ReconcileSoftwareUpdatesInternal(bool allowPackageProbe)
+     {
+         lock (_reconciliationSync)
+         {
+@@ -1885,7 +1875,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 }
+                 catch (Exception ex)
+                 {
+-                    Trace.TraceWarning($"[VERGIL] Failed to query unresolved software update records: {ex.Message}");
++                    string error = $"Unable to read unresolved WinGet operations. Reconciliation could not verify the backlog: {ex.Message}";
++                    lock (_stateLock) { _backlogReadError = error; }
++                    Trace.TraceWarning(error);
++                    return new SoftwareUpdateReconcileResponse(true, null, 0, error);
+                 }
+             }
+ 
+@@ -1911,13 +1904,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 .Select(id => byInstanceId[id])
+                 .ToList();
+ 
+-            if (toInspect.Count == 0)
+-            {
+-                return;
+-            }
+-
+             string? verifiedWinGetExe = null;
+-            if (allowPackageProbe)
++            if (allowPackageProbe && toInspect.Count > 0)
+             {
+                 WinGetTrustedIdentityResult id = _runner.ResolveTrustedWinGetIdentity();
+                 if (id.IsTrusted && !string.IsNullOrWhiteSpace(id.VerifiedExecutablePath))
+@@ -2170,9 +2158,27 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+ 
+             lock (_stateLock)
+             {
+-                _unresolvedUpdateOperations.Clear();
+-                _unresolvedUpdateOperations.AddRange(stillUnresolved);
++                if (toInspect.Count > 0)
++                {
++                    _unresolvedUpdateOperations.Clear();
++                    _unresolvedUpdateOperations.AddRange(stillUnresolved);
++                }
++                _backlogReadError = null;
+             }
++
++            int afterCount = stillUnresolved.Count;
++            int resolved = toInspect.Count - afterCount;
++            string message = afterCount == 0
++                ? (resolved > 0
++                    ? $"Reconciled and verified {resolved} previously unresolved WinGet update operation(s). Software updates are now available."
++                    : "No unresolved WinGet update operations remain.")
++                : $"{afterCount} WinGet update operation(s) remain unresolved (PendingReconciliation or active installer detected). Additional WinGet updates remain blocked until trustworthy terminal evidence is verified.";
++
++            return new SoftwareUpdateReconcileResponse(
++                Attempted: true,
++                RemainingUnresolvedCount: afterCount,
++                ResolvedCount: resolved,
++                Message: message);
+         }
+     }
+ 
+diff --git a/src/Vergil.Infrastructure/Settings/WindowsStartupRegistrar.cs b/src/Vergil.Infrastructure/Settings/WindowsStartupRegistrar.cs
+index 7cceccf..2b45c05 100644
+--- a/src/Vergil.Infrastructure/Settings/WindowsStartupRegistrar.cs
++++ b/src/Vergil.Infrastructure/Settings/WindowsStartupRegistrar.cs
+@@ -186,7 +186,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
+     {
+         rawSnapshot = new StartupRegistryValueSnapshot(null, StartupRegistryValueKind.None);
+         StartupEntryOwnership ownership = StartupEntryOwnership.NotPresent;
+-        bool isRegistered = false;
++        bool? isRegistered = false;
+         bool? registeredStartMinimized = null;
+         bool hasUnrelatedEntry = false;
+         string? readError = null;
+@@ -216,6 +216,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
+         }
+         catch (Exception ex)
+         {
++            isRegistered = null;
+             ownership = StartupEntryOwnership.Unreadable;
+             readError = ex.Message;
+         }
+@@ -317,7 +318,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
+                 // R-011B-05: Verify actual final registry state after delete; never report success unless verified.
+                 StartupRegistrationStatus afterDeleteStatus = BuildStatus(eligible, reason, resolvedPath, out StartupRegistryValueSnapshot afterDeleteSnap);
+                 bool deleteVerified = afterDeleteStatus.EntryOwnership == StartupEntryOwnership.NotPresent
+-                    && !afterDeleteStatus.IsRegistered;
++                    && afterDeleteStatus.IsRegistered == false;
+ 
+                 if (!deleteVerified)
+                 {
+@@ -428,7 +429,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
+             // R-011B-05: Verify actual final observed registry state matches the intended command line & flags.
+             StartupRegistrationStatus afterEnableStatus = BuildStatus(eligible, reason, resolvedPath, out StartupRegistryValueSnapshot afterEnableSnap);
+             bool enableVerified = afterEnableStatus.EntryOwnership == StartupEntryOwnership.OwnedByCurrentVergil
+-                && afterEnableStatus.IsRegistered
++                && afterEnableStatus.IsRegistered == true
+                 && afterEnableStatus.RegisteredStartMinimized == startMinimized
+                 && string.Equals(afterEnableSnap.StringValue?.Trim(), commandLine, StringComparison.OrdinalIgnoreCase);
+ 
+@@ -594,7 +595,7 @@ public sealed class WindowsStartupRegistrar : IWindowsStartupRegistrar
+             // R-011B-05 / R-011B-05-R2: Require exact post-compensation verification (string AND value kind)!
+             StartupRegistrationStatus afterCompStatus = BuildStatus(eligible, reason, resolvedPath, out StartupRegistryValueSnapshot afterCompSnap);
+             bool restorationVerified = valueToRestore is null
+-                ? (afterCompStatus.EntryOwnership == StartupEntryOwnership.NotPresent && !afterCompStatus.IsRegistered && afterCompSnap.Kind == StartupRegistryValueKind.None)
++                ? (afterCompStatus.EntryOwnership == StartupEntryOwnership.NotPresent && afterCompStatus.IsRegistered == false && afterCompSnap.Kind == StartupRegistryValueKind.None)
+                 : (afterCompStatus.EntryOwnership == StartupEntryOwnership.OwnedByCurrentVergil
+                     && string.Equals(afterCompSnap.StringValue, valueToRestore, StringComparison.Ordinal)
+                     && afterCompSnap.Kind == effectiveRestoreKind);
+diff --git a/src/vergil-ui/src/pages/SecurityPage.tsx b/src/vergil-ui/src/pages/SecurityPage.tsx
+index 62d7406..73f5073 100644
+--- a/src/vergil-ui/src/pages/SecurityPage.tsx
++++ b/src/vergil-ui/src/pages/SecurityPage.tsx
+@@ -856,7 +856,7 @@ export function SecurityPage({
+           </div>
+         )}
+ 
+-        {unresolvedWinGetOps.length > 0 && (
++        {(unresolvedWinGetOps.length > 0 || secState?.winGetBacklogReadError) && (
+           <div
+             className="vergil-notice warning"
+             style={{ display: 'flex', flexDirection: 'column', gap: '10px', alignItems: 'stretch' }}
+@@ -865,7 +865,9 @@ export function SecurityPage({
+               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px' }}>
+                 <AlertTriangle size={14} color="#D29922" />
+                 <span>
+-                  {t('security.winget.reconcileBanner')} ({unresolvedWinGetOps.map((u) => `${u.packageId} → ${u.targetVersion}`).join(', ')})
++                  {secState?.winGetBacklogReadError
++                    ? localizeRuntimeText(language, secState.winGetBacklogReadError)
++                    : `${t('security.winget.reconcileBanner')} (${unresolvedWinGetOps.map((u) => `${u.packageId} → ${u.targetVersion}`).join(', ')})`}
+                 </span>
+               </div>
+               <button
+diff --git a/src/vergil-ui/src/services/hostBridge.ts b/src/vergil-ui/src/services/hostBridge.ts
+index 29b951f..47ead37 100644
+--- a/src/vergil-ui/src/services/hostBridge.ts
++++ b/src/vergil-ui/src/services/hostBridge.ts
+@@ -532,7 +532,7 @@ export async function reconcileSoftwareUpdates(): Promise<SoftwareUpdateReconcil
+   }
+   return {
+     attempted: false,
+-    remainingUnresolvedCount: 0,
++    remainingUnresolvedCount: null,
+     resolvedCount: 0,
+     message: resp?.error ?? 'Unable to reconcile unresolved WinGet updates.'
+   };
+diff --git a/src/vergil-ui/src/types/telemetry.ts b/src/vergil-ui/src/types/telemetry.ts
+index 437a970..3ac2514 100644
+--- a/src/vergil-ui/src/types/telemetry.ts
++++ b/src/vergil-ui/src/types/telemetry.ts
+@@ -970,7 +970,7 @@ export interface DurableSoftwareUpdateOperationRecord {
+ 
+ export interface SoftwareUpdateReconcileResponse {
+   attempted: boolean;
+-  remainingUnresolvedCount: number;
++  remainingUnresolvedCount: number | null;
+   resolvedCount: number;
+   message: string;
+ }
+@@ -1000,6 +1000,7 @@ export interface SecurityAndUpdatesStateSnapshot {
+   latestWinGetDiscovery?: WinGetDiscoveryResult | null;
+   progress: SecurityOperationProgress;
+   recentResults: SecurityOperationResult[];
++  winGetBacklogReadError?: string | null;
+   unresolvedWinGetOperations?: DurableSoftwareUpdateOperationRecord[];
+ }
+ 
+@@ -1056,7 +1057,7 @@ export interface AppSettingsUpdateRequest {
+ }
+ 
+ export interface StartupRegistrationStatus {
+-  isRegistered: boolean;
++  isRegistered: boolean | null;
+   isCurrentPathEligible: boolean;
+   currentExecutablePath: string;
+   ineligibleReason?: string | null;
+diff --git a/tests/Vergil.Tests/DurableEvidencePreservation011CR4Tests.cs b/tests/Vergil.Tests/DurableEvidencePreservation011CR4Tests.cs
+index a896906..812416f 100644
+--- a/tests/Vergil.Tests/DurableEvidencePreservation011CR4Tests.cs
++++ b/tests/Vergil.Tests/DurableEvidencePreservation011CR4Tests.cs
+@@ -1,3 +1,6 @@
++using System.Text.Json;
++using Vergil.Desktop.Services;
++using Vergil.Infrastructure;
+ using System.Diagnostics;
+ using System.IO;
+ using Microsoft.Data.Sqlite;
+@@ -29,6 +32,59 @@ public sealed class DurableEvidencePreservation011CR4Tests
+ {
+     private const string TrustedWinGetExe = @"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.24.0.0_x64__8wekyb3d8bbwe\winget.exe";
+ 
++    [Fact]
++    public void ReconciliationReportsUnavailableUntilDurableBacklogCanBeReadAgain()
++    {
++        string dbPath = CreateTempDbPath("backlog-read.db");
++        try
++        {
++            using var store = new SqlitePersistenceStore(dbPath);
++            var coordinator = new SoftwareUpdateCoordinator(store);
++            using var service = new SecurityUpdateService(new ActiveDefenderStub(), new InertElevatedClient(),
++                persistenceStore: store, commandRunner: new CountingWinGetCommandRunner(), updateCoordinator: coordinator,
++                processInspector: new StubProcessInspector(pid => new UpdateProcessInspectionResult(
++                    UpdateProcessInspectionStatus.RunningMatchingProcess, pid, ActiveDescendants: [])));
++            var host = new WebViewHostSecurity(new FoundationMetadataProvider(), securityUpdateService: service);
++            JsonDocument Reconcile() => JsonDocument.Parse(host.HandleWebMessage(WebViewHostSecurity.EntryPointUrl,
++                """{"action":"updates:reconcile"}"""));
++            string? ReadBacklogError()
++            {
++                using var state = JsonDocument.Parse(host.HandleWebMessage(WebViewHostSecurity.EntryPointUrl,
++                    """{"action":"security:getState"}"""));
++                return state.RootElement.GetProperty("payload").GetProperty("winGetBacklogReadError").GetString();
++            }
++            using var empty = Reconcile();
++            Assert.True(empty.RootElement.GetProperty("ok").GetBoolean());
++            Assert.Equal(0, empty.RootElement.GetProperty("payload").GetProperty("remainingUnresolvedCount").GetInt32());
++
++            var record = CreateUnresolvedRecord("unseen-record", DateTimeOffset.UtcNow, 74000, 133800000000000000L, null);
++            Assert.True(store.SaveSoftwareUpdateOperationDurable(record).Succeeded);
++            using var conn = new SqliteConnection($"Data Source={dbPath}");
++            conn.Open();
++            using var cmd = conn.CreateCommand();
++            cmd.CommandText = "ALTER TABLE software_update_operations RENAME TO unavailable_operations";
++            cmd.ExecuteNonQuery();
++            using var unavailable = Reconcile();
++            Assert.False(unavailable.RootElement.GetProperty("ok").GetBoolean());
++            string message = unavailable.RootElement.GetProperty("error").GetString()!;
++            Assert.Contains("Unable to read unresolved WinGet operations", message);
++            Assert.Equal(message, ReadBacklogError());
++            Assert.Equal(JsonValueKind.Null, unavailable.RootElement.GetProperty("payload").GetProperty("remainingUnresolvedCount").ValueKind);
++            Assert.False(coordinator.TryReserveUpdate("blocked", out _, out string? reason));
++            Assert.Contains("Unable to read", reason);
++            Assert.Contains("Unable to read", service.AcknowledgeAndClearInterruptedUpdateLock(record.OperationInstanceId, true).Message);
++
++            cmd.CommandText = "ALTER TABLE unavailable_operations RENAME TO software_update_operations";
++            cmd.ExecuteNonQuery();
++            using var restored = Reconcile();
++            Assert.True(restored.RootElement.GetProperty("ok").GetBoolean());
++            Assert.Equal(1, restored.RootElement.GetProperty("payload").GetProperty("remainingUnresolvedCount").GetInt32());
++            Assert.Null(ReadBacklogError());
++            Assert.Equal(record.OperationInstanceId, Assert.Single(service.GetStateSnapshot().UnresolvedWinGetOperations!).OperationInstanceId);
++        }
++        finally { CleanupDbPath(dbPath); }
++    }
++
+     [Fact]
+     public void R4_01_ProcessTreeObservationIncomplete_RoundTripsThroughSqlite_AndNonDestructivelyMigratesLegacyV7()
+     {
+@@ -764,6 +820,8 @@ public sealed class DurableEvidencePreservation011CR4Tests
+         public StorageStatistics GetStorageStatistics() => inner.GetStorageStatistics();
+         public ClearDataResult ClearTelemetryHistory() => inner.ClearTelemetryHistory();
+         public ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) => inner.ClearTelemetryHistory(timeout, cancellationToken);
++        public Task<ClearDataResult> ClearTelemetryHistoryAsync(TimeSpan? timeout, CancellationToken cancellationToken, Action onCommitted) =>
++            inner.ClearTelemetryHistoryAsync(timeout, cancellationToken, onCommitted);
+         public ClearDataResult ClearActivityLog() => inner.ClearActivityLog();
+         public ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) => inner.ClearActivityLog(timeout, cancellationToken);
+         public int EnforceRetention(DateTimeOffset? nowUtc = null) => inner.EnforceRetention(nowUtc);
+diff --git a/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs b/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
+index a0addfe..84b35bb 100644
+--- a/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
++++ b/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
+@@ -1325,6 +1325,8 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+         public StorageStatistics GetStorageStatistics() => _inner.GetStorageStatistics();
+         public ClearDataResult ClearTelemetryHistory() => _inner.ClearTelemetryHistory();
+         public ClearDataResult ClearTelemetryHistory(TimeSpan? timeout, CancellationToken cancellationToken = default) => _inner.ClearTelemetryHistory(timeout, cancellationToken);
++        public Task<ClearDataResult> ClearTelemetryHistoryAsync(TimeSpan? timeout, CancellationToken cancellationToken, Action onCommitted) =>
++            _inner.ClearTelemetryHistoryAsync(timeout, cancellationToken, onCommitted);
+         public ClearDataResult ClearActivityLog() => _inner.ClearActivityLog();
+         public ClearDataResult ClearActivityLog(TimeSpan? timeout, CancellationToken cancellationToken = default) => _inner.ClearActivityLog(timeout, cancellationToken);
+         public int EnforceRetention(DateTimeOffset? nowUtc = null) => _inner.EnforceRetention(nowUtc);
+diff --git a/tests/Vergil.Tests/PersistenceAndActivityTests.cs b/tests/Vergil.Tests/PersistenceAndActivityTests.cs
+index dbdf218..0ccfe45 100644
+--- a/tests/Vergil.Tests/PersistenceAndActivityTests.cs
++++ b/tests/Vergil.Tests/PersistenceAndActivityTests.cs
+@@ -384,7 +384,79 @@ public sealed class PersistenceAndActivityTests : IDisposable
+         }
+     }
+ 
+-    private sealed class StubTelemetryProvider : IHardwareTelemetryProvider
++    [Theory]
++    [InlineData(false, false)]
++    [InlineData(false, true)]
++    [InlineData(true, false)]
++    [InlineData(true, true)]
++    public async Task ClearHonorsQueueAndSessionBoundary(bool failClear, bool callerLeavesEarly)
++    {
++        using var writerEntered = new ManualResetEventSlim();
++        using var releaseWriter = new ManualResetEventSlim();
++        using var clearEntered = new ManualResetEventSlim();
++        using var releaseClear = new ManualResetEventSlim();
++        bool holdWriter = false;
++        using var store = new SqlitePersistenceStore(CreateDbPath(), 7, 90, 8, 8, 8, beforeOperationHook: op =>
++        {
++            if (op == "write:activity" && holdWriter)
++            {
++                writerEntered.Set();
++                if (!releaseWriter.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
++            }
++            if (op == "clear:telemetry")
++            {
++                clearEntered.Set();
++                if (!releaseClear.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
++                if (failClear) throw new IOException("Injected telemetry DELETE failure");
++            }
++        });
++        DateTimeOffset tick = DateTimeOffset.UtcNow.AddMinutes(-1);
++        using var provider = new StubTelemetryProvider(() => tick = tick.AddSeconds(2));
++        using var monitor = new HardwareMonitoringService(provider, persistenceStore: store, persistenceInterval: TimeSpan.Zero);
++        async Task<long> Sample() => (await monitor.ExecuteSingleCycleAsync(default))!.CapturedAtUtc.ToUnixTimeMilliseconds();
++
++        long persisted = await Sample();
++        await store.FlushAsync();
++        holdWriter = true;
++        store.RecordEvent(new ActivityEventCreateRequest(ActivityCategory.System, ActivitySeverity.Info,
++            "test:hold", "Gate", "", ActivityResult.Info));
++        Assert.True(writerEntered.Wait(TimeSpan.FromSeconds(5)));
++        long queued = await Sample();
++        using var deadline = new CancellationTokenSource();
++        var host = new WebViewHostSecurity(new FoundationMetadataProvider(), monitor, persistenceStore: store);
++        var request = host.ValidateAndParseWebMessage(WebViewHostSecurity.EntryPointUrl,
++            """{"action":"storage:clearData","target":"telemetry","confirmed":true}""");
++        Task<string> clear = Task.Run(() => host.ExecuteValidatedRequest(request, deadline.Token));
++        Assert.True(SpinWait.SpinUntil(() => store.GetControlQueueDiagnosticsForTesting().PendingBoundedControlCount > 0,
++            TimeSpan.FromSeconds(5)));
++        releaseWriter.Set();
++        Assert.True(clearEntered.Wait(TimeSpan.FromSeconds(5)));
++        if (callerLeavesEarly)
++        {
++            deadline.Cancel();
++            using var initial = JsonDocument.Parse(await clear);
++            Assert.False(initial.RootElement.GetProperty("ok").GetBoolean());
++            Assert.Equal("OutcomeIndeterminate", initial.RootElement.GetProperty("payload").GetProperty("state").GetString());
++        }
++        Assert.Equal(2, monitor.GetHistory("5m").Points.Count);
++        long after = await Sample();
++        releaseClear.Set();
++        if (!callerLeavesEarly)
++        {
++            using var result = JsonDocument.Parse(await clear);
++            Assert.Equal(!failClear, result.RootElement.GetProperty("ok").GetBoolean());
++            Assert.Equal(failClear ? "Failed" : "Committed", result.RootElement.GetProperty("payload").GetProperty("state").GetString());
++        }
++        PersistenceFlushResult flush = await store.TryFlushAsync();
++        Assert.Equal(!failClear, flush.Succeeded);
++        Assert.Equal(failClear ? 1 : 0, flush.FailedWriteCount);
++        Assert.Equal(0, store.DroppedTelemetryBatchCount);
++        long[] expected = failClear ? [persisted, queued, after] : [after];
++        Assert.Equal(expected, monitor.GetHistory("5m").Points.Select(p => p.Timestamp.ToUnixTimeMilliseconds()));
++        Assert.Equal(expected, store.LoadRecentHistoryPoints(TimeSpan.FromHours(1)).Select(p => p.Timestamp.ToUnixTimeMilliseconds()));
++    }
++
++    private sealed class StubTelemetryProvider(Func<DateTimeOffset>? clock = null) : IHardwareTelemetryProvider
+     {
+         public HardwareInventory DiscoverInventory(CancellationToken cancellationToken) =>
+             new(DateTimeOffset.UtcNow, new OsInventory("Windows", "11", "X64", null),
+@@ -397,7 +469,7 @@ public sealed class PersistenceAndActivityTests : IDisposable
+             HardwareInventory inventory, long sampleSequence, int samplingIntervalMs,
+             TelemetryHistoryTracker historyTracker, CancellationToken cancellationToken)
+         {
+-            DateTimeOffset now = DateTimeOffset.UtcNow;
++            DateTimeOffset now = clock?.Invoke() ?? DateTimeOffset.UtcNow;
+             var util = new TelemetryMetric("cpu:0", "cpu:utilization:total", "Utilization", 15.0, "%", now, "Stub", MetricAvailabilityState.Available);
+             var mem = new TelemetryMetric("memory:0", "memory:utilization", "Utilization", 40.0, "%", now, "Stub", MetricAvailabilityState.Available);
+             var pt = historyTracker.RecordSample(now, null, util, null, null, mem);
+diff --git a/tests/Vergil.Tests/ReliabilityCorrections011BR1Tests.cs b/tests/Vergil.Tests/ReliabilityCorrections011BR1Tests.cs
+index 7493dc7..778e5f1 100644
+--- a/tests/Vergil.Tests/ReliabilityCorrections011BR1Tests.cs
++++ b/tests/Vergil.Tests/ReliabilityCorrections011BR1Tests.cs
+@@ -915,7 +915,7 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
+     }
+ 
+     [Fact]
+-    public void R011B03_ProductionTeardownPath_ObservesUncleanPersistenceShutdown()
++    public async Task R011B03_ProductionTeardownPath_ObservesUncleanPersistenceShutdown()
+     {
+         string dbPath = CreateDbPath("r011b03-unclean-teardown.db");
+         using var stallGate = new ManualResetEventSlim(false);
+@@ -940,19 +940,12 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
+         using var bridge = new WebViewBridgeDispatcher(sec, ui, _ => { });
+ 
+         PersistenceShutdownResult? observedUnclean = null;
+-        HostServiceTeardownResult teardown = DesktopHostComposition.ExecuteProductionTeardown(
+-            bridgeDispatcher: bridge,
+-            orderedHostServices: Array.Empty<IDisposable>(),
+-            persistenceStore: store,
+-            onUncleanPersistenceShutdown: res => observedUnclean = res,
+-            bridgeDrainTimeout: TimeSpan.FromMilliseconds(200),
++        await DesktopHostComposition.ExecuteProductionExitAsync(
++            bridge, null, [], store, res => observedUnclean = res,
+             persistenceShutdownTimeout: TimeSpan.FromMilliseconds(150));
+ 
+         stallGate.Set();
+-
+-        Assert.NotNull(teardown.PersistenceShutdown);
+-        Assert.False(teardown.PersistenceShutdown!.CleanShutdown);
+-        Assert.True(teardown.PersistenceShutdown.TimedOut);
++        Assert.True(observedUnclean?.TimedOut);
+         Assert.NotNull(observedUnclean);
+         Assert.False(observedUnclean!.CleanShutdown);
+     }
+@@ -995,31 +988,22 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
+ 
+         Assert.True(handlerEntered.Wait(TimeSpan.FromSeconds(5)));
+ 
+-        // Trigger production teardown with a short bounded drain timeout while provider is STILL stalled!
+-        var sw = Stopwatch.StartNew();
+-        HostServiceTeardownResult teardown = DesktopHostComposition.ExecuteProductionTeardown(
+-            bridgeDispatcher: bridge,
+-            orderedHostServices: [trackedService],
+-            persistenceStore: store,
+-            bridgeDrainTimeout: TimeSpan.FromMilliseconds(150),
+-            persistenceShutdownTimeout: TimeSpan.FromSeconds(2));
+-        sw.Stop();
+-
+-        // 1. UI teardown returns promptly (bounded!) and defers disposal instead of disposing under an active handler!
+-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Teardown took too long: {sw.Elapsed}");
+-        Assert.False(teardown.AllBackgroundWorkDrained);
+-        Assert.False(teardown.ServicesDisposedImmediately);
+-        Assert.True(teardown.DeferredDisposalArmed);
++        PersistenceShutdownResult? exit = null;
++        Task exiting = DesktopHostComposition.ExecuteProductionExitAsync(
++            bridge, null, [trackedService], store, result => exit = result);
++        await Task.Delay(TimeSpan.FromMilliseconds(2150));
++        Assert.False(exiting.IsCompleted);
++        Assert.Null(exit);
+         Assert.False(trackedService.IsDisposed);
+ 
+-        // 2. Let the non-cancellable handler finish; it accesses trackedService at exit -> MUST NOT observe disposed state!
+         allowHandlerFinish.Set();
+-        await inFlight.WaitAsync(TimeSpan.FromSeconds(5));
++        await Task.WhenAll(inFlight, exiting).WaitAsync(TimeSpan.FromSeconds(5));
++        Assert.True(exit?.CleanShutdown);
+         Assert.False(trackedService.AccessedAfterDispose);
+-
+-        // 3. Deferred disposal runs automatically once the last active handler exits!
+-        Assert.True(serviceDisposedSignal.Wait(TimeSpan.FromSeconds(5)));
++        Assert.True(serviceDisposedSignal.IsSet);
+         Assert.True(trackedService.IsDisposed);
++        using var reopened = new SqlitePersistenceStore(dbPath);
++        Assert.Contains(reopened.QueryActivityEvents(new ActivityLogQuery()).Items, e => e.EventType == "app:shutdown");
+ 
+         // 4. Late WebView response after disposal MUST be suppressed.
+         ui.DrainPosted();
+@@ -1027,7 +1011,154 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
+     }
+ 
+     [Fact]
+-    public void R011B04_BackgroundAwaitingUiCallback_DoesNotDeadlockShutdown_AndQueuedWorkAndLateMutationsNeverStart()
++    public async Task ExitWaitsForAcceptedSelectedCleanupAndDrainsItsActualResult()
++    {
++        string dbPath = CreateDbPath("cleanup-exit.db");
++        using var store = new SqlitePersistenceStore(dbPath);
++        string root = Directory.CreateDirectory(Path.Combine(_tempDir, "cleanup")).FullName;
++        foreach (string name in new[] { "remove.tmp", "changed.tmp", "unselected.tmp" })
++        {
++            string path = Path.Combine(root, name);
++            File.WriteAllText(path, "temporary content");
++            File.SetAttributes(path, FileAttributes.Temporary);
++            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-1));
++        }
++
++        using var entered = new ManualResetEventSlim();
++        using var release = new ManualResetEventSlim();
++        bool hold = false;
++        var engine = new SafeTempCleanupEngine([root], clock: () =>
++        {
++            if (hold)
++            {
++                entered.Set();
++                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
++            }
++            return DateTimeOffset.UtcNow;
++        });
++        using var service = new MaintenanceService(new NeverCalledElevatedClient(),
++            persistenceStore: store, tempCleanupEngine: engine);
++        var preview = service.GeneratePreview(MaintenanceOperationIds.TempFilesCleanup).TempPreview!;
++        var selected = preview.SampleCandidates.Where(c => c.RelativeName != "unselected.tmp").Select(c => c.CandidateId).ToArray();
++        Assert.Equal(2, selected.Length);
++        File.AppendAllText(Path.Combine(root, "changed.tmp"), "changed");
++        var ui = new TestUiThreadDispatcher();
++        var host = new WebViewHostSecurity(new FoundationMetadataProvider(), maintenanceService: service);
++        var responses = new ConcurrentQueue<string>();
++        using var bridge = new WebViewBridgeDispatcher(host, ui, responses.Enqueue);
++        hold = true;
++        await bridge.DispatchAsync(TrustedOrigin, JsonSerializer.Serialize(new
++        {
++            action = "maintenance:execute", operationId = MaintenanceOperationIds.TempFilesCleanup,
++            confirmed = true, previewId = preview.PreviewId, selectedCandidateIds = selected
++        }));
++        ui.DrainPosted();
++        using var response = JsonDocument.Parse(Assert.Single(responses));
++        Assert.True(response.RootElement.GetProperty("ok").GetBoolean());
++        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
++        PersistenceShutdownResult? exit = null;
++        Task exiting = DesktopHostComposition.ExecuteProductionExitAsync(bridge, service, [service], store, r => exit = r);
++        try
++        {
++            Assert.Null(exit);
++            Assert.False(exiting.IsCompleted);
++            var rejected = service.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.SfcScanNow, true));
++            Assert.False(rejected.Started);
++            Assert.Contains("shutting down", rejected.Message);
++            Assert.True(store.TryRecordEvent(MakeEvent("before-cleanup-finished")).Succeeded);
++        }
++        finally { release.Set(); }
++        await exiting.WaitAsync(TimeSpan.FromSeconds(5));
++        Assert.True(exit?.CleanShutdown);
++        Assert.False(File.Exists(Path.Combine(root, "remove.tmp")));
++        Assert.True(File.Exists(Path.Combine(root, "unselected.tmp")));
++        Assert.True(File.Exists(Path.Combine(root, "changed.tmp")));
++        using var reopened = new SqlitePersistenceStore(dbPath);
++        var outcome = Assert.Single(reopened.QueryRecentMaintenanceResults(10));
++        Assert.Equal(1, outcome.DeletedFileCount);
++        Assert.Equal(1, outcome.SkippedCount);
++        Assert.Equal(0, outcome.FailedCount);
++    }
++
++    [Fact]
++    public async Task ExitAfterDurableServicingHandoffLeavesUnresolvedRecord()
++    {
++        string dbPath = CreateDbPath("servicing-handoff.db");
++        using var store = new SqlitePersistenceStore(dbPath);
++        var running = new ElevatedDiagnosticJobStatusPayload("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", PrivilegedOperations.MaintSfcScanNow,
++            IsCompleted: false, WasCancelled: false, IsServicingOperation: true, ExitCode: null,
++            StdOut: null, StdErr: null, DurationMs: 100, DetachedProcessId: 1234, ProcessCreationTime100ns: 133800000000006789L);
++        using var service = new MaintenanceService(new ScriptedSinglePollClient(running),
++            persistenceStore: store, mutationAuthorizer: new AlwaysAllowAuthorizer(), requireDurableServicingPersistence: true);
++        Assert.True(service.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.SfcScanNow, true)).Started);
++        await WaitUntilAsync(() => store.QueryUnresolvedServicingOperations().Any(row =>
++            row.ReconciliationState == ServicingReconciliationState.RunningDetached), TimeSpan.FromSeconds(5));
++        var ui = new TestUiThreadDispatcher();
++        using var bridge = new WebViewBridgeDispatcher(new WebViewHostSecurity(new FoundationMetadataProvider()), ui, _ => { });
++        PersistenceShutdownResult? exit = null;
++        await DesktopHostComposition.ExecuteProductionExitAsync(bridge, service, [service], store, r => exit = r)
++            .WaitAsync(TimeSpan.FromSeconds(5));
++        Assert.True(exit?.CleanShutdown);
++        using var reopened = new SqlitePersistenceStore(dbPath);
++        Assert.Equal(1234, Assert.Single(reopened.QueryUnresolvedServicingOperations()).ProcessId);
++    }
++
++    [Fact]
++    public async Task IdleExitDrainsPendingWritesBeforeSignallingCompletion()
++    {
++        string dbPath = CreateDbPath("idle-exit.db");
++        using var entered = new ManualResetEventSlim();
++        using var release = new ManualResetEventSlim();
++        using var store = new SqlitePersistenceStore(dbPath, 7, 90, 8, 8, 8, beforeOperationHook: op =>
++        {
++            if (op == "write:activity") { entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); }
++        });
++        Assert.True(store.TryRecordEvent(MakeEvent("idle-pending")).Succeeded);
++        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
++        var responsive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
++        var stopped = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
++        var thread = new Thread(() =>
++        {
++            try
++            {
++                var app = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
++                var ui = new WpfUiThreadDispatcher(app.Dispatcher);
++                using var bridge = new WebViewBridgeDispatcher(new WebViewHostSecurity(new FoundationMetadataProvider()), ui, _ => { });
++                app.Startup += async (_, _) =>
++                {
++                    try
++                    {
++                        Task exit = DesktopHostComposition.ExecuteProductionExitAsync(bridge, null, [], store,
++                            result => app.Shutdown(result.CleanShutdown ? 0 : 1));
++                        ui.Post(() => responsive.TrySetResult());
++                        await exit;
++                    }
++                    catch (Exception ex)
++                    {
++                        stopped.TrySetException(ex);
++                        app.Shutdown(1);
++                    }
++                };
++                stopped.TrySetResult(app.Run());
++            }
++            catch (Exception ex) { stopped.TrySetException(ex); }
++        }) { IsBackground = true };
++        thread.SetApartmentState(ApartmentState.STA);
++        thread.Start();
++        try
++        {
++            await responsive.Task.WaitAsync(TimeSpan.FromSeconds(5));
++            await Task.Delay(TimeSpan.FromMilliseconds(2150));
++            Assert.False(stopped.Task.IsCompleted);
++        }
++        finally { release.Set(); }
++        Assert.Equal(0, await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5)));
++        using var reopened = new SqlitePersistenceStore(dbPath);
++        Assert.Contains(reopened.QueryActivityEvents(new ActivityLogQuery()).Items, e => e.Title == "idle-pending");
++    }
++
++    [Fact]
++    public async Task R011B04_BackgroundAwaitingUiCallback_DoesNotDeadlockShutdown_AndQueuedWorkAndLateMutationsNeverStart()
+     {
+         string dbPath = CreateDbPath("r011b04-nodeadlock.db");
+         using var store = new SqlitePersistenceStore(dbPath);
+@@ -1072,17 +1203,11 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
+             TrustedOrigin,
+             """{"action":"settings:update","settings":{"language":"it"},"requestId":"m-queued"}"""));
+ 
+-        // 3. Call ShutdownAndDisposeOwnedServices directly ON the UI thread -> MUST NOT deadlock!
+-        var sw = Stopwatch.StartNew();
+-        HostServiceTeardownResult teardown = blockingUi.RunOnUi(() => bridge.ShutdownAndDisposeOwnedServices(
+-            drainTimeout: TimeSpan.FromSeconds(2),
+-            disposeOwnedServices: () => null,
+-            beforeDrainCancelUi: () => shutdownUiCts.Cancel()));
+-        sw.Stop();
+-
+-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Shutdown deadlocked or stalled: {sw.Elapsed}");
+-        Assert.True(teardown.AllBackgroundWorkDrained);
+-        Assert.True(teardown.ServicesDisposedImmediately);
++        PersistenceShutdownResult? exit = null;
++        Task exiting = blockingUi.RunOnUi(() => DesktopHostComposition.ExecuteProductionExitAsync(
++            bridge, null, [], store, result => exit = result, shutdownUiCts.Cancel));
++        await exiting.WaitAsync(TimeSpan.FromSeconds(2));
++        Assert.True(exit?.CleanShutdown);
+ 
+         // 4. Submit another late mutation after shutdown -> MUST NOT execute!
+         _ = bridge.DispatchAsync(
+@@ -1156,6 +1281,43 @@ public sealed class ReliabilityCorrections011BR1Tests : IDisposable
+         Assert.False(goodDisable.Status.IsRegistered);
+     }
+ 
++    [Fact]
++    public void FailedStartupChangesPreservePreferenceWhenRegistryCannotBeRead()
++    {
++        const string root = @"C:\Program Files\VERGIL";
++        string exe = Path.Combine(root, "Vergil.Desktop.exe");
++        var backend = new ScriptedStartupRegistryBackend();
++        var registrar = new WindowsStartupRegistrar(exe, backend, [root], _ => true, _ => false);
++        string file = Path.Combine(_tempDir, "startup.json");
++        var settings = new JsonAppSettingsStore(file);
++        var host = new WebViewHostSecurity(new FoundationMetadataProvider(), settingsStore: settings, startupRegistrar: registrar);
++        JsonDocument SetStartup(bool enable) => JsonDocument.Parse(host.HandleWebMessage(TrustedOrigin,
++            JsonSerializer.Serialize(new { action = "settings:update", settings = new { startWithWindows = enable } })));
++
++        Assert.False(registrar.GetStatus().IsRegistered);
++        using var enabled = SetStartup(true);
++        Assert.True(enabled.RootElement.GetProperty("ok").GetBoolean());
++        Assert.True(registrar.GetStatus().IsRegistered);
++        backend.ThrowOnRead = new UnauthorizedAccessException("Cannot inspect Run key");
++        using var unavailable = SetStartup(false);
++        Assert.False(unavailable.RootElement.GetProperty("ok").GetBoolean());
++        Assert.True(new JsonAppSettingsStore(file).GetCurrent().StartWithWindows);
++        Assert.Null(registrar.GetStatus().IsRegistered);
++        Assert.Equal(0, backend.DeleteCalls);
++        backend.ThrowOnRead = null;
++
++        backend.OnDuringWrite = () => throw new UnauthorizedAccessException("Cannot modify Run key");
++        using var rejected = SetStartup(false);
++        Assert.False(rejected.RootElement.GetProperty("ok").GetBoolean());
++        Assert.True(new JsonAppSettingsStore(file).GetCurrent().StartWithWindows);
++        Assert.True(registrar.GetStatus().IsRegistered);
++        backend.OnDuringWrite = null;
++        using var disabled = SetStartup(false);
++        Assert.True(disabled.RootElement.GetProperty("ok").GetBoolean());
++        Assert.False(registrar.GetStatus().IsRegistered);
++        Assert.False(new JsonAppSettingsStore(file).GetCurrent().StartWithWindows);
++    }
++
+     [Fact]
+     public async Task R011B05_PreservesValueKindOnCompensation_PreservesForeignUnreadable_SerializesConcurrentUpdates_AndDetectsRestartDiscrepancy()
+     {

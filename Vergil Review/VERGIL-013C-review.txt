@@ -1,0 +1,2990 @@
+diff --git a/src/Vergil.Core/Privilege/PrivilegedContracts.cs b/src/Vergil.Core/Privilege/PrivilegedContracts.cs
+index baa9e9e..81ebe1d 100644
+--- a/src/Vergil.Core/Privilege/PrivilegedContracts.cs
++++ b/src/Vergil.Core/Privilege/PrivilegedContracts.cs
+@@ -32,7 +32,9 @@ public enum ElevatedSessionScope
+     ReadOnlyMonitoringAndDiagnostics,
+     MaintenanceDismStartComponentCleanup,
+     MaintenanceDismRestoreHealth,
+-    MaintenanceSfcScanNow
++    MaintenanceSfcScanNow,
++    DefenderQuickScan,
++    DefenderSignatureUpdate
+ }
+ 
+ /// <summary>
+@@ -127,7 +129,7 @@ public static class PrivilegedOperations
+     public const string MaintDismRestoreHealth = "maintenance:dismRestoreHealth";
+     public const string MaintSfcScanNow = "maintenance:sfcScanNow";
+ 
+-    // V-06: Elevated Defender operations are explicitly WITHHELD until command-provider provenance is independently verified.
++    // Single-operation scopes for the fixed local Defender WMI methods.
+     public const string SecDefenderUpdateSignatures = "security:defenderUpdateSignatures";
+     public const string SecDefenderQuickScan = "security:defenderQuickScan";
+ 
+@@ -136,11 +138,10 @@ public static class PrivilegedOperations
+     public const string ScopeTokenMaintDismRestore = "maint-dism-restore";
+     public const string ScopeTokenMaintSfcScanNow = "maint-sfc-scannow";
+ 
+-    public static readonly IReadOnlySet<string> WithheldOperations = new HashSet<string>(StringComparer.Ordinal)
+-    {
+-        SecDefenderUpdateSignatures,
+-        SecDefenderQuickScan
+-    };
++    private const string ScopeTokenDefenderScan = "defender-quick-scan";
++    private const string ScopeTokenDefenderUpdate = "defender-signature-update";
++
++    public static readonly IReadOnlySet<string> WithheldOperations = new HashSet<string>(StringComparer.Ordinal);
+ 
+     public static readonly IReadOnlySet<string> ReadOnlyOperations = new HashSet<string>(StringComparer.Ordinal)
+     {
+@@ -164,7 +165,9 @@ public static class PrivilegedOperations
+     {
+         MaintDismStartComponentCleanup,
+         MaintDismRestoreHealth,
+-        MaintSfcScanNow
++        MaintSfcScanNow,
++        SecDefenderQuickScan,
++        SecDefenderUpdateSignatures
+     };
+ 
+     /// <summary>
+@@ -188,9 +191,17 @@ public static class PrivilegedOperations
+         DiagQueryServicingEvidence,
+         MaintDismStartComponentCleanup,
+         MaintDismRestoreHealth,
+-        MaintSfcScanNow
++        MaintSfcScanNow,
++        SecDefenderQuickScan,
++        SecDefenderUpdateSignatures
+     };
+ 
++    public static bool IsServicingMutation(string? operation) =>
++        operation is MaintDismStartComponentCleanup or MaintDismRestoreHealth or MaintSfcScanNow;
++
++    public static bool IsDefenderMutation(string? operation) =>
++        operation is SecDefenderQuickScan or SecDefenderUpdateSignatures;
++
+     public static bool IsMutatingOperation(string? operation) =>
+         !string.IsNullOrWhiteSpace(operation) && MutatingOperations.Contains(operation);
+ 
+@@ -203,6 +214,8 @@ public static class PrivilegedOperations
+         ElevatedSessionScope.MaintenanceDismStartComponentCleanup => ScopeTokenMaintDismCleanup,
+         ElevatedSessionScope.MaintenanceDismRestoreHealth => ScopeTokenMaintDismRestore,
+         ElevatedSessionScope.MaintenanceSfcScanNow => ScopeTokenMaintSfcScanNow,
++        ElevatedSessionScope.DefenderQuickScan => ScopeTokenDefenderScan,
++        ElevatedSessionScope.DefenderSignatureUpdate => ScopeTokenDefenderUpdate,
+         _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unknown elevated session scope.")
+     };
+ 
+@@ -219,6 +232,12 @@ public static class PrivilegedOperations
+             case ScopeTokenMaintDismRestore:
+                 scope = ElevatedSessionScope.MaintenanceDismRestoreHealth;
+                 return true;
++            case ScopeTokenDefenderScan:
++                scope = ElevatedSessionScope.DefenderQuickScan;
++                return true;
++            case ScopeTokenDefenderUpdate:
++                scope = ElevatedSessionScope.DefenderSignatureUpdate;
++                return true;
+             case ScopeTokenMaintSfcScanNow:
+                 scope = ElevatedSessionScope.MaintenanceSfcScanNow;
+                 return true;
+@@ -238,6 +257,12 @@ public static class PrivilegedOperations
+             case MaintDismRestoreHealth:
+                 scope = ElevatedSessionScope.MaintenanceDismRestoreHealth;
+                 return true;
++            case SecDefenderQuickScan:
++                scope = ElevatedSessionScope.DefenderQuickScan;
++                return true;
++            case SecDefenderUpdateSignatures:
++                scope = ElevatedSessionScope.DefenderSignatureUpdate;
++                return true;
+             case MaintSfcScanNow:
+                 scope = ElevatedSessionScope.MaintenanceSfcScanNow;
+                 return true;
+@@ -264,6 +289,8 @@ public static class PrivilegedOperations
+             ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics => ReadOnlyOperations.Contains(operation),
+             ElevatedSessionScope.MaintenanceDismStartComponentCleanup => operation is Ping or Shutdown or GetCapabilities or MaintDismStartComponentCleanup or DiagPollJob or DiagCancelJob,
+             ElevatedSessionScope.MaintenanceDismRestoreHealth => operation is Ping or Shutdown or GetCapabilities or MaintDismRestoreHealth or DiagPollJob or DiagCancelJob,
++            ElevatedSessionScope.DefenderQuickScan => operation is Ping or Shutdown or GetCapabilities or SecDefenderQuickScan or DiagPollJob,
++            ElevatedSessionScope.DefenderSignatureUpdate => operation is Ping or Shutdown or GetCapabilities or SecDefenderUpdateSignatures or DiagPollJob,
+             ElevatedSessionScope.MaintenanceSfcScanNow => operation is Ping or Shutdown or GetCapabilities or MaintSfcScanNow or DiagPollJob or DiagCancelJob,
+             _ => false
+         };
+@@ -278,6 +305,7 @@ public static class PrivilegedOperations
+ /// AuthToken carries a per-request HMAC-SHA256 proof ("hmac256:&lt;hex&gt;") derived from the bootstrap session secret
+ /// so the raw secret is never transmitted over the named pipe.
+ /// </summary>
++[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+ public sealed record PrivilegedRequest(
+     string Operation,
+     string RequestId,
+@@ -710,6 +738,9 @@ public static class PrivilegedRequestValidator
+                 $"IPC request rejected: operation '{req.Operation}' is outside the authorized session scope '{PrivilegedOperations.ToCliScopeToken(sessionScope.Value)}'.");
+         }
+ 
++        if (PrivilegedOperations.IsDefenderMutation(req.Operation) && (req.AllowActiveGpuPolling || req.IncludeMotherboardFans))
++            return new(false, null, "Unexpected sensor options for a Defender operation.");
++
+         // Strict parameter validation for volume-targeted diagnostic operations (single ASCII drive letter A-Z only).
+         if (req.Operation is PrivilegedOperations.DiagChkdskReadOnly or PrivilegedOperations.DiagQueryVolumeDirtyBit)
+         {
+@@ -739,7 +770,7 @@ public static class PrivilegedRequestValidator
+         {
+             // R-011B-01: Require strict allowlisted mutating operation + valid RequestId; optional 32-hex JobId.
+             // Missing correlation identifiers MUST NEVER act as unrestricted wildcards.
+-            if (string.IsNullOrWhiteSpace(req.TargetOperation) || !PrivilegedOperations.IsMutatingOperation(req.TargetOperation))
++            if (string.IsNullOrWhiteSpace(req.TargetOperation) || !PrivilegedOperations.IsServicingMutation(req.TargetOperation))
+             {
+                 return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid or non-servicing targetOperation for evidence query.");
+             }
+diff --git a/src/Vergil.Core/Security/DefenderStatus.cs b/src/Vergil.Core/Security/DefenderStatus.cs
+index a8782d4..7e02095 100644
+--- a/src/Vergil.Core/Security/DefenderStatus.cs
++++ b/src/Vergil.Core/Security/DefenderStatus.cs
+@@ -81,7 +81,8 @@ public sealed record DefenderStatus(
+     bool UsedElevatedAccess,
+     string? UnavailableReason = null,
+     bool SecurityCenterQuerySucceeded = true,
+-    bool DefenderProviderQuerySucceeded = true)
++    bool DefenderProviderQuerySucceeded = true,
++    DateTimeOffset? LastQuickScanStartedUtc = null)
+ {
+     /// <summary>
+     /// Official Windows SecurityCenter2 instanceGuid for Microsoft Defender Antivirus.
+@@ -332,6 +333,29 @@ public sealed record DefenderStatus(
+                 "One or more registered antivirus products reported a missing, malformed, or unsupported Windows Security Center productState; conflicting active protection cannot be excluded.");
+         }
+ 
++        // 6. Defender provider missing or failed.
++        if (!defenderQueryOk || !hasAnyDefenderData)
++        {
++            if (hasActiveThirdPartyAv)
++                return (DefenderProtectionState.UnknownOrContradictory, "Windows Security Center reports an active third-party antivirus. Defender protection could not be verified.");
++            if (hasActiveDefenderProduct)
++            {
++                return (
++                    DefenderProtectionState.UnknownOrContradictory,
++                    "Windows Security Center lists Microsoft Defender as active, but Defender-specific WMI status could not be verified.");
++            }
++
++            return (
++                DefenderProtectionState.Unavailable,
++                "Microsoft Defender status could not be retrieved from Windows WMI.");
++        }
++
++        if (hasActiveDefenderProduct && (hasInactiveDefenderProduct || defenderExplicitlyDisabled || isPassiveMode)
++            || isNotRunningMode && serviceEnabled == true || serviceEnabled == false && antivirusEnabled == true)
++        {
++            return (DefenderProtectionState.UnknownOrContradictory, "Microsoft Defender protection indicators conflict. Refresh security status.");
++        }
++
+         // 2. Contradiction between Defender claiming active and an active third-party antivirus -> UnknownOrContradictory.
+         if (defenderClaimsActive && hasActiveThirdPartyAv)
+         {
+@@ -362,6 +386,9 @@ public sealed record DefenderStatus(
+                 "Contradictory antivirus status detected: Defender WMI reports active protection while Windows Security Center reports Microsoft Defender as inactive.");
+         }
+ 
++        if (hasUnrecognizedMode || (isPassiveMode && serviceEnabled == false))
++            return (DefenderProtectionState.UnknownOrContradictory, "Defender running mode and protection state could not be verified.");
++
+         // 4. Consistent Passive mode.
+         if (isPassiveMode)
+         {
+@@ -375,11 +402,11 @@ public sealed record DefenderStatus(
+         // 5. Third-party antivirus actively managing protection (when Defender does NOT claim active).
+         if (hasActiveThirdPartyAv)
+         {
+-            if (!hasAnyDefenderData || defenderExplicitlyDisabled)
++            if (defenderExplicitlyDisabled && securityCenterQuerySucceeded)
+             {
+                 return (
+                     DefenderProtectionState.ReplacedByThirdParty,
+-                    "Microsoft Defender is inactive because a third-party antivirus product is actively registered with Windows Security Center.");
++                    "Microsoft Defender reports inactive protection and a third-party antivirus product is actively registered with Windows Security Center.");
+             }
+ 
+             return (
+@@ -387,21 +414,6 @@ public sealed record DefenderStatus(
+                 "A third-party antivirus product is active in Windows Security Center, but Microsoft Defender status flags are incomplete or inconsistent.");
+         }
+ 
+-        // 6. Defender provider missing or failed.
+-        if (!defenderQueryOk || !hasAnyDefenderData)
+-        {
+-            if (hasActiveDefenderProduct)
+-            {
+-                return (
+-                    DefenderProtectionState.UnknownOrContradictory,
+-                    "Windows Security Center lists Microsoft Defender as active, but Defender-specific WMI status could not be verified.");
+-            }
+-
+-            return (
+-                DefenderProtectionState.Unavailable,
+-                "Microsoft Defender status could not be retrieved from Windows WMI.");
+-        }
+-
+         // 7. Defender Active ONLY when ALL positive prerequisites are consistent and SecurityCenter2 was verified.
+         if (serviceEnabled == true
+             && antivirusEnabled == true
+diff --git a/src/Vergil.Core/Security/SecurityUpdateContracts.cs b/src/Vergil.Core/Security/SecurityUpdateContracts.cs
+index 260f951..9169d59 100644
+--- a/src/Vergil.Core/Security/SecurityUpdateContracts.cs
++++ b/src/Vergil.Core/Security/SecurityUpdateContracts.cs
+@@ -257,8 +257,22 @@ public static partial class SecurityUpdateValidator
+ {
+     public const int MaxPackagesPerBatch = 20;
+ 
+-    public const string ElevatedDefenderWithheldReason =
+-        "Elevated Microsoft Defender fallback is intentionally withheld in this release because PowerShell command-provider provenance is not independently verified. Standard-user execution is attempted when Defender is active; run administrative scans or updates directly in Windows Security if standard-user access is denied.";
++    public static bool HasDefenderCompletionEvidence(bool quickScan, DefenderStatus before, DefenderStatus after,
++        DateTimeOffset started)
++    {
++        if (!after.DefenderProviderQuerySucceeded) return false;
++        DateTimeOffset? previous = quickScan ? before.LastQuickScanUtc : before.SignatureLastUpdatedUtc;
++        DateTimeOffset? current = quickScan ? after.LastQuickScanUtc : after.SignatureLastUpdatedUtc;
++        // Defender timestamps may have only second precision.
++        bool fresh = current >= started.AddSeconds(-1) && current <= after.CapturedAtUtc.AddSeconds(1)
++            && (previous is null || current > previous);
++        if (quickScan)
++            return fresh && after.LastQuickScanStartedUtc >= started.AddSeconds(-1)
++                && after.LastQuickScanStartedUtc <= current
++                && after.LastQuickScanStartedUtc != before.LastQuickScanStartedUtc;
++        return fresh || (!string.IsNullOrEmpty(before.SignatureVersion)
++            && !string.IsNullOrEmpty(after.SignatureVersion) && after.SignatureVersion != before.SignatureVersion);
++    }
+ 
+     public static DefenderActionAvailability EvaluateDefenderAvailability(DefenderStatus? status)
+     {
+@@ -268,7 +282,7 @@ public static partial class SecurityUpdateValidator
+                 false, false,
+                 "Refresh Microsoft Defender status first before running security actions.",
+                 ElevatedFallbackAvailable: false,
+-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
++                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying.");
+         }
+ 
+         if (status.ProtectionState == DefenderProtectionState.Active)
+@@ -285,7 +299,10 @@ public static partial class SecurityUpdateValidator
+                 && status.ServiceEnabled == true
+                 && status.AntivirusEnabled == true
+                 && status.RealTimeProtectionEnabled == true
+-                && !hasContradictoryProduct;
++                && !hasContradictoryProduct
++                && DefenderStatus.ClassifyState(status.ServiceEnabled, status.AntivirusEnabled,
++                    status.RealTimeProtectionEnabled, status.RunningMode, status.RegisteredProducts,
++                    status.SecurityCenterQuerySucceeded, status.DefenderProviderQuerySucceeded).State == DefenderProtectionState.Active;
+ 
+             if (!prerequisitesEstablished)
+             {
+@@ -293,13 +310,11 @@ public static partial class SecurityUpdateValidator
+                     false, false,
+                     "Disabled: Microsoft Defender prerequisites could not be positively verified. Use native Windows Security directly for manual scans or definition updates.",
+                     ElevatedFallbackAvailable: false,
+-                    ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
++                    ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying.");
+             }
+ 
+             return new DefenderActionAvailability(
+-                true, true, null,
+-                ElevatedFallbackAvailable: false,
+-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason);
++                true, true, null, ElevatedFallbackAvailable: true);
+         }
+ 
+         return status.ProtectionState switch
+@@ -308,27 +323,27 @@ public static partial class SecurityUpdateValidator
+                 false, false,
+                 "Disabled: a third-party antivirus product is actively managing system protection. VERGIL never enables Microsoft Defender or modifies third-party antivirus settings.",
+                 ElevatedFallbackAvailable: false,
+-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
++                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying."),
+             DefenderProtectionState.Passive => new DefenderActionAvailability(
+                 false, false,
+                 "Disabled: Microsoft Defender is running in passive mode alongside another security product. VERGIL never alters Defender mode or policies.",
+                 ElevatedFallbackAvailable: false,
+-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
++                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying."),
+             DefenderProtectionState.Disabled => new DefenderActionAvailability(
+                 false, false,
+                 "Disabled: Microsoft Defender real-time protection is currently turned off. VERGIL never enables Defender automatically; open native Windows Security if you want to inspect settings.",
+                 ElevatedFallbackAvailable: false,
+-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
++                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying."),
+             DefenderProtectionState.UnknownOrContradictory => new DefenderActionAvailability(
+                 false, false,
+                 "Disabled: antivirus status is uncertain or contradictory between Windows providers. Open native Windows Security directly to verify protection status and run actions manually.",
+                 ElevatedFallbackAvailable: false,
+-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason),
++                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying."),
+             _ => new DefenderActionAvailability(
+                 false, false,
+                 status.UnavailableReason ?? "Disabled: Microsoft Defender status is currently unavailable. Open native Windows Security directly if needed.",
+                 ElevatedFallbackAvailable: false,
+-                ElevatedFallbackUnavailableReason: ElevatedDefenderWithheldReason)
++                ElevatedFallbackUnavailableReason: "Refresh Defender status and verify active protection before retrying.")
+         };
+     }
+ 
+@@ -365,6 +380,22 @@ public static partial class SecurityUpdateValidator
+         !string.IsNullOrWhiteSpace(source)
+         && SecurityActionIds.ApprovedWinGetSources.Contains(source.Trim());
+ 
++    public static string? ValidateSelectedBatch(IReadOnlyList<WinGetSelectedPackageRequest>? packages)
++    {
++        if (packages is null || packages.Count == 0 || packages.Count > MaxPackagesPerBatch)
++            return $"Select between 1 and {MaxPackagesPerBatch} packages to update.";
++
++        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++        foreach (var package in packages)
++        {
++            string? error = ValidateSelectedPackage(package);
++            if (error is not null) return error;
++            if (!ids.Add(package.PackageId.Trim()))
++                return $"Select only one source and target version for package '{package.PackageId}'.";
++        }
++        return null;
++    }
++
+     public static string? ValidateSelectedPackage(WinGetSelectedPackageRequest? pkg)
+     {
+         if (pkg is null)
+diff --git a/src/Vergil.Core/Security/WinGetOutputParser.cs b/src/Vergil.Core/Security/WinGetOutputParser.cs
+index cc88777..eda0f83 100644
+--- a/src/Vergil.Core/Security/WinGetOutputParser.cs
++++ b/src/Vergil.Core/Security/WinGetOutputParser.cs
+@@ -34,16 +34,15 @@ public static partial class WinGetOutputParser
+ {
+     // Documented Windows Package Manager (AppInstallerErrors.h) & Windows Installer exit codes
+     public const int ExitUpdateNotApplicable = unchecked((int)0x8A15002B);
+-    public const int ExitRebootRequiredForInstall = unchecked((int)0x8A150039);
+-    public const int ExitRebootRequiredToFinish = unchecked((int)0x8A15003A);
++    public const int ExitRebootRequiredForInstall = unchecked((int)0x8A15010A);
++    public const int ExitRebootRequiredToFinish = unchecked((int)0x8A150109);
+     public const int ExitNoApplicationsFound = unchecked((int)0x8A150014);
+-    public const int ExitPackageInUse = unchecked((int)0x8A150010);
+-    public const int ExitInstallInProgress = unchecked((int)0x8A150011);
+-    public const int ExitSourceAgreementsNotAccepted = unchecked((int)0x8A15004E);
+-    public const int ExitPinnedByManifest = unchecked((int)0x8A150048);
+-    public const int ExitPackagePinned1 = unchecked((int)0x8A150061);
+-    public const int ExitPackagePinned2 = unchecked((int)0x8A150062);
+-    public const int ExitInstallerCancelled = unchecked((int)0x8A150101);
++    public const int ExitPackageInUse = unchecked((int)0x8A150101);
++    public const int ExitInstallInProgress = unchecked((int)0x8A150102);
++    public const int ExitSourceAgreementsNotAccepted = unchecked((int)0x8A150046);
++    public const int ExitPackagePinned = unchecked((int)0x8A150068);
++    public const int ExitRebootInitiated = unchecked((int)0x8A15010B);
++    public const int ExitInstallerCancelled = unchecked((int)0x8A15010C);
+     public const int ExitMsiUserExit = 1602;
+     public const int ExitMsiRebootInitiated = 1641;
+     public const int ExitMsiRebootRequired = 3010;
+@@ -335,12 +334,30 @@ public static partial class WinGetOutputParser
+         string text = CleanTerminalOutput(Combine(rawStdOut, rawStdErr));
+         string lower = text.ToLowerInvariant();
+ 
+-        if (exitCode is ExitRebootRequiredForInstall or ExitRebootRequiredToFinish or ExitMsiRebootRequired or ExitMsiRebootInitiated)
++        if (exitCode == ExitRebootRequiredForInstall)
++        {
++            return new(SecurityOperationStatus.Failed, true, $"{packageId} requires a restart before installation can proceed.",
++                ["Restart Windows manually before retrying this update."]);
++        }
++
++        string? failure = unchecked((uint)exitCode) switch
++        {
++            0x8A150039 => "The REST source returned invalid data.",
++            0x8A15003A or 0x8A15010F or 0x8A15001B or 0x8A15001C => "Installation was blocked by policy.",
++            0x8A150011 => "Installer integrity verification failed (hash mismatch).",
++            _ => null
++        };
++        if (failure is not null)
++        {
++            return new(SecurityOperationStatus.Failed, false, $"{packageId}: {failure}", [$"WinGet exit code: 0x{exitCode:X8}"]);
++        }
++
++        if (exitCode is ExitRebootInitiated or ExitRebootRequiredToFinish or ExitMsiRebootRequired or ExitMsiRebootInitiated)
+         {
+             return new ClassifiedWinGetInstallOutcome(
+                 SecurityOperationStatus.RestartRequired,
+                 RestartRequired: true,
+-                Summary: $"{packageId} ({targetVersion}) installed, but Windows requires a manual restart to finish.",
++                Summary: $"{packageId} ({targetVersion}) requires a restart to finish installation.",
+                 Details: ["Restart Windows manually when convenient (VERGIL never restarts automatically)."]);
+         }
+ 
+@@ -353,7 +370,7 @@ public static partial class WinGetOutputParser
+                 Details: [$"WinGet exit code: 0x{unchecked((uint)exitCode):X8}"]);
+         }
+ 
+-        if (exitCode is ExitPinnedByManifest or ExitPackagePinned1 or ExitPackagePinned2)
++        if (exitCode is ExitPackagePinned)
+         {
+             return new ClassifiedWinGetInstallOutcome(
+                 SecurityOperationStatus.Skipped,
+@@ -380,7 +397,7 @@ public static partial class WinGetOutputParser
+                 Details: ["Close the running application manually and retry the update."]);
+         }
+ 
+-        if (exitCode == ExitInstallInProgress)
++        if (exitCode is ExitInstallInProgress or 1618)
+         {
+             return new ClassifiedWinGetInstallOutcome(
+                 SecurityOperationStatus.Failed,
+@@ -403,7 +420,7 @@ public static partial class WinGetOutputParser
+             return new ClassifiedWinGetInstallOutcome(
+                 SecurityOperationStatus.Failed,
+                 RestartRequired: false,
+-                Summary: $"WinGet upgrade of {packageId} failed (exit code 0x{unchecked((uint)exitCode):X8}).",
++                Summary: $"WinGet reported an unsuccessful upgrade of {packageId} (exit code 0x{unchecked((uint)exitCode):X8}).",
+                 Details: [string.IsNullOrWhiteSpace(text) ? $"WinGet exited with code {exitCode}." : Truncate(text, 400)]);
+         }
+ 
+@@ -467,8 +484,8 @@ public static partial class WinGetOutputParser
+         {
+             return (
+                 SecurityOperationStatus.Unavailable,
+-                $"{operationLabel} requires administrative privileges (elevation unavailable or declined).",
+-                ["Approve the UAC prompt via Vergil.Launcher to run this Microsoft Defender action."]);
++                $"{operationLabel} was denied access.",
++                [string.IsNullOrWhiteSpace(text) ? "Refresh Defender status and review access or organization policy before retrying." : Truncate(text, 400)]);
+         }
+ 
+         if (exitCode != 0)
+@@ -501,7 +518,7 @@ public static partial class WinGetOutputParser
+     public static bool LooksLikeAccessDenied(int exitCode, string? stdOut, string? stdErr)
+     {
+         string lower = Combine(stdOut, stdErr).ToLowerInvariant();
+-        return exitCode == 5
++        return exitCode is 5 or unchecked((int)0x80070005) or unchecked((int)0x80041003)
+             || lower.Contains("0x80041003", StringComparison.Ordinal)
+             || lower.Contains("0x80070005", StringComparison.Ordinal)
+             || lower.Contains("access denied", StringComparison.Ordinal)
+diff --git a/src/Vergil.Desktop/Services/WebViewHostSecurity.cs b/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
+index eaab48e..3b412c9 100644
+--- a/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
++++ b/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
+@@ -12,6 +12,7 @@ using Vergil.Core.Privilege;
+ using Vergil.Core.Security;
+ using Vergil.Core.Settings;
+ using Vergil.Core.Telemetry;
++using Vergil.Infrastructure.Maintenance;
+ 
+ namespace Vergil.Desktop.Services;
+ 
+@@ -26,6 +27,10 @@ public sealed class WebViewHostSecurity
+     public const string EntryPointUrl = "https://app.vergil.local/index.html";
+ 
+     public const int MaxIncomingMessageBytes = 4096;
++    // Each volume/file-index ID uses 25 ASCII characters plus quotes and a separator.
++    private const int BytesPerCleanupSelection = 28;
++    private const int MaxCleanupMessageBytes = MaxIncomingMessageBytes
++        + SafeTempCleanupEngine.MaxReviewableCandidatesPerRun * BytesPerCleanupSelection;
+     public const int MaxRequestsPerWindow = 40;
+     public static readonly TimeSpan RateLimitWindow = TimeSpan.FromSeconds(10);
+ 
+@@ -167,7 +172,8 @@ public sealed class WebViewHostSecurity
+                     Error: "Message rejected: untrusted origin.")));
+         }
+ 
+-        if (string.IsNullOrWhiteSpace(rawJson) || Encoding.UTF8.GetByteCount(rawJson) > MaxIncomingMessageBytes)
++        int bytes = rawJson is null || rawJson.Length > MaxCleanupMessageBytes ? int.MaxValue : Encoding.UTF8.GetByteCount(rawJson);
++        if (bytes > MaxCleanupMessageBytes || string.IsNullOrWhiteSpace(rawJson))
+         {
+             return new ValidatedWebMessage(
+                 IsValid: false,
+@@ -227,6 +233,17 @@ public sealed class WebViewHostSecurity
+                     RequestId: SanitizeRequestId(request?.RequestId))));
+         }
+ 
++        if (bytes > MaxIncomingMessageBytes &&
++            (actionKind != HostBridgeActionKind.ExecuteMaintenanceOperation ||
++             request.OperationId != MaintenanceOperationIds.TempFilesCleanup ||
++             request.SelectedCandidateIds is not { Count: > 0 and <= SafeTempCleanupEngine.MaxReviewableCandidatesPerRun } ids ||
++             bytes > MaxIncomingMessageBytes + ids.Count * BytesPerCleanupSelection ||
++             !ids.All(SafeTempCleanupEngine.IsValidCandidateId)))
++        {
++            return new(false, default, null, null, BuildBusyErrorResponse(request.Action, request.RequestId,
++                "Message rejected: payload exceeds the allowed size for this action."));
++        }
++
+         string? requestId = SanitizeRequestId(request.RequestId);
+         return new ValidatedWebMessage(
+             IsValid: true,
+@@ -1327,29 +1344,17 @@ public sealed class WebViewHostSecurity
+                 RequestId: requestId));
+         }
+ 
+-        if (packages is null || packages.Count == 0 || packages.Count > SecurityUpdateValidator.MaxPackagesPerBatch)
++        string? validationError = SecurityUpdateValidator.ValidateSelectedBatch(packages);
++        if (validationError is not null)
+         {
+             return SerializeResponse(new HostBridgeResponse(
+                 Action: HostBridgeActions.ExecuteWinGetUpdates,
+                 Ok: false,
+-                Error: $"WinGet update rejected: select between 1 and {SecurityUpdateValidator.MaxPackagesPerBatch} packages.",
++                Error: $"WinGet update rejected: {validationError}",
+                 RequestId: requestId));
+         }
+ 
+-        foreach (WinGetSelectedPackageRequest pkg in packages)
+-        {
+-            string? err = SecurityUpdateValidator.ValidateSelectedPackage(pkg);
+-            if (err is not null)
+-            {
+-                return SerializeResponse(new HostBridgeResponse(
+-                    Action: HostBridgeActions.ExecuteWinGetUpdates,
+-                    Ok: false,
+-                    Error: $"WinGet update rejected: {err}",
+-                    RequestId: requestId));
+-            }
+-        }
+-
+-        SecurityActionStartResponse resp = _securityUpdateService.StartWinGetUpdates(packages, confirmed: true);
++        SecurityActionStartResponse resp = _securityUpdateService.StartWinGetUpdates(packages!, confirmed: true);
+         return SerializeResponse(new HostBridgeResponse(
+             Action: HostBridgeActions.ExecuteWinGetUpdates,
+             Ok: resp.Started,
+diff --git a/src/Vergil.Elevated/ElevatedDefenderProvider.cs b/src/Vergil.Elevated/ElevatedDefenderProvider.cs
+index 56800da..c2ff7ce 100644
+--- a/src/Vergil.Elevated/ElevatedDefenderProvider.cs
++++ b/src/Vergil.Elevated/ElevatedDefenderProvider.cs
+@@ -1,16 +1,41 @@
+ using System.Management;
+ using Vergil.Core.Security;
++using Vergil.Core.Privilege;
+ 
+ namespace Vergil.Elevated;
+ 
+ /// <summary>
+-/// Strictly read-only Microsoft Defender & SecurityCenter2 query executed inside Vergil.Elevated
+-/// only when standard-user WMI access is denied (V-18).
++/// Local Microsoft Defender WMI operations and read-only SecurityCenter2 observations.
+ /// Uses supported SecurityCenter2 product identity fields (instanceGuid, signed executable paths)
+ /// rather than display-name substrings, and evaluates contradictory/incomplete status conservatively.
+ /// </summary>
+ internal static class ElevatedDefenderProvider
+ {
++    internal sealed record Method(string ClassName, string MethodName, byte? ScanType);
++
++    internal static Method ResolveMethod(string operation) => operation switch
++    {
++        PrivilegedOperations.SecDefenderQuickScan => new("MSFT_MpScan", "Start", 1),
++        PrivilegedOperations.SecDefenderUpdateSignatures => new("MSFT_MpSignature", "Update", null),
++        _ => throw PreExecutionRejectionMarker.Create("Unsupported Defender operation.")
++    };
++
++    internal static int Invoke(Method method)
++    {
++        // OS-managed local provider. Omit ScanPath and UpdateSource, preserving Windows policy.
++        var scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Defender");
++        using var provider = new ManagementClass(scope, new ManagementPath(method.ClassName), null);
++        using var input = provider.GetMethodParameters(method.MethodName);
++        if (method.ScanType.HasValue) input["ScanType"] = method.ScanType.Value;
++        using var result = provider.InvokeMethod(method.MethodName, input, null);
++        return result?["ReturnValue"] switch
++        {
++            uint value => unchecked((int)value),
++            int value => value,
++            _ => throw new InvalidOperationException("Defender returned no recognized method result.")
++        };
++    }
++
+     public static DefenderStatus QueryReadOnly()
+     {
+         DateTimeOffset now = DateTimeOffset.UtcNow;
+@@ -23,7 +48,7 @@ internal static class ElevatedDefenderProvider
+ 
+             using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(
+                 "SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, " +
+-                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
++                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanStartTime, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
+                 "FROM MSFT_MpComputerStatus"));
+ 
+             foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
+@@ -66,6 +91,7 @@ internal static class ElevatedDefenderProvider
+                         TamperProtected: tamper,
+                         SignatureVersion: string.IsNullOrWhiteSpace(sigVer) ? null : sigVer,
+                         SignatureLastUpdatedUtc: sigUpdated,
++                        LastQuickScanStartedUtc: ParseCimDate(obj["QuickScanStartTime"]?.ToString()),
+                         LastQuickScanUtc: lastQuick,
+                         LastFullScanUtc: lastFull,
+                         RegisteredProducts: registered,
+diff --git a/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs b/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
+index c42bc4b..d1f2d5e 100644
+--- a/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
++++ b/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
+@@ -109,6 +109,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+         string? StdOutExcerpt,
+         string? Error);
+ 
++    private readonly Func<DefenderStatus> _defenderStatus;
++    private readonly Func<ElevatedDefenderProvider.Method, int> _invokeDefender;
+     private readonly object _activeSync = new();
+     private readonly ConcurrentDictionary<string, JobState> _jobs = new(StringComparer.Ordinal);
+     private readonly string _servicingLogDirectory;
+@@ -129,7 +131,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+         Func<string, string, string, string, string, ServicingProcessLauncher.DetachedServicingHandle>? detachedStarter = null,
+         bool applyRestrictiveCaptureFileAcl = true,
+         int maxEvidenceFilesToScan = MaxEvidenceFilesToScan,
+-        int maxEvidenceEntriesToInspect = MaxEvidenceEntriesToInspect)
++        int maxEvidenceEntriesToInspect = MaxEvidenceEntriesToInspect,
++        Func<ElevatedDefenderProvider.Method, int>? invokeDefender = null)
+     {
+         _servicingLogDirectory = string.IsNullOrWhiteSpace(servicingLogDirectory)
+             ? Path.Combine(
+@@ -138,7 +141,8 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+                 "servicing")
+             : servicingLogDirectory;
+         _externalServicingActiveCheck = externalServicingActiveCheck ?? (() => IsExternalWindowsServicingRunning(Process.GetProcessesByName));
+-        _ = defenderStatusCheck; // Retained parameter for test/source compatibility; elevated Defender actions are withheld (V-06).
++        _defenderStatus = defenderStatusCheck ?? ElevatedDefenderProvider.QueryReadOnly;
++        _invokeDefender = invokeDefender ?? ElevatedDefenderProvider.Invoke;
+         _directoryProtector = directoryProtector ?? new WindowsServicingOutputDirectoryProtector();
+         _applyRestrictiveCaptureFileAcl = applyRestrictiveCaptureFileAcl;
+         _maxEvidenceFilesToScan = Math.Max(1, maxEvidenceFilesToScan);
+@@ -156,19 +160,25 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+             throw PreExecutionRejectionMarker.Create("Elevated diagnostic runner has been disposed before job acceptance.");
+         }
+ 
+-        // V-06: Elevated Defender PowerShell fallback is explicitly withheld until command-provider
+-        // provenance is independently verified under Windows integration testing.
+-        if (operation is PrivilegedOperations.SecDefenderUpdateSignatures or PrivilegedOperations.SecDefenderQuickScan)
++        DefenderStatus? beforeDefender = null;
++        ElevatedDefenderProvider.Method? defender = null;
++        string? exePath = null;
++        string arguments = "";
++        bool isServicing = false, isUtf16Output = false;
++        if (PrivilegedOperations.IsDefenderMutation(operation))
+         {
+-            throw PreExecutionRejectionMarker.Create(
+-                "Elevated Microsoft Defender actions are withheld in this release because PowerShell command-provider provenance cannot be established solely from fixed executable paths.");
++            if (volumeLetter != null) throw PreExecutionRejectionMarker.Create("Defender operations accept no volume argument.");
++            beforeDefender = _defenderStatus();
++            var availability = SecurityUpdateValidator.EvaluateDefenderAvailability(beforeDefender);
++            if (!availability.ElevatedFallbackAvailable)
++                throw PreExecutionRejectionMarker.Create(availability.DisabledReason ?? "Active Defender protection could not be verified.");
++            defender = ElevatedDefenderProvider.ResolveMethod(operation);
+         }
+-
+-        (string exePath, string arguments, bool isServicing, bool isUtf16Output) = ResolveFixedCommand(operation, volumeLetter);
+-
+-        if (!File.Exists(exePath))
++        else
+         {
+-            throw PreExecutionRejectionMarker.Create($"Trusted Windows executable not found in System32: {Path.GetFileName(exePath)}.");
++            (exePath, arguments, isServicing, isUtf16Output) = ResolveFixedCommand(operation, volumeLetter);
++            if (!File.Exists(exePath))
++                throw PreExecutionRejectionMarker.Create($"Trusted Windows executable not found in System32: {Path.GetFileName(exePath)}.");
+         }
+ 
+         // V-05 / R-011A-01: Atomically provision and validate the servicing directory BEFORE allocating or starting any servicing process,
+@@ -252,9 +262,12 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+                     Error: null));
+         }
+ 
+-        _ = Task.Run(() => isServicing
+-            ? ExecuteDetachedServicingJobAsync(state, exePath, arguments)
+-            : ExecuteContainedJobAsync(state, exePath, arguments));
++        if (defender is not null)
++            _ = Task.Run(() => ExecuteDefenderMethod(state, defender, beforeDefender!));
++        else
++            _ = Task.Run(() => isServicing
++                ? ExecuteDetachedServicingJobAsync(state, exePath!, arguments)
++                : ExecuteContainedJobAsync(state, exePath!, arguments));
+ 
+         // Job is accepted/queued; detached servicing process creation is confirmed separately once StartDetached returns a PID.
+         return new ElevatedDiagnosticJobStartPayload(
+@@ -266,6 +279,29 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+             DetachedProcessId: null);
+     }
+ 
++    private void ExecuteDefenderMethod(JobState state, ElevatedDefenderProvider.Method method, DefenderStatus before)
++    {
++        int? result = null;
++        string? error = null;
++        try
++        {
++            result = _invokeDefender(method);
++            if (result == 0 && !SecurityUpdateValidator.HasDefenderCompletionEvidence(method.ScanType.HasValue,
++                before, _defenderStatus(), state.StartedAtUtc))
++                error = method.ScanType.HasValue
++                    ? "Defender accepted Quick Scan. A new scan completion time could not be verified."
++                    : "Defender returned success. No new signature version or update timestamp was observed. Definitions may already be current.";
++        }
++        catch (Exception ex) { error = ex.Message; }
++        lock (state.Sync)
++        {
++            state.ExitCode = result;
++            state.Error = error;
++            state.DurationMs = (long)(DateTimeOffset.UtcNow - state.StartedAtUtc).TotalMilliseconds;
++            state.IsCompleted = true;
++        }
++    }
++
+     public ElevatedDiagnosticJobStatusPayload PollJob(string jobId)
+     {
+         if (!_jobs.TryGetValue(jobId, out JobState? state))
+@@ -327,7 +363,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+         string targetRequestId,
+         string? jobId)
+     {
+-        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsMutatingOperation(targetOperation))
++        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsServicingMutation(targetOperation))
+         {
+             return new ElevatedServicingEvidencePayload(
+                 Found: false,
+@@ -665,12 +701,6 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+             case PrivilegedOperations.MaintSfcScanNow:
+                 return (Path.Combine(sys32, "sfc.exe"), "/scannow", true, true);
+ 
+-            // V-06: Elevated Defender PowerShell commands are withheld until command provenance is verified.
+-            case PrivilegedOperations.SecDefenderUpdateSignatures:
+-            case PrivilegedOperations.SecDefenderQuickScan:
+-                throw new InvalidOperationException(
+-                    "Elevated Microsoft Defender actions are withheld in this release because PowerShell command-provider provenance is not independently verified.");
+-
+             default:
+                 throw new InvalidOperationException($"Privileged operation '{operation}' is not allowlisted.");
+         }
+diff --git a/src/Vergil.Elevated/PrivilegedRequestDispatcher.cs b/src/Vergil.Elevated/PrivilegedRequestDispatcher.cs
+index 3899740..29104ba 100644
+--- a/src/Vergil.Elevated/PrivilegedRequestDispatcher.cs
++++ b/src/Vergil.Elevated/PrivilegedRequestDispatcher.cs
+@@ -221,6 +221,8 @@ internal sealed class PrivilegedRequestDispatcher
+                 case PrivilegedOperations.DiagQueryVolumeDirtyBit:
+                 case PrivilegedOperations.MaintDismStartComponentCleanup:
+                 case PrivilegedOperations.MaintDismRestoreHealth:
++                case PrivilegedOperations.SecDefenderQuickScan:
++                case PrivilegedOperations.SecDefenderUpdateSignatures:
+                 case PrivilegedOperations.MaintSfcScanNow:
+                 {
+                     ElevatedDiagnosticJobStartPayload startPayload = _handlers.StartDiagnosticJob(req.Operation, req.VolumeLetter, req.RequestId);
+diff --git a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+index 1ffb9ab..308013c 100644
+--- a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
++++ b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+@@ -490,10 +490,9 @@ public sealed class MaintenanceService : IMaintenanceService
+                                 $"Temporary-file cleanup rejected: candidate '{rawId}' does not match the current reviewed preview.");
+                         }
+ 
+-                        if (seenIds.Add(approvedCand.CandidateId))
+-                        {
+-                            selectedList.Add(approvedCand);
+-                        }
++                        if (!seenIds.Add(approvedCand.CandidateId))
++                            return new(false, request.OperationId, "Temporary-file cleanup rejected: duplicate candidate identifier.");
++                        selectedList.Add(approvedCand);
+                     }
+ 
+                     tempCandidatesSnapshot = selectedList;
+diff --git a/src/Vergil.Infrastructure/Maintenance/ServicingReconciliation.cs b/src/Vergil.Infrastructure/Maintenance/ServicingReconciliation.cs
+index 622d540..c902940 100644
+--- a/src/Vergil.Infrastructure/Maintenance/ServicingReconciliation.cs
++++ b/src/Vergil.Infrastructure/Maintenance/ServicingReconciliation.cs
+@@ -313,7 +313,7 @@ public sealed class ElevatedServicingEvidenceProvider : IServicingReconciliation
+         }
+ 
+         if (string.IsNullOrWhiteSpace(record.PrivilegedOperation)
+-            || !PrivilegedOperations.IsMutatingOperation(record.PrivilegedOperation))
++            || !PrivilegedOperations.IsServicingMutation(record.PrivilegedOperation))
+         {
+             return null;
+         }
+diff --git a/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs b/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
+index eb178db..7bdb6fe 100644
+--- a/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
++++ b/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
+@@ -193,8 +193,7 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+         string hrHex = $"0x{unchecked((uint)emptyHr):X8}";
+ 
+         if (emptyHr == HResultErrorCancelled
+-            || emptyHr == HResultCopyEngineUserCancelled
+-            || emptyHr == HResultFalse)
++            || emptyHr == HResultCopyEngineUserCancelled)
+         {
+             string postNote = postQuerySucceeded && postItemCount.HasValue
+                 ? $" Post-operation observation shows {postItemCount.Value:N0} item(s) currently in the Recycle Bin."
+@@ -213,6 +212,16 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+                 DiagnosticDetail: $"SHEmptyRecycleBinW returned cancellation HRESULT {hrHex}.");
+         }
+ 
++        if (emptyHr == HResultFalse)
++        {
++            string observation = postQuerySucceeded && postItemCount.HasValue
++                ? $"Post-operation inspection observed {postItemCount.Value:N0} remaining item(s)."
++                : "Post-operation inspection was unavailable.";
++            return new(RecycleBinEmptyDisposition.IndeterminateOrPartial, emptyHr, true, flagsUsed,
++                postQuerySucceeded, postItemCount, postSizeBytes, postQueryHr,
++                $"Windows Shell returned S_FALSE. {observation} The deletion outcome is unconfirmed.");
++        }
++
+         if (emptyHr == HResultOk)
+         {
+             if (postQuerySucceeded && postItemCount == 0)
+diff --git a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+index 790a0d4..4588f80 100644
+--- a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
++++ b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+@@ -14,7 +14,7 @@ namespace Vergil.Infrastructure.Persistence;
+ 
+ /// <summary>
+ /// Local SQLite persistence store under %LOCALAPPDATA%\VERGIL\vergil.db.
+-/// Implements versioned migrations (through v6), WAL mode, parameterized queries,
++/// Implements versioned migrations (through v8), WAL mode, parameterized queries,
+ /// segregated reliability classes (bounded lossy observable telemetry vs. non-evicting reliable
+ /// activity/operation records vs. ordered control/flush/clear/shutdown and durable servicing writes),
+ /// 7-day telemetry / 90-day activity retention, bounded downsampled history queries with missing-data
+@@ -22,7 +22,7 @@ namespace Vergil.Infrastructure.Persistence;
+ /// </summary>
+ public sealed class SqlitePersistenceStore : IPersistenceStore
+ {
+-    public const int CurrentSchemaVersion = 7;
++    public const int CurrentSchemaVersion = 8;
+     public const int DefaultTelemetryRetentionDays = 7;
+     public const int DefaultActivityRetentionDays = 90;
+     public const int DefaultTelemetryQueueCapacity = 256;
+@@ -430,39 +430,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         if (currentVersion < 3)
+         {
+             using SqliteTransaction tx = conn.BeginTransaction();
+-            using var mig3 = conn.CreateCommand();
+-            mig3.Transaction = tx;
+-            mig3.CommandText = """
+-                CREATE TABLE IF NOT EXISTS maintenance_runs (
+-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+-                    operation_id TEXT NOT NULL,
+-                    category TEXT NOT NULL,
+-                    display_name TEXT NOT NULL,
+-                    status TEXT NOT NULL,
+-                    started_at_utc TEXT NOT NULL,
+-                    completed_at_utc TEXT NOT NULL,
+-                    completed_at_ms INTEGER NOT NULL,
+-                    duration_ms INTEGER NOT NULL,
+-                    used_elevation INTEGER NOT NULL,
+-                    exit_code INTEGER NULL,
+-                    deleted_file_count INTEGER NOT NULL,
+-                    deleted_bytes INTEGER NOT NULL,
+-                    skipped_count INTEGER NOT NULL,
+-                    failed_count INTEGER NOT NULL,
+-                    restart_recommended INTEGER NOT NULL,
+-                    data_source TEXT NOT NULL,
+-                    summary TEXT NOT NULL,
+-                    details_json TEXT NOT NULL,
+-                    raw_output_excerpt TEXT NULL
+-                );
+-
+-                CREATE INDEX IF NOT EXISTS idx_maint_completed
+-                    ON maintenance_runs (completed_at_ms DESC);
+-
+-                CREATE INDEX IF NOT EXISTS idx_maint_op_completed
+-                    ON maintenance_runs (operation_id, completed_at_ms DESC);
+-                """;
+-            mig3.ExecuteNonQuery();
++            EnsureMaintenanceRunsTable(conn, tx);
+ 
+             using var recordMig3 = conn.CreateCommand();
+             recordMig3.Transaction = tx;
+@@ -694,6 +662,24 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+             currentVersion = 7;
+         }
+ 
++        if (currentVersion < 8)
++        {
++            using var tx = conn.BeginTransaction();
++            // Some early v7 databases contain only the durable software-update tables.
++            EnsureMaintenanceRunsTable(conn, tx);
++            using var migration = conn.CreateCommand();
++            migration.Transaction = tx;
++            migration.CommandText = """
++                ALTER TABLE maintenance_runs ADD COLUMN deletion_metrics_available INTEGER NULL;
++                INSERT INTO schema_migrations(version, applied_at_utc, description)
++                VALUES (8, @now, 'Preserve maintenance deletion metric availability');
++                """;
++            migration.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToString("O"));
++            migration.ExecuteNonQuery();
++            tx.Commit();
++            currentVersion = 8;
++        }
++
+         // Non-destructive column guard for any pre-R3 local v7 database created during 011C development.
+         EnsureSoftwareUpdateRecoveryColumns(conn);
+ 
+@@ -703,6 +689,43 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         }
+     }
+ 
++    private static void EnsureMaintenanceRunsTable(SqliteConnection conn, SqliteTransaction tx)
++    {
++        using var command = conn.CreateCommand();
++        command.Transaction = tx;
++        command.CommandText = """
++            CREATE TABLE IF NOT EXISTS maintenance_runs (
++                id INTEGER PRIMARY KEY AUTOINCREMENT,
++                operation_id TEXT NOT NULL,
++                category TEXT NOT NULL,
++                display_name TEXT NOT NULL,
++                status TEXT NOT NULL,
++                started_at_utc TEXT NOT NULL,
++                completed_at_utc TEXT NOT NULL,
++                completed_at_ms INTEGER NOT NULL,
++                duration_ms INTEGER NOT NULL,
++                used_elevation INTEGER NOT NULL,
++                exit_code INTEGER NULL,
++                deleted_file_count INTEGER NOT NULL,
++                deleted_bytes INTEGER NOT NULL,
++                skipped_count INTEGER NOT NULL,
++                failed_count INTEGER NOT NULL,
++                restart_recommended INTEGER NOT NULL,
++                data_source TEXT NOT NULL,
++                summary TEXT NOT NULL,
++                details_json TEXT NOT NULL,
++                raw_output_excerpt TEXT NULL
++            );
++
++            CREATE INDEX IF NOT EXISTS idx_maint_completed
++                ON maintenance_runs (completed_at_ms DESC);
++
++            CREATE INDEX IF NOT EXISTS idx_maint_op_completed
++                ON maintenance_runs (operation_id, completed_at_ms DESC);
++            """;
++        command.ExecuteNonQuery();
++    }
++
+     private static void EnsureSoftwareUpdateRecoveryColumns(SqliteConnection conn)
+     {
+         var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+@@ -2598,13 +2621,13 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                 started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
+                 used_elevation, exit_code, deleted_file_count, deleted_bytes,
+                 skipped_count, failed_count, restart_recommended,
+-                data_source, summary, details_json, raw_output_excerpt)
++                data_source, summary, details_json, raw_output_excerpt, deletion_metrics_available)
+             VALUES (
+                 @opId, @cat, @name, @status,
+                 @startedUtc, @completedUtc, @completedMs, @durationMs,
+                 @usedElev, @exitCode, @delFiles, @delBytes,
+                 @skipped, @failed, @restart,
+-                @source, @summary, @detailsJson, @rawOut);
++                @source, @summary, @detailsJson, @rawOut, @metrics);
+             """;
+         cmd.Parameters.AddWithValue("@opId", result.OperationId);
+         cmd.Parameters.AddWithValue("@cat", result.Category.ToString());
+@@ -2616,6 +2639,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         cmd.Parameters.AddWithValue("@durationMs", result.DurationMs);
+         cmd.Parameters.AddWithValue("@usedElev", result.UsedElevation ? 1 : 0);
+         cmd.Parameters.AddWithValue("@exitCode", result.ExitCode.HasValue ? result.ExitCode.Value : DBNull.Value);
++        cmd.Parameters.AddWithValue("@metrics", result.DeletionMetricsAvailable);
+         cmd.Parameters.AddWithValue("@delFiles", result.DeletedFileCount);
+         cmd.Parameters.AddWithValue("@delBytes", result.DeletedBytes);
+         cmd.Parameters.AddWithValue("@skipped", result.SkippedCount);
+@@ -2643,7 +2667,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                 SELECT id, operation_id, category, display_name, status,
+                        started_at_utc, completed_at_utc, duration_ms, used_elevation,
+                        exit_code, deleted_file_count, deleted_bytes, skipped_count, failed_count,
+-                       restart_recommended, data_source, summary, details_json, raw_output_excerpt
++                       restart_recommended, data_source, summary, details_json, raw_output_excerpt, deletion_metrics_available
+                 FROM maintenance_runs
+                 ORDER BY completed_at_ms DESC, id DESC
+                 LIMIT @limit;
+@@ -2685,7 +2709,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+ 
+                 list.Add(new MaintenanceExecutionResult(
+                     id, opId, cat, name, status, started, completed, durationMs, usedElev, exitCode,
+-                    delFiles, delBytes, skipped, failed, restart, source, summary, details, rawOut));
++                    delFiles, delBytes, skipped, failed, restart, source, summary, details, rawOut,
++                    DeletionMetricsAvailable: reader.IsDBNull(19) ? opId != MaintenanceOperationIds.RecycleBinEmpty : reader.GetBoolean(19)));
+             }
+             return list;
+         }
+diff --git a/src/Vergil.Infrastructure/Privilege/ElevatedHelperClient.cs b/src/Vergil.Infrastructure/Privilege/ElevatedHelperClient.cs
+index a26beff..b646387 100644
+--- a/src/Vergil.Infrastructure/Privilege/ElevatedHelperClient.cs
++++ b/src/Vergil.Infrastructure/Privilege/ElevatedHelperClient.cs
+@@ -454,7 +454,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
+         payload = null;
+         error = null;
+ 
+-        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsMutatingOperation(targetOperation))
++        if (string.IsNullOrWhiteSpace(targetOperation) || !PrivilegedOperations.IsServicingMutation(targetOperation))
+         {
+             error = "Rejected servicing evidence query: targetOperation is not an allowlisted servicing mutation.";
+             return false;
+@@ -557,7 +557,7 @@ public sealed class ElevatedHelperClient : IMonitoringModeController, IElevatedD
+         }
+ 
+         if (!LaunchScopedProcessSession(
+-                purposeLabel: $"Windows Servicing ({operation})",
++                purposeLabel: PrivilegedOperations.IsDefenderMutation(operation) ? $"Microsoft Defender ({operation})" : $"Windows Servicing ({operation})",
+                 scope: requiredScope,
+                 out Process? scopedProc,
+                 out string? pipeName,
+diff --git a/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs b/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
+index c83b8bd..e59b893 100644
+--- a/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
++++ b/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
+@@ -70,6 +70,12 @@ public interface ISecurityCommandRunner
+         TimeSpan timeout,
+         Action<int, long, DateTimeOffset>? onProcessStarted = null) =>
+         RunProcess(executablePath, arguments, timeout);
++
++    CommandExecutionOutput RunProcessWithTracking(
++        string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout,
++        Action<int, long, DateTimeOffset>? onProcessStarted,
++        Action<IReadOnlyList<TrackedUpdateProcessIdentity>, bool>? onProcessObservation) =>
++        RunProcessWithTracking(executablePath, arguments, timeout, onProcessStarted);
+ }
+ 
+ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+@@ -364,7 +370,13 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+         string executablePath,
+         IReadOnlyList<string> arguments,
+         TimeSpan timeout,
+-        Action<int, long, DateTimeOffset>? onProcessStarted = null)
++        Action<int, long, DateTimeOffset>? onProcessStarted = null) =>
++        RunProcessWithTracking(executablePath, arguments, timeout, onProcessStarted, null);
++
++    public CommandExecutionOutput RunProcessWithTracking(
++        string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout,
++        Action<int, long, DateTimeOffset>? onProcessStarted,
++        Action<IReadOnlyList<TrackedUpdateProcessIdentity>, bool>? onProcessObservation)
+     {
+         // Stage A: Strictly pre-dispatch validation & trust verification.
+         // Any failure or exception here occurs BEFORE Process.Start and is a confirmed pre-dispatch launch failure.
+@@ -488,6 +500,17 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+         bool outputObservationFailed = false;
+         var observationIssues = new List<string>();
+ 
++        void Sample()
++        {
++            int before = observedDescendants.Count;
++            bool incompleteBefore = processTreeObservationIncomplete || hasUnverifiableDescendant;
++            SampleDescendantsInto(pid!.Value, creation100ns!.Value, observedDescendants, ref hasUnverifiableDescendant,
++                ref processTreeObservationIncomplete, observationIssues);
++            bool incomplete = processTreeObservationIncomplete || hasUnverifiableDescendant;
++            if (before != observedDescendants.Count || incompleteBefore != incomplete)
++                onProcessObservation?.Invoke(observedDescendants.Values.ToArray(), incomplete);
++        }
++
+         using (proc)
+         {
+             try
+@@ -526,6 +549,8 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+                     observationIssues.Add($"Exception capturing process creation time for PID {pid.Value}: {ex.Message}");
+                 }
+ 
++                if (processTreeObservationIncomplete) onProcessObservation?.Invoke([], true);
++
+                 if (creation100ns.HasValue && creationUtc.HasValue && onProcessStarted is not null)
+                 {
+                     try
+@@ -535,13 +560,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+                     catch (Exception cbEx)
+                     {
+                         // R-011C-01: Propagate process-start callback failure explicitly without killing the process!
+-                        SampleDescendantsInto(
+-                            pid.Value,
+-                            creation100ns.Value,
+-                            observedDescendants,
+-                            ref hasUnverifiableDescendant,
+-                            ref processTreeObservationIncomplete,
+-                            observationIssues);
++                        Sample();
+                         observationIssues.Add($"Process-start callback failed after PID {pid.Value} started: {cbEx.Message}");
+                         return new CommandExecutionOutput(
+                             Started: true,
+@@ -590,13 +609,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+ 
+                     if (pid.HasValue && creation100ns.HasValue)
+                     {
+-                        SampleDescendantsInto(
+-                            pid.Value,
+-                            creation100ns.Value,
+-                            observedDescendants,
+-                            ref hasUnverifiableDescendant,
+-                            ref processTreeObservationIncomplete,
+-                            observationIssues);
++                        Sample();
+                     }
+                 }
+ 
+@@ -605,13 +618,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+                     // Mandatory safety guardrail (V-10): NEVER forcibly terminate WinGet or its installer descendants!
+                     if (pid.HasValue && creation100ns.HasValue)
+                     {
+-                        SampleDescendantsInto(
+-                            pid.Value,
+-                            creation100ns.Value,
+-                            observedDescendants,
+-                            ref hasUnverifiableDescendant,
+-                            ref processTreeObservationIncomplete,
+-                            observationIssues);
++                        Sample();
+                     }
+                     else
+                     {
+@@ -663,7 +670,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+                         observationIssues.Add(postExitTree.Detail ?? "Unverifiable descendant detected after launcher exit.");
+                     }
+ 
+-                    if (postExitTree.ProcessTreeObservationIncomplete)
++                    if (postExitTree.ProcessTreeObservationIncomplete || postExitTree.RootStatus == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable)
+                     {
+                         processTreeObservationIncomplete = true;
+                         observationIssues.Add(postExitTree.Detail ?? "Post-exit process-tree inspection was incomplete.");
+@@ -675,6 +682,9 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+                     observationIssues.Add("Post-exit descendant inspection could not run because root process creation time was not captured.");
+                 }
+ 
++                if (stillActiveDescendants.Count > 0 || processTreeObservationIncomplete || hasUnverifiableDescendant)
++                    onProcessObservation?.Invoke(stillActiveDescendants.Values.ToArray(), processTreeObservationIncomplete || hasUnverifiableDescendant);
++
+                 // R-011C-02: Bounded stream drain preserving any timeout or read failure explicitly!
+                 var (stdout, stdoutFailed, stdoutErr) = WaitStreamBounded(outTask, _postExitStreamDrainWindow, "stdout");
+                 var (stderr, stderrFailed, stderrErr) = WaitStreamBounded(errTask, _postExitStreamDrainWindow, "stderr");
+@@ -720,13 +730,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+                 {
+                     try
+                     {
+-                        SampleDescendantsInto(
+-                            pid.Value,
+-                            creation100ns.Value,
+-                            observedDescendants,
+-                            ref hasUnverifiableDescendant,
+-                            ref processTreeObservationIncomplete,
+-                            observationIssues);
++                        Sample();
+                     }
+                     catch
+                     {
+@@ -769,8 +773,8 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+         ref bool processTreeObservationIncomplete,
+         List<string> observationIssues)
+     {
+-        DescendantDiscoveryResult discovered = _processInspector.DiscoverActiveDescendants(rootPid, rootCreation100ns);
+-        foreach (TrackedUpdateProcessIdentity child in discovered.ActiveDescendants)
++        var discovered = _processInspector.InspectProcessTree(rootPid, rootCreation100ns, null, observedDescendants.Values.ToArray());
++        foreach (TrackedUpdateProcessIdentity child in discovered.ActiveDescendants ?? [])
+         {
+             observedDescendants[(child.ProcessId, child.CreationTime100ns)] = child;
+         }
+@@ -778,7 +782,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
+         {
+             hasUnverifiableDescendant = true;
+         }
+-        if (discovered.ObservationIncomplete)
++        if (discovered.ProcessTreeObservationIncomplete || discovered.RootStatus == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable)
+         {
+             processTreeObservationIncomplete = true;
+         }
+@@ -896,6 +900,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         false, null, null, Array.Empty<string>(), "Not probed yet.",
+         DirectExecutionWithheld: false);
+     private WinGetDiscoveryResult? _latestWinGetDiscovery;
++    private Task _defenderTask = Task.CompletedTask;
+     private SecurityOperationProgress _progress = IdleProgress();
+     private string? _backlogReadError;
+     private bool _disposed;
+@@ -962,9 +967,14 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                     .ToList()
+                 : _unresolvedUpdateOperations.ToList();
+ 
++            var defenderAvailability = SecurityUpdateValidator.EvaluateDefenderAvailability(_latestDefenderStatus);
++            if (defenderAvailability.ElevatedFallbackAvailable && _mutationAuthorizer is null)
++                defenderAvailability = defenderAvailability with { ElevatedFallbackAvailable = false,
++                    ElevatedFallbackUnavailableReason = "Native desktop authorization is unavailable." };
++
+             return new SecurityAndUpdatesStateSnapshot(
+                 DefenderStatus: _latestDefenderStatus,
+-                DefenderAvailability: SecurityUpdateValidator.EvaluateDefenderAvailability(_latestDefenderStatus),
++                DefenderAvailability: defenderAvailability,
+                 WinGetCapability: _winGetCapability,
+                 LatestWinGetDiscovery: _latestWinGetDiscovery,
+                 Progress: _progress,
+@@ -1159,9 +1169,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 ProgressPercent: null,
+                 StatusMessage: $"Starting {label}...",
+                 StartedAtUtc: DateTimeOffset.UtcNow);
++            _defenderTask = Task.Run(() => ExecuteDefenderActionAsync(actionId, kind, label, liveStatus));
+         }
+-
+-        _ = Task.Run(() => ExecuteDefenderActionAsync(actionId, kind, label));
+         return new SecurityActionStartResponse(true, $"Started {label}.");
+     }
+ 
+@@ -1174,9 +1183,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+             return new SecurityActionStartResponse(false, "Explicit user confirmation is required before installing software updates.");
+         }
+ 
+-        if (packages is null || packages.Count == 0 || packages.Count > SecurityUpdateValidator.MaxPackagesPerBatch)
++        string? selectionError = SecurityUpdateValidator.ValidateSelectedBatch(packages);
++        if (selectionError is not null)
+         {
+-            return new SecurityActionStartResponse(false, $"Select between 1 and {SecurityUpdateValidator.MaxPackagesPerBatch} packages to update.");
++            return new SecurityActionStartResponse(false, selectionError);
+         }
+ 
+         // V-10: Block incompatible WinGet updates whenever an earlier operation remains unresolved.
+@@ -1219,33 +1229,23 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+ 
+         // Revalidate every selected package strictly against both format rules and the reviewed discovery snapshot.
+         var validatedBatch = new List<WinGetAvailableUpdate>();
+-        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+-
+         foreach (WinGetSelectedPackageRequest req in packages)
+         {
+-            string? validationError = SecurityUpdateValidator.ValidateSelectedPackage(req);
+-            if (validationError is not null)
+-            {
+-                return new SecurityActionStartResponse(false, validationError);
+-            }
+-
+-            if (!seenIds.Add(req.PackageId.Trim()))
+-            {
+-                continue;
+-            }
+-
+-            WinGetAvailableUpdate? discovered = latestDiscovery.Updates.FirstOrDefault(u =>
++            var matches = latestDiscovery.Updates.Where(u =>
+                 u.PackageId.Equals(req.PackageId.Trim(), StringComparison.OrdinalIgnoreCase)
+                 && u.Source.Equals(req.Source.Trim(), StringComparison.OrdinalIgnoreCase)
+-                && u.AvailableVersion.Equals(req.TargetVersion.Trim(), StringComparison.Ordinal));
++                && u.AvailableVersion.Equals(req.TargetVersion.Trim(), StringComparison.Ordinal)).Take(2).ToArray();
+ 
+-            if (discovered is null)
++            if (matches.Length > 1)
++                return new(false, $"Multiple discovered entries match '{req.PackageId}' from '{req.Source}' at {req.TargetVersion}. Refresh updates.");
++            if (matches.Length == 0)
+             {
+                 return new SecurityActionStartResponse(
+                     false,
+                     $"Package '{req.PackageId}' ({req.TargetVersion} from '{req.Source}') does not match the reviewed update list. Refresh updates and try again.");
+             }
+ 
++            var discovered = matches[0];
+             if (discovered.IsAmbiguous)
+             {
+                 return new SecurityActionStartResponse(
+@@ -1273,6 +1273,11 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+ 
+         lock (_stateLock)
+         {
++            if (!ReferenceEquals(_latestWinGetDiscovery, latestDiscovery))
++            {
++                updateLease?.Dispose();
++                return new(false, "The discovery results changed. Review the current update list and retry.");
++            }
+             if (_disposed || _progress.IsRunning)
+             {
+                 updateLease?.Dispose();
+@@ -1686,6 +1691,11 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         }
+     }
+ 
++    // A persisted dispatch/running row without an owning runner has no final process sample.
++    private static bool HasInterruptedObservation(DurableSoftwareUpdateOperationRecord record) =>
++        record.ProcessTreeObservationIncomplete || record.ReconciliationState is
++            SoftwareUpdateReconciliationState.Dispatching or SoftwareUpdateReconciliationState.Running;
++
+     private RecoveryEligibilityAssessment EvaluateRecoveryEligibility(
+         DurableSoftwareUpdateOperationRecord record,
+         WindowsBootSessionInfo currentBoot)
+@@ -1773,7 +1783,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+             !record.ProcessId.HasValue
+             || !record.ProcessCreationTime100ns.HasValue
+             || record.DescendantEvidenceCorrupted
+-            || record.ProcessTreeObservationIncomplete;
++            || HasInterruptedObservation(record);
+ 
+         if (activeProcessConfirmed)
+         {
+@@ -1963,15 +1973,15 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 // Case 2: Inspect recorded WinGet process identity (PID + creation time + image) AND preserve all known descendants.
+                 IReadOnlyList<TrackedUpdateProcessIdentity> updatedDescendants = record.DescendantProcesses ?? Array.Empty<TrackedUpdateProcessIdentity>();
+                 bool activeProcessConfirmed = false;
+-                bool processStateUnverifiable = record.DescendantEvidenceCorrupted || record.ProcessTreeObservationIncomplete;
+-                bool liveSnapshotIncomplete = record.ProcessTreeObservationIncomplete;
++                bool liveSnapshotIncomplete = HasInterruptedObservation(record);
++                bool processStateUnverifiable = record.DescendantEvidenceCorrupted || liveSnapshotIncomplete;
+                 var inspectionNotes = new List<string>();
+ 
+                 if (record.DescendantEvidenceCorrupted)
+                 {
+                     inspectionNotes.Add("Persisted descendant process evidence was unreadable or corrupted and cannot be treated as empty.");
+                 }
+-                if (record.ProcessTreeObservationIncomplete)
++                if (liveSnapshotIncomplete)
+                 {
+                     inspectionNotes.Add("Previous process-tree observation was incomplete; detached or inaccessible installer descendants cannot be excluded.");
+                 }
+@@ -2060,9 +2070,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                         UpdatedAtUtc = now,
+                         DescendantProcesses = updatedDescendants,
+                         ProcessTreeObservationIncomplete = liveSnapshotIncomplete,
+-                        ReconciliationState = record.ReconciliationState == SoftwareUpdateReconciliationState.TimedOutPendingReconciliation
+-                            ? SoftwareUpdateReconciliationState.TimedOutPendingReconciliation
+-                            : SoftwareUpdateReconciliationState.Running,
++                        ReconciliationState = record.ReconciliationState,
+                         IsResolved = false,
+                         Reason = $"Active WinGet or installer descendant process still running; updates remain blocked. {inspectionNote}",
+                         RecoveryEligible = false,
+@@ -2182,7 +2190,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         }
+     }
+ 
+-    private async Task ExecuteDefenderActionAsync(string actionId, SecurityOperationKind kind, string label)
++    private async Task ExecuteDefenderActionAsync(string actionId, SecurityOperationKind kind, string label, DefenderStatus before)
+     {
+         DateTimeOffset started = DateTimeOffset.UtcNow;
+         var sw = Stopwatch.StartNew();
+@@ -2192,54 +2200,59 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+             ? "Update-MpSignature"
+             : "Start-MpScan -ScanType QuickScan";
+ 
+-        bool usedElevation = false;
+-        int? exitCode = null;
+         string stdOut = string.Empty;
+         string stdErr = string.Empty;
+-        bool accessDenied = false;
++        DefenderOutcome outcome;
+ 
+         try
+         {
+             UpdateProgress(0, 1, null, $"Running {fixedCommand} (standard user)...");
+             CommandExecutionOutput stdResult = _runner.RunProcess(
+                 psExe,
+-                ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", fixedCommand],
++                ["-NoProfile", "-NonInteractive", "-Command", fixedCommand + " -ErrorAction Stop"],
+                 TimeSpan.FromMinutes(15));
+ 
+-            exitCode = stdResult.ExitCode;
+             stdOut = stdResult.StdOut;
+             stdErr = stdResult.StdErr;
+ 
+-            if (!stdResult.Started || !string.IsNullOrWhiteSpace(stdResult.LaunchError))
++            if (stdResult.TimedOut || stdResult.LaunchUncertain || stdResult.CommunicationFailed || stdResult.OutputObservationFailed)
++            {
++                outcome = new(SecurityOperationStatus.Inconclusive, $"{label}: completion could not be verified.",
++                    [stdResult.LaunchError ?? "Defender command observation was interrupted."], null);
++            }
++            else if (!stdResult.Started || !string.IsNullOrWhiteSpace(stdResult.LaunchError))
++            {
++                outcome = new(SecurityOperationStatus.Failed, $"{label}: {stdResult.LaunchError ?? "Command could not be started."}", [], null);
++            }
++            else if (stdResult.ExitCode != 0 && WinGetOutputParser.LooksLikeAccessDenied(stdResult.ExitCode, stdOut, stdErr))
+             {
+-                stdErr = string.IsNullOrWhiteSpace(stdErr) ? (stdResult.LaunchError ?? "Execution error") : stdErr;
++                outcome = await RunElevatedDefenderAsync(kind, label).ConfigureAwait(false);
+             }
+-            else if (stdResult.ExitCode != 0 && WinGetOutputParser.LooksLikeAccessDenied(stdResult.ExitCode, stdResult.StdOut, stdResult.StdErr))
++            else
+             {
+-                // V-06: Elevated Defender PowerShell fallback is explicitly withheld until command-provider
+-                // provenance is independently verified under Windows integration testing.
+-                accessDenied = true;
+-                stdErr = SecurityUpdateValidator.ElevatedDefenderWithheldReason;
++                var direct = WinGetOutputParser.ClassifyDefenderCommandResult(label, stdResult.ExitCode, stdOut, stdErr, false);
++                outcome = new(direct.Status, direct.Summary, direct.Details, stdResult.ExitCode);
+             }
+         }
+         catch (Exception ex)
+         {
+-            exitCode = -1;
+-            stdErr = ex.Message;
++            outcome = new(SecurityOperationStatus.Inconclusive, $"{label}: execution could not be verified.", [ex.Message], null);
+         }
+ 
+         sw.Stop();
+         DateTimeOffset completed = DateTimeOffset.UtcNow;
+-
+-        // Refresh Defender status after completion so UI reflects fresh signatures/scan timestamp.
+         DefenderStatus refreshed = RefreshDefenderStatus();
+-
+-        var (status, summary, details) = WinGetOutputParser.ClassifyDefenderCommandResult(
+-            label,
+-            exitCode ?? -1,
+-            stdOut,
+-            stdErr,
+-            accessDenied);
++        bool usedElevation = outcome.Elevated;
++        int? exitCode = outcome.Code;
++        var (status, summary, details, _, _) = outcome;
++        if (!usedElevation && status == SecurityOperationStatus.Completed &&
++            !SecurityUpdateValidator.HasDefenderCompletionEvidence(kind == SecurityOperationKind.DefenderQuickScan, before, refreshed, started))
++        {
++            status = SecurityOperationStatus.Inconclusive;
++            summary = kind == SecurityOperationKind.DefenderQuickScan
++                ? "Defender returned success. A new Quick Scan completion time could not be verified."
++                : "Defender returned success. No new signature version or update timestamp was observed. Definitions may already be current.";
++        }
+ 
+         var detailList = details.ToList();
+         if (!string.IsNullOrWhiteSpace(refreshed.SignatureVersion))
+@@ -2261,7 +2274,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+             verTarget: null,
+             verAfter: refreshed.SignatureVersion,
+             restartRequired: false,
+-            dataSource: usedElevation ? $"Vergil.Elevated ({fixedCommand})" : $"Windows PowerShell ({fixedCommand})",
++            dataSource: usedElevation ? "Vergil.Elevated (local Microsoft Defender WMI provider)" : $"Windows PowerShell ({fixedCommand})",
+             summary: summary,
+             details: detailList,
+             rawOutput: CombineOutput(stdOut, stdErr));
+@@ -2282,6 +2295,55 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         }
+     }
+ 
++    private sealed record DefenderOutcome(SecurityOperationStatus Status, string Summary, IReadOnlyList<string> Details,
++        int? Code, bool Elevated = false);
++
++    private async Task<DefenderOutcome> RunElevatedDefenderAsync(SecurityOperationKind kind, string label)
++    {
++        bool scan = kind == SecurityOperationKind.DefenderQuickScan;
++        string operation = scan ? PrivilegedOperations.SecDefenderQuickScan : PrivilegedOperations.SecDefenderUpdateSignatures;
++        string method = scan ? "MSFT_MpScan.Start (QuickScan)" : "MSFT_MpSignature.Update";
++        if (_mutationAuthorizer is null)
++            return new(SecurityOperationStatus.Unavailable, $"{label}: access denied and native authorization is unavailable.",
++                ["Reopen the desktop application and refresh Defender status before retrying."], null);
++        if (!_mutationAuthorizer.ConfirmPrivilegedMutation(operation, label, method,
++            scan ? "Runs a Microsoft Defender Quick Scan." : "Checks for and applies security intelligence using the configured update sources."))
++            return new(SecurityOperationStatus.Skipped, $"{label}: native authorization was not granted.", [], null);
++
++        UpdateProgress(0, 1, null, $"Requesting operation-specific elevation for {label}...");
++        var start = _elevatedClient.StartScopedMutatingOperation(operation);
++        using var session = start.Session;
++        if (start.Outcome == PrivilegedOperationStartOutcome.NotStarted)
++            return new(SecurityOperationStatus.Unavailable, $"{label} did not start. {start.Error}", [], null);
++        if (start.Outcome != PrivilegedOperationStartOutcome.Started || session == null || start.Payload == null ||
++            start.Payload.Operation != operation || !PrivilegedOperations.TryGetRequiredScopeForOperation(operation, out var scope) ||
++            session.Scope != scope)
++            return new(SecurityOperationStatus.Inconclusive, $"{label}: elevated dispatch could not be verified.",
++                [start.Error ?? "Check Defender activity before retrying."], null);
++
++        string jobId = start.Payload.JobId;
++        UpdateProgress(0, 1, null, $"Waiting for Microsoft Defender ({method})...");
++        var wait = Stopwatch.StartNew();
++        while (wait.Elapsed < TimeSpan.FromMinutes(15))
++        {
++            if (!session.TryPollJob(jobId, out var job, out var error) || job?.JobId != jobId || job.Operation != operation)
++                return new(SecurityOperationStatus.Inconclusive, $"{label}: elevated completion could not be verified.",
++                    [error ?? "No correlated job response."], null, true);
++            if (job.IsCompleted)
++            {
++                if (job.ExitCode is null || job.WasCancelled || job.PendingReconciliation || (job.ExitCode == 0 && job.Error != null))
++                    return new(SecurityOperationStatus.Inconclusive, job.Error ?? $"{label}: completion unverified.", [], job.ExitCode, true);
++                if (job.ExitCode != 0)
++                    return new(SecurityOperationStatus.Failed, $"{label}: Defender returned 0x{job.ExitCode:X8}.",
++                        [job.Error ?? "Review Defender activity and organization policy."], job.ExitCode, true);
++                return new(SecurityOperationStatus.Completed, $"{label} completed.", ["Defender status supplied fresh completion evidence."], 0, true);
++            }
++            await Task.Delay(500).ConfigureAwait(false);
++        }
++        return new(SecurityOperationStatus.Inconclusive, $"{label}: completion was not observed within the wait window.",
++            ["Check Defender activity before retrying."], null, true);
++    }
++
+     private void ExecuteWinGetBatchAsync(
+         string winGetExe,
+         IReadOnlyList<WinGetAvailableUpdate> batch,
+@@ -2460,13 +2522,28 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                                     ReconciliationState = SoftwareUpdateReconciliationState.Running,
+                                     Reason = $"WinGet process PID {pid} started."
+                                 };
+-                                PersistenceWriteResult runPersist = TryCommitDurableUpdateTransition(currentRecord);
+-                                if (_requireDurableUpdatePersistence && !runPersist.Succeeded)
++                                PersistRunning();
++                            },
++                            onProcessObservation: (children, incomplete) =>
++                            {
++                                currentRecord = currentRecord with
+                                 {
+-                                    runningPersistFailed = true;
+-                                    runningPersistError = runPersist.Error ?? "Failed to persist durable Running state after WinGet process start.";
+-                                }
++                                    UpdatedAtUtc = DateTimeOffset.UtcNow,
++                                    DescendantProcesses = MergeDescendants(currentRecord.DescendantProcesses, children),
++                                    ProcessTreeObservationIncomplete = currentRecord.ProcessTreeObservationIncomplete || incomplete
++                                };
++                                PersistRunning();
+                             });
++
++                        void PersistRunning()
++                        {
++                            PersistenceWriteResult runPersist = TryCommitDurableUpdateTransition(currentRecord);
++                            if (_requireDurableUpdatePersistence && !runPersist.Succeeded)
++                            {
++                                runningPersistFailed = true;
++                                runningPersistError = runPersist.Error ?? "Failed to persist durable Running state after WinGet process start.";
++                            }
++                        }
+                     }
+                     catch (Exception ex)
+                     {
+@@ -2656,7 +2733,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                     // Branch 4: Active installer descendant(s), unverifiable descendant(s), or incomplete process-tree observation -> STOP BATCH IMMEDIATELY!
+                     if ((output.ActiveDescendants is { Count: > 0 })
+                         || output.HasUnverifiableDescendant
+-                        || output.ProcessTreeObservationIncomplete)
++                        || currentRecord.ProcessTreeObservationIncomplete)
+                     {
+                         string descSummary = output.ActiveDescendants is { Count: > 0 }
+                             ? string.Join(", ", output.ActiveDescendants.Select(d => $"{d.ExecutableName ?? "installer"} (PID {d.ProcessId})"))
+@@ -2850,7 +2927,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 }
+ 
+                 int okCount = batchResults.Count(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired);
+-                int restartCount = batchResults.Count(r => r.RestartRequired);
++                int restartCount = batchResults.Count(r => r.Status == SecurityOperationStatus.RestartRequired);
+                 int failCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Failed);
+                 int skipCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Skipped);
+                 int inconclusiveCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Inconclusive);
+@@ -3341,9 +3418,13 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+ 
+     public void Dispose()
+     {
++        Task acceptedDefender;
+         lock (_stateLock)
+         {
+             _disposed = true;
++            acceptedDefender = _defenderTask;
+         }
++        // Production exit disposes services on a background thread before draining SQLite.
++        acceptedDefender.GetAwaiter().GetResult();
+     }
+ }
+diff --git a/src/Vergil.Infrastructure/Security/SoftwareUpdateReconciliation.cs b/src/Vergil.Infrastructure/Security/SoftwareUpdateReconciliation.cs
+index 36b6075..27b5afb 100644
+--- a/src/Vergil.Infrastructure/Security/SoftwareUpdateReconciliation.cs
++++ b/src/Vergil.Infrastructure/Security/SoftwareUpdateReconciliation.cs
+@@ -85,7 +85,8 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+         UpdateProcessInspectionStatus Status,
+         long? ObservedCreationTime100ns,
+         string? ObservedImagePath,
+-        string Detail);
++        string Detail,
++        long? ExitTime100ns = null);
+ 
+     public WindowsUpdateProcessInspector()
+         : this(null, null, null)
+@@ -118,6 +119,7 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+         bool observationIncomplete = false;
+         var detailParts = new List<string> { rootOutcome.Detail };
+ 
++        var rootsToWalk = new List<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)>();
+         // 1. Re-verify all previously recorded installer descendants (even if the original WinGet PID exited!).
+         if (knownDescendants is not null)
+         {
+@@ -136,6 +138,10 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+                     desc.CreationTime100ns,
+                     desc.ExecutableName);
+ 
++                rootsToWalk.Add((desc.ProcessId, desc.CreationTime100ns,
++                    descOutcome.Status == UpdateProcessInspectionStatus.PidReusedByDifferentProcess
++                        ? descOutcome.ObservedCreationTime100ns : descOutcome.ExitTime100ns));
++
+                 if (descOutcome.Status == UpdateProcessInspectionStatus.RunningMatchingProcess)
+                 {
+                     activeDescendants[(desc.ProcessId, desc.CreationTime100ns)] = desc with
+@@ -156,12 +162,11 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+         //    and from any still-active descendants.
+         //    When PID reuse is detected, any child created at or after ObservedCreationTime100ns belongs
+         //    to the NEW unrelated process, not the original process.
+-        var rootsToWalk = new List<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)>();
+         if (processId > 0 && expectedCreationTime100ns > 0)
+         {
+             long? upperBound = rootOutcome.Status == UpdateProcessInspectionStatus.PidReusedByDifferentProcess
+                 ? rootOutcome.ObservedCreationTime100ns
+-                : null;
++                : rootOutcome.ExitTime100ns;
+             rootsToWalk.Add((processId, expectedCreationTime100ns, upperBound));
+         }
+         else
+@@ -170,10 +175,6 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+             detailParts.Add("Root process identity is missing or incomplete; descendant process-tree inspection cannot be completed.");
+         }
+ 
+-        foreach (var kvp in activeDescendants.Keys)
+-        {
+-            rootsToWalk.Add((kvp.Pid, kvp.CreationTime100ns, null));
+-        }
+ 
+         if (rootsToWalk.Count > 0)
+         {
+@@ -329,7 +330,7 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+ 
+         try
+         {
+-            if (!GetProcessTimes(hProc, out System.Runtime.InteropServices.ComTypes.FILETIME creation, out _, out _, out _))
++            if (!GetProcessTimes(hProc, out System.Runtime.InteropServices.ComTypes.FILETIME creation, out var exitTime, out _, out _))
+             {
+                 int err = Marshal.GetLastWin32Error();
+                 return new SingleProcessInspectionOutcome(
+@@ -365,7 +366,8 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+                     UpdateProcessInspectionStatus.ConfirmedProcessExited,
+                     actualCreationTime100ns,
+                     null,
+-                    $"Process PID {processId} confirmed exited (exit code {unchecked((int)exitCode)}).");
++                    $"Process PID {processId} confirmed exited (exit code {unchecked((int)exitCode)}).",
++                    ((long)exitTime.dwHighDateTime << 32) | (uint)exitTime.dwLowDateTime);
+             }
+ 
+             string? observedImage = TryQueryFullProcessImageName(hProc);
+@@ -411,17 +413,15 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+         bool observationIncomplete = false;
+         bool hasUnverifiableDescendant = false;
+ 
++        long snapshotStarted = DateTime.UtcNow.ToFileTimeUtc();
+         ProcessSnapshotReadResult snapshot = _snapshotReaderOverride is not null
+             ? _snapshotReaderOverride()
+             : ReadProcessSnapshotFromWindows();
+ 
+         if (!snapshot.Succeeded)
+         {
+-            return new DescendantDiscoveryResult(
+-                ActiveDescendants: results,
+-                ObservationIncomplete: true,
+-                HasUnverifiableDescendant: false,
+-                Detail: snapshot.Error ?? "Process snapshot enumeration failed; installer descendants could not be observed.");
++            observationIncomplete = true;
++            issues.Add(snapshot.Error ?? "Process snapshot enumeration failed; installer descendants could not be fully observed.");
+         }
+ 
+         var childrenByParent = new Dictionary<int, List<(int Pid, string ExeName)>>();
+@@ -439,10 +439,10 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+         }
+ 
+         var queue = new Queue<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)>();
+-        var visitedPids = new HashSet<int>();
++        var visited = new HashSet<(int, long)>();
+         foreach (var r in roots)
+         {
+-            if (r.Pid > 0 && r.MinCreationTime100ns > 0 && visitedPids.Add(r.Pid))
++            if (r.Pid > 0 && r.MinCreationTime100ns > 0 && visited.Add((r.Pid, r.MinCreationTime100ns)))
+             {
+                 queue.Enqueue(r);
+             }
+@@ -458,10 +458,6 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+ 
+             foreach (var (childPid, exeName) in children)
+             {
+-                if (!visitedPids.Add(childPid))
+-                {
+-                    continue;
+-                }
+ 
+                 ChildProcessProbeResult probe = _childProbeOverride is not null
+                     ? _childProbeOverride(childPid)
+@@ -469,7 +465,9 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+ 
+                 if (!probe.Exists)
+                 {
+-                    // Child already disappeared before OpenProcess -> no longer running.
++                    // Its creation identity and children cannot now be verified.
++                    observationIncomplete = true;
++                    issues.Add($"Candidate descendant PID {childPid} disappeared during inspection.");
+                     continue;
+                 }
+ 
+@@ -484,11 +482,19 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+ 
+                 long childCreation100ns = probe.CreationTime100ns.Value;
+ 
++                if (childCreation100ns > snapshotStarted)
++                {
++                    observationIncomplete = true;
++                    issues.Add($"Candidate descendant PID {childPid} changed during enumeration.");
++                    continue;
++                }
++
+                 // Crucial PID-reuse guards:
+                 // 1) A genuine descendant cannot have been created BEFORE its parent.
+                 // 2) If parent PID was reused at parentMaxCreation100ns, any child created at/after that time belongs to the new unrelated process.
+                 if (childCreation100ns < parentMinCreation100ns
+-                    || (parentMaxCreation100ns.HasValue && childCreation100ns >= parentMaxCreation100ns.Value))
++                    || (parentMaxCreation100ns.HasValue && childCreation100ns >= parentMaxCreation100ns.Value)
++                    || !visited.Add((childPid, childCreation100ns)))
+                 {
+                     continue;
+                 }
+@@ -555,7 +561,10 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
+                 entry.dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>();
+             } while (Process32NextW(snapshot, ref entry));
+ 
+-            return new ProcessSnapshotReadResult(true, entries);
++            int endError = Marshal.GetLastWin32Error();
++            return endError == 18 // ERROR_NO_MORE_FILES
++                ? new ProcessSnapshotReadResult(true, entries)
++                : new ProcessSnapshotReadResult(false, entries, $"Process32NextW failed (Win32 error {endError}).");
+         }
+         finally
+         {
+diff --git a/src/Vergil.Infrastructure/Security/WinGetIdentityVerifier.cs b/src/Vergil.Infrastructure/Security/WinGetIdentityVerifier.cs
+index f26508d..6d89d3c 100644
+--- a/src/Vergil.Infrastructure/Security/WinGetIdentityVerifier.cs
++++ b/src/Vergil.Infrastructure/Security/WinGetIdentityVerifier.cs
+@@ -655,7 +655,16 @@ internal sealed class WindowsAuthenticodeSignatureVerifier : IWinGetSignatureVer
+ {
+     private static readonly Guid WinTrustActionGenericVerifyV2 = new("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+     private const uint CertERevoked = 0x800B010Cu;
+-    private const uint TrustECertRevoked = 0x800B010Cu;
++    private const uint CryptERevoked = 0x80092010u;
++
++    // Windows SDK winerror.h. Called only after baseline Authenticode validation succeeds.
++    internal static WinGetSignatureValidationStatus ClassifyCachedTrust(uint status) => status switch
++    {
++        0 => WinGetSignatureValidationStatus.ValidWithCachedRevocation,
++        0x80092013u or 0x80092012u or 0x800B010Eu => WinGetSignatureValidationStatus.ValidOfflineOnly,
++        CertERevoked or CryptERevoked => WinGetSignatureValidationStatus.Revoked,
++        _ => WinGetSignatureValidationStatus.InvalidOrUntrusted
++    };
+ 
+     public WinGetSignatureInspectionResult VerifyExecutableSignature(string executablePath)
+     {
+@@ -679,10 +688,11 @@ internal sealed class WindowsAuthenticodeSignatureVerifier : IWinGetSignatureVer
+ 
+             // 2. Cached local revocation check (never blocks on online network I/O, and explicitly distinguishes offline vs cached revocation).
+             uint cachedRevokeStatus = RunWinVerifyTrust(executablePath, checkCachedRevocation: true);
+-            if (cachedRevokeStatus is CertERevoked or TrustECertRevoked)
++            var sigStatus = ClassifyCachedTrust(cachedRevokeStatus);
++            if (sigStatus is WinGetSignatureValidationStatus.Revoked or WinGetSignatureValidationStatus.InvalidOrUntrusted)
+             {
+                 return new WinGetSignatureInspectionResult(
+-                    Status: WinGetSignatureValidationStatus.Revoked,
++                    Status: sigStatus,
+                     IsMicrosoftPublisherVerified: false,
+                     SignerCommonName: null,
+                     SignerOrganization: null,
+@@ -690,13 +700,9 @@ internal sealed class WindowsAuthenticodeSignatureVerifier : IWinGetSignatureVer
+                     IssuerCommonName: null,
+                     IssuerOrganization: null,
+                     RevocationCheckedOnline: false,
+-                    Detail: $"WinVerifyTrust reported certificate revocation (0x{cachedRevokeStatus:X8}).");
++                    Detail: $"WinVerifyTrust cached trust check failed (0x{cachedRevokeStatus:X8}).");
+             }
+ 
+-            WinGetSignatureValidationStatus sigStatus = cachedRevokeStatus == 0
+-                ? WinGetSignatureValidationStatus.ValidWithCachedRevocation
+-                : WinGetSignatureValidationStatus.ValidOfflineOnly;
+-
+             // 3. Extract signer certificate and validate structured X.500 RDN attributes (NO substring matching!).
+ #pragma warning disable SYSLIB0057 // X509CertificateLoader does not parse PE Authenticode signatures; WinVerifyTrust verified trust above.
+             using X509Certificate rawCert = X509Certificate.CreateFromSignedFile(executablePath);
+diff --git a/src/Vergil.Infrastructure/Security/WindowsDefenderMonitor.cs b/src/Vergil.Infrastructure/Security/WindowsDefenderMonitor.cs
+index 26d8dff..bbca96e 100644
+--- a/src/Vergil.Infrastructure/Security/WindowsDefenderMonitor.cs
++++ b/src/Vergil.Infrastructure/Security/WindowsDefenderMonitor.cs
+@@ -15,7 +15,8 @@ public sealed record DefenderWmiComputerStatusSnapshot(
+     string? SignatureVersion,
+     DateTimeOffset? SignatureLastUpdatedUtc,
+     DateTimeOffset? LastQuickScanUtc,
+-    DateTimeOffset? LastFullScanUtc);
++    DateTimeOffset? LastFullScanUtc,
++    DateTimeOffset? LastQuickScanStartedUtc = null);
+ 
+ public sealed record DefenderWmiQueryOutcome(
+     bool Succeeded,
+@@ -82,7 +83,7 @@ internal sealed class WindowsDefenderWmiDataSource : IDefenderWmiDataSource
+ 
+             using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(
+                 "SELECT AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, " +
+-                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
++                "AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated, QuickScanStartTime, QuickScanEndTime, FullScanEndTime, IsTamperProtected " +
+                 "FROM MSFT_MpComputerStatus"));
+ 
+             foreach (ManagementObject obj in searcher.Get().OfType<ManagementObject>())
+@@ -98,6 +99,7 @@ internal sealed class WindowsDefenderWmiDataSource : IDefenderWmiDataSource
+                         RunningMode: obj["AMRunningMode"]?.ToString()?.Trim(),
+                         SignatureVersion: obj["AntivirusSignatureVersion"]?.ToString()?.Trim(),
+                         SignatureLastUpdatedUtc: ParseCimDate(obj["AntivirusSignatureLastUpdated"]?.ToString()),
++                        LastQuickScanStartedUtc: ParseCimDate(obj["QuickScanStartTime"]?.ToString()),
+                         LastQuickScanUtc: ParseCimDate(obj["QuickScanEndTime"]?.ToString()),
+                         LastFullScanUtc: ParseCimDate(obj["FullScanEndTime"]?.ToString()));
+                     return new DefenderWmiQueryOutcome(true, false, snapshot);
+@@ -269,6 +271,7 @@ public sealed class WindowsDefenderMonitor : IDefenderStatusProvider
+                 TamperProtected: snap.TamperProtected,
+                 SignatureVersion: string.IsNullOrWhiteSpace(snap.SignatureVersion) ? null : snap.SignatureVersion,
+                 SignatureLastUpdatedUtc: snap.SignatureLastUpdatedUtc,
++                LastQuickScanStartedUtc: snap.LastQuickScanStartedUtc,
+                 LastQuickScanUtc: snap.LastQuickScanUtc,
+                 LastFullScanUtc: snap.LastFullScanUtc,
+                 RegisteredProducts: registered,
+@@ -289,7 +292,12 @@ public sealed class WindowsDefenderMonitor : IDefenderStatusProvider
+                 DefenderStatus? elevated = _modeController?.TryQueryElevatedDefenderStatus();
+                 if (elevated is not null)
+                 {
+-                    return elevated;
++                    if (!scOutcome.Succeeded) return elevated;
++                    var products = registered.Concat(elevated.RegisteredProducts).Distinct().ToArray();
++                    var (state, summary) = DefenderStatus.ClassifyState(elevated.ServiceEnabled, elevated.AntivirusEnabled,
++                        elevated.RealTimeProtectionEnabled, elevated.RunningMode, products, true, elevated.DefenderProviderQuerySucceeded);
++                    return elevated with { ProtectionState = state, Summary = summary, RegisteredProducts = products,
++                        SecurityCenterQuerySucceeded = true, DataSource = elevated.DataSource + " + standard-user SecurityCenter2" };
+                 }
+             }
+             catch
+diff --git a/src/Vergil.Launcher/LauncherSecurity.cpp b/src/Vergil.Launcher/LauncherSecurity.cpp
+index 4bef3f6..5d39fde 100644
+--- a/src/Vergil.Launcher/LauncherSecurity.cpp
++++ b/src/Vergil.Launcher/LauncherSecurity.cpp
+@@ -224,7 +224,9 @@ namespace vergil::launcher
+             return scope == L"readonly"
+                 || scope == L"maint-dism-cleanup"
+                 || scope == L"maint-dism-restore"
+-                || scope == L"maint-sfc-scannow";
++                || scope == L"maint-sfc-scannow"
++                || scope == L"defender-quick-scan"
++                || scope == L"defender-signature-update";
+         }
+ 
+         bool VerifyRecursiveSubtreeDeployment(const std::wstring& rootDir, std::wstring& error)
+diff --git a/src/Vergil.Launcher/LauncherTests.cpp b/src/Vergil.Launcher/LauncherTests.cpp
+index 54bd862..b63eb7f 100644
+--- a/src/Vergil.Launcher/LauncherTests.cpp
++++ b/src/Vergil.Launcher/LauncherTests.cpp
+@@ -225,6 +225,13 @@ namespace
+         Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validMaintArgv, worker, out, err),
+             "Valid scoped maintenance argument maint-sfc-scannow accepted");
+ 
++        for (const wchar_t* scope : { L"defender-quick-scan", L"defender-signature-update" })
++        {
++            validMaintArgv[12] = scope;
++            Expect(vergil::launcher::ValidateAndFormatWorkerArguments(13, validMaintArgv, worker, out, err),
++                "Operation-specific Defender scope accepted");
++        }
++
+         // Reject invalid scope
+         const wchar_t* badScopeArgv[] = {
+             L"Vergil.Launcher.exe",
+@@ -844,8 +851,15 @@ namespace
+     }
+ }
+ 
+-int main()
++int main(int argc, char** argv)
+ {
++    if (argc == 2 && std::string(argv[1]) == "--scope-and-containment")
++    {
++        TestArgumentAndScopeValidation();
++        TestV15FailClosedProcessContainment();
++        std::printf("Scope and containment: %d passed, %d failed.\n", g_passed, g_failures);
++        return g_failures == 0 ? 0 : 1;
++    }
+     TestFixedExecutableSelection();
+     TestCleanChildEnvironment();
+     TestArgumentAndScopeValidation();
+diff --git a/src/vergil-ui/src/i18n/domainLocalizer.ts b/src/vergil-ui/src/i18n/domainLocalizer.ts
+index aa13d7d..b6a7002 100644
+--- a/src/vergil-ui/src/i18n/domainLocalizer.ts
++++ b/src/vergil-ui/src/i18n/domainLocalizer.ts
+@@ -515,6 +515,10 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
+         `Svuotamento del Cestino annullato nella finestra di conferma nativa di Windows Shell (HRESULT ${hr}).` +
+         (count ? ` L'osservazione post-operazione mostra attualmente ${count} elemento/i nel Cestino.` : '')
+     ],
++    [
++      /^Windows Shell returned S_FALSE\. Post-operation inspection (?:observed ([\d,.]+) remaining item\(s\)|was unavailable)\. The deletion outcome is unconfirmed\.$/i,
++      (_, count) => `Windows Shell ha restituito S_FALSE. ${count ? `Elementi residui osservati: ${count}.` : 'Verifica successiva non disponibile.'} Esito dello svuotamento non confermato.`
++    ],
+     [
+       /^Windows Shell returned S_OK, but post-operation inspection still observed ([\d,.]+) item\(s\) in the Recycle Bin\. The native confirmation dialog may have been declined, emptying may have been partial, or new items may have been recycled concurrently\.$/i,
+       (_, count) =>
+diff --git a/src/vergil-ui/src/i18n/translations.ts b/src/vergil-ui/src/i18n/translations.ts
+index c11a426..d1773df 100644
+--- a/src/vergil-ui/src/i18n/translations.ts
++++ b/src/vergil-ui/src/i18n/translations.ts
+@@ -782,10 +782,10 @@ export const EN_TRANSLATIONS = {
+   'security.defender.networkDisclosureLabel': 'Network disclosure:',
+   'security.defender.networkDisclosureBody': 'Contacts Microsoft security intelligence distribution servers to fetch the latest definitions. VERGIL never transmits telemetry or activity logs externally.',
+   'security.defender.sigPrivilegeLabel': 'Privilege:',
+-  'security.defender.sigPrivilegeBody': 'Runs fixed Update-MpSignature as standard user only (elevated Defender fallback is withheld pending command-provider verification). Never modifies Defender configuration or exclusions.',
++  'security.defender.sigPrivilegeBody': 'Checks for security intelligence updates as standard user. If access is denied, the desktop can request approval and UAC for this operation.',
+   'security.defender.remediationLabel': 'Remediation disclosure:',
+   'security.defender.remediationBody': 'Microsoft Defender Quick Scan inspects common system locations and may quarantine or remediate detected threats automatically according to your existing Windows antivirus policies.',
+-  'security.defender.scanPrivilegeBody': 'Runs fixed Start-MpScan -ScanType QuickScan as standard user only (elevated Defender fallback is withheld pending command-provider verification). Never alters Defender settings or third-party antivirus configuration.',
++  'security.defender.scanPrivilegeBody': 'Runs a Quick Scan as standard user. If access is denied, the desktop can request approval and UAC for this operation.',
+   'security.defender.registeredProducts': 'Registered Windows Security Center Antivirus Products',
+   'security.defender.colProduct': 'Product',
+   'security.defender.colState': 'State',
+@@ -1614,10 +1614,10 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'security.defender.networkDisclosureLabel': 'Informativa di rete:',
+   'security.defender.networkDisclosureBody': 'Contatta i server di distribuzione delle definizioni Microsoft per scaricare gli ultimi aggiornamenti. VERGIL non trasmette mai telemetria o registri attività all\'esterno.',
+   'security.defender.sigPrivilegeLabel': 'Privilegi:',
+-  'security.defender.sigPrivilegeBody': 'Esegue il comando fisso Update-MpSignature solo come utente standard (il fallback elevato di Defender è sospeso in attesa della verifica del provider). Non modifica mai la configurazione o le esclusioni di Defender.',
++  'security.defender.sigPrivilegeBody': 'Verifica gli aggiornamenti delle definizioni come utente standard. Se l’accesso è negato, VERGIL può richiedere conferma e autorizzazione UAC per questa operazione.',
+   'security.defender.remediationLabel': 'Informativa sulla correzione:',
+   'security.defender.remediationBody': 'La scansione rapida di Microsoft Defender esamina le posizioni comuni del sistema e può mettere in quarantena o rimuovere automaticamente le minacce rilevate secondo i criteri antivirus Windows configurati.',
+-  'security.defender.scanPrivilegeBody': 'Esegue il comando fisso Start-MpScan -ScanType QuickScan solo come utente standard (il fallback elevato di Defender è sospeso in attesa della verifica del provider). Non modifica mai le impostazioni di Defender o di antivirus di terze parti.',
++  'security.defender.scanPrivilegeBody': 'Avvia una scansione rapida come utente standard. Se l’accesso è negato, VERGIL può richiedere conferma e autorizzazione UAC per questa operazione.',
+   'security.defender.registeredProducts': 'Prodotti antivirus registrati nel Centro sicurezza Windows',
+   'security.defender.colProduct': 'Prodotto',
+   'security.defender.colState': 'Stato',
+diff --git a/src/vergil-ui/src/pages/SecurityPage.tsx b/src/vergil-ui/src/pages/SecurityPage.tsx
+index 73f5073..0175076 100644
+--- a/src/vergil-ui/src/pages/SecurityPage.tsx
++++ b/src/vergil-ui/src/pages/SecurityPage.tsx
+@@ -17,6 +17,7 @@ import type {
+   SecurityOperationStatus,
+   WinGetAvailableUpdate
+ } from '../types/telemetry';
++import { candidateKey, selectedUpdates } from '../utils/winGetSelection';
+ import { PageHeader } from '../components/PageHeader';
+ import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
+ import { useI18n } from '../i18n/I18nContext';
+@@ -114,7 +115,7 @@ export function SecurityPage({
+   const [defenderConfirmed, setDefenderConfirmed] = useState(false);
+ 
+   // Explicit WinGet package selection & confirmation state (zero preselected!)
+-  const [selectedPkgIds, setSelectedPkgIds] = useState<string[]>([]);
++  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+   const [reviewingWinGet, setReviewingWinGet] = useState(false);
+   const [winGetConfirmed, setWinGetConfirmed] = useState(false);
+   const [recoveringOpId, setRecoveringOpId] = useState<string | null>(null);
+@@ -266,8 +267,8 @@ export function SecurityPage({
+   };
+ 
+   const selectedPackages: WinGetAvailableUpdate[] = useMemo(
+-    () => selectableUpdates.filter((u) => selectedPkgIds.includes(u.packageId)),
+-    [selectableUpdates, selectedPkgIds]
++    () => selectedUpdates(selectableUpdates, selectedKeys),
++    [selectableUpdates, selectedKeys]
+   );
+ 
+   const handleDiscoverUpdates = async () => {
+@@ -275,7 +276,7 @@ export function SecurityPage({
+     setDiscovering(true);
+     setBanner(null);
+     setWinGetInlineFeedback(null);
+-    setSelectedPkgIds([]);
++    setSelectedKeys([]);
+     setReviewingWinGet(false);
+     setWinGetConfirmed(false);
+     try {
+@@ -295,13 +296,13 @@ export function SecurityPage({
+     }
+   };
+ 
+-  const togglePackage = (packageId: string) => {
++  const togglePackage = (key: string) => {
+     if (isRunning) return;
+     setWinGetConfirmed(false);
+     setWinGetInlineFeedback(null);
+-    setSelectedPkgIds((prev) => {
+-      if (prev.includes(packageId)) {
+-        return prev.filter((id) => id !== packageId);
++    setSelectedKeys((prev) => {
++      if (prev.includes(key)) {
++        return prev.filter((id) => id !== key);
+       }
+       if (prev.length >= MAX_WINGET_BATCH) {
+         const msg = t('security.winget.batchLimit', { max: MAX_WINGET_BATCH });
+@@ -309,7 +310,7 @@ export function SecurityPage({
+         setWinGetInlineFeedback({ text: msg, tone: 'warning' });
+         return prev;
+       }
+-      return [...prev, packageId];
++      return [...prev, key];
+     });
+   };
+ 
+@@ -317,8 +318,8 @@ export function SecurityPage({
+     if (isRunning) return;
+     setWinGetConfirmed(false);
+     setWinGetInlineFeedback(null);
+-    const capped = selectableUpdates.slice(0, MAX_WINGET_BATCH).map((u) => u.packageId);
+-    setSelectedPkgIds(capped);
++    const capped = selectableUpdates.slice(0, MAX_WINGET_BATCH).map(candidateKey);
++    setSelectedKeys(capped);
+     if (selectableUpdates.length > MAX_WINGET_BATCH) {
+       const msg = t('security.winget.batchCapped', { max: MAX_WINGET_BATCH });
+       setBanner({ text: msg, tone: 'accent' });
+@@ -367,7 +368,7 @@ export function SecurityPage({
+         wasRunningRef.current = true;
+         setReviewingWinGet(false);
+         setWinGetConfirmed(false);
+-        setSelectedPkgIds([]);
++        setSelectedKeys([]);
+         setBanner({ text: localizedMsg, tone: 'accent' });
+         setWinGetInlineFeedback({ text: localizedMsg, tone: 'accent' });
+         await refreshSecState();
+@@ -815,14 +816,14 @@ export function SecurityPage({
+                   type="button"
+                   className="vergil-btn vergil-btn-secondary"
+                   style={{ height: '28px', fontSize: '12px' }}
+-                  disabled={selectedPkgIds.length === 0 || isRunning}
++                  disabled={selectedKeys.length === 0 || isRunning}
+                   onClick={() => {
+-                    setSelectedPkgIds([]);
++                    setSelectedKeys([]);
+                     setReviewingWinGet(false);
+                     setWinGetConfirmed(false);
+                   }}
+                 >
+-                  {t('common.clear')} ({selectedPkgIds.length})
++                  {t('common.clear')} ({selectedKeys.length})
+                 </button>
+                 <button
+                   type="button"
+@@ -1082,7 +1083,7 @@ export function SecurityPage({
+                 </thead>
+                 <tbody>
+                   {selectedPackages.map((p) => (
+-                    <tr key={p.packageId}>
++                    <tr key={candidateKey(p)}>
+                       <td style={{ fontWeight: 500 }}>{p.name}</td>
+                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>{p.packageId}</td>
+                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>
+@@ -1167,13 +1168,13 @@ export function SecurityPage({
+                 </tr>
+               ) : (
+                 updates.map((u) => {
+-                  const checked = selectedPkgIds.includes(u.packageId);
++                  const checked = selectedKeys.includes(candidateKey(u));
+                   const manualCmd = !u.isAmbiguous
+                     ? `winget upgrade --id ${u.packageId} --exact --source ${u.source} --version ${u.availableVersion}`
+                     : '';
+                   return (
+                     <tr
+-                      key={`${u.packageId}-${u.source}`}
++                      key={candidateKey(u)}
+                       style={{ opacity: u.isAmbiguous ? 0.65 : 1 }}
+                     >
+                       {!winGetDirectWithheld && (
+@@ -1183,7 +1184,7 @@ export function SecurityPage({
+                             checked={checked}
+                             disabled={isRunning || u.isAmbiguous}
+                             title={u.ambiguityReason ? localizeRuntimeText(language, u.ambiguityReason) : `${t('security.winget.colSelect')} ${u.packageId}`}
+-                            onChange={() => togglePackage(u.packageId)}
++                            onChange={() => togglePackage(candidateKey(u))}
+                           />
+                         </td>
+                       )}
+diff --git a/src/vergil-ui/src/utils/winGetSelection.ts b/src/vergil-ui/src/utils/winGetSelection.ts
+new file mode 100644
+index 0000000..ad0dc03
+--- /dev/null
++++ b/src/vergil-ui/src/utils/winGetSelection.ts
+@@ -0,0 +1,9 @@
++import type { WinGetAvailableUpdate } from '../types/telemetry';
++
++export function candidateKey(update: Pick<WinGetAvailableUpdate, 'packageId' | 'source' | 'availableVersion'>): string {
++  return JSON.stringify([update.packageId.toLowerCase(), update.source.toLowerCase(), update.availableVersion]);
++}
++
++export function selectedUpdates(updates: WinGetAvailableUpdate[], keys: string[]): WinGetAvailableUpdate[] {
++  return updates.filter(update => keys.includes(candidateKey(update)));
++}
+diff --git a/src/vergil-ui/tests/recycleBinLocalization011F.test.ts b/src/vergil-ui/tests/recycleBinLocalization011F.test.ts
+index cf30812..c5db8a1 100644
+--- a/src/vergil-ui/tests/recycleBinLocalization011F.test.ts
++++ b/src/vergil-ui/tests/recycleBinLocalization011F.test.ts
+@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
+ import { localizeRuntimeText } from '../src/i18n/domainLocalizer.ts';
+ 
+ describe('Task 011F — Recycle Bin Outcome Runtime Localization (EN/IT)', () => {
++  it('preserves the unconfirmed S_FALSE disposition and observed count', () => {
++    const message = 'Windows Shell returned S_FALSE. Post-operation inspection observed 0 remaining item(s). The deletion outcome is unconfirmed.';
++    assert.match(localizeRuntimeText('it', message), /S_FALSE.*0.*non confermato/);
++  });
++
+   it('localizes E_UNEXPECTED + verified empty post-observation without claiming already empty or deletion', () => {
+     const en =
+       'Windows Shell returned E_UNEXPECTED (HRESULT 0x8000FFFF) while emptying the Recycle Bin. Independent post-operation inspection observed 0 remaining items, which reflects only the state after execution and does not prove that the Recycle Bin was already empty beforehand or that items were deleted.';
+diff --git a/src/vergil-ui/tests/winGetSelection.test.ts b/src/vergil-ui/tests/winGetSelection.test.ts
+new file mode 100644
+index 0000000..8617c7c
+--- /dev/null
++++ b/src/vergil-ui/tests/winGetSelection.test.ts
+@@ -0,0 +1,9 @@
++import { it } from 'node:test';
++import assert from 'node:assert/strict';
++import { candidateKey, selectedUpdates } from '../src/utils/winGetSelection.ts';
++
++it('selects only the reviewed source and target version', () => {
++  const first = { packageId: 'Vendor.App', name: 'App', availableVersion: '2', installedVersion: '1', source: 'winget', isAmbiguous: false };
++  const rows = [first, { ...first, source: 'msstore' }, { ...first, availableVersion: '3' }];
++  for (const row of rows) assert.deepEqual(selectedUpdates(rows, [candidateKey(row)]), [row]);
++});
+diff --git a/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs b/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
+index 84b35bb..41965a6 100644
+--- a/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
++++ b/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
+@@ -22,7 +22,7 @@ namespace Vergil.Tests;
+ /// <summary>
+ /// Targeted regression suite for Task 011C-R3 — Interrupted Update Recovery.
+ /// Uses isolated temporary SQLite databases, injected process/boot-session/confirmation providers,
+-/// and inert ping.exe processes. Performs zero real software updates, forced process terminations,
++/// and inert findstr.exe processes. Performs zero real software updates, forced process terminations,
+ /// or system reboots.
+ /// </summary>
+ public sealed class InterruptedUpdateRecovery011CR3Tests
+@@ -153,7 +153,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+     }
+ 
+     // =========================================================================
+-    // 2 & 13. Recovery rejected while original WinGet process (inert ping.exe) is active;
++    // 2 & 13. Recovery rejected while original WinGet process (inert findstr.exe) is active;
+     //         process is NEVER forcibly terminated.
+     // =========================================================================
+ 
+@@ -164,7 +164,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+         Process? inertRoot = null;
+         try
+         {
+-            inertRoot = StartInertPingProcess();
++            inertRoot = StartInertInputReader();
+             var realInspector = new WindowsUpdateProcessInspector();
+             long creation100ns = inertRoot.StartTime.ToFileTimeUtc();
+             DateTimeOffset creationUtc = DateTimeOffset.FromFileTime(creation100ns).ToUniversalTime();
+@@ -178,7 +178,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+                 processId: inertRoot.Id,
+                 creation100ns: creation100ns,
+                 bootId: 100,
+-                expectedExecutablePath: Path.Combine(Environment.SystemDirectory, "ping.exe"));
++                expectedExecutablePath: Path.Combine(Environment.SystemDirectory, "findstr.exe"));
+             Assert.True(store.SaveSoftwareUpdateOperationDurable(unresolved).Succeeded);
+ 
+             var authorizer = new RecordingMutationAuthorizer(approveRecovery: true);
+@@ -209,7 +209,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+     }
+ 
+     // =========================================================================
+-    // 3 & 13. Recovery rejected while tracked installer descendant (inert ping.exe) is active;
++    // 3 & 13. Recovery rejected while tracked installer descendant (inert findstr.exe) is active;
+     //         descendant is NEVER forcibly terminated.
+     // =========================================================================
+ 
+@@ -220,7 +220,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+         Process? inertChild = null;
+         try
+         {
+-            inertChild = StartInertPingProcess();
++            inertChild = StartInertInputReader();
+             var realInspector = new WindowsUpdateProcessInspector();
+             long childCreation100ns = inertChild.StartTime.ToFileTimeUtc();
+             DateTimeOffset childCreationUtc = DateTimeOffset.FromFileTime(childCreation100ns).ToUniversalTime();
+@@ -228,8 +228,8 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+             var trackedChild = new TrackedUpdateProcessIdentity(
+                 ProcessId: inertChild.Id,
+                 CreationTime100ns: childCreation100ns,
+-                ExecutableName: "ping.exe",
+-                ImagePath: Path.Combine(Environment.SystemDirectory, "ping.exe"));
++                ExecutableName: "findstr.exe",
++                ImagePath: Path.Combine(Environment.SystemDirectory, "findstr.exe"));
+ 
+             using var store = new SqlitePersistenceStore(dbPath);
+             var unresolved = CreateUnresolvedRecord(
+@@ -988,20 +988,19 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+         Assert.Equal(1, cmd.ExecuteNonQuery());
+     }
+ 
+-    private static Process StartInertPingProcess()
++    private static Process StartInertInputReader()
+     {
+         var psi = new ProcessStartInfo
+         {
+-            FileName = Path.Combine(Environment.SystemDirectory, "ping.exe"),
++            FileName = Path.Combine(Environment.SystemDirectory, "findstr.exe"),
+             UseShellExecute = false,
+             CreateNoWindow = true,
++            RedirectStandardInput = true,
+             RedirectStandardOutput = true,
+             RedirectStandardError = true
+         };
+-        psi.ArgumentList.Add("-n");
+-        psi.ArgumentList.Add("15");
+-        psi.ArgumentList.Add("127.0.0.1");
+-        Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start inert ping.exe.");
++        psi.ArgumentList.Add("fixture"); // Wait for input until the fixture releases the pipe.
++        Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start inert findstr.exe.");
+         return proc;
+     }
+ 
+diff --git a/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs b/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
+index 1b329cb..653c9e6 100644
+--- a/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
++++ b/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
+@@ -200,9 +200,8 @@ public sealed class MaintenanceAndUpdates011CTests
+     }
+ 
+     [Theory]
+-    [InlineData(WindowsRecycleBinProvider.HResultErrorCancelled)]
+-    [InlineData(WindowsRecycleBinProvider.HResultCopyEngineUserCancelled)]
+-    [InlineData(WindowsRecycleBinProvider.HResultFalse)]
++    [InlineData(unchecked((int)0x800704C7))]
++    [InlineData(unchecked((int)0x80270000))]
+     public async Task V07_RecycleBin_NativeCancellation_NeverReportsCompleted_AndPreservesLiveItems(int cancelHResult)
+     {
+         long liveItems = 4;
+@@ -232,6 +231,18 @@ public sealed class MaintenanceAndUpdates011CTests
+         Assert.Equal(4, liveItems);
+     }
+ 
++    [Theory]
++    [InlineData(0L)]
++    [InlineData(4L)]
++    [InlineData(null)]
++    public void V07_RecycleBin_SFalsePreservesObservedState(long? after)
++    {
++        var result = WindowsRecycleBinProvider.ClassifyShellOutcome(1, 0, after.HasValue, after, null, after.HasValue ? 0 : -1);
++        Assert.Equal(RecycleBinEmptyDisposition.IndeterminateOrPartial, result.Disposition);
++        Assert.Equal(after, result.PostItemCount);
++        Assert.Contains(after.HasValue ? $"{after} remaining" : "unavailable", result.Message);
++    }
++
+     [Fact]
+     public async Task V07_RecycleBin_IndeterminatePartialFailureAndAlreadyEmptyOutcomes_ClassifiedAccurately()
+     {
+@@ -657,6 +668,49 @@ public sealed class MaintenanceAndUpdates011CTests
+     // V-10 — WinGet Timeout & Durable Update Reconciliation
+     // =========================================================================
+ 
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public async Task InterruptedTracking_IsDurableBeforeRunnerReturns(bool incomplete)
++    {
++        string dbPath = CreateTempDbPath("incremental.db");
++        try
++        {
++            using var store = new SqlitePersistenceStore(dbPath);
++            var child = new TrackedUpdateProcessIdentity(41002, 133000000000001000L, "fixture.exe");
++            DurableSoftwareUpdateOperationRecord? duringRun = null;
++            bool recoveryEligible = true;
++            var runner = new ConfigurableWinGetRunner
++            {
++                NextUpgradeOutcome = _ => new(true, 0, "Successfully installed", "", ProcessId: 41001,
++                    ProcessCreationTime100ns: 133000000000000000L, ActiveDescendants: [child]),
++                DuringTracking = observe =>
++                {
++                    observe([child], incomplete);
++                    using var reopened = new SqlitePersistenceStore(dbPath);
++                    duringRun = reopened.QueryUnresolvedSoftwareUpdateOperations().Single();
++                    // Simulate reopening the interrupted row independently of the active desktop.
++                    using var recovered = new SecurityUpdateService(new ActiveDefenderStub(), new InertElevatedClient(),
++                        persistenceStore: reopened, commandRunner: new ConfigurableWinGetRunner(),
++                        processInspector: new StubProcessInspector());
++                    recoveryEligible = recovered.GetUnresolvedSoftwareUpdateOperations().Single().RecoveryEligible;
++                }
++            };
++            using var service = new SecurityUpdateService(new ActiveDefenderStub(), new InertElevatedClient(),
++                persistenceStore: store, commandRunner: runner);
++            Assert.True(service.DiscoverWinGetUpdates().Succeeded);
++            Assert.True(service.StartWinGetUpdates([new("Contoso.AppA", "winget", "2.0.0"), new("Contoso.AppB", "winget", "3.0.0")], true).Started);
++            await WaitForSecurityIdleAsync(service);
++            Assert.NotNull(duringRun);
++            Assert.Equal(SoftwareUpdateReconciliationState.Running, duringRun.ReconciliationState);
++            Assert.Equal(child, Assert.Single(duringRun.DescendantProcesses));
++            Assert.Equal(incomplete, duringRun.ProcessTreeObservationIncomplete);
++            Assert.False(recoveryEligible);
++            Assert.Equal(1, runner.UpgradeInvocationCount);
++        }
++        finally { CleanupDbPath(dbPath); }
++    }
++
+     [Fact]
+     public async Task V10_WinGet_ConfirmedLaunchFailure_AndSuccessfulExecution_WithFreshVersionObservation()
+     {
+@@ -699,6 +753,16 @@ public sealed class MaintenanceAndUpdates011CTests
+             Assert.Equal(SecurityOperationStatus.Completed, okRes.Status);
+             Assert.Equal(SoftwareUpdateReconciliationState.Completed, okRes.ReconciliationState);
+             Assert.Equal("2.0.0", okRes.InstalledVersionAfter);
++
++            runner.NextUpgradeOutcome = _ => new CommandExecutionOutput(true, unchecked((int)0x8A15010A),
++                "Restart required", "", ProcessId: 12345, ProcessCreationTime100ns: 133000000000000000L);
++            Assert.True(service.StartWinGetUpdates([new WinGetSelectedPackageRequest("Contoso.AppA", "winget", "2.0.0")], confirmed: true).Started);
++            await WaitForSecurityIdleAsync(service);
++            var blocked = store.QueryRecentSoftwareUpdateOperations().First();
++            Assert.True(blocked.RestartRequired);
++            Assert.Equal(SoftwareUpdateReconciliationState.Failed, blocked.ReconciliationState);
++            Assert.Contains("0 succeeded", service.GetStateSnapshot().Progress.StatusMessage);
++            Assert.Contains("1 failed", service.GetStateSnapshot().Progress.StatusMessage);
+             Assert.Empty(service.GetUnresolvedSoftwareUpdateOperations());
+             Assert.Empty(store.QueryUnresolvedSoftwareUpdateOperations());
+         }
+@@ -1188,7 +1252,7 @@ public sealed class MaintenanceAndUpdates011CTests
+     }
+ 
+     [Fact]
+-    public async Task V10_SqliteV6ToV7Migration_IsNonDestructive_AndClearActivityAndRetentionPreserveUnresolvedUpdates()
++    public async Task V10_SqliteV6ToV8Migration_IsNonDestructive_AndClearActivityAndRetentionPreserveUnresolvedUpdates()
+     {
+         string dbPath = CreateTempDbPath("v10-v6-to-v7.db");
+         try
+@@ -1226,10 +1290,10 @@ public sealed class MaintenanceAndUpdates011CTests
+                 ins.ExecuteNonQuery();
+             }
+ 
+-            // Open with SqlitePersistenceStore -> non-destructive migration v6 -> v7!
++            // Migrate through both the recovery and maintenance-metric schemas.
+             using var store = new SqlitePersistenceStore(dbPath);
+             Assert.True(store.IsHealthy, store.LastError);
+-            Assert.Equal(7, store.GetStorageStatistics().SchemaVersion);
++            Assert.Equal(8, store.GetStorageStatistics().SchemaVersion);
+             Assert.Equal(1, store.QueryActivityEvents(new ActivityLogQuery(Keyword: "Legacy V6 Event", Range: "24h")).TotalCount);
+ 
+             // Persist an old UNRESOLVED update safety record AND an old RESOLVED update record.
+@@ -1458,7 +1522,7 @@ public sealed class MaintenanceAndUpdates011CTests
+         Assert.False(contradictIdIsDef);
+         Assert.Equal(SecurityProductIdentityKind.Unknown, contradictIdKind);
+ 
+-        // 2. Defender active with consistent evidence -> Active & actions enabled (elevated fallback remains withheld!)
++        // 2. Defender active with consistent evidence -> Active and actions enabled.
+         var (sActive, _) = DefenderStatus.ClassifyState(true, true, true, "Normal", [verifiedDefenderProduct], securityCenterQuerySucceeded: true);
+         Assert.Equal(DefenderProtectionState.Active, sActive);
+ 
+@@ -1467,6 +1531,15 @@ public sealed class MaintenanceAndUpdates011CTests
+         Assert.Equal(DefenderProtectionState.Passive, sPassive);
+ 
+         // 4. Active third-party antivirus (Defender inactive) -> ReplacedByThirdParty
++        var (missing, missingSummary) = DefenderStatus.ClassifyState(null, null, null, null, [thirdPartyProduct],
++            securityCenterQuerySucceeded: true, defenderProviderQuerySucceeded: false);
++        Assert.Equal(DefenderProtectionState.UnknownOrContradictory, missing);
++        Assert.Contains("third-party", missingSummary);
++        Assert.Equal(DefenderProtectionState.UnknownOrContradictory,
++            DefenderStatus.ClassifyState(false, false, false, "Not running", [verifiedDefenderProduct]).State);
++        Assert.Equal(DefenderProtectionState.UnknownOrContradictory,
++            DefenderStatus.ClassifyState(true, true, true, "Normal",
++                [verifiedDefenderProduct, verifiedDefenderProduct with { IsEnabled = false }]).State);
+         var (sThirdParty, _) = DefenderStatus.ClassifyState(false, false, false, "Not running", [verifiedDefenderProduct with { IsEnabled = false }, thirdPartyProduct], securityCenterQuerySucceeded: true);
+         Assert.Equal(DefenderProtectionState.ReplacedByThirdParty, sThirdParty);
+ 
+@@ -1509,6 +1582,18 @@ public sealed class MaintenanceAndUpdates011CTests
+         Assert.False(exAvail.CanRunQuickScan);
+         Assert.False(exAvail.ElevatedFallbackAvailable);
+ 
++        throwingSource.ThrowOnSecurityCenter = false;
++        throwingSource.ThrowOnDefender = false;
++        throwingSource.SecurityCenterOutcome = new(true, [thirdPartyProduct]);
++        var missingWithRegistration = monitor.GetDefenderStatus();
++        Assert.Equal(DefenderProtectionState.UnknownOrContradictory, missingWithRegistration.ProtectionState);
++        Assert.Null(missingWithRegistration.RealTimeProtectionEnabled);
++        Assert.False(missingWithRegistration.DefenderProviderQuerySucceeded);
++        Assert.Equal(thirdPartyProduct, Assert.Single(missingWithRegistration.RegisteredProducts));
++        throwingSource.SecurityCenterOutcome = new(true, [verifiedDefenderProduct]);
++        throwingSource.DefenderOutcome = new(true, false, new(true, true, true, true, true, "Normal", "1.0", null, null, null));
++        Assert.True(SecurityUpdateValidator.EvaluateDefenderAvailability(monitor.GetDefenderStatus()).CanRunQuickScan);
++
+         // Contradictory live monitor via SecurityUpdateService -> refuses StartDefenderAction!
+         var contradictSource = new FakeDefenderWmiSource
+         {
+@@ -1932,6 +2017,7 @@ public sealed class MaintenanceAndUpdates011CTests
+     {
+         private int _upgradeCalls;
+         public int UpgradeInvocationCount => Volatile.Read(ref _upgradeCalls);
++        public Action<Action<IReadOnlyList<TrackedUpdateProcessIdentity>, bool>>? DuringTracking { get; set; }
+         public Func<IReadOnlyList<string>, CommandExecutionOutput>? NextUpgradeOutcome { get; set; }
+ 
+         public string? ResolveWinGetExecutable() => @"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.29.380.0_x64__8wekyb3d8bbwe\winget.exe";
+@@ -1944,7 +2030,11 @@ public sealed class MaintenanceAndUpdates011CTests
+             string executablePath,
+             IReadOnlyList<string> arguments,
+             TimeSpan timeout,
+-            Action<int, long, DateTimeOffset>? onProcessStarted = null)
++            Action<int, long, DateTimeOffset>? onProcessStarted = null) =>
++            RunProcessWithTracking(executablePath, arguments, timeout, onProcessStarted, null);
++
++        public CommandExecutionOutput RunProcessWithTracking(string executablePath, IReadOnlyList<string> arguments, TimeSpan timeout,
++            Action<int, long, DateTimeOffset>? onProcessStarted, Action<IReadOnlyList<TrackedUpdateProcessIdentity>, bool>? onProcessObservation)
+         {
+             if (arguments.Count >= 2 && arguments[0] == "upgrade" && arguments[1] == "--disable-interactivity")
+             {
+@@ -1966,6 +2056,7 @@ public sealed class MaintenanceAndUpdates011CTests
+                 if (res.Started && res.ProcessId.HasValue && res.ProcessCreationTime100ns.HasValue)
+                 {
+                     onProcessStarted?.Invoke(res.ProcessId.Value, res.ProcessCreationTime100ns.Value, DateTimeOffset.UtcNow);
++                    if (onProcessObservation != null) DuringTracking?.Invoke(onProcessObservation);
+                 }
+                 return res;
+             }
+diff --git a/tests/Vergil.Tests/MaintenanceSafety011CR1Tests.cs b/tests/Vergil.Tests/MaintenanceSafety011CR1Tests.cs
+index b7b3edc..4a88eb9 100644
+--- a/tests/Vergil.Tests/MaintenanceSafety011CR1Tests.cs
++++ b/tests/Vergil.Tests/MaintenanceSafety011CR1Tests.cs
+@@ -256,6 +256,25 @@ public sealed class MaintenanceSafety011CR1Tests
+     // R-011C-02 — Insufficient WinGet Terminal Evidence & Withholding
+     // =========================================================================
+ 
++    [Theory]
++    [InlineData(false, false)]
++    [InlineData(true, false)]
++    [InlineData(false, true)]
++    public void HistoricalBootstrapper_RetainsSurvivingTree(bool reused, bool partial)
++    {
++        var inspector = new WindowsUpdateProcessInspector(
++            () => new(!partial, [new(30, 20, "setup"), new(40, 30, "worker"), new(50, 20, "later")], partial ? "Enumeration failed" : null),
++            pid => new(true, true, true, pid * 10, null),
++            (pid, _, _) => pid == 20 && reused
++                ? new(UpdateProcessInspectionStatus.PidReusedByDifferentProcess, 450, null, "Reused")
++                : new(UpdateProcessInspectionStatus.ProcessNotFound, null, null, "Exited"));
++        var result = inspector.InspectProcessTree(10, 100, null, [new(20, 200, "bootstrap")]);
++        Assert.Contains(result.ActiveDescendants!, p => p.ProcessId == 30);
++        Assert.Contains(result.ActiveDescendants!, p => p.ProcessId == 40);
++        Assert.Equal(!reused, result.ActiveDescendants!.Any(p => p.ProcessId == 50));
++        Assert.Equal(partial, result.ProcessTreeObservationIncomplete);
++    }
++
+     [Fact]
+     public void R011C02_ProcessSnapshotFailure_AndInaccessibleKnownOrNewlyDiscoveredDescendants_PropagatedAsUncertainty()
+     {
+@@ -821,6 +840,41 @@ public sealed class MaintenanceSafety011CR1Tests
+         }
+     }
+ 
++    [Theory]
++    [InlineData(150)]
++    [InlineData(500)]
++    public async Task CleanupBridge_AdmitsFullReviewedSelection(int count)
++    {
++        string root = Directory.CreateTempSubdirectory("vergil-selection-").FullName;
++        try
++        {
++            for (int i = 0; i < count; ++i)
++                CreateOldFile(root, $"{i}.tmp", "", DateTime.UtcNow.AddDays(-2), FileAttributes.Temporary);
++            using var service = new MaintenanceService(new InertElevatedClient(),
++                tempCleanupEngine: new SafeTempCleanupEngine([root]));
++            var host = new WebViewHostSecurity(new FoundationMetadataProvider(), maintenanceService: service);
++            var preview = service.GeneratePreview(MaintenanceOperationIds.TempFilesCleanup).TempPreview!;
++            string[] ids = preview.SampleCandidates.Select(c => c.CandidateId).ToArray();
++            Assert.Equal(count, ids.Length);
++            bool Submit(string[] selected, string action = "maintenance:execute", string padding = "")
++            {
++                string json = JsonSerializer.Serialize(new { action, operationId = "cleanup:tempFiles", confirmed = true,
++                    previewId = preview.PreviewId, selectedCandidateIds = selected, padding });
++                using var response = JsonDocument.Parse(host.HandleWebMessage(WebViewHostSecurity.EntryPointUrl, json));
++                return response.RootElement.GetProperty("ok").GetBoolean();
++            }
++
++            Assert.False(Submit(ids, "app:getMetadata"));
++            Assert.False(Submit(ids, padding: new string('x', 20000)));
++            Assert.False(Submit(Enumerable.Repeat(ids[0], 501).ToArray()));
++            Assert.False(Submit([ids[0], ids[0]]));
++            Assert.True(Submit(ids));
++            await WaitForMaintenanceIdleAsync(service);
++            Assert.Equal(count, service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.TempFilesCleanup].DeletedFileCount);
++        }
++        finally { Directory.Delete(root, true); }
++    }
++
+     [Fact]
+     public async Task R011C04_R2_ExplicitCandidateSelection_DeletesOnlySelected_LeavesUnselectedAndNewFiles_RejectsArbitraryPathsAndFakeIds()
+     {
+diff --git a/tests/Vergil.Tests/MaintenanceTests.cs b/tests/Vergil.Tests/MaintenanceTests.cs
+index 37ec03b..629521c 100644
+--- a/tests/Vergil.Tests/MaintenanceTests.cs
++++ b/tests/Vergil.Tests/MaintenanceTests.cs
+@@ -613,18 +613,22 @@ public sealed class MaintenanceTests
+                 Assert.Equal(SqlitePersistenceStore.CurrentSchemaVersion, store.GetStorageStatistics().SchemaVersion);
+ 
+                 store.RecordMaintenanceResult(sample);
++                store.RecordMaintenanceResult(sample with { OperationId = MaintenanceOperationIds.RecycleBinEmpty,
++                    DeletedFileCount = 0, DeletedBytes = 0, DeletionMetricsAvailable = false });
+                 await store.FlushAsync();
+             }
+ 
+             using (var reopened = new SqlitePersistenceStore(dbPath))
+             {
+                 IReadOnlyList<MaintenanceExecutionResult> rows = reopened.QueryRecentMaintenanceResults(10);
+-                Assert.Single(rows);
+-                Assert.Equal(MaintenanceOperationIds.TempFilesCleanup, rows[0].OperationId);
+-                Assert.Equal(MaintenanceOperationStatus.PartiallyCompleted, rows[0].Status);
+-                Assert.Equal(12, rows[0].DeletedFileCount);
+-                Assert.Equal(524_288, rows[0].DeletedBytes);
+-                Assert.Equal(2, rows[0].SkippedCount);
++                Assert.Equal(2, rows.Count);
++                Assert.False(Assert.Single(rows, r => r.OperationId == MaintenanceOperationIds.RecycleBinEmpty).DeletionMetricsAvailable);
++                var measured = Assert.Single(rows, r => r.OperationId == MaintenanceOperationIds.TempFilesCleanup);
++                Assert.True(measured.DeletionMetricsAvailable);
++                Assert.Equal(MaintenanceOperationStatus.PartiallyCompleted, measured.Status);
++                Assert.Equal(12, measured.DeletedFileCount);
++                Assert.Equal(524_288, measured.DeletedBytes);
++                Assert.Equal(2, measured.SkippedCount);
+             }
+         }
+         finally
+diff --git a/tests/Vergil.Tests/PersistenceAndServicing011BTests.cs b/tests/Vergil.Tests/PersistenceAndServicing011BTests.cs
+index d208a87..f4c9b6f 100644
+--- a/tests/Vergil.Tests/PersistenceAndServicing011BTests.cs
++++ b/tests/Vergil.Tests/PersistenceAndServicing011BTests.cs
+@@ -473,7 +473,13 @@ public sealed class PersistenceAndServicing011BTests : IDisposable
+             cmd.ExecuteNonQuery();
+ 
+             using var ins = conn.CreateCommand();
+-            ins.CommandText = "INSERT INTO activity_events (timestamp_utc, timestamp_ms, category, severity, event_type, title, description, result) VALUES (@ts, @ms, 'System', 'Info', 'legacy:v5', 'Legacy V5 Event', 'Must survive migration', 'Success');";
++            ins.CommandText = """
++                INSERT INTO activity_events (timestamp_utc,timestamp_ms,category,severity,event_type,title,description,result)
++                VALUES (@ts,@ms,'System','Info','legacy:v5','Legacy V5 Event','Must survive migration','Success');
++                INSERT INTO maintenance_runs VALUES
++                (1,'cleanup:recycleBin','Cleanup','Recycle Bin','Completed',@ts,@ts,@ms,10,0,0,0,0,0,0,0,'Shell','Completed','[]',NULL),
++                (2,'cleanup:tempFiles','Cleanup','Temp files','Completed',@ts,@ts,@ms,10,0,0,1,123,0,0,0,'Temp','Completed','[]',NULL);
++                """;
+             ins.Parameters.AddWithValue("@ts", now.ToString("O"));
+             ins.Parameters.AddWithValue("@ms", now.ToUnixTimeMilliseconds());
+             ins.ExecuteNonQuery();
+@@ -486,6 +492,11 @@ public sealed class PersistenceAndServicing011BTests : IDisposable
+ 
+         ActivityLogPageResult events = migrated.QueryActivityEvents(new ActivityLogQuery(Keyword: "Legacy V5 Event", Range: "24h"));
+         Assert.Equal(1, events.TotalCount);
++        var historical = migrated.QueryRecentMaintenanceResults();
++        Assert.False(Assert.Single(historical, r => r.OperationId == "cleanup:recycleBin").DeletionMetricsAvailable);
++        var measured = Assert.Single(historical, r => r.OperationId == "cleanup:tempFiles");
++        Assert.True(measured.DeletionMetricsAvailable);
++        Assert.Equal(123, measured.DeletedBytes);
+         Assert.Empty(migrated.QueryUnresolvedServicingOperations());
+     }
+ 
+diff --git a/tests/Vergil.Tests/SecurityAndUpdatesTests.cs b/tests/Vergil.Tests/SecurityAndUpdatesTests.cs
+index 44fce78..b615a1e 100644
+--- a/tests/Vergil.Tests/SecurityAndUpdatesTests.cs
++++ b/tests/Vergil.Tests/SecurityAndUpdatesTests.cs
+@@ -2,6 +2,7 @@ using System.IO;
+ using System.Text.Json;
+ using Microsoft.Data.Sqlite;
+ using Vergil.Core.Contracts;
++using Vergil.Core.Persistence;
+ using Vergil.Core.Privilege;
+ using Vergil.Core.Security;
+ using Vergil.Desktop.Services;
+@@ -71,7 +72,7 @@ public sealed class SecurityAndUpdatesTests
+     }
+ 
+     [Fact]
+-    public async Task DefenderExecution_RequiresConfirmation_WithholdsElevatedFallbackOnAccessDenied_AndRefreshesStatus()
++    public async Task DefenderExecution_RequiresConfirmation_RequiresNativeAuthorizerOnAccessDenied_AndRefreshesStatus()
+     {
+         var defenderProvider = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active, sigVersion: "1.421.1.0"));
+         var fakeElevated = new FakeSecurityElevatedClient();
+@@ -86,22 +87,100 @@ public sealed class SecurityAndUpdatesTests
+         // Unconfirmed rejected
+         Assert.False(service.StartDefenderAction(SecurityActionIds.DefenderUpdateSignatures, confirmed: false).Started);
+ 
+-        // Confirmed attempts standard-user only, withholds elevated fallback, and refreshes Defender status afterward
++        // Missing native authorization prevents fallback and status is refreshed afterward.
+         int callsBefore = defenderProvider.QueryCount;
+         SecurityActionStartResponse started = service.StartDefenderAction(SecurityActionIds.DefenderUpdateSignatures, confirmed: true);
+         Assert.True(started.Started);
+         await WaitForSecurityIdleAsync(service);
+ 
+-        Assert.Equal(0, fakeElevated.StartCalls); // V-06: Elevated Defender fallback is withheld!
++        Assert.Equal(0, fakeElevated.StartCalls); // No native authorization available.
+         Assert.True(defenderProvider.QueryCount >= callsBefore + 2); // Pre-check + post-completion refresh
+ 
+         var latest = Assert.Single(service.GetStateSnapshot().RecentResults);
+         Assert.Equal(SecurityOperationStatus.Unavailable, latest.Status);
+         Assert.False(latest.UsedElevation);
+-        Assert.Contains("withheld", latest.RawOutputExcerpt ?? latest.Summary, StringComparison.OrdinalIgnoreCase);
++        Assert.Contains("native authorization is unavailable", latest.Summary, StringComparison.OrdinalIgnoreCase);
+     }
+ 
+     // -------------------------------------------------------------------------
++    [Theory]
++    [InlineData(SecurityActionIds.DefenderUpdateSignatures, true, true, false, SecurityOperationStatus.Completed)]
++    [InlineData(SecurityActionIds.DefenderQuickScan, true, true, false, SecurityOperationStatus.Completed)]
++    [InlineData(SecurityActionIds.DefenderQuickScan, true, true, true, SecurityOperationStatus.Unavailable)]
++    [InlineData(SecurityActionIds.DefenderQuickScan, true, false, false, SecurityOperationStatus.Skipped)]
++    [InlineData(SecurityActionIds.DefenderUpdateSignatures, false, true, false, SecurityOperationStatus.Completed)]
++    [InlineData(SecurityActionIds.DefenderQuickScan, false, true, false, SecurityOperationStatus.Completed)]
++    public async Task DefenderDispatch_UsesOnlyAuthorizedScopeAndRecordsOutcome(string action, bool accessDenied,
++        bool approve, bool uacDenied, SecurityOperationStatus expected)
++    {
++        var provider = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active)) { FreshAfterAction = true };
++        var client = new FakeSecurityElevatedClient { UacDenied = uacDenied };
++        var authorization = new DefenderAuthorizer(approve);
++        var runner = new FakeSecurityCommandRunner { NextPowerShellOutput = new(true, accessDenied ? 5 : 0, "", "") };
++        using var service = new SecurityUpdateService(provider, client, commandRunner: runner, mutationAuthorizer: authorization);
++        Assert.True(service.StartDefenderAction(action, true).Started);
++        await WaitForSecurityIdleAsync(service);
++        var result = Assert.Single(service.GetStateSnapshot().RecentResults);
++        string operation = action == SecurityActionIds.DefenderQuickScan
++            ? PrivilegedOperations.SecDefenderQuickScan : PrivilegedOperations.SecDefenderUpdateSignatures;
++        Assert.Equal(expected, result.Status);
++        Assert.Equal(accessDenied ? operation : null, authorization.Authorized);
++        Assert.Equal(accessDenied && approve ? operation : null, client.LastOperation);
++        Assert.Equal(accessDenied && approve ? 1 : 0, client.StartCalls);
++        Assert.Equal(accessDenied && approve && !uacDenied ? 1 : 0, client.PollCount);
++        Assert.Equal(accessDenied && approve && !uacDenied, result.UsedElevation);
++        if (uacDenied) Assert.Contains("UAC", result.Summary);
++    }
++
++    [Fact]
++    public void DefenderDispatch_CompletionOfAnEarlierScanIsInconclusive()
++    {
++        var started = DateTimeOffset.UtcNow;
++        var before = MakeDefenderStatus(DefenderProtectionState.Active) with { LastQuickScanStartedUtc = started.AddMinutes(-4) };
++        var after = before with { CapturedAtUtc = started.AddMinutes(2), LastQuickScanUtc = started.AddMinutes(1) };
++        Assert.False(SecurityUpdateValidator.HasDefenderCompletionEvidence(true, before, after, started));
++        Assert.False(SecurityUpdateValidator.HasDefenderCompletionEvidence(true, before,
++            after with { LastQuickScanStartedUtc = null }, started));
++        Assert.True(SecurityUpdateValidator.HasDefenderCompletionEvidence(true, before,
++            after with { LastQuickScanStartedUtc = started }, started));
++    }
++
++    [Fact]
++    public async Task DefenderDispatch_ExitWaitsForResultAndActivity()
++    {
++        var dir = Directory.CreateTempSubdirectory("vergil-defender-exit-");
++        try
++        {
++            using var store = new SqlitePersistenceStore(Path.Combine(dir.FullName, "fixture.db"));
++            using var entered = new ManualResetEventSlim();
++            using var release = new ManualResetEventSlim();
++            var elevated = new FakeSecurityElevatedClient
++            {
++                BeforePoll = () => { entered.Set(); Assert.True(release.Wait(TimeSpan.FromSeconds(10))); }
++            };
++            using var service = new SecurityUpdateService(new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active)),
++                elevated, persistenceStore: store, mutationAuthorizer: new DefenderAuthorizer(true),
++                commandRunner: new FakeSecurityCommandRunner { NextPowerShellOutput = new(true, 5, "", "") });
++            Assert.True(service.StartDefenderAction(SecurityActionIds.DefenderQuickScan, true).Started);
++            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
++            Task exit = Task.Run(service.Dispose);
++            try
++            {
++                Assert.False(exit.IsCompleted);
++                Assert.Empty(store.QueryRecentSecurityUpdateResults());
++            }
++            finally { release.Set(); }
++            await exit.WaitAsync(TimeSpan.FromSeconds(5));
++            await store.FlushAsync();
++            var saved = Assert.Single(store.QueryRecentSecurityUpdateResults());
++            Assert.Equal(SecurityOperationStatus.Completed, saved.Status);
++            Assert.True(saved.UsedElevation);
++            Assert.Contains(store.QueryActivityEvents(new ActivityLogQuery(Category: "security")).Items,
++                e => e.EventType == "defender:quickScan" && e.Title.Contains("Completed"));
++        }
++        finally { SqliteConnection.ClearAllPools(); dir.Delete(true); }
++    }
++
+     // 2. WinGet Package & Argument Validation, Localized Parsing & Ambiguous Output
+     // -------------------------------------------------------------------------
+ 
+@@ -164,18 +243,18 @@ public sealed class SecurityAndUpdatesTests
+         Assert.Equal(SecurityOperationStatus.Completed,
+             WinGetOutputParser.ClassifyWinGetUpgradeResult("GitHub.GitHubDesktop", "3.7.1", 0, "Installazione riuscita", null).Status);
+ 
+-        // Restart required (3010 & 0x8A15003A)
+-        var r1 = WinGetOutputParser.ClassifyWinGetUpgradeResult("Microsoft.WSL", "3.0.5", WinGetOutputParser.ExitMsiRebootRequired, "", null);
++        // Restart required (3010 & 0x8A150109)
++        var r1 = WinGetOutputParser.ClassifyWinGetUpgradeResult("Microsoft.WSL", "3.0.5", 3010, "", null);
+         Assert.Equal(SecurityOperationStatus.RestartRequired, r1.Status);
+         Assert.True(r1.RestartRequired);
+ 
+-        var r2 = WinGetOutputParser.ClassifyWinGetUpgradeResult("Microsoft.WSL", "3.0.5", WinGetOutputParser.ExitRebootRequiredToFinish, "", null);
++        var r2 = WinGetOutputParser.ClassifyWinGetUpgradeResult("Microsoft.WSL", "3.0.5", unchecked((int)0x8A150109), "", null);
+         Assert.Equal(SecurityOperationStatus.RestartRequired, r2.Status);
+         Assert.True(r2.RestartRequired);
+ 
+         // Pinned & Not applicable -> Skipped
+         Assert.Equal(SecurityOperationStatus.Skipped,
+-            WinGetOutputParser.ClassifyWinGetUpgradeResult("Foo.Pinned", "2.0", WinGetOutputParser.ExitPinnedByManifest, "", null).Status);
++            WinGetOutputParser.ClassifyWinGetUpgradeResult("Foo.Pinned", "2.0", unchecked((int)0x8A150068), "", null).Status);
+         Assert.Equal(SecurityOperationStatus.Skipped,
+             WinGetOutputParser.ClassifyWinGetUpgradeResult("Foo.UpToDate", "2.0", WinGetOutputParser.ExitUpdateNotApplicable, "", null).Status);
+ 
+@@ -189,6 +268,31 @@ public sealed class SecurityAndUpdatesTests
+     }
+ 
+     // -------------------------------------------------------------------------
++    [Theory]
++    [InlineData(0x8A150039u, false, "invalid data")]
++    [InlineData(0x8A15003Au, false, "policy")]
++    [InlineData(0x8A150011u, false, "hash mismatch")]
++    [InlineData(0x8A150102u, false, "in progress")]
++    [InlineData(0x8A15010Au, true, "before installation")]
++    [InlineData(0xDEADBEEFu, false, "DEADBEEF")]
++    public void WinGetFailureCodes(uint code, bool restart, string diagnostic)
++    {
++        var result = WinGetOutputParser.ClassifyWinGetUpgradeResult("Fixture", "2", unchecked((int)code), "Successfully installed", null);
++        Assert.Equal(SecurityOperationStatus.Failed, result.Status);
++        Assert.Equal(restart, result.RestartRequired);
++        Assert.Contains(diagnostic, result.Summary);
++    }
++
++    [Theory]
++    [InlineData(0u, WinGetSignatureValidationStatus.ValidWithCachedRevocation)]
++    [InlineData(0x80092013u, WinGetSignatureValidationStatus.ValidOfflineOnly)]
++    [InlineData(0x80092010u, WinGetSignatureValidationStatus.Revoked)]
++    [InlineData(0x800B010Cu, WinGetSignatureValidationStatus.Revoked)]
++    [InlineData(0x80096010u, WinGetSignatureValidationStatus.InvalidOrUntrusted)]
++    [InlineData(1u, WinGetSignatureValidationStatus.InvalidOrUntrusted)]
++    public void CachedTrustCodes(uint code, WinGetSignatureValidationStatus expected)
++        => Assert.Equal(expected, WindowsAuthenticodeSignatureVerifier.ClassifyCachedTrust(code));
++
+     // 3. Simulated Sequential WinGet Updates, Exact Flags & No Elevation
+     // -------------------------------------------------------------------------
+ 
+@@ -204,7 +308,9 @@ public sealed class SecurityAndUpdatesTests
+                 "-----------------------------------------------------------------\n" +
+                 "GitHub Desktop   GitHub.GitHubDesktop  3.6.11   3.7.1      winget\n" +
+                 "Obsidian         Obsidian.Obsidian     1.12.7   1.15.1     winget\n" +
+-                "2 upgrades available.\n"
++                "GitHub Desktop   GitHub.GitHubDesktop  3.6.11   3.7.2      msstore\n" +
++                "GitHub Desktop   GitHub.GitHubDesktop  3.6.11   3.7.2      winget\n" +
++                "4 upgrades available.\n"
+         };
+ 
+         using var service = new SecurityUpdateService(defender, fakeElevated, commandRunner: fakeRunner);
+@@ -215,7 +321,11 @@ public sealed class SecurityAndUpdatesTests
+ 
+         WinGetDiscoveryResult disc = service.DiscoverWinGetUpdates();
+         Assert.True(disc.Succeeded);
+-        Assert.Equal(2, disc.Updates.Count);
++        Assert.Equal(4, disc.Updates.Count);
++        var original = new WinGetSelectedPackageRequest("GitHub.GitHubDesktop", "winget", "3.7.1");
++        Assert.False(service.StartWinGetUpdates([original, original], true).Started);
++        Assert.False(service.StartWinGetUpdates([original, original with { Source = "msstore", TargetVersion = "3.7.2" }], true).Started);
++        Assert.False(service.StartWinGetUpdates([original with { Source = "msstore" }], true).Started);
+ 
+         // Reject unconfirmed
+         Assert.False(service.StartWinGetUpdates(
+@@ -225,13 +335,22 @@ public sealed class SecurityAndUpdatesTests
+         Assert.False(service.StartWinGetUpdates(
+             [new WinGetSelectedPackageRequest("GitHub.GitHubDesktop", "winget", "9.9.9")], confirmed: true).Started);
+ 
++        string reviewedTable = fakeRunner.WinGetUpgradeListOutput;
++        string originalRow = "GitHub Desktop   GitHub.GitHubDesktop  3.6.11   3.7.1      winget\n";
++        fakeRunner.WinGetUpgradeListOutput = reviewedTable.Replace(originalRow, originalRow + originalRow);
++        Assert.True(service.DiscoverWinGetUpdates().Succeeded);
++        Assert.False(service.StartWinGetUpdates([original], true).Started);
++        fakeRunner.WinGetUpgradeListOutput = reviewedTable.Replace(originalRow, "");
++        Assert.True(service.DiscoverWinGetUpdates().Succeeded);
++        Assert.False(service.StartWinGetUpdates([original], true).Started);
++
+         // Execute 2 packages sequentially: 1st succeeds, 2nd requires restart
+         fakeRunner.InstallResultsByPackageId["GitHub.GitHubDesktop"] = new CommandExecutionOutput(true, 0, "Successfully installed", string.Empty);
+-        fakeRunner.InstallResultsByPackageId["Obsidian.Obsidian"] = new CommandExecutionOutput(true, WinGetOutputParser.ExitMsiRebootRequired, "Reboot required", string.Empty);
++        fakeRunner.InstallResultsByPackageId["Obsidian.Obsidian"] = new CommandExecutionOutput(true, 3010, "Reboot required", string.Empty);
+ 
+         SecurityActionStartResponse start = service.StartWinGetUpdates(
+         [
+-            new WinGetSelectedPackageRequest("GitHub.GitHubDesktop", "winget", "3.7.1"),
++            new WinGetSelectedPackageRequest("GitHub.GitHubDesktop", "msstore", "3.7.2"),
+             new WinGetSelectedPackageRequest("Obsidian.Obsidian", "winget", "1.15.1")
+         ], confirmed: true);
+         Assert.True(start.Started);
+@@ -244,7 +363,7 @@ public sealed class SecurityAndUpdatesTests
+         // Verify exact WinGet CLI arguments (ZERO forbidden flags!)
+         var upgradeCalls = fakeRunner.Invocations.Where(c => c.Args.Length >= 2 && c.Args[0] == "upgrade" && c.Args.Contains("--id")).ToList();
+         Assert.Equal(2, upgradeCalls.Count);
+-        Assert.Equal(["upgrade", "--id", "GitHub.GitHubDesktop", "--exact", "--source", "winget", "--version", "3.7.1"], upgradeCalls[0].Args);
++        Assert.Equal(["upgrade", "--id", "GitHub.GitHubDesktop", "--exact", "--source", "msstore", "--version", "3.7.2"], upgradeCalls[0].Args);
+         Assert.Equal(["upgrade", "--id", "Obsidian.Obsidian", "--exact", "--source", "winget", "--version", "1.15.1"], upgradeCalls[1].Args);
+ 
+         foreach (var call in upgradeCalls)
+@@ -284,7 +403,7 @@ public sealed class SecurityAndUpdatesTests
+     }
+ 
+     [Fact]
+-    public void PrivilegedDispatcher_RejectsWithheldElevatedDefenderOperationsEvenWhenSigned()
++    public void PrivilegedDispatcher_RejectsDefenderOutsideItsAuthenticatedScope()
+     {
+         var handlers = new RecordingDefenderHandlers();
+         var dispatcher = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, handlers);
+@@ -308,12 +427,12 @@ public sealed class SecurityAndUpdatesTests
+             Assert.Equal(0, handlers.StartCalls);
+         }
+ 
+-        // V-06: Even a properly signed request from the expected PID must be rejected because elevated Defender fallback is withheld.
++        // A signed request cannot expand a read-only session.
+         var freshDispatcher = new PrivilegedRequestDispatcher(ValidToken, ExpectedPid, handlers);
+         using (var withheld = JsonDocument.Parse(freshDispatcher.HandleRawMessage(signedQuickScan, ExpectedPid)))
+         {
+             Assert.False(withheld.RootElement.GetProperty("ok").GetBoolean());
+-            Assert.Contains("withheld", withheld.RootElement.GetProperty("error").GetString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
++            Assert.Contains("scope", withheld.RootElement.GetProperty("error").GetString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+             Assert.Equal(0, handlers.StartCalls);
+         }
+     }
+@@ -368,7 +487,7 @@ public sealed class SecurityAndUpdatesTests
+                 CompletedAtUtc: t0.AddSeconds(12),
+                 DurationMs: 12_100,
+                 UsedElevation: false,
+-                ExitCode: WinGetOutputParser.ExitMsiRebootRequired,
++                ExitCode: 3010,
+                 InstalledVersionBefore: "3.6.11",
+                 TargetVersion: "3.7.1",
+                 InstalledVersionAfter: "3.7.1",
+@@ -540,15 +659,27 @@ public sealed class SecurityAndUpdatesTests
+ 
+     private sealed class StubDefenderProvider(DefenderStatus status) : IDefenderStatusProvider
+     {
++        public bool FreshAfterAction { get; init; }
+         public int QueryCount { get; private set; }
+         public DefenderStatus GetDefenderStatus()
+         {
+             QueryCount++;
+-            return status;
++            return FreshAfterAction && QueryCount >= 2 ? status with
++            { CapturedAtUtc = DateTimeOffset.UtcNow, LastQuickScanStartedUtc = DateTimeOffset.UtcNow, LastQuickScanUtc = DateTimeOffset.UtcNow, SignatureVersion = "1.2" } : status;
++        }
++    }
++
++    private sealed class DefenderAuthorizer(bool approve) : IPrivilegedMutationAuthorizer
++    {
++        public string? Authorized { get; private set; }
++        public bool ConfirmPrivilegedMutation(string operationId, string displayName, string exactCommandOrScope, string consequences)
++        {
++            Authorized = operationId;
++            return approve;
+         }
+     }
+ 
+-    private sealed class FakeSecurityElevatedClient : IElevatedDiagnosticsClient
++    private sealed class FakeSecurityElevatedClient : IElevatedDiagnosticsClient, IElevatedScopedOperationSession
+     {
+         public int StartCalls { get; private set; }
+         public string? LastOperation { get; private set; }
+@@ -574,8 +705,30 @@ public sealed class SecurityAndUpdatesTests
+             payload = new(jobId, false, false, "N/A");
+             return true;
+         }
+-        public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation) =>
+-            new(PrivilegedOperationStartOutcome.NotStarted, operation, "sec-fixture", DateTimeOffset.UtcNow, Error: "Scoped mutating operations are not used in SecurityAndUpdatesTests.");
++        public Action? BeforePoll { get; init; }
++        public bool UacDenied { get; init; }
++        public int PollCount { get; private set; }
++        public ElevatedSessionScope Scope { get; private set; }
++        public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation)
++        {
++            StartCalls++;
++            LastOperation = operation;
++            if (UacDenied) return new(PrivilegedOperationStartOutcome.NotStarted, operation, "fixture",
++                DateTimeOffset.UtcNow, Error: "Elevation was declined in UAC.");
++            Assert.True(PrivilegedOperations.TryGetRequiredScopeForOperation(operation, out var scope));
++            Scope = scope;
++            return new(PrivilegedOperationStartOutcome.Started, operation, "fixture", DateTimeOffset.UtcNow, this,
++                new("aaaa1111bbbb2222cccc3333dddd4444", operation, false, DateTimeOffset.UtcNow));
++        }
++        public bool TryPollJob(string jobId, out ElevatedDiagnosticJobStatusPayload? payload, out string? error)
++        {
++            BeforePoll?.Invoke();
++            PollCount++;
++            return TryPollDiagnosticJob(jobId, out payload, out error);
++        }
++        public bool TryCancelJob(string jobId, out ElevatedDiagnosticCancelPayload? payload, out string? error) =>
++            throw new InvalidOperationException("Defender scope does not support cancellation.");
++        public void Dispose() { }
+     }
+ 
+     private sealed class FakeSecurityCommandRunner : ISecurityCommandRunner
+@@ -620,10 +773,11 @@ public sealed class SecurityAndUpdatesTests
+             {
+                 string pkgId = arr[2];
+                 string ver = InstalledVersionByPackageId.TryGetValue(pkgId, out string? v) ? v : "1.0.0";
++                string source = arr[Array.IndexOf(arr, "--source") + 1];
+                 string listTable =
+                     "Name             Id                    Version  Source\n" +
+                     "------------------------------------------------------\n" +
+-                    $"FixtureApp       {pkgId,-20}  {ver,-7}  winget\n";
++                    $"FixtureApp       {pkgId,-20}  {ver,-7}  {source}\n";
+                 return new CommandExecutionOutput(true, 0, listTable, string.Empty);
+             }
+ 
+@@ -634,7 +788,7 @@ public sealed class SecurityAndUpdatesTests
+                 string? targetVer = verIdx >= 0 && verIdx + 1 < arr.Length ? arr[verIdx + 1] : null;
+                 if (InstallResultsByPackageId.TryGetValue(pkgId, out var res))
+                 {
+-                    if (res.Started && (res.ExitCode == 0 || res.ExitCode == WinGetOutputParser.ExitMsiRebootRequired) && targetVer is not null)
++                    if (res.Started && (res.ExitCode == 0 || res.ExitCode == 3010) && targetVer is not null)
+                     {
+                         InstalledVersionByPackageId[pkgId] = targetVer;
+                     }
+diff --git a/tests/Vergil.Tests/SecurityHardening011ATests.cs b/tests/Vergil.Tests/SecurityHardening011ATests.cs
+index c869d4f..51dccba 100644
+--- a/tests/Vergil.Tests/SecurityHardening011ATests.cs
++++ b/tests/Vergil.Tests/SecurityHardening011ATests.cs
+@@ -684,45 +684,63 @@ public sealed class SecurityHardening011ATests
+     }
+ 
+     // =========================================================================
+-    // V-06 — Establish Defender command provenance (Feature Withheld)
++    // V-06 — Establish Defender command provenance
+     // =========================================================================
+ 
+-    [Fact]
+-    public void V06_ElevatedDefenderOperations_AreWithheldAtBackendAndAccuratelyReportedInCapabilities()
++    [Theory]
++    [InlineData(PrivilegedOperations.SecDefenderQuickScan, ElevatedSessionScope.DefenderQuickScan, "MSFT_MpScan", "Start", 1)]
++    [InlineData(PrivilegedOperations.SecDefenderUpdateSignatures, ElevatedSessionScope.DefenderSignatureUpdate, "MSFT_MpSignature", "Update", null)]
++    public async Task V06_DefenderWorker_BindsFixedLocalMethodAndRequiresCompletionEvidence(
++        string op, ElevatedSessionScope scope, string className, string methodName, int? scanType)
+     {
+-        // 1. Capability reporting: AllowedOperations excludes withheld Defender ops
+-        Assert.DoesNotContain(PrivilegedOperations.SecDefenderUpdateSignatures, PrivilegedOperations.AllowedOperations);
+-        Assert.DoesNotContain(PrivilegedOperations.SecDefenderQuickScan, PrivilegedOperations.AllowedOperations);
+-        Assert.Contains(PrivilegedOperations.SecDefenderUpdateSignatures, PrivilegedOperations.WithheldOperations);
+-        Assert.Contains(PrivilegedOperations.SecDefenderQuickScan, PrivilegedOperations.WithheldOperations);
+-
+-        // 2. DefenderActionAvailability explicitly reports ElevatedFallbackAvailable = false
+-        var activeDefender = new DefenderStatus(
+-            DateTimeOffset.UtcNow, DefenderProtectionState.Active, "Active", "Normal",
+-            true, true, true, true, true, "1.0", DateTimeOffset.UtcNow, null, null,
++        Assert.Contains(op, PrivilegedOperations.AllowedOperations);
++        Assert.DoesNotContain(op, PrivilegedOperations.WithheldOperations);
++        var before = new DefenderStatus(DateTimeOffset.UtcNow, DefenderProtectionState.Active, "Active", "Normal",
++            true, true, true, true, true, "1.0", DateTimeOffset.UtcNow.AddDays(-1), null, null,
+             [new RegisteredAntivirusProduct("Windows Defender", true, true, true)], "Fixture", false);
+-        DefenderActionAvailability avail = SecurityUpdateValidator.EvaluateDefenderAvailability(activeDefender);
+-        Assert.False(avail.ElevatedFallbackAvailable);
+-        Assert.Contains("withheld", avail.ElevatedFallbackUnavailableReason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+-
+-        // 3. PrivilegedRequestValidator rejects signed elevated Defender requests
+-        foreach (string op in new[] { PrivilegedOperations.SecDefenderUpdateSignatures, PrivilegedOperations.SecDefenderQuickScan })
+-        {
+-            string signed = JsonSerializer.Serialize(
+-                PrivilegedIpcAuthenticator.CreateSignedRequest(TestSecret, op, "def-1"),
+-                PrivilegedJson.SerializerOptions);
+-            PrivilegedValidationResult res = PrivilegedRequestValidator.Validate(signed, TestSecret);
+-            Assert.False(res.IsValid);
+-            Assert.Contains("withheld", res.Error ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+-        }
+-
+-        // 4. ElevatedDiagnosticRunner rejects both StartJob and ResolveFixedCommand
++        Assert.True(SecurityUpdateValidator.EvaluateDefenderAvailability(before).ElevatedFallbackAvailable);
++        string signed = JsonSerializer.Serialize(PrivilegedIpcAuthenticator.CreateSignedRequest(TestSecret, op, "def-1"),
++            PrivilegedJson.SerializerOptions);
++        foreach (var other in Enum.GetValues<ElevatedSessionScope>())
++            Assert.Equal(other == scope, PrivilegedRequestValidator.Validate(signed, TestSecret, other).IsValid);
++        var handlers = new RecordingOperationHandlers();
++        var dispatcher = new PrivilegedRequestDispatcher(TestSecret, 4231, handlers, scope);
++        using var accepted = JsonDocument.Parse(dispatcher.HandleRawMessage(signed, 4231));
++        Assert.True(accepted.RootElement.GetProperty("ok").GetBoolean());
++        using var duplicate = JsonDocument.Parse(dispatcher.HandleRawMessage(signed, 4231));
++        Assert.False(duplicate.RootElement.GetProperty("ok").GetBoolean());
++        Assert.Equal(1, handlers.StartCalls);
++        Assert.False(PrivilegedRequestValidator.Validate(signed.Insert(1, "\"command\":\"ignored\","), TestSecret, scope).IsValid);
++
++        bool executed = false;
++        int returnCode = 0;
++        bool fresh = false;
+         using var runner = new ElevatedDiagnosticRunner(
+-            servicingLogDirectory: Path.Combine(Path.GetTempPath(), $"vergil-v06-{Guid.NewGuid():N}"),
+-            directoryProtector: new PassThroughProtector());
+-        Assert.Throws<InvalidOperationException>(() => runner.StartJob(PrivilegedOperations.SecDefenderUpdateSignatures, null));
+-        Assert.Throws<InvalidOperationException>(() => runner.StartJob(PrivilegedOperations.SecDefenderQuickScan, null));
+-        Assert.Throws<InvalidOperationException>(() => ElevatedDiagnosticRunner.ResolveFixedCommand(PrivilegedOperations.SecDefenderUpdateSignatures, null));
++            defenderStatusCheck: () => executed && fresh
++                ? before with { CapturedAtUtc = DateTimeOffset.UtcNow, LastQuickScanStartedUtc = DateTimeOffset.UtcNow, LastQuickScanUtc = DateTimeOffset.UtcNow, SignatureVersion = "1.1" }
++                : before,
++            invokeDefender: method =>
++            {
++                Assert.Equal(className, method.ClassName);
++                Assert.Equal(methodName, method.MethodName);
++                Assert.Equal(scanType, (int?)method.ScanType);
++                executed = true;
++                return returnCode;
++            });
++        Assert.Throws<InvalidOperationException>(() => runner.StartJob(op, "C:"));
++        Assert.Throws<InvalidOperationException>(() => ElevatedDiagnosticRunner.ResolveFixedCommand(op, null));
++        foreach (var scenario in new[] { (Code: 0, Fresh: false), (Code: 5, Fresh: false), (Code: 0, Fresh: true) })
++        {
++            executed = false;
++            (returnCode, fresh) = scenario;
++            var job = runner.StartJob(op, null);
++            ElevatedDiagnosticJobStatusPayload result;
++            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
++            while (!(result = runner.PollJob(job.JobId)).IsCompleted) await Task.Delay(10, timeout.Token);
++            Assert.True(executed);
++            Assert.Equal(returnCode, result.ExitCode);
++            Assert.Equal(returnCode == 0 && !fresh, result.Error != null);
++        }
+ 
+         // 5. Read-only Defender status & standard monitoring operations remain allowed in ReadOnly scope!
+         Assert.True(PrivilegedOperations.IsAllowedInScope(PrivilegedOperations.GetDefenderStatus, ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics));

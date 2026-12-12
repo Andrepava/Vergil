@@ -1,0 +1,1445 @@
+diff --git a/src/Vergil.Core/Maintenance/MaintenanceContracts.cs b/src/Vergil.Core/Maintenance/MaintenanceContracts.cs
+index bb5cde5..0a5e6b5 100644
+--- a/src/Vergil.Core/Maintenance/MaintenanceContracts.cs
++++ b/src/Vergil.Core/Maintenance/MaintenanceContracts.cs
+@@ -15,6 +15,7 @@ public enum MaintenanceOperationStatus
+     Completed,
+     PartiallyCompleted,
+     Failed,
++    Cancelled,
+     Skipped,
+     Unavailable,
+     Inconclusive,
+@@ -220,7 +221,7 @@ public sealed record RecycleBinPreview(
+     bool IsAvailable,
+     string? UnavailableReason = null,
+     bool IsSnapshotEstimate = true,
+-    bool DirectPurgeWithheld = true,
++    bool DirectPurgeWithheld = false,
+     string? SnapshotDisclaimer = null);
+ 
+ public sealed record MaintenanceRecommendation(
+@@ -250,7 +251,8 @@ public sealed record MaintenanceExecutionResult(
+     string Summary,
+     IReadOnlyList<string> Details,
+     string? RawOutputExcerpt = null,
+-    ServicingReconciliationState? ReconciliationState = null);
++    ServicingReconciliationState? ReconciliationState = null,
++    bool DeletionMetricsAvailable = true);
+ 
+ public sealed record MaintenanceProgress(
+     bool IsRunning,
+@@ -314,19 +316,19 @@ public static class MaintenanceCatalog
+         new(
+             MaintenanceOperationIds.RecycleBinEmpty,
+             MaintenanceCategory.Cleanup,
+-            "Recycle Bin (Open in Windows)",
+-            "Inspects read-only Recycle Bin aggregate estimates and opens the native Windows Recycle Bin interface so you can review live contents and empty them directly in Windows.",
+-            "DIRECT PURGE WITHHELD: VERGIL does not execute silent or aggregate Recycle Bin deletion because preview counts and byte totals are point-in-time estimates that cannot guarantee live contents have not changed. Confirming opens the native Windows Recycle Bin; VERGIL deletes 0 files.",
+-            "Immediate (opens native Windows Recycle Bin)",
++            "Empty Windows Recycle Bin",
++            "Displays an informational point-in-time Recycle Bin estimate and permanently empties the current user's live Windows Recycle Bin through the native Windows Shell API with fresh native confirmation.",
++            "IRREVERSIBLE LIVE OPERATION: Permanently empties the current live Recycle Bin for your user account. Preview counts and byte totals are informational estimates only — contents may have changed since preview generation, and items added after the preview will also be permanently removed. A fresh native Windows Shell confirmation dialog is always required before deletion begins, and exact deleted counts/freed bytes are not reported by Windows Shell.",
++            "Seconds (standard user · native Windows confirmation)",
+             RequiresElevation: false,
+             IsServicingOperation: false,
+             SupportsPreview: true,
+-            IsIrreversible: false,
++            IsIrreversible: true,
+             UsesWindowsUpdate: false,
+             MayRequireRestart: false,
+-            ExactCommandOrScope: "Read-only SHQueryRecycleBinW estimate + native Windows Recycle Bin (%SystemRoot%\\explorer.exe shell:RecycleBinFolder); direct purge withheld",
+-            DelegatesToNativeInterface: true,
+-            DirectExecutionWithheld: true,
++            ExactCommandOrScope: "Live current-user Windows Recycle Bin via standard-user Shell32 SHEmptyRecycleBinW with native Windows confirmation enabled (SHERB_NOCONFIRMATION never used); optional native Recycle Bin inspection via explorer.exe shell:RecycleBinFolder",
++            DelegatesToNativeInterface: false,
++            DirectExecutionWithheld: false,
+             NativeToolTarget: Vergil.Core.Messaging.NativeWindowsToolTargets.RecycleBin),
+ 
+         new(
+diff --git a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+index d44e293..71950e8 100644
+--- a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
++++ b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+@@ -216,8 +216,8 @@ public sealed class MaintenanceService : IMaintenanceService
+                 string msg = !preview.IsAvailable
+                     ? preview.UnavailableReason ?? "Unable to query Recycle Bin statistics."
+                     : preview.ItemCount > 0
+-                        ? $"Estimated Recycle Bin snapshot: {preview.ItemCount:N0} item(s) ({FormatBytes(preview.EstimatedRecoverableBytes)}) at preview time. Direct purge is withheld; confirming opens the native Windows Recycle Bin."
+-                        : "Estimated Recycle Bin snapshot: currently empty (0 items) at preview time. Contents may change; direct purge is withheld and confirming opens the native Windows Recycle Bin.";
++                        ? $"Informational Recycle Bin estimate: {preview.ItemCount:N0} item(s) ({FormatBytes(preview.EstimatedRecoverableBytes)}) at preview time. Contents may change before execution; confirming requests a fresh native Windows Shell confirmation to permanently empty the live Recycle Bin."
++                        : "Informational Recycle Bin estimate: 0 items observed at preview time. Contents may have changed since preview; confirming requests a fresh native Windows Shell confirmation to permanently empty the live Recycle Bin.";
+ 
+                 return new MaintenancePreviewResponse(preview.IsAvailable, operationId, msg, RecycleBinPreview: preview);
+             }
+@@ -233,7 +233,7 @@ public sealed class MaintenanceService : IMaintenanceService
+                         IsAvailable: false,
+                         UnavailableReason: $"Unable to query Recycle Bin statistics: {ex.Message}",
+                         IsSnapshotEstimate: true,
+-                        DirectPurgeWithheld: true,
++                        DirectPurgeWithheld: false,
+                         SnapshotDisclaimer: WindowsRecycleBinProvider.DefaultSnapshotDisclaimer);
+                 }
+                 return new MaintenancePreviewResponse(false, operationId, $"Unable to preview Recycle Bin: {ex.Message}", RecycleBinPreview: _latestRecycleBinPreview);
+@@ -502,7 +502,7 @@ public sealed class MaintenanceService : IMaintenanceService
+                         || string.IsNullOrWhiteSpace(request.PreviewId)
+                         || !string.Equals(_latestRecycleBinPreview.PreviewId, request.PreviewId, StringComparison.Ordinal))
+                     {
+-                        return new MaintenanceExecuteResponse(false, request.OperationId, "Review a fresh Recycle Bin snapshot preview before opening the native Windows Recycle Bin.");
++                        return new MaintenanceExecuteResponse(false, request.OperationId, "Review a fresh Recycle Bin estimate preview before confirming live Recycle Bin emptying.");
+                     }
+ 
+                     rbPreviewSnapshot = _latestRecycleBinPreview;
+@@ -685,71 +685,105 @@ public sealed class MaintenanceService : IMaintenanceService
+         DateTimeOffset started = DateTimeOffset.UtcNow;
+         var sw = Stopwatch.StartNew();
+ 
+-        UpdateProgress(null, "Opening native Windows Recycle Bin interface (direct purge withheld)...");
++        UpdateProgress(null, "Waiting for native Windows Recycle Bin confirmation...");
+ 
+-        RecycleBinNativeOpenResult openResult;
++        // V-07 / 011C-R5: Always execute against the live current-user Recycle Bin via Shell32
++        // SHEmptyRecycleBinW with native confirmation enabled — never short-circuiting on an empty preview
++        // and never copying preview estimates into verified deletion measurements.
++        RecycleBinEmptyResult emptyResult;
+         try
+         {
+-            openResult = _recycleBinProvider.OpenNativeRecycleBin();
++            emptyResult = _recycleBinProvider.EmptyRecycleBin();
+         }
+         catch (Exception ex)
+         {
+-            openResult = new RecycleBinNativeOpenResult(
+-                Opened: false,
+-                Message: $"Failed to open native Windows Recycle Bin interface ({ex.Message}). No items were deleted.",
+-                FollowUpInstructions: "Open the Recycle Bin directly from Windows to review and empty items manually.");
++            emptyResult = new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.Failed,
++                HResult: -1,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
++                PostQuerySucceeded: false,
++                PostItemCount: null,
++                PostSizeBytes: null,
++                PostQueryHResult: null,
++                Message: $"Windows Shell Recycle Bin operation failed unexpectedly ({ex.Message}).",
++                DiagnosticDetail: ex.Message);
+         }
+ 
+         sw.Stop();
+ 
+-        string snapshotDetail =
+-            $"Preview snapshot estimate at {preview.CreatedAtUtc:O} (NOT verified deletion): {preview.ItemCount:N0} item(s), {FormatBytes(preview.EstimatedRecoverableBytes)}.";
++        string previewNote =
++            $"Informational preview estimate at {preview.CreatedAtUtc:O} (NOT a fixed inventory and NOT verified deletion metrics): " +
++            $"{preview.ItemCount:N0} item(s), {FormatBytes(preview.EstimatedRecoverableBytes)}.";
+ 
+-        if (!openResult.Opened)
+-        {
+-            var failDetails = new List<string>
+-            {
+-                "Direct Recycle Bin emptying from VERGIL is withheld for safety.",
+-                snapshotDetail
+-            };
+-            if (!string.IsNullOrWhiteSpace(openResult.FollowUpInstructions))
+-            {
+-                failDetails.Add(openResult.FollowUpInstructions);
+-            }
++        string postObservationNote = emptyResult.PostQuerySucceeded && emptyResult.PostItemCount.HasValue
++            ? $"Live post-operation observation: {emptyResult.PostItemCount.Value:N0} item(s) remaining" +
++              (emptyResult.PostSizeBytes.HasValue ? $" ({FormatBytes(emptyResult.PostSizeBytes.Value)})." : ".")
++            : $"Live post-operation observation unavailable (HRESULT {(emptyResult.PostQueryHResult.HasValue ? $"0x{unchecked((uint)emptyResult.PostQueryHResult.Value):X8}" : "n/a")}).";
+ 
+-            return CreateResult(
+-                def, MaintenanceOperationStatus.Failed, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
+-                usedElevation: false, exitCode: -1,
+-                deletedFiles: 0, deletedBytes: 0, skipped: 0, failed: 1,
+-                restartRecommended: false,
+-                dataSource: "Native Windows Recycle Bin (explorer.exe shell:RecycleBinFolder)",
+-                summary: openResult.Message,
+-                details: failDetails);
+-        }
+-
+-        // V-07: Never report preview counts/bytes as verified deletion results and never report Completed deletion.
+-        // Report truthfully that the native Windows Recycle Bin interface was opened with 0 files deleted by VERGIL.
+         var details = new List<string>
+         {
+-            "Direct aggregate Recycle Bin emptying from VERGIL is intentionally withheld.",
+-            snapshotDetail,
+-            "Live Recycle Bin contents may differ from the preview snapshot even when aggregate item counts and byte totals appear equal.",
+-            "VERGIL deleted 0 files and cannot verify whether you choose to empty items in Windows afterward."
++            $"Authorized scope: current user's live Windows Recycle Bin (Shell32 SHEmptyRecycleBinW, dwFlags=0x{emptyResult.ShellFlagsUsed:X8}, native confirmation enabled).",
++            previewNote,
++            postObservationNote
+         };
+-        if (!string.IsNullOrWhiteSpace(openResult.FollowUpInstructions))
++
++        if (!string.IsNullOrWhiteSpace(emptyResult.DiagnosticDetail))
+         {
+-            details.Add(openResult.FollowUpInstructions);
++            details.Add(emptyResult.DiagnosticDetail);
++        }
++
++        MaintenanceOperationStatus status;
++        int failedCount = 0;
++        bool deletionMetricsAvailable = false;
++
++        switch (emptyResult.Disposition)
++        {
++            case RecycleBinEmptyDisposition.Completed:
++                status = MaintenanceOperationStatus.Completed;
++                details.Add("Exact deleted item count and recovered space are unavailable because Windows Shell does not report verified per-item deletion measurements.");
++                break;
++
++            case RecycleBinEmptyDisposition.AlreadyEmpty:
++                status = MaintenanceOperationStatus.Skipped;
++                deletionMetricsAvailable = true; // Verified live 0 remaining items + Shell E_UNEXPECTED (never inferred from preview).
++                details.Add("Confirmed already empty via live Windows Shell response and post-operation inspection (not inferred from preview).");
++                break;
++
++            case RecycleBinEmptyDisposition.Cancelled:
++                status = MaintenanceOperationStatus.Cancelled;
++                details.Add("Operation was cancelled in the native Windows Shell confirmation dialog and is not reported as completed.");
++                break;
++
++            case RecycleBinEmptyDisposition.IndeterminateOrPartial:
++                status = MaintenanceOperationStatus.Inconclusive;
++                details.Add("Completion could not be verified: native confirmation may have been declined, emptying may have been partial, or live contents may have changed concurrently.");
++                break;
++
++            default:
++                status = MaintenanceOperationStatus.Failed;
++                failedCount = 1;
++                break;
+         }
+ 
++        // V-07: NEVER populate DeletedFileCount or DeletedBytes from preview estimates!
+         return CreateResult(
+-            def, MaintenanceOperationStatus.DelegatedToNativeInterface, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
+-            usedElevation: false, exitCode: 0,
+-            deletedFiles: 0, deletedBytes: 0,
+-            skipped: 0, failed: 0,
++            def,
++            status,
++            started,
++            DateTimeOffset.UtcNow,
++            sw.ElapsedMilliseconds,
++            usedElevation: false,
++            exitCode: emptyResult.HResult,
++            deletedFiles: 0,
++            deletedBytes: 0,
++            skipped: 0,
++            failed: failedCount,
+             restartRecommended: false,
+-            dataSource: "Native Windows Recycle Bin (explorer.exe shell:RecycleBinFolder)",
+-            summary: openResult.Message,
+-            details: details);
++            dataSource: "Windows Shell (Shell32 SHEmptyRecycleBinW · Native Confirmation)",
++            summary: emptyResult.Message,
++            details: details,
++            deletionMetricsAvailable: deletionMetricsAvailable);
+     }
+ 
+     private async Task<MaintenanceExecutionResult> ExecuteElevatedServicingAsync(
+@@ -1454,12 +1488,17 @@ public sealed class MaintenanceService : IMaintenanceService
+         {
+             MaintenanceOperationStatus.Completed => "maintenance:completed",
+             MaintenanceOperationStatus.PartiallyCompleted => "maintenance:partial",
++            MaintenanceOperationStatus.Cancelled => "maintenance:cancelled",
+             MaintenanceOperationStatus.Skipped => "maintenance:skipped",
+             MaintenanceOperationStatus.Failed => "maintenance:failed",
+             MaintenanceOperationStatus.PendingReconciliation => "maintenance:pendingReconciliation",
+             _ => "maintenance:finished"
+         };
+ 
++        string deletedMetricsSummary = result.DeletionMetricsAvailable
++            ? $"DeletedFiles={result.DeletedFileCount}; DeletedBytes={result.DeletedBytes}"
++            : "DeletedFiles=unavailable; DeletedBytes=unavailable";
++
+         try
+         {
+             if (_activitySink is not null)
+@@ -1471,7 +1510,7 @@ public sealed class MaintenanceService : IMaintenanceService
+                     $"{result.DisplayName}: {result.Status}",
+                     result.Summary,
+                     actResult,
+-                    $"Op={result.OperationId}; DeletedFiles={result.DeletedFileCount}; DeletedBytes={result.DeletedBytes}; Skipped={result.SkippedCount}; Failed={result.FailedCount}; ExitCode={result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}"));
++                    $"Op={result.OperationId}; {deletedMetricsSummary}; Skipped={result.SkippedCount}; Failed={result.FailedCount}; ExitCode={result.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}"));
+                 if (!actWrite.Succeeded)
+                 {
+                     Trace.TraceWarning($"[VERGIL] Maintenance activity persistence rejected/failed for '{result.OperationId}': {actWrite.Error}");
+@@ -2168,7 +2207,8 @@ public sealed class MaintenanceService : IMaintenanceService
+         string summary,
+         IReadOnlyList<string> details,
+         string? rawOutput = null,
+-        ServicingReconciliationState? reconciliationState = null)
++        ServicingReconciliationState? reconciliationState = null,
++        bool deletionMetricsAvailable = true)
+     {
+         string? excerpt = null;
+         if (!string.IsNullOrWhiteSpace(rawOutput))
+@@ -2199,7 +2239,8 @@ public sealed class MaintenanceService : IMaintenanceService
+             Summary: summary,
+             Details: details,
+             RawOutputExcerpt: excerpt,
+-            ReconciliationState: reconciliationState);
++            ReconciliationState: reconciliationState,
++            DeletionMetricsAvailable: deletionMetricsAvailable);
+     }
+ 
+     private static string CombineOutput(string? a, string? b)
+diff --git a/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs b/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
+index 2b9e7e4..dd4ad01 100644
+--- a/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
++++ b/src/Vergil.Infrastructure/Maintenance/WindowsRecycleBinProvider.cs
+@@ -10,57 +10,84 @@ public sealed record RecycleBinNativeOpenResult(
+     string Message,
+     string? FollowUpInstructions = null);
+ 
++public enum RecycleBinEmptyDisposition
++{
++    Completed,
++    AlreadyEmpty,
++    Cancelled,
++    IndeterminateOrPartial,
++    Failed
++}
++
++public sealed record RecycleBinEmptyResult(
++    RecycleBinEmptyDisposition Disposition,
++    int HResult,
++    bool NativeConfirmationRequired,
++    uint ShellFlagsUsed,
++    bool PostQuerySucceeded,
++    long? PostItemCount,
++    long? PostSizeBytes,
++    int? PostQueryHResult,
++    string Message,
++    string? DiagnosticDetail = null);
++
+ public interface IRecycleBinProvider
+ {
+     RecycleBinPreview QueryPreview();
++    RecycleBinEmptyResult EmptyRecycleBin();
+     RecycleBinNativeOpenResult OpenNativeRecycleBin();
+ }
+ 
+ /// <summary>
+-/// Read-only Windows Recycle Bin statistics provider and native interface hand-off (V-07).
+-/// - Uses SHQueryRecycleBinW strictly read-only under the current standard-user identity for
+-///   point-in-time aggregate estimates.
+-/// - Intentionally WITHHOLDS direct aggregate purging (no SHEmptyRecycleBinW or silent deletion path)
+-///   because aggregate counts and byte totals cannot prove that live Recycle Bin contents match the preview.
+-/// - Transfers destructive user action exclusively to the native Windows Recycle Bin interface via
+-///   the fixed Windows Explorer target (%SystemRoot%\explorer.exe shell:RecycleBinFolder).
++/// Standard-user Windows Recycle Bin preview, direct native emptying with mandatory Shell confirmation,
++/// and optional native Recycle Bin opening (V-07 / 011C-R5).
++/// - Uses SHQueryRecycleBinW read-only for informational point-in-time aggregate estimates (never a fixed inventory).
++/// - Empties the current user's live Recycle Bin via Shell32 SHEmptyRecycleBinW with dwFlags = 0
++///   (SHERB_NOCONFIRMATION is structurally prohibited so Windows Shell always displays its native confirmation).
++/// - Inspects post-operation live Recycle Bin state via SHQueryRecycleBinW and never fabricates exact
++///   deleted item counts or freed bytes from preview estimates.
++/// - Preserves optional native Recycle Bin opening via %SystemRoot%\explorer.exe shell:RecycleBinFolder.
+ /// </summary>
+ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+ {
++    /// <summary>
++    /// Native confirmation is ALWAYS required (dwFlags = 0). SHERB_NOCONFIRMATION (0x00000001) is never permitted.
++    /// </summary>
++    public const uint RequiredNativeConfirmationFlags = 0u;
++    public const uint SherbNoConfirmationFlag = 0x00000001u;
++
++    public const int HResultOk = 0;
++    public const int HResultFalse = 1;
++    public const int HResultErrorCancelled = unchecked((int)0x800704C7);
++    public const int HResultCopyEngineUserCancelled = unchecked((int)0x80270000);
++    public const int HResultUnexpected = unchecked((int)0x8000FFFF);
++
+     public const string DefaultSnapshotDisclaimer =
+-        "Point-in-time aggregate estimate from Windows SHQueryRecycleBinW only. Live Recycle Bin contents may change after preview (even if item counts and sizes appear identical). Direct emptying from VERGIL is withheld; open the native Windows Recycle Bin to review and empty items directly in Windows.";
++        "Informational point-in-time aggregate estimate from Windows SHQueryRecycleBinW only — NOT a fixed inventory of items to be deleted. Live Recycle Bin contents may change after preview (even if item counts and sizes appear identical), and items added after the preview will also be permanently removed if you confirm emptying. A fresh native Windows Shell confirmation dialog is always required before any deletion occurs.";
+ 
+     private readonly Func<string, IReadOnlyList<string>, bool>? _launchNativeExplorerOverride;
+     private readonly Func<(int HResult, long ItemCount, long SizeBytes)>? _queryOverride;
++    private readonly Func<IntPtr, string?, uint, int>? _emptyOverride;
++    private readonly Func<IntPtr>? _ownerWindowHandleProvider;
+ 
+     public WindowsRecycleBinProvider(
+         Func<string, IReadOnlyList<string>, bool>? launchNativeExplorerOverride = null,
+-        Func<(int HResult, long ItemCount, long SizeBytes)>? queryOverride = null)
++        Func<(int HResult, long ItemCount, long SizeBytes)>? queryOverride = null,
++        Func<IntPtr, string?, uint, int>? emptyOverride = null,
++        Func<IntPtr>? ownerWindowHandleProvider = null)
+     {
+         _launchNativeExplorerOverride = launchNativeExplorerOverride;
+         _queryOverride = queryOverride;
++        _emptyOverride = emptyOverride;
++        _ownerWindowHandleProvider = ownerWindowHandleProvider;
+     }
+ 
+     public RecycleBinPreview QueryPreview()
+     {
+         DateTimeOffset now = DateTimeOffset.UtcNow;
+-        int hr;
+-        long numItems;
+-        long sizeBytes;
++        (int hr, long numItems, long sizeBytes) = QueryRawStats();
+ 
+-        if (_queryOverride is not null)
+-        {
+-            (hr, numItems, sizeBytes) = _queryOverride();
+-        }
+-        else
+-        {
+-            var info = new ShQueryRbInfo { cbSize = (uint)Marshal.SizeOf<ShQueryRbInfo>() };
+-            hr = SHQueryRecycleBinW(null, ref info);
+-            numItems = info.i64NumItems;
+-            sizeBytes = info.i64Size;
+-        }
+-
+-        if (hr != 0)
++        if (hr != HResultOk)
+         {
+             return new RecycleBinPreview(
+                 PreviewId: Guid.NewGuid().ToString("N")[..12],
+@@ -68,9 +95,9 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+                 ItemCount: 0,
+                 EstimatedRecoverableBytes: 0,
+                 IsAvailable: false,
+-                UnavailableReason: $"Unable to query Windows Recycle Bin statistics (HRESULT 0x{hr:X8}).",
++                UnavailableReason: $"Unable to query Windows Recycle Bin statistics (HRESULT 0x{unchecked((uint)hr):X8}).",
+                 IsSnapshotEstimate: true,
+-                DirectPurgeWithheld: true,
++                DirectPurgeWithheld: false,
+                 SnapshotDisclaimer: DefaultSnapshotDisclaimer);
+         }
+ 
+@@ -82,10 +109,199 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+             IsAvailable: true,
+             UnavailableReason: null,
+             IsSnapshotEstimate: true,
+-            DirectPurgeWithheld: true,
++            DirectPurgeWithheld: false,
+             SnapshotDisclaimer: DefaultSnapshotDisclaimer);
+     }
+ 
++    public RecycleBinEmptyResult EmptyRecycleBin()
++    {
++        // Structurally enforce native Windows Shell confirmation: SHERB_NOCONFIRMATION can never be set.
++        const uint flags = RequiredNativeConfirmationFlags;
++        if ((flags & SherbNoConfirmationFlag) != 0)
++        {
++            throw new InvalidOperationException("SHERB_NOCONFIRMATION is strictly prohibited.");
++        }
++
++        IntPtr ownerHwnd = IntPtr.Zero;
++        if (_ownerWindowHandleProvider is not null)
++        {
++            try
++            {
++                ownerHwnd = _ownerWindowHandleProvider();
++            }
++            catch
++            {
++                ownerHwnd = IntPtr.Zero;
++            }
++        }
++
++        int emptyHr;
++        try
++        {
++            emptyHr = _emptyOverride is not null
++                ? _emptyOverride(ownerHwnd, null, flags)
++                : InvokeShellEmptyOnStaThread(ownerHwnd, flags);
++        }
++        catch (Exception ex)
++        {
++            return new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.Failed,
++                HResult: Marshal.GetHRForException(ex),
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: flags,
++                PostQuerySucceeded: false,
++                PostItemCount: null,
++                PostSizeBytes: null,
++                PostQueryHResult: null,
++                Message: $"Windows Shell Recycle Bin operation threw an unexpected exception ({ex.Message}).",
++                DiagnosticDetail: ex.Message);
++        }
++
++        // Fresh post-operation observation via SHQueryRecycleBinW (never using preview estimates).
++        bool postQuerySucceeded = false;
++        long? postItemCount = null;
++        long? postSizeBytes = null;
++        int? postQueryHr = null;
++        try
++        {
++            (int qHr, long qItems, long qBytes) = QueryRawStats();
++            postQueryHr = qHr;
++            if (qHr == HResultOk)
++            {
++                postQuerySucceeded = true;
++                postItemCount = Math.Max(0, qItems);
++                postSizeBytes = Math.Max(0, qBytes);
++            }
++        }
++        catch (Exception ex)
++        {
++            postQueryHr = Marshal.GetHRForException(ex);
++            postQuerySucceeded = false;
++        }
++
++        return ClassifyShellOutcome(emptyHr, flags, postQuerySucceeded, postItemCount, postSizeBytes, postQueryHr);
++    }
++
++    internal static RecycleBinEmptyResult ClassifyShellOutcome(
++        int emptyHr,
++        uint flagsUsed,
++        bool postQuerySucceeded,
++        long? postItemCount,
++        long? postSizeBytes,
++        int? postQueryHr)
++    {
++        string hrHex = $"0x{unchecked((uint)emptyHr):X8}";
++
++        if (emptyHr == HResultErrorCancelled
++            || emptyHr == HResultCopyEngineUserCancelled
++            || emptyHr == HResultFalse)
++        {
++            string postNote = postQuerySucceeded && postItemCount.HasValue
++                ? $" Post-operation observation shows {postItemCount.Value:N0} item(s) currently in the Recycle Bin."
++                : string.Empty;
++
++            return new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.Cancelled,
++                HResult: emptyHr,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: flagsUsed,
++                PostQuerySucceeded: postQuerySucceeded,
++                PostItemCount: postItemCount,
++                PostSizeBytes: postSizeBytes,
++                PostQueryHResult: postQueryHr,
++                Message: $"Recycle Bin emptying was cancelled in the native Windows Shell confirmation dialog (HRESULT {hrHex}).{postNote}",
++                DiagnosticDetail: $"SHEmptyRecycleBinW returned cancellation HRESULT {hrHex}.");
++        }
++
++        if (emptyHr == HResultOk)
++        {
++            if (postQuerySucceeded && postItemCount == 0)
++            {
++                return new RecycleBinEmptyResult(
++                    Disposition: RecycleBinEmptyDisposition.Completed,
++                    HResult: emptyHr,
++                    NativeConfirmationRequired: true,
++                    ShellFlagsUsed: flagsUsed,
++                    PostQuerySucceeded: true,
++                    PostItemCount: 0,
++                    PostSizeBytes: postSizeBytes ?? 0,
++                    PostQueryHResult: postQueryHr,
++                    Message: "Emptied the live Windows Recycle Bin after native Windows confirmation (post-operation check observed 0 remaining items; exact deleted item count and freed space are unavailable from Windows Shell).",
++                    DiagnosticDetail: "SHEmptyRecycleBinW returned S_OK (0x00000000) and post-operation SHQueryRecycleBinW confirmed 0 remaining items.");
++            }
++
++            if (postQuerySucceeded && postItemCount > 0)
++            {
++                return new RecycleBinEmptyResult(
++                    Disposition: RecycleBinEmptyDisposition.IndeterminateOrPartial,
++                    HResult: emptyHr,
++                    NativeConfirmationRequired: true,
++                    ShellFlagsUsed: flagsUsed,
++                    PostQuerySucceeded: true,
++                    PostItemCount: postItemCount,
++                    PostSizeBytes: postSizeBytes,
++                    PostQueryHResult: postQueryHr,
++                    Message: $"Windows Shell returned S_OK, but post-operation inspection still observed {postItemCount.Value:N0} item(s) in the Recycle Bin. The native confirmation dialog may have been declined, emptying may have been partial, or new items may have been recycled concurrently.",
++                    DiagnosticDetail: $"SHEmptyRecycleBinW returned S_OK (0x00000000), but post-operation SHQueryRecycleBinW observed {postItemCount.Value} item(s) ({postSizeBytes ?? 0} bytes).");
++            }
++
++            string postErrHex = postQueryHr.HasValue ? $"0x{unchecked((uint)postQueryHr.Value):X8}" : "unknown";
++            return new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.IndeterminateOrPartial,
++                HResult: emptyHr,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: flagsUsed,
++                PostQuerySucceeded: false,
++                PostItemCount: null,
++                PostSizeBytes: null,
++                PostQueryHResult: postQueryHr,
++                Message: $"Windows Shell returned S_OK, but post-operation Recycle Bin verification failed (HRESULT {postErrHex}). Completion and deletion measurements could not be verified.",
++                DiagnosticDetail: $"SHEmptyRecycleBinW returned S_OK (0x00000000), but post-operation SHQueryRecycleBinW failed ({postErrHex}).");
++        }
++
++        if (emptyHr == HResultUnexpected)
++        {
++            if (postQuerySucceeded && postItemCount == 0)
++            {
++                return new RecycleBinEmptyResult(
++                    Disposition: RecycleBinEmptyDisposition.AlreadyEmpty,
++                    HResult: emptyHr,
++                    NativeConfirmationRequired: true,
++                    ShellFlagsUsed: flagsUsed,
++                    PostQuerySucceeded: true,
++                    PostItemCount: 0,
++                    PostSizeBytes: postSizeBytes ?? 0,
++                    PostQueryHResult: postQueryHr,
++                    Message: "The live Windows Recycle Bin was already empty (confirmed by Windows Shell and post-operation check; 0 items remained).",
++                    DiagnosticDetail: "SHEmptyRecycleBinW returned E_UNEXPECTED (0x8000FFFF) and post-operation SHQueryRecycleBinW confirmed 0 items.");
++            }
++
++            return new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.Failed,
++                HResult: emptyHr,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: flagsUsed,
++                PostQuerySucceeded: postQuerySucceeded,
++                PostItemCount: postItemCount,
++                PostSizeBytes: postSizeBytes,
++                PostQueryHResult: postQueryHr,
++                Message: $"Windows Shell failed to empty the Recycle Bin (HRESULT {hrHex}) and post-operation inspection did not confirm an empty bin.",
++                DiagnosticDetail: $"SHEmptyRecycleBinW returned {hrHex}; postQuerySucceeded={postQuerySucceeded}, postItemCount={postItemCount?.ToString() ?? "unavailable"}.");
++        }
++
++        return new RecycleBinEmptyResult(
++            Disposition: RecycleBinEmptyDisposition.Failed,
++            HResult: emptyHr,
++            NativeConfirmationRequired: true,
++            ShellFlagsUsed: flagsUsed,
++            PostQuerySucceeded: postQuerySucceeded,
++            PostItemCount: postItemCount,
++            PostSizeBytes: postSizeBytes,
++            PostQueryHResult: postQueryHr,
++            Message: $"Windows Shell failed to empty the Recycle Bin (HRESULT {hrHex}).",
++            DiagnosticDetail: $"SHEmptyRecycleBinW returned failure HRESULT {hrHex}.");
++    }
++
+     public RecycleBinNativeOpenResult OpenNativeRecycleBin()
+     {
+         string explorerExe = Path.Combine(
+@@ -105,7 +321,7 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+             return new RecycleBinNativeOpenResult(
+                 Opened: false,
+                 Message: $"Failed to open the native Windows Recycle Bin interface ({ex.Message}). No items were deleted.",
+-                FollowUpInstructions: "Open the Recycle Bin directly from the Windows Desktop or File Explorer to review and empty items manually.");
++                FollowUpInstructions: "Open the Recycle Bin directly from the Windows Desktop or File Explorer to inspect individual items.");
+         }
+ 
+         if (!launched)
+@@ -113,13 +329,61 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+             return new RecycleBinNativeOpenResult(
+                 Opened: false,
+                 Message: "Unable to launch the native Windows Recycle Bin interface (explorer.exe). No items were deleted.",
+-                FollowUpInstructions: "Open the Recycle Bin directly from the Windows Desktop or File Explorer to review and empty items manually.");
++                FollowUpInstructions: "Open the Recycle Bin directly from the Windows Desktop or File Explorer to inspect individual items.");
+         }
+ 
+         return new RecycleBinNativeOpenResult(
+             Opened: true,
+             Message: "Opened the native Windows Recycle Bin interface. VERGIL did not delete or empty any items.",
+-            FollowUpInstructions: "Inspect the live contents in Windows Recycle Bin and choose Empty Recycle Bin in Windows only if you want to permanently remove those items.");
++            FollowUpInstructions: "Inspect individual items directly in Windows Recycle Bin.");
++    }
++
++    private (int HResult, long ItemCount, long SizeBytes) QueryRawStats()
++    {
++        if (_queryOverride is not null)
++        {
++            return _queryOverride();
++        }
++
++        var info = new ShQueryRbInfo { cbSize = (uint)Marshal.SizeOf<ShQueryRbInfo>() };
++        int hr = SHQueryRecycleBinW(null, ref info);
++        return (hr, info.i64NumItems, info.i64Size);
++    }
++
++    private static int InvokeShellEmptyOnStaThread(IntPtr hwnd, uint flags)
++    {
++        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
++        {
++            return SHEmptyRecycleBinW(hwnd, null, flags);
++        }
++
++        int hr = 0;
++        Exception? captured = null;
++        var staThread = new Thread(() =>
++        {
++            try
++            {
++                hr = SHEmptyRecycleBinW(hwnd, null, flags);
++            }
++            catch (Exception ex)
++            {
++                captured = ex;
++            }
++        })
++        {
++            IsBackground = true,
++            Name = "VERGIL.RecycleBinShellSta"
++        };
++        staThread.SetApartmentState(ApartmentState.STA);
++        staThread.Start();
++        staThread.Join();
++
++        if (captured is not null)
++        {
++            throw captured;
++        }
++
++        return hr;
+     }
+ 
+     private static bool TryStartFixedExplorer(string explorerExe, IReadOnlyList<string> args)
+@@ -154,4 +418,8 @@ public sealed class WindowsRecycleBinProvider : IRecycleBinProvider
+     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+     private static extern int SHQueryRecycleBinW(string? pszRootPath, ref ShQueryRbInfo pSHQueryRBInfo);
++
++    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    private static extern int SHEmptyRecycleBinW(IntPtr hwnd, string? pszRootPath, uint dwFlags);
+ }
+diff --git a/src/vergil-ui/src/i18n/domainLocalizer.ts b/src/vergil-ui/src/i18n/domainLocalizer.ts
+index 0d0d748..be8da9a 100644
+--- a/src/vergil-ui/src/i18n/domainLocalizer.ts
++++ b/src/vergil-ui/src/i18n/domainLocalizer.ts
+@@ -92,10 +92,10 @@ const IT_MAINTENANCE_OPS: Record<
+     consequences: 'ELIMINAZIONE IRREVERSIBILE: le cartelle temporanee possono contenere dati utili; gli indicatori contestuali non dimostrano che un file sia privo di valore personale. Esamina e seleziona esplicitamente solo i file da eliminare. Documenti, foto, archivi, eseguibili, file di ripristino, file recenti (<15 min), bloccati, reparse point e hard link restano esclusi automaticamente.'
+   },
+   'cleanup:recycleBin': {
+-    displayName: 'Cestino di Windows (Apri in Windows)',
+-    purpose: 'Mostra una stima in sola lettura del Cestino e apre l\'interfaccia nativa del Cestino di Windows per rivedere gli elementi attuali e svuotarli direttamente in Windows.',
+-    exactCommandOrScope: 'Stima in sola lettura (SHQueryRecycleBinW) + apertura Cestino nativo di Windows (%SystemRoot%\\explorer.exe shell:RecycleBinFolder); svuotamento diretto sospeso.',
+-    consequences: 'SVUOTAMENTO DIRETTO SOSPESO: VERGIL non esegue svuotamenti aggregati diretti perché le stime di anteprima non possono garantire che il contenuto attuale non sia cambiato. Confermando viene aperto il Cestino nativo di Windows; VERGIL elimina 0 file.'
++    displayName: 'Svuota Cestino Windows',
++    purpose: 'Mostra una stima informativa istantanea del Cestino e svuota definitivamente il Cestino attuale dell\'utente tramite l\'API nativa di Windows Shell con conferma nativa Windows.',
++    exactCommandOrScope: 'Cestino attuale dell\'utente tramite Shell32 SHEmptyRecycleBinW come utente standard con conferma nativa di Windows sempre attiva (SHERB_NOCONFIRMATION mai usato); ispezione opzionale tramite explorer.exe shell:RecycleBinFolder.',
++    consequences: 'OPERAZIONE IRREVERSIBILE SUL CONTENUTO ATTUALE: svuota definitivamente il Cestino attuale del tuo account utente. I conteggi e le dimensioni dell\'anteprima sono solo stime informative: il contenuto potrebbe essere cambiato dopo l\'anteprima e anche gli elementi aggiunti successivamente verranno eliminati definitivamente. È sempre richiesta una nuova conferma nativa di Windows Shell prima dell\'eliminazione; conteggi esatti e spazio liberato non sono restituiti da Windows Shell.'
+   },
+   'maint:dismComponentCleanup': {
+     displayName: 'Pulizia Archivio Componenti Windows (DISM)',
+diff --git a/src/vergil-ui/src/i18n/translations.ts b/src/vergil-ui/src/i18n/translations.ts
+index a8200bf..2db20ee 100644
+--- a/src/vergil-ui/src/i18n/translations.ts
++++ b/src/vergil-ui/src/i18n/translations.ts
+@@ -479,6 +479,7 @@ export const EN_TRANSLATIONS = {
+   'maintenance.status.Completed': 'Completed',
+   'maintenance.status.PartiallyCompleted': 'Partially completed',
+   'maintenance.status.Failed': 'Failed',
++  'maintenance.status.Cancelled': 'Cancelled',
+   'maintenance.status.Skipped': 'Skipped',
+   'maintenance.status.Unavailable': 'Unavailable',
+   'maintenance.status.Inconclusive': 'Inconclusive',
+@@ -487,10 +488,12 @@ export const EN_TRANSLATIONS = {
+   'maintenance.status.DelegatedToNativeInterface': 'Opened native Windows interface',
+   'maintenance.reconcile.button': 'Verify Servicing Status',
+   'maintenance.reconcile.banner': 'Unresolved Windows servicing operation detected. Verify protected servicing evidence (read-only) to resume servicing safely.',
+-  'maintenance.recycleBin.snapshotItemsLabel': 'Estimated Items (Preview Snapshot)',
+-  'maintenance.recycleBin.snapshotSpaceLabel': 'Estimated Size (Preview Snapshot)',
+-  'maintenance.recycleBin.directPurgeWithheldNotice': 'Direct aggregate Recycle Bin emptying is withheld by VERGIL. The counts above are point-in-time estimates only; confirming will open the native Windows Recycle Bin so you can review live contents and empty directly in Windows.',
+-  'maintenance.recycleBin.openNativeButton': 'Open Native Recycle Bin',
++  'maintenance.recycleBin.snapshotItemsLabel': 'Estimated Items (Informational Preview)',
++  'maintenance.recycleBin.snapshotSpaceLabel': 'Estimated Size (Informational Preview)',
++  'maintenance.recycleBin.directPurgeWithheldNotice': 'LIVE WHOLE-BIN SCOPE (IRREVERSIBLE): The numbers above are informational estimates only — not a fixed inventory. This operation permanently empties your current live Recycle Bin; contents may have changed since preview generation and items added afterward will also be permanently removed. A fresh native Windows Shell confirmation dialog is always required before deletion.',
++  'maintenance.recycleBin.openNativeButton': 'Open Native Recycle Bin (Inspect Items)',
++  'maintenance.recycleBin.emptyLiveButton': 'Empty Live Recycle Bin',
++  'maintenance.recycleBin.metricsUnavailable': 'Exact deleted count and freed space are not reported by Windows Shell.',
+   'maintenance.temp.candidatesTitle': 'Reviewable Cleanup Candidates ({count})',
+   'maintenance.temp.colSelect': 'Select',
+   'maintenance.temp.colFile': 'Relative Path',
+@@ -1297,6 +1300,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'maintenance.status.Completed': 'Completato',
+   'maintenance.status.PartiallyCompleted': 'Parzialmente completato',
+   'maintenance.status.Failed': 'Fallito',
++  'maintenance.status.Cancelled': 'Annullato',
+   'maintenance.status.Skipped': 'Saltato',
+   'maintenance.status.Unavailable': 'Non disponibile',
+   'maintenance.status.Inconclusive': 'Non conclusivo',
+@@ -1305,10 +1309,12 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'maintenance.status.DelegatedToNativeInterface': 'Interfaccia nativa Windows aperta',
+   'maintenance.reconcile.button': 'Verifica stato manutenzione',
+   'maintenance.reconcile.banner': 'Rilevata operazione di manutenzione Windows non risolta. Verifica le prove protette in sola lettura per riprendere in sicurezza.',
+-  'maintenance.recycleBin.snapshotItemsLabel': 'Elementi Stimati (Istantanea Anteprima)',
+-  'maintenance.recycleBin.snapshotSpaceLabel': 'Spazio Stimato (Istantanea Anteprima)',
+-  'maintenance.recycleBin.directPurgeWithheldNotice': 'Lo svuotamento aggregato diretto del Cestino è sospeso da VERGIL. I valori sopra indicati sono stime istantanee; confermando verrà aperto il Cestino nativo di Windows per esaminare i file attuali e svuotarli direttamente in Windows.',
+-  'maintenance.recycleBin.openNativeButton': 'Apri Cestino Nativo Windows',
++  'maintenance.recycleBin.snapshotItemsLabel': 'Elementi Stimati (Anteprima Informativa)',
++  'maintenance.recycleBin.snapshotSpaceLabel': 'Spazio Stimato (Anteprima Informativa)',
++  'maintenance.recycleBin.directPurgeWithheldNotice': 'AMBITO LIVE INTERO CESTINO (IRREVERSIBILE): i valori sopra sono solo stime informative, non un inventario fisso. Questa operazione svuota definitivamente il Cestino attuale; il contenuto potrebbe essere cambiato dopo l\'anteprima e anche gli elementi aggiunti successivamente verranno eliminati definitivamente. È sempre richiesta una nuova conferma nativa di Windows Shell prima dell\'eliminazione.',
++  'maintenance.recycleBin.openNativeButton': 'Apri Cestino Nativo (Ispeziona Elementi)',
++  'maintenance.recycleBin.emptyLiveButton': 'Svuota Cestino Attuale',
++  'maintenance.recycleBin.metricsUnavailable': 'Il conteggio esatto degli elementi eliminati e lo spazio liberato non sono restituiti da Windows Shell.',
+   'maintenance.temp.candidatesTitle': 'Candidati Revisionabili per la Pulizia ({count})',
+   'maintenance.temp.colSelect': 'Seleziona',
+   'maintenance.temp.colFile': 'Percorso Relativo',
+diff --git a/src/vergil-ui/src/pages/MaintenancePage.tsx b/src/vergil-ui/src/pages/MaintenancePage.tsx
+index b77e3c4..420fe40 100644
+--- a/src/vergil-ui/src/pages/MaintenancePage.tsx
++++ b/src/vergil-ui/src/pages/MaintenancePage.tsx
+@@ -64,6 +64,7 @@ function statusTone(status: MaintenanceOperationStatus): BadgeTone {
+     case 'PendingReconciliation':
+       return 'warning';
+     case 'NotRun':
++    case 'Cancelled':
+     case 'Skipped':
+     case 'Unavailable':
+     case 'ConfirmedNotStarted':
+@@ -171,6 +172,17 @@ export function MaintenancePage({
+     }
+   };
+ 
++  const handleOpenNativeRecycleBin = async () => {
++    if (!hostAvailable || busyAction) return;
++    setBusyAction(true);
++    try {
++      const resp = await openNativeWindowsTool('recycleBin');
++      setBanner({ text: localizeRuntimeText(language, resp.message), tone: resp.opened ? 'accent' : 'warning' });
++    } finally {
++      setBusyAction(false);
++    }
++  };
++
+   const selectedOp: MaintenanceOperationDefinition | null = useMemo(
+     () => catalog.find((c) => c.operationId === selectedOpId) ?? null,
+     [catalog, selectedOpId]
+@@ -699,7 +711,7 @@ export function MaintenancePage({
+ 
+               {selectedOp.operationId === 'cleanup:recycleBin' && recyclePreview && (
+                 <>
+-                  <div className="vergil-grid-2">
++                  <div className="vergil-grid-3">
+                     <div className="vergil-subpanel">
+                       <div className="vergil-metric-label">{t('maintenance.recycleBin.snapshotSpaceLabel')}</div>
+                       <div style={{ fontSize: '18px', fontWeight: 600, marginTop: '4px' }}>
+@@ -712,9 +724,24 @@ export function MaintenancePage({
+                         {formatNumberLocale(recyclePreview.itemCount, 0, locale)}
+                       </div>
+                     </div>
++                    <div className="vergil-subpanel">
++                      <div className="vergil-metric-label">{t('activity.colTime')}</div>
++                      <div className="font-mono" style={{ fontSize: '12px', marginTop: '6px' }}>
++                        {formatTimestampDateTime(recyclePreview.createdAtUtc, locale)}
++                      </div>
++                    </div>
+                   </div>
+-                  <div className="vergil-notice" style={{ fontSize: '12px' }}>
++                  <div className="vergil-notice warning" style={{ fontSize: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
+                     <span>{t('maintenance.recycleBin.directPurgeWithheldNotice')}</span>
++                    <button
++                      type="button"
++                      className="vergil-btn vergil-btn-secondary"
++                      style={{ height: '26px', fontSize: '11.5px', flexShrink: 0 }}
++                      disabled={!hostAvailable || busyAction}
++                      onClick={() => void handleOpenNativeRecycleBin()}
++                    >
++                      {t('maintenance.recycleBin.openNativeButton')}
++                    </button>
+                   </div>
+                 </>
+               )}
+@@ -788,9 +815,11 @@ export function MaintenancePage({
+                   <span>
+                     {selectedOp.delegatesToNativeInterface
+                       ? t('maintenance.recycleBin.openNativeButton')
+-                      : selectedOp.operationId === 'cleanup:tempFiles'
+-                        ? t('maintenance.temp.deleteSelectedButton', { count: selectedTempCandidateIds.length })
+-                        : t('maintenance.action.execute')}
++                      : selectedOp.operationId === 'cleanup:recycleBin'
++                        ? t('maintenance.recycleBin.emptyLiveButton')
++                        : selectedOp.operationId === 'cleanup:tempFiles'
++                          ? t('maintenance.temp.deleteSelectedButton', { count: selectedTempCandidateIds.length })
++                          : t('maintenance.action.execute')}
+                   </span>
+                 </button>
+               </div>
+@@ -844,7 +873,9 @@ export function MaintenancePage({
+                           </div>
+                           <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                             {res.usedElevation ? t('common.elevated') : t('common.standardUser')}
+-                            {res.deletedBytes > 0 ? ` · ${formatBytesCompact(res.deletedBytes, unitSystem, locale)}` : ''}
++                            {res.deletionMetricsAvailable !== false && res.deletedBytes > 0
++                              ? ` · ${formatBytesCompact(res.deletedBytes, unitSystem, locale)}`
++                              : ''}
+                           </div>
+                         </td>
+                         <td>
+@@ -883,6 +914,9 @@ export function MaintenancePage({
+                                 {res.exitCode !== null && res.exitCode !== undefined && (
+                                   <span><strong>{t('common.exitCode')}:</strong> <code className="font-mono">{res.exitCode}</code></span>
+                                 )}
++                                {res.deletionMetricsAvailable === false && (
++                                  <span>{t('maintenance.recycleBin.metricsUnavailable')}</span>
++                                )}
+                               </div>
+                               {res.details.length > 0 && (
+                                 <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+diff --git a/src/vergil-ui/src/types/telemetry.ts b/src/vergil-ui/src/types/telemetry.ts
+index 81c5749..6a3d081 100644
+--- a/src/vergil-ui/src/types/telemetry.ts
++++ b/src/vergil-ui/src/types/telemetry.ts
+@@ -629,6 +629,7 @@ export type MaintenanceOperationStatus =
+   | 'Completed'
+   | 'PartiallyCompleted'
+   | 'Failed'
++  | 'Cancelled'
+   | 'Skipped'
+   | 'Unavailable'
+   | 'Inconclusive'
+@@ -729,6 +730,7 @@ export interface MaintenanceExecutionResult {
+   summary: string;
+   details: string[];
+   rawOutputExcerpt?: string | null;
++  deletionMetricsAvailable?: boolean;
+ }
+ 
+ export interface MaintenanceProgress {
+diff --git a/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs b/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
+index d897bc6..6bb2ab7 100644
+--- a/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
++++ b/tests/Vergil.Tests/MaintenanceAndUpdates011CTests.cs
+@@ -34,150 +34,316 @@ namespace Vergil.Tests;
+ public sealed class MaintenanceAndUpdates011CTests
+ {
+     // =========================================================================
+-    // V-07 — Recycle Bin Operation Safety
++    // V-07 — Recycle Bin Operation Safety & Restored Live Whole-Bin Emptying (011C-R5)
+     // =========================================================================
+ 
+     [Fact]
+-    public async Task V07_RecycleBin_ContentsChangeAfterPreview_NeverPerformsDirectPurgeOrReportsFalseDeletion()
++    public async Task V07_RecycleBin_DirectEmptyingAvailable_NeverReportsPreviewEstimatesAsVerifiedDeletion_AndLogsUnavailableMetrics()
+     {
+-        var provider = new MutableFixtureRecycleBinProvider(itemCount: 2, bytes: 2048);
++        string dbPath = CreateTempDbPath("v07-direct-empty.db");
++        try
++        {
++            using var store = new SqlitePersistenceStore(dbPath);
++            long liveItems = 2;
++            long liveBytes = 2048;
++            uint? capturedFlags = null;
++            string? capturedRoot = "UNSET";
++            int emptyCalls = 0;
++
++            var provider = new WindowsRecycleBinProvider(
++                queryOverride: () => (0, liveItems, liveBytes),
++                emptyOverride: (_, rootPath, flags) =>
++                {
++                    emptyCalls++;
++                    capturedRoot = rootPath;
++                    capturedFlags = flags;
++                    liveItems = 0;
++                    liveBytes = 0;
++                    return WindowsRecycleBinProvider.HResultOk;
++                });
++
++            using var service = new MaintenanceService(
++                new InertElevatedClient(),
++                persistenceStore: store,
++                activitySink: store,
++                recycleBinProvider: provider);
++
++            // Catalog confirms both Recycle Bin and Temporary Files direct execution are enabled.
++            MaintenanceOperationDefinition rbDef = MaintenanceCatalog.Find(MaintenanceOperationIds.RecycleBinEmpty)!;
++            Assert.False(rbDef.DirectExecutionWithheld);
++            Assert.False(rbDef.DelegatesToNativeInterface);
++            Assert.False(rbDef.RequiresElevation);
++            Assert.True(rbDef.IsIrreversible);
++            MaintenanceOperationDefinition tempDef = MaintenanceCatalog.Find(MaintenanceOperationIds.TempFilesCleanup)!;
++            Assert.False(tempDef.DirectExecutionWithheld);
++
++            MaintenancePreviewResponse preview = service.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++            Assert.True(preview.Ok);
++            Assert.NotNull(preview.RecycleBinPreview);
++            Assert.True(preview.RecycleBinPreview!.IsSnapshotEstimate);
++            Assert.False(preview.RecycleBinPreview.DirectPurgeWithheld);
++            Assert.Equal(2, preview.RecycleBinPreview.ItemCount);
++            Assert.Equal(2048, preview.RecycleBinPreview.EstimatedRecoverableBytes);
++
++            // Simulate new items arriving AFTER preview (live scope).
++            liveItems = 7;
++            liveBytes = 99_999;
++
++            MaintenanceExecuteResponse exec = service.ExecuteOperation(
++                new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: preview.RecycleBinPreview.PreviewId));
++            Assert.True(exec.Started);
++            await WaitForMaintenanceIdleAsync(service);
++
++            // Direct native Shell operation ran with dwFlags == 0 (SHERB_NOCONFIRMATION strictly prohibited).
++            Assert.Equal(1, emptyCalls);
++            Assert.Null(capturedRoot);
++            Assert.Equal(0u, capturedFlags);
++            Assert.Equal(0u, (capturedFlags ?? 0u) & WindowsRecycleBinProvider.SherbNoConfirmationFlag);
++
++            MaintenanceExecutionResult res = service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++            Assert.Equal(MaintenanceOperationStatus.Completed, res.Status);
++            Assert.False(res.UsedElevation);
++            // Preview estimates (2 items / 2048 B) MUST NEVER be reported as verified deletion metrics!
++            Assert.False(res.DeletionMetricsAvailable);
++            Assert.Equal(0, res.DeletedFileCount);
++            Assert.Equal(0, res.DeletedBytes);
++            Assert.Contains("unavailable", res.Summary, StringComparison.OrdinalIgnoreCase);
++
++            await store.FlushAsync();
++            ActivityLogPageResult activity = store.QueryActivityEvents(new ActivityLogQuery(Category: "maintenance", PageSize: 10));
++            Assert.Contains(activity.Items, e =>
++                e.EventType == "maintenance:completed"
++                && e.Details is not null
++                && e.Details.Contains("DeletedFiles=unavailable", StringComparison.Ordinal)
++                && e.Details.Contains("DeletedBytes=unavailable", StringComparison.Ordinal));
++        }
++        finally
++        {
++            CleanupDbPath(dbPath);
++        }
++    }
++
++    [Fact]
++    public async Task V07_RecycleBin_EmptyPreviewFollowedByNewItems_ExecutesLiveScopeWithNativeConfirmation()
++    {
++        long liveItems = 0;
++        long liveBytes = 0;
++        int emptyCalls = 0;
++        uint? capturedFlags = null;
++
++        var provider = new WindowsRecycleBinProvider(
++            queryOverride: () => (0, liveItems, liveBytes),
++            emptyOverride: (_, _, flags) =>
++            {
++                emptyCalls++;
++                capturedFlags = flags;
++                // User confirms in native Windows Shell dialog for the newly arrived live items.
++                liveItems = 0;
++                liveBytes = 0;
++                return WindowsRecycleBinProvider.HResultOk;
++            });
++
+         using var service = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: provider);
+ 
+-        MaintenancePreviewResponse preview = service.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+-        Assert.True(preview.Ok);
+-        Assert.NotNull(preview.RecycleBinPreview);
+-        Assert.True(preview.RecycleBinPreview!.IsSnapshotEstimate);
+-        Assert.True(preview.RecycleBinPreview.DirectPurgeWithheld);
+-        Assert.Equal(2, preview.RecycleBinPreview.ItemCount);
+-        Assert.Equal(2048, preview.RecycleBinPreview.EstimatedRecoverableBytes);
++        MaintenancePreviewResponse emptyPreview = service.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++        Assert.True(emptyPreview.Ok);
++        Assert.Equal(0, emptyPreview.RecycleBinPreview!.ItemCount);
+ 
+-        // Simulate new items arriving in the Recycle Bin AFTER preview was captured.
+-        provider.SetLiveContents(itemCount: 7, bytes: 99_999);
++        // New items arrive AFTER the empty preview!
++        liveItems = 3;
++        liveBytes = 8192;
+ 
+         MaintenanceExecuteResponse exec = service.ExecuteOperation(
+-            new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: preview.RecycleBinPreview.PreviewId));
++            new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: emptyPreview.RecycleBinPreview.PreviewId));
+         Assert.True(exec.Started);
+         await WaitForMaintenanceIdleAsync(service);
+ 
+-        // VERGIL only opened the native Windows Recycle Bin — zero direct deletion occurred!
+-        Assert.Equal(1, provider.OpenNativeCalls);
+-        Assert.Equal(7, provider.LiveItemCount);
+-        Assert.Equal(99_999, provider.LiveBytes);
++        // Must NOT short-circuit to "0 deleted" based on the empty preview; must invoke native Shell with confirmation!
++        Assert.Equal(1, emptyCalls);
++        Assert.Equal(0u, capturedFlags);
+ 
+         MaintenanceExecutionResult res = service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+-        Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface, res.Status);
+-        Assert.NotEqual(MaintenanceOperationStatus.Completed, res.Status);
++        Assert.Equal(MaintenanceOperationStatus.Completed, res.Status);
++        Assert.False(res.DeletionMetricsAvailable);
+         Assert.Equal(0, res.DeletedFileCount);
+         Assert.Equal(0, res.DeletedBytes);
+-        Assert.Contains("did not delete", res.Summary, StringComparison.OrdinalIgnoreCase);
+     }
+ 
+     [Fact]
+-    public async Task V07_RecycleBin_DifferentItemsWithIdenticalAggregateCountsAndSizes_NeverTreatedAsUnchanged()
++    public async Task V07_RecycleBin_ChangedContentsWithUnchangedAggregateCount_NoFalseSnapshotGuarantee()
+     {
+         var provider = new MutableFixtureRecycleBinProvider(itemCount: 3, bytes: 4096, itemFingerprint: "set-A");
+         using var service = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: provider);
+ 
+         MaintenancePreviewResponse preview = service.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+         Assert.True(preview.Ok);
++        Assert.Contains("NOT a fixed inventory", preview.RecycleBinPreview!.SnapshotDisclaimer ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+ 
+         // Replace underlying items with completely different items having IDENTICAL aggregate count & size!
+         provider.SetLiveContents(itemCount: 3, bytes: 4096, itemFingerprint: "set-B-different-files");
+ 
+         MaintenanceExecuteResponse exec = service.ExecuteOperation(
+-            new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: preview.RecycleBinPreview!.PreviewId));
++            new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: preview.RecycleBinPreview.PreviewId));
+         Assert.True(exec.Started);
+         await WaitForMaintenanceIdleAsync(service);
+ 
+-        Assert.Equal(1, provider.OpenNativeCalls);
+-        Assert.Equal("set-B-different-files", provider.LiveFingerprint);
++        Assert.Equal(1, provider.EmptyCalls);
++        Assert.Equal(0u, provider.LastShellFlags);
+ 
+         MaintenanceExecutionResult res = service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+-        Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface, res.Status);
++        Assert.Equal(MaintenanceOperationStatus.Completed, res.Status);
++        Assert.False(res.DeletionMetricsAvailable);
+         Assert.Equal(0, res.DeletedFileCount);
+         Assert.Equal(0, res.DeletedBytes);
+-        Assert.Contains(res.Details, d => d.Contains("equal", StringComparison.OrdinalIgnoreCase));
++        Assert.Contains(res.Details, d => d.Contains("NOT a fixed inventory", StringComparison.OrdinalIgnoreCase));
++        Assert.Contains(res.Details, d => d.Contains("native confirmation enabled", StringComparison.OrdinalIgnoreCase));
++    }
++
++    [Theory]
++    [InlineData(WindowsRecycleBinProvider.HResultErrorCancelled)]
++    [InlineData(WindowsRecycleBinProvider.HResultCopyEngineUserCancelled)]
++    [InlineData(WindowsRecycleBinProvider.HResultFalse)]
++    public async Task V07_RecycleBin_NativeCancellation_NeverReportsCompleted_AndPreservesLiveItems(int cancelHResult)
++    {
++        long liveItems = 4;
++        long liveBytes = 16_384;
++        var provider = new WindowsRecycleBinProvider(
++            queryOverride: () => (0, liveItems, liveBytes),
++            emptyOverride: (_, _, flags) =>
++            {
++                Assert.Equal(0u, flags & WindowsRecycleBinProvider.SherbNoConfirmationFlag);
++                return cancelHResult; // User clicked No / Cancel in native Windows Shell prompt.
++            });
++
++        using var service = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: provider);
++        MaintenancePreviewResponse preview = service.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++        Assert.True(preview.Ok);
++
++        MaintenanceExecuteResponse exec = service.ExecuteOperation(
++            new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: preview.RecycleBinPreview!.PreviewId));
++        Assert.True(exec.Started);
++        await WaitForMaintenanceIdleAsync(service);
++
++        MaintenanceExecutionResult res = service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++        Assert.Equal(MaintenanceOperationStatus.Cancelled, res.Status);
++        Assert.NotEqual(MaintenanceOperationStatus.Completed, res.Status);
++        Assert.Equal(cancelHResult, res.ExitCode);
++        Assert.False(res.DeletionMetricsAvailable);
++        Assert.Equal(4, liveItems);
+     }
+ 
+     [Fact]
+-    public async Task V07_RecycleBin_EmptyBin_AndProviderFailure_AndNativeLaunchFailure_HandledTruthfully()
++    public async Task V07_RecycleBin_IndeterminatePartialFailureAndAlreadyEmptyOutcomes_ClassifiedAccurately()
+     {
+-        // 1. Empty Recycle Bin snapshot
+-        var emptyProvider = new MutableFixtureRecycleBinProvider(itemCount: 0, bytes: 0);
+-        using (var emptyService = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: emptyProvider))
++        // 1. S_OK returned while live items STILL remain (e.g., Shell declined returning S_OK, partial empty, or concurrent recycle) -> Inconclusive!
++        var partialProvider = new WindowsRecycleBinProvider(
++            queryOverride: () => (0, 2, 1024),
++            emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultOk);
++        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: partialProvider))
+         {
+-            MaintenancePreviewResponse emptyPreview = emptyService.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+-            Assert.True(emptyPreview.Ok);
+-            Assert.Equal(0, emptyPreview.RecycleBinPreview!.ItemCount);
+-            Assert.Contains("estimate", emptyPreview.Message, StringComparison.OrdinalIgnoreCase);
+-
+-            // Even after empty preview, new item arrives before execute -> native interface opened, zero deleted.
+-            emptyProvider.SetLiveContents(itemCount: 1, bytes: 500);
+-            MaintenanceExecuteResponse exec = emptyService.ExecuteOperation(
+-                new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: emptyPreview.RecycleBinPreview.PreviewId));
+-            Assert.True(exec.Started);
+-            await WaitForMaintenanceIdleAsync(emptyService);
++            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, true, prev.RecycleBinPreview!.PreviewId)).Started);
++            await WaitForMaintenanceIdleAsync(svc);
++
++            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
++            Assert.NotEqual(MaintenanceOperationStatus.Completed, res.Status);
++            Assert.False(res.DeletionMetricsAvailable);
++        }
++
++        // 2. S_OK returned, but post-operation SHQueryRecycleBinW fails -> Inconclusive!
++        int querySeq = 0;
++        var postQueryFailProvider = new WindowsRecycleBinProvider(
++            queryOverride: () => ++querySeq == 1 ? (0, 2, 1024) : (unchecked((int)0x80070005), 0, 0),
++            emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultOk);
++        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: postQueryFailProvider))
++        {
++            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, true, prev.RecycleBinPreview!.PreviewId)).Started);
++            await WaitForMaintenanceIdleAsync(svc);
++
++            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++            Assert.Equal(MaintenanceOperationStatus.Inconclusive, res.Status);
++            Assert.False(res.DeletionMetricsAvailable);
++        }
++
++        // 3. E_ACCESSDENIED failure HRESULT -> Failed!
++        var failProvider = new WindowsRecycleBinProvider(
++            queryOverride: () => (0, 2, 1024),
++            emptyOverride: (_, _, _) => unchecked((int)0x80070005));
++        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: failProvider))
++        {
++            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, true, prev.RecycleBinPreview!.PreviewId)).Started);
++            await WaitForMaintenanceIdleAsync(svc);
++
++            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++            Assert.Equal(MaintenanceOperationStatus.Failed, res.Status);
++            Assert.Equal(1, res.FailedCount);
++            Assert.Equal(unchecked((int)0x80070005), res.ExitCode);
++        }
++
++        // 4. E_UNEXPECTED with live post-operation 0 items -> Skipped (confirmed live already empty, never inferred from preview)!
++        int seq4 = 0;
++        var alreadyEmptyProvider = new WindowsRecycleBinProvider(
++            queryOverride: () => ++seq4 == 1 ? (0, 3, 2048) : (0, 0, 0),
++            emptyOverride: (_, _, _) => WindowsRecycleBinProvider.HResultUnexpected);
++        using (var svc = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: alreadyEmptyProvider))
++        {
++            MaintenancePreviewResponse prev = svc.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
++            Assert.True(svc.ExecuteOperation(new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, true, prev.RecycleBinPreview!.PreviewId)).Started);
++            await WaitForMaintenanceIdleAsync(svc);
+ 
+-            MaintenanceExecutionResult res = emptyService.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+-            Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface, res.Status);
++            MaintenanceExecutionResult res = svc.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
++            Assert.Equal(MaintenanceOperationStatus.Skipped, res.Status);
+             Assert.Equal(0, res.DeletedFileCount);
+             Assert.Equal(0, res.DeletedBytes);
+-            Assert.Equal(1, emptyProvider.LiveItemCount);
+         }
+ 
+-        // 2. Provider unavailable / SHQueryRecycleBinW error HRESULT
++        // 5. Preview query error HRESULT -> preview unavailable, execution blocked.
+         var hrErrorProvider = new WindowsRecycleBinProvider(
+-            launchNativeExplorerOverride: (_, _) => true,
+             queryOverride: () => (unchecked((int)0x80070005), 0, 0));
+         using (var errService = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: hrErrorProvider))
+         {
+             MaintenancePreviewResponse errPreview = errService.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+             Assert.False(errPreview.Ok);
+-            Assert.NotNull(errPreview.RecycleBinPreview);
+             Assert.False(errPreview.RecycleBinPreview!.IsAvailable);
+-
+-            MaintenanceExecuteResponse blocked = errService.ExecuteOperation(
+-                new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: errPreview.RecycleBinPreview.PreviewId));
+-            Assert.False(blocked.Started);
++            Assert.False(errService.ExecuteOperation(
++                new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: errPreview.RecycleBinPreview.PreviewId)).Started);
+         }
+ 
+-        // 3. Provider throws on QueryPreview
++        // 6. Provider throws on QueryPreview -> preview fails gracefully.
+         var throwingProvider = new MutableFixtureRecycleBinProvider(1, 100) { ThrowOnQuery = true };
+         using (var throwService = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: throwingProvider))
+         {
+-            MaintenancePreviewResponse throwPreview = throwService.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+-            Assert.False(throwPreview.Ok);
+-        }
+-
+-        // 4. Native interface launch failure
+-        var failOpenProvider = new WindowsRecycleBinProvider(
+-            launchNativeExplorerOverride: (_, _) => false,
+-            queryOverride: () => (0, 5, 10_000));
+-        using (var failService = new MaintenanceService(new InertElevatedClient(), recycleBinProvider: failOpenProvider))
+-        {
+-            MaintenancePreviewResponse prev = failService.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty);
+-            Assert.True(prev.Ok);
+-            MaintenanceExecuteResponse exec = failService.ExecuteOperation(
+-                new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: prev.RecycleBinPreview!.PreviewId));
+-            Assert.True(exec.Started);
+-            await WaitForMaintenanceIdleAsync(failService);
+-
+-            MaintenanceExecutionResult res = failService.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+-            Assert.Equal(MaintenanceOperationStatus.Failed, res.Status);
+-            Assert.Equal(0, res.DeletedFileCount);
+-            Assert.Equal(0, res.DeletedBytes);
+-            Assert.Equal(1, res.FailedCount);
++            Assert.False(throwService.GeneratePreview(MaintenanceOperationIds.RecycleBinEmpty).Ok);
+         }
+     }
+ 
+     [Fact]
+-    public void V07_RecycleBin_NoDirectPurgeApiExists_AndHostBridgeEnforcesFixedNativeToolAllowlist()
++    public void V07_RecycleBin_ConfirmationCannotBeSuppressed_AndNativeOpenAlternativeRemainsFunctional()
+     {
+-        // Confirm SHEmptyRecycleBinW / EmptyRecycleBin are completely removed from WindowsRecycleBinProvider.
+-        MethodInfo[] methods = typeof(WindowsRecycleBinProvider).GetMethods(
+-            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static);
+-        Assert.DoesNotContain(methods, m => m.Name.Contains("EmptyRecycleBin", StringComparison.OrdinalIgnoreCase));
++        // Structural check: EmptyRecycleBin accepts zero parameters so callers cannot pass SHERB_NOCONFIRMATION.
++        MethodInfo emptyMethod = typeof(WindowsRecycleBinProvider).GetMethod(nameof(WindowsRecycleBinProvider.EmptyRecycleBin))!;
++        Assert.Empty(emptyMethod.GetParameters());
++        Assert.Equal(0u, WindowsRecycleBinProvider.RequiredNativeConfirmationFlags & WindowsRecycleBinProvider.SherbNoConfirmationFlag);
++
++        // Optional OpenNativeRecycleBin() alternative remains functional on WindowsRecycleBinProvider.
++        string? providerExplorer = null;
++        IReadOnlyList<string>? providerArgs = null;
++        var rbProvider = new WindowsRecycleBinProvider(
++            launchNativeExplorerOverride: (exe, args) =>
++            {
++                providerExplorer = exe;
++                providerArgs = args;
++                return true;
++            });
++        RecycleBinNativeOpenResult openRes = rbProvider.OpenNativeRecycleBin();
++        Assert.True(openRes.Opened);
++        Assert.EndsWith(@"\explorer.exe", providerExplorer!, StringComparison.OrdinalIgnoreCase);
++        Assert.Equal(["shell:RecycleBinFolder"], providerArgs);
+ 
++        // Host bridge allows fixed native tool 'recycleBin' and rejects arbitrary or unallowlisted actions.
+         string? launchedExe = null;
+         IReadOnlyList<string>? launchedArgs = null;
+         var nativeLauncher = new WindowsNativeToolLauncher(
+@@ -192,7 +358,6 @@ public sealed class MaintenanceAndUpdates011CTests
+             new FoundationMetadataProvider(),
+             nativeToolLauncher: nativeLauncher);
+ 
+-        // Unauthorized direct purge actions through the host bridge MUST be rejected.
+         foreach (string badAction in new[] { "maintenance:emptyRecycleBin", "cleanup:recycleBinDirectPurge", "shell:emptyRecycleBin" })
+         {
+             using var doc = JsonDocument.Parse(host.HandleWebMessage(
+@@ -201,7 +366,6 @@ public sealed class MaintenanceAndUpdates011CTests
+             Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
+         }
+ 
+-        // Fixed allowlisted native tool target 'recycleBin' opens explorer.exe shell:RecycleBinFolder without deleting anything.
+         using (var openDoc = JsonDocument.Parse(host.HandleWebMessage(
+             WebViewHostSecurity.EntryPointUrl,
+             "{\"action\":\"system:openNativeTool\",\"toolTarget\":\"recycleBin\"}")))
+@@ -215,7 +379,6 @@ public sealed class MaintenanceAndUpdates011CTests
+         Assert.EndsWith(@"\explorer.exe", launchedExe!, StringComparison.OrdinalIgnoreCase);
+         Assert.Equal(["shell:RecycleBinFolder"], launchedArgs);
+ 
+-        // Arbitrary native tool target MUST still be rejected.
+         using (var badTool = JsonDocument.Parse(host.HandleWebMessage(
+             WebViewHostSecurity.EntryPointUrl,
+             "{\"action\":\"system:openNativeTool\",\"toolTarget\":\"cmd.exe /c rd /s /q\"}")))
+@@ -1382,6 +1545,8 @@ public sealed class MaintenanceAndUpdates011CTests
+         public long LiveBytes { get; private set; }
+         public string LiveFingerprint { get; private set; }
+         public int OpenNativeCalls { get; private set; }
++        public int EmptyCalls { get; private set; }
++        public uint LastShellFlags { get; private set; }
+         public bool ThrowOnQuery { get; set; }
+ 
+         public MutableFixtureRecycleBinProvider(long itemCount, long bytes, string itemFingerprint = "initial")
+@@ -1409,10 +1574,29 @@ public sealed class MaintenanceAndUpdates011CTests
+                 IsAvailable: true,
+                 UnavailableReason: null,
+                 IsSnapshotEstimate: true,
+-                DirectPurgeWithheld: true,
++                DirectPurgeWithheld: false,
+                 SnapshotDisclaimer: WindowsRecycleBinProvider.DefaultSnapshotDisclaimer);
+         }
+ 
++        public RecycleBinEmptyResult EmptyRecycleBin()
++        {
++            EmptyCalls++;
++            LastShellFlags = WindowsRecycleBinProvider.RequiredNativeConfirmationFlags;
++            LiveItemCount = 0;
++            LiveBytes = 0;
++            LiveFingerprint = "emptied";
++            return new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.Completed,
++                HResult: WindowsRecycleBinProvider.HResultOk,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: LastShellFlags,
++                PostQuerySucceeded: true,
++                PostItemCount: 0,
++                PostSizeBytes: 0,
++                PostQueryHResult: WindowsRecycleBinProvider.HResultOk,
++                Message: "Emptied the live Windows Recycle Bin after native Windows confirmation (exact deleted item count and freed space are unavailable from Windows Shell).");
++        }
++
+         public RecycleBinNativeOpenResult OpenNativeRecycleBin()
+         {
+             OpenNativeCalls++;
+diff --git a/tests/Vergil.Tests/MaintenanceTests.cs b/tests/Vergil.Tests/MaintenanceTests.cs
+index b251b73..8fe6acc 100644
+--- a/tests/Vergil.Tests/MaintenanceTests.cs
++++ b/tests/Vergil.Tests/MaintenanceTests.cs
+@@ -189,9 +189,10 @@ public sealed class MaintenanceTests
+         Assert.True(rbExec.Started);
+         await WaitForMaintenanceIdleAsync(service);
+ 
+-        Assert.Equal(1, fakeRecycle.OpenCalls);
++        Assert.Equal(1, fakeRecycle.EmptyCalls);
+         MaintenanceExecutionResult rbRes = service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty];
+-        Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface, rbRes.Status);
++        Assert.Equal(MaintenanceOperationStatus.Completed, rbRes.Status);
++        Assert.False(rbRes.DeletionMetricsAvailable);
+         Assert.Equal(0, rbRes.DeletedFileCount);
+         Assert.Equal(0, rbRes.DeletedBytes);
+ 
+@@ -608,8 +609,23 @@ public sealed class MaintenanceTests
+     private sealed class FakeRecycleBinProvider(long itemCount, long bytes) : IRecycleBinProvider
+     {
+         public int OpenCalls { get; private set; }
++        public int EmptyCalls { get; private set; }
+         public RecycleBinPreview QueryPreview() =>
+             new(Guid.NewGuid().ToString("N")[..12], DateTimeOffset.UtcNow, itemCount, bytes, true);
++        public RecycleBinEmptyResult EmptyRecycleBin()
++        {
++            EmptyCalls++;
++            return new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.Completed,
++                HResult: 0,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
++                PostQuerySucceeded: true,
++                PostItemCount: 0,
++                PostSizeBytes: 0,
++                PostQueryHResult: 0,
++                Message: "Emptied the live Windows Recycle Bin (fixture).");
++        }
+         public RecycleBinNativeOpenResult OpenNativeRecycleBin()
+         {
+             OpenCalls++;
+diff --git a/tests/Vergil.Tests/SecurityHardening011AR1Tests.cs b/tests/Vergil.Tests/SecurityHardening011AR1Tests.cs
+index d5d4afc..ef00221 100644
+--- a/tests/Vergil.Tests/SecurityHardening011AR1Tests.cs
++++ b/tests/Vergil.Tests/SecurityHardening011AR1Tests.cs
+@@ -443,8 +443,8 @@ public sealed class SecurityHardening011AR1Tests
+         Assert.True(exec.Started);
+         await WaitForMaintenanceIdleAsync(service);
+ 
+-        Assert.Equal(1, fakeRecycle.OpenCalls);
+-        Assert.Equal(MaintenanceOperationStatus.DelegatedToNativeInterface,
++        Assert.Equal(1, fakeRecycle.EmptyCalls);
++        Assert.Equal(MaintenanceOperationStatus.Completed,
+             service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.RecycleBinEmpty].Status);
+         Assert.Equal(0, elevated.ScopedStartCalls);
+     }
+@@ -784,7 +784,7 @@ public sealed class SecurityHardening011AR1Tests
+             new MaintenanceExecuteRequest(MaintenanceOperationIds.RecycleBinEmpty, Confirmed: true, PreviewId: rbPrev.RecycleBinPreview!.PreviewId));
+         Assert.True(rbExec.Started);
+         await WaitForMaintenanceIdleAsync(service);
+-        Assert.Equal(1, fakeRecycle.OpenCalls);
++        Assert.Equal(1, fakeRecycle.EmptyCalls);
+ 
+         // 4. Verify UI EN/IT translation strings explicitly communicate PendingReconciliation ("may still be running").
+         string translationsPath = Path.Combine(FindRepoRoot(), "src", "vergil-ui", "src", "i18n", "translations.ts");
+@@ -1203,7 +1203,22 @@ public sealed class SecurityHardening011AR1Tests
+     private sealed class SimpleRecycleBinProvider(long items, long bytes) : IRecycleBinProvider
+     {
+         public int OpenCalls { get; private set; }
++        public int EmptyCalls { get; private set; }
+         public RecycleBinPreview QueryPreview() => new(Guid.NewGuid().ToString("N")[..12], DateTimeOffset.UtcNow, items, bytes, true);
++        public RecycleBinEmptyResult EmptyRecycleBin()
++        {
++            EmptyCalls++;
++            return new RecycleBinEmptyResult(
++                Disposition: RecycleBinEmptyDisposition.Completed,
++                HResult: 0,
++                NativeConfirmationRequired: true,
++                ShellFlagsUsed: WindowsRecycleBinProvider.RequiredNativeConfirmationFlags,
++                PostQuerySucceeded: true,
++                PostItemCount: 0,
++                PostSizeBytes: 0,
++                PostQueryHResult: 0,
++                Message: "Emptied live Windows Recycle Bin (fixture).");
++        }
+         public RecycleBinNativeOpenResult OpenNativeRecycleBin()
+         {
+             OpenCalls++;

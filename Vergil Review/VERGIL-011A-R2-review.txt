@@ -1,0 +1,3756 @@
+diff --git a/src/Vergil.Core/Privilege/PrivilegedContracts.cs b/src/Vergil.Core/Privilege/PrivilegedContracts.cs
+index 59dd924..f52f26c 100644
+--- a/src/Vergil.Core/Privilege/PrivilegedContracts.cs
++++ b/src/Vergil.Core/Privilege/PrivilegedContracts.cs
+@@ -22,6 +22,66 @@ public enum ElevationState
+     Error
+ }
+ 
++/// <summary>
++/// Explicit authorization scope bound at UAC launch time via Vergil.Launcher (--scope).
++/// Prevents read-only monitoring or diagnostic elevation from silently expanding into
++/// system-modifying maintenance operations (V-13).
++/// </summary>
++public enum ElevatedSessionScope
++{
++    ReadOnlyMonitoringAndDiagnostics,
++    MaintenanceDismStartComponentCleanup,
++    MaintenanceDismRestoreHealth,
++    MaintenanceSfcScanNow
++}
++
++/// <summary>
++/// Explicit startup outcome for privileged mutating operations (R-011A-03).
++/// Distinguishes confirmed non-execution, confirmed authenticated startup, and indeterminate
++/// dispatch where the worker may have started the operation despite communication failure.
++/// </summary>
++public enum PrivilegedOperationStartOutcome
++{
++    /// <summary>Sufficient evidence establishes that the privileged operation was NOT started.</summary>
++    NotStarted,
++
++    /// <summary>An authenticated, correlated worker response confirmed the operation started.</summary>
++    Started,
++
++    /// <summary>
++    /// Request transmission may have begun or reached the worker, but no authenticated correlated
++    /// confirmation or rejection was received; execution cannot be excluded.
++    /// </summary>
++    Indeterminate
++}
++
++/// <summary>
++/// Cryptographically signed execution-state disposition returned by Vergil.Elevated on IPC responses (R-011A-03-R2).
++/// Separates response authenticity from proof of non-execution so negative responses occurring after
++/// operation dispatch/acceptance or response serialization failures are never misclassified as NotStarted.
++/// </summary>
++public enum PrivilegedExecutionDisposition
++{
++    /// <summary>Execution state cannot be established from this response (conservative default).</summary>
++    Unknown = 0,
++
++    /// <summary>
++    /// Server proves that this exact RequestId and Operation were rejected strictly BEFORE
++    /// any mutating operation was accepted or dispatched. Never emitted for duplicate-request
++    /// rejections, post-dispatch handler exceptions, or post-acceptance serialization failures.
++    /// </summary>
++    NotDispatched = 1,
++
++    /// <summary>Server confirmed the operation was accepted/dispatched.</summary>
++    Accepted = 2,
++
++    /// <summary>
++    /// Request reached handler dispatch, matched a previously seen mutating RequestId (duplicate),
++    /// or failed after acceptance/during response serialization; execution cannot be excluded.
++    /// </summary>
++    Indeterminate = 3
++}
++
+ public sealed record MonitoringModeStatus(
+     MonitoringMode ActiveMode,
+     MonitoringMode RequestedMode,
+@@ -41,7 +101,7 @@ public sealed record MonitoringModeChangeRequest(
+ 
+ /// <summary>
+ /// Strictly allowlisted operations accepted by the isolated Vergil.Elevated helper process.
+-/// Arbitrary command execution, shell invocation, hardware tuning, and maintenance operations are never permitted.
++/// Arbitrary command execution, shell invocation, hardware tuning, and unverified operations are never permitted.
+ /// </summary>
+ public static class PrivilegedOperations
+ {
+@@ -66,10 +126,48 @@ public static class PrivilegedOperations
+     public const string MaintDismRestoreHealth = "maintenance:dismRestoreHealth";
+     public const string MaintSfcScanNow = "maintenance:sfcScanNow";
+ 
+-    // Strictly allowlisted user-confirmed Microsoft Defender operations (fixed System32 commands only; never modifies AV settings).
++    // V-06: Elevated Defender operations are explicitly WITHHELD until command-provider provenance is independently verified.
+     public const string SecDefenderUpdateSignatures = "security:defenderUpdateSignatures";
+     public const string SecDefenderQuickScan = "security:defenderQuickScan";
+ 
++    public const string ScopeTokenReadOnly = "readonly";
++    public const string ScopeTokenMaintDismCleanup = "maint-dism-cleanup";
++    public const string ScopeTokenMaintDismRestore = "maint-dism-restore";
++    public const string ScopeTokenMaintSfcScanNow = "maint-sfc-scannow";
++
++    public static readonly IReadOnlySet<string> WithheldOperations = new HashSet<string>(StringComparer.Ordinal)
++    {
++        SecDefenderUpdateSignatures,
++        SecDefenderQuickScan
++    };
++
++    public static readonly IReadOnlySet<string> ReadOnlyOperations = new HashSet<string>(StringComparer.Ordinal)
++    {
++        Ping,
++        Shutdown,
++        GetCapabilities,
++        SampleAdvancedSensors,
++        GetDefenderStatus,
++        DiagSfcVerifyOnly,
++        DiagDismCheckHealth,
++        DiagDismScanHealth,
++        DiagDismAnalyzeStore,
++        DiagChkdskReadOnly,
++        DiagQueryVolumeDirtyBit,
++        DiagPollJob,
++        DiagCancelJob
++    };
++
++    public static readonly IReadOnlySet<string> MutatingOperations = new HashSet<string>(StringComparer.Ordinal)
++    {
++        MaintDismStartComponentCleanup,
++        MaintDismRestoreHealth,
++        MaintSfcScanNow
++    };
++
++    /// <summary>
++    /// Enabled allowlisted operations across all scopes (explicitly excludes withheld operations).
++    /// </summary>
+     public static readonly IReadOnlySet<string> AllowedOperations = new HashSet<string>(StringComparer.Ordinal)
+     {
+         Ping,
+@@ -87,15 +185,95 @@ public static class PrivilegedOperations
+         DiagCancelJob,
+         MaintDismStartComponentCleanup,
+         MaintDismRestoreHealth,
+-        MaintSfcScanNow,
+-        SecDefenderUpdateSignatures,
+-        SecDefenderQuickScan
++        MaintSfcScanNow
++    };
++
++    public static bool IsMutatingOperation(string? operation) =>
++        !string.IsNullOrWhiteSpace(operation) && MutatingOperations.Contains(operation);
++
++    public static bool IsWithheldOperation(string? operation) =>
++        !string.IsNullOrWhiteSpace(operation) && WithheldOperations.Contains(operation);
++
++    public static string ToCliScopeToken(ElevatedSessionScope scope) => scope switch
++    {
++        ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics => ScopeTokenReadOnly,
++        ElevatedSessionScope.MaintenanceDismStartComponentCleanup => ScopeTokenMaintDismCleanup,
++        ElevatedSessionScope.MaintenanceDismRestoreHealth => ScopeTokenMaintDismRestore,
++        ElevatedSessionScope.MaintenanceSfcScanNow => ScopeTokenMaintSfcScanNow,
++        _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "Unknown elevated session scope.")
+     };
++
++    public static bool TryParseCliScopeToken(string? token, out ElevatedSessionScope scope)
++    {
++        switch (token)
++        {
++            case ScopeTokenReadOnly:
++                scope = ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics;
++                return true;
++            case ScopeTokenMaintDismCleanup:
++                scope = ElevatedSessionScope.MaintenanceDismStartComponentCleanup;
++                return true;
++            case ScopeTokenMaintDismRestore:
++                scope = ElevatedSessionScope.MaintenanceDismRestoreHealth;
++                return true;
++            case ScopeTokenMaintSfcScanNow:
++                scope = ElevatedSessionScope.MaintenanceSfcScanNow;
++                return true;
++            default:
++                scope = default;
++                return false;
++        }
++    }
++
++    public static bool TryGetRequiredScopeForOperation(string operation, out ElevatedSessionScope scope)
++    {
++        switch (operation)
++        {
++            case MaintDismStartComponentCleanup:
++                scope = ElevatedSessionScope.MaintenanceDismStartComponentCleanup;
++                return true;
++            case MaintDismRestoreHealth:
++                scope = ElevatedSessionScope.MaintenanceDismRestoreHealth;
++                return true;
++            case MaintSfcScanNow:
++                scope = ElevatedSessionScope.MaintenanceSfcScanNow;
++                return true;
++            default:
++                if (ReadOnlyOperations.Contains(operation))
++                {
++                    scope = ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics;
++                    return true;
++                }
++                scope = default;
++                return false;
++        }
++    }
++
++    public static bool IsAllowedInScope(string? operation, ElevatedSessionScope scope)
++    {
++        if (string.IsNullOrWhiteSpace(operation) || WithheldOperations.Contains(operation) || !AllowedOperations.Contains(operation))
++        {
++            return false;
++        }
++
++        return scope switch
++        {
++            ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics => ReadOnlyOperations.Contains(operation),
++            ElevatedSessionScope.MaintenanceDismStartComponentCleanup => operation is Ping or Shutdown or GetCapabilities or MaintDismStartComponentCleanup or DiagPollJob or DiagCancelJob,
++            ElevatedSessionScope.MaintenanceDismRestoreHealth => operation is Ping or Shutdown or GetCapabilities or MaintDismRestoreHealth or DiagPollJob or DiagCancelJob,
++            ElevatedSessionScope.MaintenanceSfcScanNow => operation is Ping or Shutdown or GetCapabilities or MaintSfcScanNow or DiagPollJob or DiagCancelJob,
++            _ => false
++        };
++    }
++
++    public static IReadOnlyList<string> GetOperationsForScope(ElevatedSessionScope scope) =>
++        AllowedOperations.Where(op => IsAllowedInScope(op, scope)).OrderBy(op => op, StringComparer.Ordinal).ToList();
+ }
+ 
+ /// <summary>
+ /// Strictly typed local IPC request sent from Vergil.Desktop (standard user) to Vergil.Elevated (administrator).
+-/// Contains zero arbitrary string command/path parameters.
++/// AuthToken carries a per-request HMAC-SHA256 proof ("hmac256:&lt;hex&gt;") derived from the bootstrap session secret
++/// so the raw secret is never transmitted over the named pipe.
+ /// </summary>
+ public sealed record PrivilegedRequest(
+     string Operation,
+@@ -110,7 +288,9 @@ public sealed record ElevatedDiagnosticJobStartPayload(
+     string JobId,
+     string Operation,
+     bool IsServicingOperation,
+-    DateTimeOffset StartedAtUtc);
++    DateTimeOffset StartedAtUtc,
++    bool DetachedProcessStarted = false,
++    int? DetachedProcessId = null);
+ 
+ public sealed record ElevatedDiagnosticJobStatusPayload(
+     string JobId,
+@@ -123,7 +303,10 @@ public sealed record ElevatedDiagnosticJobStatusPayload(
+     string? StdErr,
+     long DurationMs,
+     string? Error = null,
+-    int? ProgressPercent = null);
++    int? ProgressPercent = null,
++    int? DetachedProcessId = null,
++    string? CaptureFilePath = null,
++    bool PendingReconciliation = false);
+ 
+ public sealed record ElevatedDiagnosticCancelPayload(
+     string JobId,
+@@ -136,14 +319,19 @@ public sealed record PrivilegedResponse(
+     bool Ok,
+     string? RequestId = null,
+     string? Error = null,
+-    string? PayloadJson = null);
++    string? PayloadJson = null,
++    int? ServerPid = null,
++    string? ServerAuthProof = null,
++    PrivilegedExecutionDisposition ExecutionDisposition = PrivilegedExecutionDisposition.Unknown);
+ 
+ public sealed record HelperCapabilitiesPayload(
+     bool IsElevated,
+     bool IsPawnIoInstalled,
+     string? PawnIoVersion,
+     bool IsPawnIoAccessible,
+-    IReadOnlyList<string> SupportedOperations);
++    IReadOnlyList<string> SupportedOperations,
++    string? SessionScope = null,
++    IReadOnlyList<string>? WithheldOperations = null);
+ 
+ public sealed record ElevatedGpuSensorReading(
+     string Name,
+@@ -190,7 +378,8 @@ public sealed record AdvancedSensorSnapshotPayload(
+ public sealed record PrivilegedValidationResult(
+     bool IsValid,
+     PrivilegedRequest? Request,
+-    string? Error);
++    string? Error,
++    bool IsAuthenticationFailure = false);
+ 
+ /// <summary>
+ /// Canonical JSON serialization options shared by Vergil.Desktop (client) and Vergil.Elevated (server).
+@@ -213,26 +402,197 @@ public static class PrivilegedJson
+ }
+ 
+ /// <summary>
+-/// Validates local IPC requests against payload limits, JSON depth, constant-time session token authentication,
+-/// and the strict privileged operation allowlist.
++/// Mutual HMAC-SHA256 request and response authentication derived from the 256-bit bootstrap session secret (V-13).
++/// Ensures:
++/// 1. Raw bootstrap session secrets are never transmitted over the named pipe.
++/// 2. Requests cryptographically bind operation, requestId, and parameters.
++/// 3. Responses cryptographically prove server identity and bind requestId, operation, outcome, serverPid, and payload.
++/// </summary>
++public static class PrivilegedIpcAuthenticator
++{
++    public const string ProofPrefix = "hmac256:";
++
++    public static PrivilegedRequest CreateSignedRequest(
++        string sessionSecret,
++        string operation,
++        string requestId,
++        bool allowActiveGpuPolling = false,
++        bool includeMotherboardFans = false,
++        string? volumeLetter = null,
++        string? jobId = null)
++    {
++        string proof = ComputeRequestProof(
++            sessionSecret,
++            operation,
++            requestId,
++            allowActiveGpuPolling,
++            includeMotherboardFans,
++            volumeLetter,
++            jobId);
++
++        return new PrivilegedRequest(
++            Operation: operation,
++            RequestId: requestId,
++            AuthToken: proof,
++            AllowActiveGpuPolling: allowActiveGpuPolling,
++            IncludeMotherboardFans: includeMotherboardFans,
++            VolumeLetter: volumeLetter,
++            JobId: jobId);
++    }
++
++    public static string ComputeRequestProof(
++        string sessionSecret,
++        string operation,
++        string requestId,
++        bool allowActiveGpuPolling,
++        bool includeMotherboardFans,
++        string? volumeLetter,
++        string? jobId)
++    {
++        string canonical = string.Join(
++            '|',
++            "VERGIL-IPC-REQ-V1",
++            operation ?? string.Empty,
++            requestId ?? string.Empty,
++            allowActiveGpuPolling ? "1" : "0",
++            includeMotherboardFans ? "1" : "0",
++            volumeLetter ?? string.Empty,
++            jobId ?? string.Empty);
++
++        return ComputePrefixedHmac(sessionSecret, canonical);
++    }
++
++    public static bool VerifyRequestProof(string sessionSecret, PrivilegedRequest request)
++    {
++        if (string.IsNullOrWhiteSpace(sessionSecret)
++            || request is null
++            || string.IsNullOrWhiteSpace(request.AuthToken)
++            || !request.AuthToken.StartsWith(ProofPrefix, StringComparison.Ordinal))
++        {
++            return false;
++        }
++
++        string expected = ComputeRequestProof(
++            sessionSecret,
++            request.Operation,
++            request.RequestId,
++            request.AllowActiveGpuPolling,
++            request.IncludeMotherboardFans,
++            request.VolumeLetter,
++            request.JobId);
++
++        return PrivilegedRequestValidator.FixedTimeEquals(request.AuthToken, expected);
++    }
++
++    public static string ComputeResponseProof(
++        string sessionSecret,
++        string operation,
++        bool ok,
++        string? requestId,
++        string? error,
++        string? payloadJson,
++        int? serverPid,
++        PrivilegedExecutionDisposition executionDisposition = PrivilegedExecutionDisposition.Unknown)
++    {
++        string payloadHash = ComputeSha256Hex(payloadJson ?? string.Empty);
++        string errorHash = ComputeSha256Hex(error ?? string.Empty);
++        string canonical = string.Join(
++            '|',
++            "VERGIL-IPC-RESP-V1",
++            operation ?? string.Empty,
++            ok ? "1" : "0",
++            requestId ?? string.Empty,
++            serverPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
++            payloadHash,
++            errorHash,
++            ((int)executionDisposition).ToString(System.Globalization.CultureInfo.InvariantCulture));
++
++        return ComputePrefixedHmac(sessionSecret, canonical);
++    }
++
++    public static bool VerifyResponseProof(
++        string sessionSecret,
++        PrivilegedResponse response,
++        string expectedOperation,
++        string expectedRequestId,
++        int? expectedServerPid = null)
++    {
++        if (string.IsNullOrWhiteSpace(sessionSecret)
++            || response is null
++            || string.IsNullOrWhiteSpace(response.ServerAuthProof)
++            || !response.ServerAuthProof.StartsWith(ProofPrefix, StringComparison.Ordinal))
++        {
++            return false;
++        }
++
++        if (!string.Equals(response.Operation, expectedOperation, StringComparison.Ordinal))
++        {
++            return false;
++        }
++
++        if (!string.Equals(response.RequestId, expectedRequestId, StringComparison.Ordinal))
++        {
++            return false;
++        }
++
++        if (expectedServerPid.HasValue && response.ServerPid != expectedServerPid.Value)
++        {
++            return false;
++        }
++
++        string expected = ComputeResponseProof(
++            sessionSecret,
++            response.Operation,
++            response.Ok,
++            response.RequestId,
++            response.Error,
++            response.PayloadJson,
++            response.ServerPid,
++            response.ExecutionDisposition);
++
++        return PrivilegedRequestValidator.FixedTimeEquals(response.ServerAuthProof, expected);
++    }
++
++    private static string ComputePrefixedHmac(string secret, string canonicalData)
++    {
++        byte[] key = Encoding.UTF8.GetBytes(secret);
++        byte[] data = Encoding.UTF8.GetBytes(canonicalData);
++        using var hmac = new HMACSHA256(key);
++        byte[] hash = hmac.ComputeHash(data);
++        return ProofPrefix + Convert.ToHexString(hash).ToLowerInvariant();
++    }
++
++    private static string ComputeSha256Hex(string input)
++    {
++        byte[] bytes = Encoding.UTF8.GetBytes(input);
++        return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
++    }
++}
++
++/// <summary>
++/// Validates local IPC requests against payload limits, JSON depth, constant-time HMAC-SHA256 authentication,
++/// strict operation allowlisting, withheld-operation blocking, and session authorization scope.
+ /// </summary>
+ public static class PrivilegedRequestValidator
+ {
+-    public const int MaxMessageBytes = 16 * 1024;
++    public const int MaxMessageBytes = PrivilegedIpcFraming.MaxRequestBytes;
+     public const int MaxRequestIdLength = 64;
+ 
+     private static readonly JsonSerializerOptions DeserializerOptions = PrivilegedJson.DeserializerOptions;
+ 
+-    public static PrivilegedValidationResult Validate(string? rawJson, string expectedAuthToken)
++    public static PrivilegedValidationResult Validate(
++        string? rawJson,
++        string expectedAuthToken,
++        ElevatedSessionScope? sessionScope = null)
+     {
+         if (string.IsNullOrWhiteSpace(expectedAuthToken))
+         {
+-            return new PrivilegedValidationResult(false, null, "IPC server authentication secret is not configured.");
++            return new PrivilegedValidationResult(false, null, "IPC server authentication secret is not configured.", IsAuthenticationFailure: true);
+         }
+ 
+         if (string.IsNullOrWhiteSpace(rawJson) || Encoding.UTF8.GetByteCount(rawJson) > MaxMessageBytes)
+         {
+-            return new PrivilegedValidationResult(false, null, "IPC request rejected: empty or exceeds maximum message size.");
++            return new PrivilegedValidationResult(false, null, "IPC request rejected: empty or exceeds maximum message size.", IsAuthenticationFailure: true);
+         }
+ 
+         PrivilegedRequest? req;
+@@ -242,17 +602,32 @@ public static class PrivilegedRequestValidator
+         }
+         catch (JsonException)
+         {
+-            return new PrivilegedValidationResult(false, null, "IPC request rejected: malformed JSON payload.");
++            return new PrivilegedValidationResult(false, null, "IPC request rejected: malformed JSON payload.", IsAuthenticationFailure: true);
+         }
+ 
+         if (req is null)
+         {
+-            return new PrivilegedValidationResult(false, null, "IPC request rejected: null request object.");
++            return new PrivilegedValidationResult(false, null, "IPC request rejected: null request object.", IsAuthenticationFailure: true);
++        }
++
++        if (!PrivilegedIpcAuthenticator.VerifyRequestProof(expectedAuthToken, req))
++        {
++            return new PrivilegedValidationResult(false, null, "IPC request rejected: unauthorized caller token.", IsAuthenticationFailure: true);
++        }
++
++        if (string.IsNullOrWhiteSpace(req.RequestId)
++            || req.RequestId.Length > MaxRequestIdLength
++            || !IsValidRequestId(req.RequestId))
++        {
++            return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid requestId.");
+         }
+ 
+-        if (string.IsNullOrWhiteSpace(req.AuthToken) || !FixedTimeEquals(req.AuthToken, expectedAuthToken))
++        if (PrivilegedOperations.IsWithheldOperation(req.Operation))
+         {
+-            return new PrivilegedValidationResult(false, null, "IPC request rejected: unauthorized caller token.");
++            return new PrivilegedValidationResult(
++                false,
++                null,
++                $"IPC request rejected: operation '{req.Operation}' is withheld in this release pending verified command-provider provenance.");
+         }
+ 
+         if (string.IsNullOrWhiteSpace(req.Operation) || !PrivilegedOperations.AllowedOperations.Contains(req.Operation))
+@@ -260,9 +635,12 @@ public static class PrivilegedRequestValidator
+             return new PrivilegedValidationResult(false, null, $"IPC request rejected: operation '{req.Operation ?? string.Empty}' is not allowlisted.");
+         }
+ 
+-        if (string.IsNullOrWhiteSpace(req.RequestId) || req.RequestId.Length > MaxRequestIdLength)
++        if (sessionScope.HasValue && !PrivilegedOperations.IsAllowedInScope(req.Operation, sessionScope.Value))
+         {
+-            return new PrivilegedValidationResult(false, null, "IPC request rejected: invalid requestId.");
++            return new PrivilegedValidationResult(
++                false,
++                null,
++                $"IPC request rejected: operation '{req.Operation}' is outside the authorized session scope '{PrivilegedOperations.ToCliScopeToken(sessionScope.Value)}'.");
+         }
+ 
+         // Strict parameter validation for volume-targeted diagnostic operations (single ASCII drive letter A-Z only).
+@@ -294,6 +672,20 @@ public static class PrivilegedRequestValidator
+         return new PrivilegedValidationResult(true, req, null);
+     }
+ 
++    private static bool IsValidRequestId(string requestId)
++    {
++        foreach (char c in requestId)
++        {
++            bool ok = (c >= '0' && c <= '9')
++                || (c >= 'a' && c <= 'z')
++                || (c >= 'A' && c <= 'Z')
++                || c == '-'
++                || c == '_';
++            if (!ok) return false;
++        }
++        return true;
++    }
++
+     private static bool IsValidHexJobId(string? jobId)
+     {
+         if (string.IsNullOrEmpty(jobId) || jobId.Length != 32)
+diff --git a/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs b/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
+index af9a3f6..48932ec 100644
+--- a/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
++++ b/src/Vergil.Elevated/ElevatedDiagnosticRunner.cs
+@@ -13,6 +13,30 @@ using Vergil.Core.Security;
+ 
+ namespace Vergil.Elevated;
+ 
++/// <summary>
++/// Marks an InvalidOperationException as a proven pre-execution rejection thrown strictly BEFORE
++/// a privileged job is accepted, registered, or launched (R-011A-03-R2). Preserves the exact
++/// InvalidOperationException runtime type while allowing PrivilegedRequestDispatcher to distinguish
++/// proven pre-execution rejections from uncertain post-dispatch/post-acceptance faults without
++/// inspecting free-text error messages.
++/// </summary>
++internal static class PreExecutionRejectionMarker
++{
++    private const string DataKey = "Vergil.Elevated.ProvenPreExecutionRejection";
++
++    public static InvalidOperationException Create(string message, Exception? innerException = null)
++    {
++        var ex = innerException is null
++            ? new InvalidOperationException(message)
++            : new InvalidOperationException(message, innerException);
++        ex.Data[DataKey] = true;
++        return ex;
++    }
++
++    public static bool IsMarked(Exception ex) =>
++        ex is InvalidOperationException && ex.Data.Contains(DataKey) && ex.Data[DataKey] is true;
++}
++
+ /// <summary>
+ /// Strictly allowlisted elevated runner inside Vergil.Elevated for:
+ /// - Read-only Windows diagnostics (SFC /verifyonly, DISM CheckHealth/ScanHealth/AnalyzeComponentStore, read-only CHKDSK, fsutil dirty query)
+@@ -40,9 +64,12 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+         public readonly object Sync = new();
+         public Process? ContainedProcess;
+         public ServicingProcessLauncher.DetachedServicingHandle? DetachedServicing;
++        public VerifiedServicingDirectory? VerifiedServicingDir;
++        public int? DetachedProcessId;
+         public string? ServicingOutputFilePath;
+         public bool IsCompleted;
+         public bool WasCancelled;
++        public bool PendingReconciliation;
+         public int? ExitCode;
+         public string? StdOut;
+         public string? StdErr;
+@@ -54,14 +81,19 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+     private readonly ConcurrentDictionary<string, JobState> _jobs = new(StringComparer.Ordinal);
+     private readonly string _servicingLogDirectory;
+     private readonly Func<bool> _externalServicingActiveCheck;
+-    private readonly Func<DefenderStatus> _defenderStatusCheck;
++    private readonly IServicingOutputDirectoryProtector _directoryProtector;
++    private readonly Func<string, string, string, string, string, VerifiedServicingDirectory?, ServicingProcessLauncher.DetachedServicingHandle> _detachedStarter;
++    private readonly bool _applyRestrictiveCaptureFileAcl;
+     private JobState? _activeJob;
+     private bool _disposed;
+ 
+     public ElevatedDiagnosticRunner(
+         string? servicingLogDirectory = null,
+         Func<bool>? externalServicingActiveCheck = null,
+-        Func<DefenderStatus>? defenderStatusCheck = null)
++        Func<DefenderStatus>? defenderStatusCheck = null,
++        IServicingOutputDirectoryProtector? directoryProtector = null,
++        Func<string, string, string, string, string, ServicingProcessLauncher.DetachedServicingHandle>? detachedStarter = null,
++        bool applyRestrictiveCaptureFileAcl = true)
+     {
+         _servicingLogDirectory = string.IsNullOrWhiteSpace(servicingLogDirectory)
+             ? Path.Combine(
+@@ -70,29 +102,50 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+                 "servicing")
+             : servicingLogDirectory;
+         _externalServicingActiveCheck = externalServicingActiveCheck ?? IsExternalWindowsServicingRunning;
+-        _defenderStatusCheck = defenderStatusCheck ?? ElevatedDefenderProvider.QueryReadOnly;
++        _ = defenderStatusCheck; // Retained parameter for test/source compatibility; elevated Defender actions are withheld (V-06).
++        _directoryProtector = directoryProtector ?? new WindowsServicingOutputDirectoryProtector();
++        _applyRestrictiveCaptureFileAcl = applyRestrictiveCaptureFileAcl;
++        _detachedStarter = detachedStarter is not null
++            ? ((exe, args, cwd, outDir, id, _) => detachedStarter(exe, args, cwd, outDir, id))
++            : ((exe, args, cwd, outDir, id, verifiedDir) =>
++                ServicingProcessLauncher.StartDetached(exe, args, cwd, outDir, id, _applyRestrictiveCaptureFileAcl, verifiedDir));
+     }
+ 
+     public ElevatedDiagnosticJobStartPayload StartJob(string operation, string? volumeLetter)
+     {
+-        ObjectDisposedException.ThrowIf(_disposed, this);
++        if (_disposed)
++        {
++            throw PreExecutionRejectionMarker.Create("Elevated diagnostic runner has been disposed before job acceptance.");
++        }
+ 
++        // V-06: Elevated Defender PowerShell fallback is explicitly withheld until command-provider
++        // provenance is independently verified under Windows integration testing.
+         if (operation is PrivilegedOperations.SecDefenderUpdateSignatures or PrivilegedOperations.SecDefenderQuickScan)
+         {
+-            DefenderStatus defender = _defenderStatusCheck();
+-            DefenderActionAvailability avail = SecurityUpdateValidator.EvaluateDefenderAvailability(defender);
+-            if (!avail.CanUpdateSignatures || !avail.CanRunQuickScan)
+-            {
+-                throw new InvalidOperationException(
+-                    avail.DisabledReason ?? "Microsoft Defender is not active; VERGIL will not invoke Defender actions.");
+-            }
++            throw PreExecutionRejectionMarker.Create(
++                "Elevated Microsoft Defender actions are withheld in this release because PowerShell command-provider provenance cannot be established solely from fixed executable paths.");
+         }
+ 
+         (string exePath, string arguments, bool isServicing, bool isUtf16Output) = ResolveFixedCommand(operation, volumeLetter);
+ 
+         if (!File.Exists(exePath))
+         {
+-            throw new InvalidOperationException($"Trusted Windows executable not found in System32: {Path.GetFileName(exePath)}.");
++            throw PreExecutionRejectionMarker.Create($"Trusted Windows executable not found in System32: {Path.GetFileName(exePath)}.");
++        }
++
++        // V-05 / R-011A-01: Atomically provision and validate the servicing directory BEFORE allocating or starting any servicing process,
++        // binding its (VolumeSerialNumber, FileIndex) object identity to the job.
++        VerifiedServicingDirectory? verifiedDir = null;
++        if (isServicing)
++        {
++            try
++            {
++                verifiedDir = _directoryProtector.EnsureAndValidateProtectedDirectory(_servicingLogDirectory);
++            }
++            catch (Exception ex)
++            {
++                throw PreExecutionRejectionMarker.Create(ex.Message, ex);
++            }
+         }
+ 
+         string jobId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+@@ -103,20 +156,21 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+             Operation = operation,
+             IsServicingOperation = isServicing,
+             IsUtf16Output = isUtf16Output,
+-            StartedAtUtc = startedAt
++            StartedAtUtc = startedAt,
++            VerifiedServicingDir = verifiedDir
+         };
+ 
+         lock (_activeSync)
+         {
+             if (_activeJob is not null && !_activeJob.IsCompleted)
+             {
+-                throw new InvalidOperationException(
++                throw PreExecutionRejectionMarker.Create(
+                     $"Another elevated operation ('{_activeJob.Operation}') is already running. Wait for it to finish before starting another operation.");
+             }
+ 
+             if (isServicing && _externalServicingActiveCheck())
+             {
+-                throw new InvalidOperationException(
++                throw PreExecutionRejectionMarker.Create(
+                     "Another Windows servicing process (sfc.exe or dism.exe) is currently active on this system. Wait for it to complete before starting a new servicing operation.");
+             }
+ 
+@@ -129,7 +183,14 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+             ? ExecuteDetachedServicingJobAsync(state, exePath, arguments)
+             : ExecuteContainedJobAsync(state, exePath, arguments));
+ 
+-        return new ElevatedDiagnosticJobStartPayload(jobId, operation, isServicing, startedAt);
++        // Job is accepted/queued; detached servicing process creation is confirmed separately once StartDetached returns a PID.
++        return new ElevatedDiagnosticJobStartPayload(
++            jobId,
++            operation,
++            isServicing,
++            startedAt,
++            DetachedProcessStarted: false,
++            DetachedProcessId: null);
+     }
+ 
+     public ElevatedDiagnosticJobStatusPayload PollJob(string jobId)
+@@ -170,7 +231,10 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+                 StdErr: state.StdErr,
+                 DurationMs: elapsed,
+                 Error: state.Error,
+-                ProgressPercent: progressPercent);
++                ProgressPercent: progressPercent,
++                DetachedProcessId: state.DetachedProcessId,
++                CaptureFilePath: state.ServicingOutputFilePath,
++                PendingReconciliation: state.PendingReconciliation);
+         }
+     }
+ 
+@@ -267,20 +331,11 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+             case PrivilegedOperations.MaintSfcScanNow:
+                 return (Path.Combine(sys32, "sfc.exe"), "/scannow", true, true);
+ 
+-            // Confirmed Microsoft Defender operations (fixed System32 PowerShell commands; never alters AV settings)
++            // V-06: Elevated Defender PowerShell commands are withheld until command provenance is verified.
+             case PrivilegedOperations.SecDefenderUpdateSignatures:
+-                return (
+-                    Path.Combine(sys32, @"WindowsPowerShell\v1.0\powershell.exe"),
+-                    "-NoProfile -NonInteractive -InputFormat None -Command \"Update-MpSignature\"",
+-                    false,
+-                    false);
+-
+             case PrivilegedOperations.SecDefenderQuickScan:
+-                return (
+-                    Path.Combine(sys32, @"WindowsPowerShell\v1.0\powershell.exe"),
+-                    "-NoProfile -NonInteractive -InputFormat None -Command \"Start-MpScan -ScanType QuickScan\"",
+-                    false,
+-                    false);
++                throw new InvalidOperationException(
++                    "Elevated Microsoft Defender actions are withheld in this release because PowerShell command-provider provenance is not independently verified.");
+ 
+             default:
+                 throw new InvalidOperationException($"Privileged operation '{operation}' is not allowlisted.");
+@@ -310,17 +365,29 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+         ServicingProcessLauncher.DetachedServicingHandle? detached = null;
+         try
+         {
+-            EnsureProtectedServicingLogDirectory(_servicingLogDirectory);
+-            detached = ServicingProcessLauncher.StartDetached(
+-                executablePath: exePath,
+-                arguments: arguments,
+-                workingDirectory: Environment.SystemDirectory,
+-                outputDirectory: _servicingLogDirectory,
+-                jobId: state.JobId);
++            // R-011A-01: Re-validate protected servicing directory and confirm object identity did not change since StartJob.
++            VerifiedServicingDirectory rechecked = _directoryProtector.EnsureAndValidateProtectedDirectory(_servicingLogDirectory);
++            if (state.VerifiedServicingDir is not null
++                && (rechecked.VolumeSerialNumber != state.VerifiedServicingDir.VolumeSerialNumber
++                    || rechecked.FileIndex != state.VerifiedServicingDir.FileIndex
++                    || !rechecked.CanonicalPath.Equals(state.VerifiedServicingDir.CanonicalPath, StringComparison.OrdinalIgnoreCase)))
++            {
++                throw new InvalidOperationException(
++                    "Servicing output directory object identity changed between validation and process startup (directory substitution detected).");
++            }
++
++            detached = _detachedStarter(
++                exePath,
++                arguments,
++                Environment.SystemDirectory,
++                _servicingLogDirectory,
++                state.JobId,
++                rechecked);
+ 
+             lock (state.Sync)
+             {
+                 state.DetachedServicing = detached;
++                state.DetachedProcessId = detached.ProcessId;
+                 state.ServicingOutputFilePath = detached.OutputFilePath;
+             }
+ 
+@@ -332,7 +399,14 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+             if (_disposed)
+             {
+                 // Worker is shutting down while servicing continues independently in Windows.
+-                // Release only our handle — NEVER terminate the detached servicing process!
++                // Mark as PendingReconciliation (never completed!) and release only our handle —
++                // NEVER terminate the detached servicing process or delete its active capture log!
++                lock (state.Sync)
++                {
++                    state.DetachedServicing = null;
++                    state.PendingReconciliation = true;
++                    state.IsCompleted = false;
++                }
+                 return Task.CompletedTask;
+             }
+ 
+@@ -350,6 +424,7 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+                 state.StdOut = DiagnosticOutputClassifier.NormalizeConsoleOutput(captured);
+                 state.StdErr = null;
+                 state.DurationMs = sw.ElapsedMilliseconds;
++                state.PendingReconciliation = false;
+                 state.IsCompleted = true;
+             }
+ 
+@@ -438,39 +513,6 @@ internal sealed class ElevatedDiagnosticRunner : IDisposable
+         }
+     }
+ 
+-    private static void EnsureProtectedServicingLogDirectory(string directory)
+-    {
+-        DirectoryInfo dir = Directory.CreateDirectory(directory);
+-        if ((dir.Attributes & FileAttributes.ReparsePoint) != 0)
+-        {
+-            throw new InvalidOperationException("Servicing log directory cannot be a reparse point.");
+-        }
+-
+-        // Lock directory ACL to Administrators + SYSTEM when running elevated.
+-        try
+-        {
+-            var ds = new DirectorySecurity();
+-            ds.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+-            ds.AddAccessRule(new FileSystemAccessRule(
+-                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+-                FileSystemRights.FullControl,
+-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+-                PropagationFlags.None,
+-                AccessControlType.Allow));
+-            ds.AddAccessRule(new FileSystemAccessRule(
+-                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+-                FileSystemRights.FullControl,
+-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+-                PropagationFlags.None,
+-                AccessControlType.Allow));
+-            dir.SetAccessControl(ds);
+-        }
+-        catch
+-        {
+-            // Non-fatal in unprivileged unit test runs; elevated runs always hold SeSecurity/Admin ownership.
+-        }
+-    }
+-
+     private static bool IsExternalWindowsServicingRunning()
+     {
+         try
+diff --git a/src/Vergil.Elevated/PrivilegedRequestDispatcher.cs b/src/Vergil.Elevated/PrivilegedRequestDispatcher.cs
+index acb28a7..b3d0b6e 100644
+--- a/src/Vergil.Elevated/PrivilegedRequestDispatcher.cs
++++ b/src/Vergil.Elevated/PrivilegedRequestDispatcher.cs
+@@ -1,5 +1,4 @@
+ using System.Text.Json;
+-using System.Text.Json.Serialization;
+ using Vergil.Core.Privilege;
+ using Vergil.Core.Security;
+ 
+@@ -17,24 +16,47 @@ internal interface IElevatedOperationHandlers
+ }
+ 
+ /// <summary>
+-/// Strictly allowlisted, authenticated dispatcher for Vergil.Elevated local IPC.
+-/// Validates caller PID, payload bounds, JSON depth, constant-time session token, and operation allowlist.
++/// Strictly allowlisted, scope-bound, mutually authenticated dispatcher for Vergil.Elevated local IPC (V-06, V-13).
++/// Enforces:
++/// - Expected caller PID verification (paired with early peer verification in ElevatedPipeServer).
++/// - Bounded JSON validation &amp; constant-time HMAC-SHA256 request verification.
++/// - Withheld-operation blocking (V-06).
++/// - Strict session authorization scope (read-only sessions cannot invoke mutating maintenance actions).
++/// - Duplicate mutating requestId protection and single-mutation execution enforcement per scoped session.
++/// - Session expiration/termination enforcement (rejects requests after shutdown/termination).
++/// - Mutual HMAC-SHA256 ServerAuthProof + ServerPid on every response.
+ /// </summary>
+ internal sealed class PrivilegedRequestDispatcher
+ {
++    private const int MaxTrackedMutatingRequestIds = 128;
++
+     private static readonly JsonSerializerOptions SerializerOptions = PrivilegedJson.SerializerOptions;
+ 
+     private readonly string _expectedAuthToken;
+     private readonly int _expectedCallerPid;
++    private readonly ElevatedSessionScope _sessionScope;
+     private readonly IElevatedOperationHandlers _handlers;
++    private readonly int _serverPid;
++    private readonly Func<object, string> _payloadSerializer;
++    private readonly object _mutationSync = new();
++    private readonly HashSet<string> _processedMutatingRequestIds = new(StringComparer.Ordinal);
++    private readonly Queue<string> _processedMutatingRequestOrder = new();
++    private bool _scopedMutationAlreadyExecuted;
+     private int _handshakeCompleted;
++    private int _sessionTerminated;
+ 
+     public bool IsHandshakeCompleted => Volatile.Read(ref _handshakeCompleted) == 1;
++    public bool IsSessionTerminated => Volatile.Read(ref _sessionTerminated) == 1;
++    public int ExpectedCallerPid => _expectedCallerPid;
++    public ElevatedSessionScope SessionScope => _sessionScope;
+ 
+     public PrivilegedRequestDispatcher(
+         string expectedAuthToken,
+         int expectedCallerPid,
+-        IElevatedOperationHandlers handlers)
++        IElevatedOperationHandlers handlers,
++        ElevatedSessionScope sessionScope = ElevatedSessionScope.ReadOnlyMonitoringAndDiagnostics,
++        int? serverPid = null,
++        Func<object, string>? payloadSerializer = null)
+     {
+         ArgumentException.ThrowIfNullOrWhiteSpace(expectedAuthToken);
+         ArgumentNullException.ThrowIfNull(handlers);
+@@ -42,130 +64,275 @@ internal sealed class PrivilegedRequestDispatcher
+         _expectedAuthToken = expectedAuthToken;
+         _expectedCallerPid = expectedCallerPid;
+         _handlers = handlers;
++        _sessionScope = sessionScope;
++        _serverPid = serverPid ?? Environment.ProcessId;
++        _payloadSerializer = payloadSerializer ?? (payload => JsonSerializer.Serialize(payload, SerializerOptions));
++    }
++
++    public void MarkSessionTerminated()
++    {
++        Interlocked.Exchange(ref _sessionTerminated, 1);
+     }
+ 
+     public string HandleRawMessage(string? rawJson, int actualCallerPid)
+     {
+         if (actualCallerPid <= 0 || actualCallerPid != _expectedCallerPid)
+         {
+-            return Serialize(new PrivilegedResponse(
+-                Operation: "unknown",
+-                Ok: false,
+-                Error: "IPC request rejected: caller process identity mismatch."));
++            return SignAndSerialize(
++                operation: "unknown",
++                ok: false,
++                requestId: null,
++                error: "IPC request rejected: caller process identity mismatch.");
+         }
+ 
+-        PrivilegedValidationResult validation = PrivilegedRequestValidator.Validate(rawJson, _expectedAuthToken);
++        if (IsSessionTerminated)
++        {
++            return SignAndSerialize(
++                operation: "unknown",
++                ok: false,
++                requestId: null,
++                error: "IPC request rejected: elevated session has expired or terminated.");
++        }
++
++        PrivilegedValidationResult validation = PrivilegedRequestValidator.Validate(
++            rawJson,
++            _expectedAuthToken,
++            _sessionScope);
++
+         if (!validation.IsValid || validation.Request is null)
+         {
+             // Fail closed on initial handshake authentication failure from the launching caller process
+             // so Vergil.Elevated (and parent Vergil.Launcher) terminate immediately instead of lingering.
+-            if (!IsHandshakeCompleted)
++            if (!IsHandshakeCompleted && validation.IsAuthenticationFailure)
+             {
++                MarkSessionTerminated();
+                 _handlers.RequestShutdown();
+             }
+ 
+-            return Serialize(new PrivilegedResponse(
+-                Operation: "unknown",
+-                Ok: false,
+-                Error: validation.Error ?? "IPC request rejected."));
++            return SignAndSerialize(
++                operation: "unknown",
++                ok: false,
++                requestId: null,
++                error: validation.Error ?? "IPC request rejected.");
+         }
+ 
+         PrivilegedRequest req = validation.Request;
+         Interlocked.Exchange(ref _handshakeCompleted, 1);
+ 
++        // Enforce idempotency / duplicate-execution protection and single-use mutation budget for mutating operations.
++        if (PrivilegedOperations.IsMutatingOperation(req.Operation))
++        {
++            lock (_mutationSync)
++            {
++                if (_processedMutatingRequestIds.Contains(req.RequestId))
++                {
++                    // R-011A-03-R2: Duplicate-request rejection MUST NOT assert NotDispatched because the
++                    // original request carrying this RequestId was already accepted or dispatched.
++                    return SignAndSerialize(
++                        operation: req.Operation,
++                        ok: false,
++                        requestId: req.RequestId,
++                        error: "IPC request rejected: duplicate mutating requestId (re-execution prevented).",
++                        executionDisposition: PrivilegedExecutionDisposition.Indeterminate);
++                }
++
++                if (_scopedMutationAlreadyExecuted)
++                {
++                    // Distinct new RequestId rejected strictly BEFORE handler dispatch because this single-use
++                    // scoped session already consumed its one authorized operation.
++                    return SignAndSerialize(
++                        operation: req.Operation,
++                        ok: false,
++                        requestId: req.RequestId,
++                        error: "IPC request rejected: this scoped maintenance session already executed its single authorized operation.",
++                        executionDisposition: PrivilegedExecutionDisposition.NotDispatched);
++                }
++
++                _processedMutatingRequestIds.Add(req.RequestId);
++                _processedMutatingRequestOrder.Enqueue(req.RequestId);
++                while (_processedMutatingRequestOrder.Count > MaxTrackedMutatingRequestIds)
++                {
++                    string oldest = _processedMutatingRequestOrder.Dequeue();
++                    _processedMutatingRequestIds.Remove(oldest);
++                }
++
++                _scopedMutationAlreadyExecuted = true;
++            }
++        }
++
++        bool operationAccepted = false;
+         try
+         {
+-            return req.Operation switch
++            switch (req.Operation)
+             {
+-                PrivilegedOperations.Ping => Serialize(new PrivilegedResponse(
+-                    Operation: PrivilegedOperations.Ping,
+-                    Ok: true,
+-                    RequestId: req.RequestId,
+-                    PayloadJson: "{\"status\":\"alive\"}")),
+-
+-                PrivilegedOperations.GetCapabilities => Serialize(new PrivilegedResponse(
+-                    Operation: PrivilegedOperations.GetCapabilities,
+-                    Ok: true,
+-                    RequestId: req.RequestId,
+-                    PayloadJson: JsonSerializer.Serialize(_handlers.GetCapabilities(), SerializerOptions))),
+-
+-                PrivilegedOperations.SampleAdvancedSensors => Serialize(new PrivilegedResponse(
+-                    Operation: PrivilegedOperations.SampleAdvancedSensors,
+-                    Ok: true,
+-                    RequestId: req.RequestId,
+-                    PayloadJson: JsonSerializer.Serialize(
+-                        _handlers.SampleAdvancedSensors(req.AllowActiveGpuPolling, req.IncludeMotherboardFans),
+-                        SerializerOptions))),
+-
+-                PrivilegedOperations.GetDefenderStatus => Serialize(new PrivilegedResponse(
+-                    Operation: PrivilegedOperations.GetDefenderStatus,
+-                    Ok: true,
+-                    RequestId: req.RequestId,
+-                    PayloadJson: JsonSerializer.Serialize(_handlers.GetDefenderStatus(), SerializerOptions))),
+-
+-                PrivilegedOperations.DiagSfcVerifyOnly
+-                or PrivilegedOperations.DiagDismCheckHealth
+-                or PrivilegedOperations.DiagDismScanHealth
+-                or PrivilegedOperations.DiagDismAnalyzeStore
+-                or PrivilegedOperations.DiagChkdskReadOnly
+-                or PrivilegedOperations.DiagQueryVolumeDirtyBit
+-                or PrivilegedOperations.MaintDismStartComponentCleanup
+-                or PrivilegedOperations.MaintDismRestoreHealth
+-                or PrivilegedOperations.MaintSfcScanNow
+-                or PrivilegedOperations.SecDefenderUpdateSignatures
+-                or PrivilegedOperations.SecDefenderQuickScan => Serialize(new PrivilegedResponse(
+-                    Operation: req.Operation,
+-                    Ok: true,
+-                    RequestId: req.RequestId,
+-                    PayloadJson: JsonSerializer.Serialize(
+-                        _handlers.StartDiagnosticJob(req.Operation, req.VolumeLetter),
+-                        SerializerOptions))),
+-
+-                PrivilegedOperations.DiagPollJob => Serialize(new PrivilegedResponse(
+-                    Operation: PrivilegedOperations.DiagPollJob,
+-                    Ok: true,
+-                    RequestId: req.RequestId,
+-                    PayloadJson: JsonSerializer.Serialize(
+-                        _handlers.PollDiagnosticJob(req.JobId!),
+-                        SerializerOptions))),
+-
+-                PrivilegedOperations.DiagCancelJob => Serialize(new PrivilegedResponse(
+-                    Operation: PrivilegedOperations.DiagCancelJob,
+-                    Ok: true,
+-                    RequestId: req.RequestId,
+-                    PayloadJson: JsonSerializer.Serialize(
+-                        _handlers.CancelDiagnosticJob(req.JobId!),
+-                        SerializerOptions))),
+-
+-                PrivilegedOperations.Shutdown => HandleShutdown(req.RequestId),
+-
+-                _ => Serialize(new PrivilegedResponse(
+-                    Operation: req.Operation,
+-                    Ok: false,
+-                    RequestId: req.RequestId,
+-                    Error: "Operation rejected: not allowlisted."))
+-            };
++                case PrivilegedOperations.Ping:
++                    return SignAndSerialize(
++                        operation: PrivilegedOperations.Ping,
++                        ok: true,
++                        requestId: req.RequestId,
++                        payloadJson: "{\"status\":\"alive\"}",
++                        executionDisposition: PrivilegedExecutionDisposition.Accepted);
++
++                case PrivilegedOperations.GetCapabilities:
++                {
++                    HelperCapabilitiesPayload caps = _handlers.GetCapabilities();
++                    operationAccepted = true;
++                    return SignAndSerialize(
++                        operation: PrivilegedOperations.GetCapabilities,
++                        ok: true,
++                        requestId: req.RequestId,
++                        payloadJson: _payloadSerializer(caps),
++                        executionDisposition: PrivilegedExecutionDisposition.Accepted);
++                }
++
++                case PrivilegedOperations.SampleAdvancedSensors:
++                {
++                    AdvancedSensorSnapshotPayload sample = _handlers.SampleAdvancedSensors(req.AllowActiveGpuPolling, req.IncludeMotherboardFans);
++                    operationAccepted = true;
++                    return SignAndSerialize(
++                        operation: PrivilegedOperations.SampleAdvancedSensors,
++                        ok: true,
++                        requestId: req.RequestId,
++                        payloadJson: _payloadSerializer(sample),
++                        executionDisposition: PrivilegedExecutionDisposition.Accepted);
++                }
++
++                case PrivilegedOperations.GetDefenderStatus:
++                {
++                    DefenderStatus defender = _handlers.GetDefenderStatus();
++                    operationAccepted = true;
++                    return SignAndSerialize(
++                        operation: PrivilegedOperations.GetDefenderStatus,
++                        ok: true,
++                        requestId: req.RequestId,
++                        payloadJson: _payloadSerializer(defender),
++                        executionDisposition: PrivilegedExecutionDisposition.Accepted);
++                }
++
++                case PrivilegedOperations.DiagSfcVerifyOnly:
++                case PrivilegedOperations.DiagDismCheckHealth:
++                case PrivilegedOperations.DiagDismScanHealth:
++                case PrivilegedOperations.DiagDismAnalyzeStore:
++                case PrivilegedOperations.DiagChkdskReadOnly:
++                case PrivilegedOperations.DiagQueryVolumeDirtyBit:
++                case PrivilegedOperations.MaintDismStartComponentCleanup:
++                case PrivilegedOperations.MaintDismRestoreHealth:
++                case PrivilegedOperations.MaintSfcScanNow:
++                {
++                    ElevatedDiagnosticJobStartPayload startPayload = _handlers.StartDiagnosticJob(req.Operation, req.VolumeLetter);
++                    operationAccepted = true;
++                    string payloadJson = _payloadSerializer(startPayload);
++                    return SignAndSerialize(
++                        operation: req.Operation,
++                        ok: true,
++                        requestId: req.RequestId,
++                        payloadJson: payloadJson,
++                        executionDisposition: PrivilegedExecutionDisposition.Accepted);
++                }
++
++                case PrivilegedOperations.DiagPollJob:
++                {
++                    ElevatedDiagnosticJobStatusPayload pollPayload = _handlers.PollDiagnosticJob(req.JobId!);
++                    operationAccepted = true;
++                    return SignAndSerialize(
++                        operation: PrivilegedOperations.DiagPollJob,
++                        ok: true,
++                        requestId: req.RequestId,
++                        payloadJson: _payloadSerializer(pollPayload),
++                        executionDisposition: PrivilegedExecutionDisposition.Accepted);
++                }
++
++                case PrivilegedOperations.DiagCancelJob:
++                {
++                    ElevatedDiagnosticCancelPayload cancelPayload = _handlers.CancelDiagnosticJob(req.JobId!);
++                    operationAccepted = true;
++                    return SignAndSerialize(
++                        operation: PrivilegedOperations.DiagCancelJob,
++                        ok: true,
++                        requestId: req.RequestId,
++                        payloadJson: _payloadSerializer(cancelPayload),
++                        executionDisposition: PrivilegedExecutionDisposition.Accepted);
++                }
++
++                case PrivilegedOperations.Shutdown:
++                    return HandleShutdown(req.RequestId);
++
++                default:
++                    return SignAndSerialize(
++                        operation: req.Operation,
++                        ok: false,
++                        requestId: req.RequestId,
++                        error: "Operation rejected: not allowlisted.",
++                        executionDisposition: PrivilegedExecutionDisposition.NotDispatched);
++            }
++        }
++        catch (Exception ex) when (!operationAccepted && PreExecutionRejectionMarker.IsMarked(ex))
++        {
++            // Explicitly proven pre-execution rejection (before job acceptance or process launch).
++            return SignAndSerialize(
++                operation: req.Operation,
++                ok: false,
++                requestId: req.RequestId,
++                error: $"Privileged operation rejected before execution: {ex.Message}",
++                executionDisposition: PrivilegedExecutionDisposition.NotDispatched);
+         }
+         catch (Exception ex)
+         {
+-            return Serialize(new PrivilegedResponse(
+-                Operation: req.Operation,
+-                Ok: false,
+-                RequestId: req.RequestId,
+-                Error: $"Privileged operation failed: {ex.Message}"));
++            // R-011A-03-R2: Any untyped handler exception (including a handler that accepted/started an operation
++            // and then threw) or any post-acceptance response serialization error MUST be classified Indeterminate.
++            string errorMessage = operationAccepted
++                ? $"Privileged operation was accepted, but response serialization failed: {ex.Message}"
++                : $"Privileged operation failed with indeterminate execution state: {ex.Message}";
++
++            return SignAndSerialize(
++                operation: req.Operation,
++                ok: false,
++                requestId: req.RequestId,
++                error: errorMessage,
++                executionDisposition: PrivilegedExecutionDisposition.Indeterminate);
+         }
+     }
+ 
+     private string HandleShutdown(string requestId)
+     {
++        MarkSessionTerminated();
+         _handlers.RequestShutdown();
+-        return Serialize(new PrivilegedResponse(
+-            Operation: PrivilegedOperations.Shutdown,
+-            Ok: true,
+-            RequestId: requestId,
+-            PayloadJson: "{\"shuttingDown\":true}"));
++        return SignAndSerialize(
++            operation: PrivilegedOperations.Shutdown,
++            ok: true,
++            requestId: requestId,
++            payloadJson: "{\"shuttingDown\":true}",
++            executionDisposition: PrivilegedExecutionDisposition.Accepted);
+     }
+ 
+-    private static string Serialize(PrivilegedResponse response) =>
+-        JsonSerializer.Serialize(response, SerializerOptions);
++    private string SignAndSerialize(
++        string operation,
++        bool ok,
++        string? requestId,
++        string? error = null,
++        string? payloadJson = null,
++        PrivilegedExecutionDisposition executionDisposition = PrivilegedExecutionDisposition.Unknown)
++    {
++        string proof = PrivilegedIpcAuthenticator.ComputeResponseProof(
++            _expectedAuthToken,
++            operation,
++            ok,
++            requestId,
++            error,
++            payloadJson,
++            _serverPid,
++            executionDisposition);
++
++        var response = new PrivilegedResponse(
++            Operation: operation,
++            Ok: ok,
++            RequestId: requestId,
++            Error: error,
++            PayloadJson: payloadJson,
++            ServerPid: _serverPid,
++            ServerAuthProof: proof,
++            ExecutionDisposition: executionDisposition);
++
++        return JsonSerializer.Serialize(response, SerializerOptions);
++    }
+ }
+diff --git a/src/Vergil.Elevated/ServicingProcessLauncher.cs b/src/Vergil.Elevated/ServicingProcessLauncher.cs
+index e730710..2ebb8ad 100644
+--- a/src/Vergil.Elevated/ServicingProcessLauncher.cs
++++ b/src/Vergil.Elevated/ServicingProcessLauncher.cs
+@@ -1,6 +1,8 @@
+ using System.ComponentModel;
+ using System.IO;
+ using System.Runtime.InteropServices;
++using System.Security.AccessControl;
++using System.Security.Principal;
+ using System.Text;
+ using Microsoft.Win32.SafeHandles;
+ 
+@@ -9,12 +11,15 @@ namespace Vergil.Elevated;
+ /// <summary>
+ /// Launches ONLY authorized Windows servicing processes (SFC / DISM) detached from Vergil.Launcher's
+ /// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE Job Object via Win32 CreateProcessW(CREATE_BREAKAWAY_FROM_JOB),
+-/// using PROC_THREAD_ATTRIBUTE_HANDLE_LIST to inherit strictly a file-backed stdout/stderr handle and NUL stdin.
++/// using PROC_THREAD_ATTRIBUTE_HANDLE_LIST to inherit strictly an exclusively created file-backed
++/// stdout/stderr handle and NUL stdin.
+ ///
+ /// Guarantees:
+ /// - Closing VERGIL, switching monitoring modes, IPC disconnects, worker exit, or launcher crashes NEVER
+ ///   forcibly terminate an active Windows servicing process or break its stdout/stderr handles.
+ /// - Fails closed if CREATE_BREAKAWAY_FROM_JOB is rejected (never runs servicing inside a kill-on-close job).
++/// - Creates output capture files strictly with CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT and FILE_SHARE_READ only,
++///   preventing overwrites, collisions, and symlink redirection.
+ /// - Non-servicing processes do not use this launcher and remain contained in Vergil.Launcher's Job Object.
+ /// </summary>
+ internal static class ServicingProcessLauncher
+@@ -27,12 +32,20 @@ internal static class ServicingProcessLauncher
+ 
+     private const uint GenericRead = 0x80000000;
+     private const uint GenericWrite = 0x40000000;
++    private const uint FileGenericWrite = 0x00120116; // STANDARD_RIGHTS_WRITE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | FILE_APPEND_DATA | SYNCHRONIZE
++    private const uint DeleteAccess = 0x00010000;
++    private const uint FileReadAttributes = 0x00000080;
+     private const uint FileShareRead = 0x00000001;
+     private const uint FileShareWrite = 0x00000002;
+-    private const uint FileShareDelete = 0x00000004;
+-    private const uint CreateAlways = 2;
++    private const uint CreateNew = 1;
+     private const uint OpenExisting = 3;
+     private const uint FileAttributeNormal = 0x00000080;
++    private const uint FileAttributeReparsePoint = 0x00000400;
++    private const uint FileAttributeDirectory = 0x00000010;
++    private const uint FileFlagBackupSemantics = 0x02000000;
++    private const uint FileFlagOpenReparsePoint = 0x00200000;
++    private const int FileDispositionInfoClass = 4;
++    private const int ErrorFileExists = 80;
+ 
+     internal sealed class DetachedServicingHandle : IDisposable
+     {
+@@ -71,163 +84,393 @@ internal static class ServicingProcessLauncher
+         string arguments,
+         string workingDirectory,
+         string outputDirectory,
+-        string jobId)
++        string jobId,
++        bool applyRestrictiveFileAcl = false,
++        VerifiedServicingDirectory? verifiedDirectory = null) =>
++        StartInternal(
++            executablePath,
++            arguments,
++            workingDirectory,
++            outputDirectory,
++            jobId,
++            applyRestrictiveFileAcl,
++            verifiedDirectory,
++            requireBreakawayFromJob: true);
++
++    /// <summary>
++    /// Internal test entry point that runs the IDENTICAL production capture-file creation,
++    /// handle narrowing, handle-list restriction, and pre-launch cleanup path, allowing
++    /// non-destructive live capture-file read tests inside CI/test-runner Job Objects that
++    /// disallow CREATE_BREAKAWAY_FROM_JOB. Production code ALWAYS calls StartDetached().
++    /// </summary>
++    internal static DetachedServicingHandle StartForCaptureSharingTest(
++        string executablePath,
++        string arguments,
++        string workingDirectory,
++        string outputDirectory,
++        string jobId,
++        bool requireBreakawayFromJob,
++        bool applyRestrictiveFileAcl = false,
++        VerifiedServicingDirectory? verifiedDirectory = null) =>
++        StartInternal(
++            executablePath,
++            arguments,
++            workingDirectory,
++            outputDirectory,
++            jobId,
++            applyRestrictiveFileAcl,
++            verifiedDirectory,
++            requireBreakawayFromJob);
++
++    private static DetachedServicingHandle StartInternal(
++        string executablePath,
++        string arguments,
++        string workingDirectory,
++        string outputDirectory,
++        string jobId,
++        bool applyRestrictiveFileAcl,
++        VerifiedServicingDirectory? verifiedDirectory,
++        bool requireBreakawayFromJob)
+     {
+         ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
+         ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+         ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
+         ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
+ 
+-        Directory.CreateDirectory(outputDirectory);
+-        string outputPath = Path.Combine(outputDirectory, $"servicing-{jobId}.log");
+-
+-        var inheritableSa = new SecurityAttributes
++        if (!IsValidJobIdToken(jobId))
+         {
+-            nLength = Marshal.SizeOf<SecurityAttributes>(),
+-            lpSecurityDescriptor = IntPtr.Zero,
+-            bInheritHandle = true
+-        };
+-
+-        IntPtr hOutFile = CreateFileW(
+-            outputPath,
+-            GenericWrite,
+-            FileShareRead | FileShareWrite | FileShareDelete,
+-            ref inheritableSa,
+-            CreateAlways,
+-            FileAttributeNormal,
+-            IntPtr.Zero);
+-
+-        if (hOutFile == IntPtr.Zero || hOutFile == new IntPtr(-1))
+-        {
+-            int err = Marshal.GetLastWin32Error();
+-            throw new Win32Exception(err, $"Failed to create servicing output capture file (Win32 error {err}).");
++            throw new InvalidOperationException("Servicing jobId contains invalid characters.");
+         }
+ 
+-        IntPtr hNulIn = CreateFileW(
+-            "NUL",
+-            GenericRead,
+-            FileShareRead | FileShareWrite,
+-            ref inheritableSa,
+-            OpenExisting,
+-            FileAttributeNormal,
+-            IntPtr.Zero);
++        // Verify directory handle before capture-file creation (rejects missing dir, reparse point, or substituted object identity).
++        VerifyOutputDirectoryHandle(outputDirectory, verifiedDirectory);
++
++        string outputPath = Path.Combine(outputDirectory, $"servicing-{jobId}.log");
+ 
+-        if (hNulIn == IntPtr.Zero || hNulIn == new IntPtr(-1))
++        IntPtr fileSdPtr = IntPtr.Zero;
++        if (applyRestrictiveFileAcl)
+         {
+-            int err = Marshal.GetLastWin32Error();
+-            CloseHandle(hOutFile);
+-            throw new Win32Exception(err, $"Failed to open NUL stdin handle for servicing process (Win32 error {err}).");
++            byte[] sdBytes = BuildRestrictiveCaptureFileSecurityDescriptor();
++            fileSdPtr = Marshal.AllocHGlobal(sdBytes.Length);
++            Marshal.Copy(sdBytes, 0, fileSdPtr, sdBytes.Length);
+         }
+ 
+-        IntPtr attrListPtr = IntPtr.Zero;
+-        IntPtr handleArrayPtr = IntPtr.Zero;
+-        bool attrListInitialized = false;
++        IntPtr hOutFile = IntPtr.Zero;
++        IntPtr hChildOut = IntPtr.Zero;
++        IntPtr hNulIn = IntPtr.Zero;
++        bool processStarted = false;
+ 
+         try
+         {
+-            IntPtr attrSize = IntPtr.Zero;
+-            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+-            if (attrSize == IntPtr.Zero)
++            var outputSa = new SecurityAttributes
+             {
+-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to query PROC_THREAD_ATTRIBUTE_LIST size.");
++                nLength = Marshal.SizeOf<SecurityAttributes>(),
++                lpSecurityDescriptor = fileSdPtr,
++                bInheritHandle = false // Parent-only handle (holds DELETE strictly for pre-launch handle-bound cleanup).
++            };
++
++            // Exclusive creation (CREATE_NEW) + no reparse-point traversal + FILE_SHARE_READ only.
++            // Include DELETE access on the parent-only handle so we can safely unlink by handle if post-create
++            // verification or CreateProcessW fails. Child processes never inherit DELETE access (see hChildOut below).
++            hOutFile = CreateFileW(
++                outputPath,
++                GenericWrite | DeleteAccess | FileReadAttributes,
++                FileShareRead,
++                ref outputSa,
++                CreateNew,
++                FileAttributeNormal | FileFlagOpenReparsePoint,
++                IntPtr.Zero);
++
++            if (hOutFile == IntPtr.Zero || hOutFile == new IntPtr(-1))
++            {
++                int err = Marshal.GetLastWin32Error();
++                if (err == ErrorFileExists)
++                {
++                    throw new InvalidOperationException(
++                        $"Servicing output capture file already exists (refusing to overwrite '{Path.GetFileName(outputPath)}').");
++                }
++                throw new Win32Exception(err, $"Failed to exclusively create servicing output capture file (Win32 error {err}).");
+             }
+ 
+-            attrListPtr = Marshal.AllocHGlobal(attrSize);
+-            if (!InitializeProcThreadAttributeList(attrListPtr, 1, 0, ref attrSize))
++            // R-011A-01: Confirm the created file's canonical parent path and directory object identity
++            // STILL match the verified servicing directory before launching the servicing process!
++            if (verifiedDirectory is not null)
+             {
+-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to initialize PROC_THREAD_ATTRIBUTE_LIST.");
++                if (!Win32ServicingDirectoryFileSystem.TryGetFinalPath(hOutFile, out string finalFilePath))
++                {
++                    throw new InvalidOperationException("Unable to verify canonical path of newly created servicing capture file.");
++                }
++
++                string? actualParent = Path.GetDirectoryName(finalFilePath)?.TrimEnd(Path.DirectorySeparatorChar);
++                string expectedParent = verifiedDirectory.CanonicalPath.TrimEnd(Path.DirectorySeparatorChar);
++                if (string.IsNullOrWhiteSpace(actualParent)
++                    || !actualParent.Equals(expectedParent, StringComparison.OrdinalIgnoreCase))
++                {
++                    throw new InvalidOperationException("Servicing capture file resolved outside the verified protected directory (possible substitution).");
++                }
++
++                VerifyOutputDirectoryHandle(outputDirectory, verifiedDirectory);
+             }
+-            attrListInitialized = true;
+-
+-            // Explicitly restrict handle inheritance strictly to NUL stdin and the file-backed stdout/stderr handle.
+-            IntPtr[] inheritedHandles = [hNulIn, hOutFile];
+-            int arrayBytes = inheritedHandles.Length * IntPtr.Size;
+-            handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
+-            Marshal.Copy(inheritedHandles, 0, handleArrayPtr, inheritedHandles.Length);
+-
+-            if (!UpdateProcThreadAttribute(
+-                    attrListPtr,
+-                    0,
+-                    new IntPtr(ProcThreadAttributeHandleList),
+-                    handleArrayPtr,
+-                    new IntPtr(arrayBytes),
+-                    IntPtr.Zero,
+-                    IntPtr.Zero))
++
++            // R-011A-05: Duplicate an inheritable write-only handle (FILE_GENERIC_WRITE only, NO DELETE access)
++            // for the detached child's stdout/stderr so the child cannot mark its own capture file for deletion.
++            IntPtr currentProc = GetCurrentProcess();
++            if (!DuplicateHandle(
++                    currentProc,
++                    hOutFile,
++                    currentProc,
++                    out hChildOut,
++                    FileGenericWrite,
++                    bInheritHandle: true,
++                    dwOptions: 0)
++                || hChildOut == IntPtr.Zero
++                || hChildOut == new IntPtr(-1))
+             {
+-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to configure PROC_THREAD_ATTRIBUTE_HANDLE_LIST.");
++                int err = Marshal.GetLastWin32Error();
++                throw new Win32Exception(err, $"Failed to duplicate write-only inheritable capture handle (Win32 error {err}).");
+             }
+ 
+-            var siEx = new StartupInfoExW
++            var nulSa = new SecurityAttributes
+             {
+-                StartupInfo = new StartupInfoW
+-                {
+-                    cb = Marshal.SizeOf<StartupInfoExW>(),
+-                    dwFlags = StartfUseStdHandles,
+-                    hStdInput = hNulIn,
+-                    hStdOutput = hOutFile,
+-                    hStdError = hOutFile
+-                },
+-                lpAttributeList = attrListPtr
++                nLength = Marshal.SizeOf<SecurityAttributes>(),
++                lpSecurityDescriptor = IntPtr.Zero,
++                bInheritHandle = true
+             };
+ 
+-            string fullCmdLine = string.IsNullOrWhiteSpace(arguments)
+-                ? $"\"{executablePath}\""
+-                : $"\"{executablePath}\" {arguments}";
+-            var cmdLineBuilder = new StringBuilder(fullCmdLine);
+-
+-            uint flags = CreateNoWindow | ExtendedStartupInfoPresent | CreateBreakawayFromJob;
+-
+-            if (!CreateProcessW(
+-                    executablePath,
+-                    cmdLineBuilder,
+-                    IntPtr.Zero,
+-                    IntPtr.Zero,
+-                    bInheritHandles: true,
+-                    flags,
+-                    IntPtr.Zero,
+-                    workingDirectory,
+-                    ref siEx,
+-                    out ProcessInformation pi))
++            hNulIn = CreateFileW(
++                "NUL",
++                GenericRead,
++                FileShareRead | FileShareWrite,
++                ref nulSa,
++                OpenExisting,
++                FileAttributeNormal,
++                IntPtr.Zero);
++
++            if (hNulIn == IntPtr.Zero || hNulIn == new IntPtr(-1))
+             {
+                 int err = Marshal.GetLastWin32Error();
+-                if (err == 5 /* ERROR_ACCESS_DENIED */)
+-                {
+-                    throw new InvalidOperationException(
+-                        "Unable to launch Windows servicing process detached from the launcher Job Object (CREATE_BREAKAWAY_FROM_JOB denied). Update Vergil.Launcher.exe to enable safe servicing breakaway.");
+-                }
+-                throw new Win32Exception(err, $"Failed to start servicing executable '{Path.GetFileName(executablePath)}' (Win32 error {err}).");
++                throw new Win32Exception(err, $"Failed to open NUL stdin handle for servicing process (Win32 error {err}).");
+             }
+ 
+-            if (pi.hThread != IntPtr.Zero)
++            IntPtr attrListPtr = IntPtr.Zero;
++            IntPtr handleArrayPtr = IntPtr.Zero;
++            bool attrListInitialized = false;
++
++            try
+             {
+-                CloseHandle(pi.hThread);
+-            }
++                IntPtr attrSize = IntPtr.Zero;
++                InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
++                if (attrSize == IntPtr.Zero)
++                {
++                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to query PROC_THREAD_ATTRIBUTE_LIST size.");
++                }
++
++                attrListPtr = Marshal.AllocHGlobal(attrSize);
++                if (!InitializeProcThreadAttributeList(attrListPtr, 1, 0, ref attrSize))
++                {
++                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to initialize PROC_THREAD_ATTRIBUTE_LIST.");
++                }
++                attrListInitialized = true;
++
++                // Explicitly restrict handle inheritance strictly to NUL stdin and the narrowed write-only capture handle.
++                IntPtr[] inheritedHandles = [hNulIn, hChildOut];
++                int arrayBytes = inheritedHandles.Length * IntPtr.Size;
++                handleArrayPtr = Marshal.AllocHGlobal(arrayBytes);
++                Marshal.Copy(inheritedHandles, 0, handleArrayPtr, inheritedHandles.Length);
++
++                if (!UpdateProcThreadAttribute(
++                        attrListPtr,
++                        0,
++                        new IntPtr(ProcThreadAttributeHandleList),
++                        handleArrayPtr,
++                        new IntPtr(arrayBytes),
++                        IntPtr.Zero,
++                        IntPtr.Zero))
++                {
++                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to configure PROC_THREAD_ATTRIBUTE_HANDLE_LIST.");
++                }
++
++                var siEx = new StartupInfoExW
++                {
++                    StartupInfo = new StartupInfoW
++                    {
++                        cb = Marshal.SizeOf<StartupInfoExW>(),
++                        dwFlags = StartfUseStdHandles,
++                        hStdInput = hNulIn,
++                        hStdOutput = hChildOut,
++                        hStdError = hChildOut
++                    },
++                    lpAttributeList = attrListPtr
++                };
++
++                string fullCmdLine = string.IsNullOrWhiteSpace(arguments)
++                    ? $"\"{executablePath}\""
++                    : $"\"{executablePath}\" {arguments}";
++                var cmdLineBuilder = new StringBuilder(fullCmdLine);
++
++                uint flags = CreateNoWindow | ExtendedStartupInfoPresent | (requireBreakawayFromJob ? CreateBreakawayFromJob : 0u);
++
++                if (!CreateProcessW(
++                        executablePath,
++                        cmdLineBuilder,
++                        IntPtr.Zero,
++                        IntPtr.Zero,
++                        bInheritHandles: true,
++                        flags,
++                        IntPtr.Zero,
++                        workingDirectory,
++                        ref siEx,
++                        out ProcessInformation pi))
++                {
++                    int err = Marshal.GetLastWin32Error();
++                    if (err == 5 /* ERROR_ACCESS_DENIED */)
++                    {
++                        throw new InvalidOperationException(
++                            "Unable to launch Windows servicing process detached from the launcher Job Object (CREATE_BREAKAWAY_FROM_JOB denied). Update Vergil.Launcher.exe to enable safe servicing breakaway.");
++                    }
++                    throw new Win32Exception(err, $"Failed to start servicing executable '{Path.GetFileName(executablePath)}' (Win32 error {err}).");
++                }
++
++                processStarted = true;
++
++                if (pi.hThread != IntPtr.Zero)
++                {
++                    CloseHandle(pi.hThread);
++                }
+ 
+-            return new DetachedServicingHandle
++                return new DetachedServicingHandle
++                {
++                    ProcessId = unchecked((int)pi.dwProcessId),
++                    ProcessHandle = new SafeProcessHandle(pi.hProcess, ownsHandle: true),
++                    OutputFilePath = outputPath
++                };
++            }
++            finally
+             {
+-                ProcessId = unchecked((int)pi.dwProcessId),
+-                ProcessHandle = new SafeProcessHandle(pi.hProcess, ownsHandle: true),
+-                OutputFilePath = outputPath
+-            };
++                if (attrListInitialized)
++                {
++                    DeleteProcThreadAttributeList(attrListPtr);
++                }
++                if (attrListPtr != IntPtr.Zero)
++                {
++                    Marshal.FreeHGlobal(attrListPtr);
++                }
++                if (handleArrayPtr != IntPtr.Zero)
++                {
++                    Marshal.FreeHGlobal(handleArrayPtr);
++                }
++            }
+         }
+         finally
+         {
+-            if (attrListInitialized)
++            if (fileSdPtr != IntPtr.Zero)
++            {
++                Marshal.FreeHGlobal(fileSdPtr);
++            }
++            // Close our parent copies of the file handles; the detached child owns its duplicated write-only handle.
++            if (hChildOut != IntPtr.Zero && hChildOut != new IntPtr(-1))
++            {
++                CloseHandle(hChildOut);
++            }
++            if (hOutFile != IntPtr.Zero && hOutFile != new IntPtr(-1))
++            {
++                if (!processStarted)
++                {
++                    // Handle-bound cleanup (never delete by pathname!) if verification or CreateProcessW failed.
++                    var disp = new FileDispositionInfo { DeleteFile = true };
++                    _ = SetFileInformationByHandle(hOutFile, FileDispositionInfoClass, ref disp, (uint)Marshal.SizeOf<FileDispositionInfo>());
++                }
++                CloseHandle(hOutFile);
++            }
++            if (hNulIn != IntPtr.Zero && hNulIn != new IntPtr(-1))
++            {
++                CloseHandle(hNulIn);
++            }
++        }
++    }
++
++    private static void VerifyOutputDirectoryHandle(string outputDirectory, VerifiedServicingDirectory? verifiedDirectory)
++    {
++        IntPtr hDir = CreateFileW(
++            outputDirectory,
++            FileReadAttributes,
++            FileShareRead | FileShareWrite,
++            IntPtr.Zero,
++            OpenExisting,
++            FileFlagBackupSemantics | FileFlagOpenReparsePoint,
++            IntPtr.Zero);
++
++        if (hDir == IntPtr.Zero || hDir == new IntPtr(-1))
++        {
++            throw new InvalidOperationException($"Protected servicing output directory does not exist or cannot be opened: '{outputDirectory}'.");
++        }
++
++        try
++        {
++            if (!GetFileInformationByHandle(hDir, out ByHandleFileInformation info))
++            {
++                throw new InvalidOperationException("Unable to inspect servicing output directory handle metadata.");
++            }
++
++            if ((info.dwFileAttributes & FileAttributeReparsePoint) != 0)
+             {
+-                DeleteProcThreadAttributeList(attrListPtr);
++                throw new InvalidOperationException("Servicing output directory cannot be a reparse point.");
+             }
+-            if (attrListPtr != IntPtr.Zero)
++
++            if ((info.dwFileAttributes & FileAttributeDirectory) == 0)
+             {
+-                Marshal.FreeHGlobal(attrListPtr);
++                throw new InvalidOperationException("Servicing output path is not a directory.");
+             }
+-            if (handleArrayPtr != IntPtr.Zero)
++
++            if (verifiedDirectory is not null)
+             {
+-                Marshal.FreeHGlobal(handleArrayPtr);
++                ulong actualIndex = ((ulong)info.nFileIndexHigh << 32) | info.nFileIndexLow;
++                if (info.dwVolumeSerialNumber != verifiedDirectory.VolumeSerialNumber
++                    || actualIndex != verifiedDirectory.FileIndex)
++                {
++                    throw new InvalidOperationException(
++                        "Servicing output directory object identity changed between validation and capture-file creation (directory substitution detected).");
++                }
++
++                if (!Win32ServicingDirectoryFileSystem.TryGetFinalPath(hDir, out string canonical)
++                    || !canonical.TrimEnd(Path.DirectorySeparatorChar).Equals(
++                        verifiedDirectory.CanonicalPath.TrimEnd(Path.DirectorySeparatorChar),
++                        StringComparison.OrdinalIgnoreCase))
++                {
++                    throw new InvalidOperationException("Servicing output directory canonical path changed before capture-file creation.");
++                }
+             }
+-            // Close our parent copies of the file handles; the detached child owns its duplicated kernel handles.
+-            CloseHandle(hOutFile);
+-            CloseHandle(hNulIn);
+         }
++        finally
++        {
++            CloseHandle(hDir);
++        }
++    }
++
++    private static bool IsValidJobIdToken(string jobId)
++    {
++        if (jobId.Length < 4 || jobId.Length > 64) return false;
++        foreach (char c in jobId)
++        {
++            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
++            if (!ok) return false;
++        }
++        return true;
++    }
++
++    private static byte[] BuildRestrictiveCaptureFileSecurityDescriptor()
++    {
++        var fs = new FileSecurity();
++        fs.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
++        fs.AddAccessRule(new FileSystemAccessRule(
++            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
++            FileSystemRights.FullControl,
++            AccessControlType.Allow));
++        fs.AddAccessRule(new FileSystemAccessRule(
++            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
++            FileSystemRights.FullControl,
++            AccessControlType.Allow));
++        return fs.GetSecurityDescriptorBinaryForm();
+     }
+ 
+     internal static string ReadBoundedCaptureFile(string path, bool isUtf16, int maxChars)
+@@ -239,6 +482,10 @@ internal static class ServicingProcessLauncher
+ 
+         try
+         {
++            // R-011A-05: FileShare.ReadWrite | FileShare.Delete declares sharing compatibility with the
++            // active servicing FILE_OBJECT (originally created with GenericWrite | DeleteAccess and
++            // FileShareRead-only). This grants NO write or delete authorization and does not allow
++            // concurrent writers/deleters (still blocked by the creator handle's FileShareRead).
+             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+             int maxBytes = Math.Min((int)Math.Min(fs.Length, 256 * 1024), isUtf16 ? maxChars * 2 : maxChars * 2);
+             if (maxBytes <= 0)
+@@ -332,6 +579,53 @@ internal static class ServicingProcessLauncher
+         public uint dwThreadId;
+     }
+ 
++    [StructLayout(LayoutKind.Sequential)]
++    private struct ByHandleFileInformation
++    {
++        public uint dwFileAttributes;
++        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
++        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
++        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
++        public uint dwVolumeSerialNumber;
++        public uint nFileSizeHigh;
++        public uint nFileSizeLow;
++        public uint nNumberOfLinks;
++        public uint nFileIndexHigh;
++        public uint nFileIndexLow;
++    }
++
++    [StructLayout(LayoutKind.Sequential)]
++    private struct FileDispositionInfo
++    {
++        [MarshalAs(UnmanagedType.Bool)]
++        public bool DeleteFile;
++    }
++
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    private static extern IntPtr CreateFileW(
++        string lpFileName,
++        uint dwDesiredAccess,
++        uint dwShareMode,
++        IntPtr lpSecurityAttributes,
++        uint dwCreationDisposition,
++        uint dwFlagsAndAttributes,
++        IntPtr hTemplateFile);
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool GetFileInformationByHandle(IntPtr hFile, out ByHandleFileInformation lpFileInformation);
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool SetFileInformationByHandle(
++        IntPtr hFile,
++        int fileInformationClass,
++        ref FileDispositionInfo lpFileInformation,
++        uint dwBufferSize);
++
+     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+     private static extern IntPtr CreateFileW(
+@@ -392,6 +686,22 @@ internal static class ServicingProcessLauncher
+     [return: MarshalAs(UnmanagedType.Bool)]
+     private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+ 
++    [DllImport("kernel32.dll")]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    private static extern IntPtr GetCurrentProcess();
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool DuplicateHandle(
++        IntPtr hSourceProcessHandle,
++        IntPtr hSourceHandle,
++        IntPtr hTargetProcessHandle,
++        out IntPtr lpTargetHandle,
++        uint dwDesiredAccess,
++        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
++        uint dwOptions);
++
+     [DllImport("kernel32.dll", SetLastError = true)]
+     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+     [return: MarshalAs(UnmanagedType.Bool)]
+diff --git a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+index 9ca0082..de58ad8 100644
+--- a/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
++++ b/src/Vergil.Infrastructure/Maintenance/MaintenanceService.cs
+@@ -28,10 +28,12 @@ public sealed class MaintenanceService : IMaintenanceService
+     private readonly INotificationService? _notificationService;
+     private readonly SafeTempCleanupEngine _tempCleanupEngine;
+     private readonly IRecycleBinProvider _recycleBinProvider;
++    private readonly IPrivilegedMutationAuthorizer? _mutationAuthorizer;
+ 
+     private readonly object _stateLock = new();
+     private readonly Dictionary<string, MaintenanceExecutionResult> _latestByOp = new(StringComparer.Ordinal);
+     private readonly List<MaintenanceExecutionResult> _recentResults = new();
++    private readonly List<DetachedServicingReconciliationRecord> _unresolvedDetachedOperations = new();
+ 
+     private MaintenanceProgress _progress = IdleProgress();
+     private TempCleanupPreview? _latestTempPreview;
+@@ -40,6 +42,14 @@ public sealed class MaintenanceService : IMaintenanceService
+     private RecycleBinPreview? _latestRecycleBinPreview;
+     private bool _disposed;
+ 
++    public IReadOnlyList<DetachedServicingReconciliationRecord> GetUnresolvedDetachedOperations()
++    {
++        lock (_stateLock)
++        {
++            return _unresolvedDetachedOperations.ToList();
++        }
++    }
++
+     public MaintenanceService(
+         IElevatedDiagnosticsClient elevatedClient,
+         IDiagnosticsService? diagnosticsService = null,
+@@ -47,7 +57,8 @@ public sealed class MaintenanceService : IMaintenanceService
+         IActivityEventSink? activitySink = null,
+         SafeTempCleanupEngine? tempCleanupEngine = null,
+         IRecycleBinProvider? recycleBinProvider = null,
+-        INotificationService? notificationService = null)
++        INotificationService? notificationService = null,
++        IPrivilegedMutationAuthorizer? mutationAuthorizer = null)
+     {
+         _elevatedClient = elevatedClient ?? throw new ArgumentNullException(nameof(elevatedClient));
+         _diagnosticsService = diagnosticsService;
+@@ -56,6 +67,7 @@ public sealed class MaintenanceService : IMaintenanceService
+         _notificationService = notificationService;
+         _tempCleanupEngine = tempCleanupEngine ?? new SafeTempCleanupEngine();
+         _recycleBinProvider = recycleBinProvider ?? new WindowsRecycleBinProvider();
++        _mutationAuthorizer = mutationAuthorizer;
+ 
+         HydrateFromPersistence();
+     }
+@@ -169,6 +181,61 @@ public sealed class MaintenanceService : IMaintenanceService
+             return new MaintenanceExecuteResponse(false, request.OperationId, "A Windows servicing diagnostic (SFC/DISM) is currently running. Wait for it to finish before starting a servicing maintenance operation.");
+         }
+ 
++        // R-011A-03: Block incompatible servicing operations while any unresolved PendingReconciliation
++        // servicing operation remains pending within the current application session.
++        if (def.IsServicingOperation)
++        {
++            lock (_stateLock)
++            {
++                if (_unresolvedDetachedOperations.Count > 0)
++                {
++                    DetachedServicingReconciliationRecord activePending = _unresolvedDetachedOperations[^1];
++                    return new MaintenanceExecuteResponse(
++                        false,
++                        request.OperationId,
++                        $"A previous Windows servicing operation ('{activePending.OperationId}') is in PendingReconciliation state and may still be running in the background. Additional Windows servicing operations are blocked until completion is verified.");
++                }
++            }
++        }
++
++        // V-13 / R-011A-02: Native host authorization is MANDATORY for every privileged system-modifying
++        // maintenance operation (fail closed when authorizer is absent, denies consent, or throws).
++        if (def.RequiresElevation)
++        {
++            if (_mutationAuthorizer is null)
++            {
++                return new MaintenanceExecuteResponse(
++                    false,
++                    request.OperationId,
++                    "Privileged maintenance operation rejected: mandatory native host authorization gate is unavailable.");
++            }
++
++            bool hostConfirmed;
++            try
++            {
++                hostConfirmed = _mutationAuthorizer.ConfirmPrivilegedMutation(
++                    def.OperationId,
++                    def.DisplayName,
++                    def.ExactCommandOrScope,
++                    def.Consequences);
++            }
++            catch (Exception ex)
++            {
++                return new MaintenanceExecuteResponse(
++                    false,
++                    request.OperationId,
++                    $"Privileged maintenance operation rejected: native host authorization failed ({ex.Message}).");
++            }
++
++            if (!hostConfirmed)
++            {
++                return new MaintenanceExecuteResponse(
++                    false,
++                    request.OperationId,
++                    "Privileged maintenance operation was canceled in the native host confirmation dialog.");
++            }
++        }
++
+         IReadOnlyList<TempFileCandidate>? tempCandidatesSnapshot = null;
+         IReadOnlyList<string>? tempRootsSnapshot = null;
+         RecycleBinPreview? rbPreviewSnapshot = null;
+@@ -390,77 +457,167 @@ public sealed class MaintenanceService : IMaintenanceService
+             _ => throw new InvalidOperationException("Unsupported servicing operation.")
+         };
+ 
+-        UpdateProgress(null, $"Requesting administrative elevation for {def.DisplayName}...");
++        UpdateProgress(null, $"Requesting operation-scoped administrative elevation for {def.DisplayName}...");
+ 
+-        if (!_elevatedClient.EnsureElevatedForDiagnostics(out string? elevationError))
++        // V-13 / R-011A-02 / R-011A-03: Always launch a dedicated single-operation-scoped elevated session
++        // (never falling back to a read-only session) and handle NotStarted / Started / Indeterminate explicitly.
++        PrivilegedOperationStartResult startResult = _elevatedClient.StartScopedMutatingOperation(privilegedOp);
++
++        if (startResult.Outcome == PrivilegedOperationStartOutcome.NotStarted)
+         {
+             sw.Stop();
+-            string reason = elevationError ?? "Administrative elevation was unavailable or declined.";
++            string reason = startResult.Error ?? "Administrative elevation was unavailable, declined, or rejected before operation start.";
++            bool isUnavailable = reason.Contains("declined", StringComparison.OrdinalIgnoreCase)
++                || reason.Contains("Program Files", StringComparison.OrdinalIgnoreCase)
++                || reason.Contains("untrusted", StringComparison.OrdinalIgnoreCase)
++                || reason.Contains("blocked", StringComparison.OrdinalIgnoreCase);
++
+             return CreateResult(
+-                def, MaintenanceOperationStatus.Unavailable, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
+-                usedElevation: false, exitCode: null, 0, 0, 0, 0, false,
++                def,
++                isUnavailable ? MaintenanceOperationStatus.Unavailable : MaintenanceOperationStatus.Failed,
++                started,
++                DateTimeOffset.UtcNow,
++                sw.ElapsedMilliseconds,
++                usedElevation: !isUnavailable,
++                exitCode: null,
++                0, 0, 0,
++                failed: isUnavailable ? 0 : 1,
++                restartRecommended: false,
+                 dataSource: "Vergil.Launcher / Vergil.Elevated",
+                 summary: reason,
+-                details: ["Deploy Vergil.Launcher.exe and Vergil.Elevated.exe to Program Files\\VERGIL\\Elevated and approve UAC to run this operation."]);
++                details: [reason]);
+         }
+ 
+-        if (!_elevatedClient.TryStartDiagnosticJob(privilegedOp, null, out ElevatedDiagnosticJobStartPayload? job, out string? startError)
+-            || job is null)
++        if (startResult.Outcome == PrivilegedOperationStartOutcome.Indeterminate
++            || startResult.Session is null
++            || startResult.Payload is null)
+         {
+             sw.Stop();
+-            string err = startError ?? "Vergil.Elevated declined to start the servicing operation.";
++            DateTimeOffset indeterminateAt = DateTimeOffset.UtcNow;
++            string indeterminateReason = startResult.Error
++                ?? "Privileged operation dispatch outcome is indeterminate; the Windows servicing operation may have started and may still be running in the background.";
++
++            lock (_stateLock)
++            {
++                _unresolvedDetachedOperations.Add(new DetachedServicingReconciliationRecord(
++                    OperationId: def.OperationId,
++                    PrivilegedOperation: privilegedOp,
++                    JobId: startResult.Payload?.JobId,
++                    StartedAtUtc: startResult.AttemptedAtUtc,
++                    DetachedProcessId: null,
++                    CaptureFilePath: null,
++                    Reason: indeterminateReason,
++                    RequestId: startResult.RequestId,
++                    StartupIndeterminate: true));
++            }
++
+             return CreateResult(
+-                def, MaintenanceOperationStatus.Failed, started, DateTimeOffset.UtcNow, sw.ElapsedMilliseconds,
+-                usedElevation: true, exitCode: null, 0, 0, 0, 1, false,
+-                dataSource: "Vergil.Elevated",
+-                summary: err,
+-                details: [err]);
++                def,
++                MaintenanceOperationStatus.PendingReconciliation,
++                started,
++                indeterminateAt,
++                sw.ElapsedMilliseconds,
++                usedElevation: true,
++                exitCode: null,
++                0, 0, 0, 0,
++                restartRecommended: false,
++                dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
++                summary: $"Startup outcome is indeterminate (PendingReconciliation): {def.DisplayName} may still be running in the background and was not retried.",
++                details:
++                [
++                    indeterminateReason,
++                    $"RequestId: {startResult.RequestId}",
++                    "VERGIL did not automatically retry or forcibly terminate any potentially active Windows servicing process.",
++                    "Additional Windows servicing operations are blocked in this session until completion is verified in C:\\Windows\\Logs\\DISM\\dism.log or C:\\Windows\\Logs\\CBS\\CBS.log."
++                ]);
+         }
+ 
++        ElevatedDiagnosticJobStartPayload job = startResult.Payload;
+         UpdateProgress(null, $"Running {def.DisplayName} (Windows servicing — cannot be force-cancelled)...");
+ 
+         ElevatedDiagnosticJobStatusPayload? finalStatus = null;
++        ElevatedDiagnosticJobStatusPayload? lastObservedStatus = null;
+         string? pollError = null;
+ 
+-        while (true)
++        using (startResult.Session)
+         {
+-            if (!_elevatedClient.TryPollDiagnosticJob(job.JobId, out ElevatedDiagnosticJobStatusPayload? status, out string? err)
+-                || status is null)
++            while (true)
+             {
+-                pollError = err ?? "IPC connection to Vergil.Elevated ended while Windows servicing was running. Because servicing runs detached, Windows will finish the operation safely in the background.";
+-                break;
+-            }
++                bool polled = startResult.Session.TryPollJob(job.JobId, out ElevatedDiagnosticJobStatusPayload? status, out string? err);
+ 
+-            if (status.IsCompleted)
+-            {
+-                finalStatus = status;
+-                break;
+-            }
++                if (!polled || status is null)
++                {
++                    pollError = err ?? "IPC connection to Vergil.Elevated ended while Windows servicing was running. Because servicing runs detached, Windows will finish the operation safely in the background.";
++                    break;
++                }
++
++                lastObservedStatus = status;
++
++                if (status.PendingReconciliation)
++                {
++                    pollError = "Elevated worker is shutting down while detached Windows servicing remains active. Completion is pending reconciliation.";
++                    break;
++                }
+ 
+-            UpdateProgress(
+-                status.ProgressPercent,
+-                status.ProgressPercent.HasValue
+-                    ? $"Running {def.DisplayName} ({status.ProgressPercent.Value}%) — Windows servicing continues safely if VERGIL closes."
+-                    : $"Running {def.DisplayName} — Windows servicing in progress (indeterminate)...");
++                if (status.IsCompleted)
++                {
++                    finalStatus = status;
++                    break;
++                }
+ 
+-            await Task.Delay(750).ConfigureAwait(false);
++                UpdateProgress(
++                    status.ProgressPercent,
++                    status.ProgressPercent.HasValue
++                        ? $"Running {def.DisplayName} ({status.ProgressPercent.Value}%) — Windows servicing continues safely if VERGIL closes."
++                        : $"Running {def.DisplayName} — Windows servicing in progress (indeterminate)...");
++
++                await Task.Delay(750).ConfigureAwait(false);
++            }
+         }
+ 
+         sw.Stop();
+         DateTimeOffset completedAt = DateTimeOffset.UtcNow;
+ 
++        // V-15: Never report Completed when worker disconnected or exited while detached servicing was in flight.
+         if (finalStatus is null)
+         {
++            int? observedDetachedPid = lastObservedStatus?.DetachedProcessId ?? job.DetachedProcessId;
++            bool confirmedDetachedLaunch = observedDetachedPid.HasValue || job.DetachedProcessStarted;
++            string unresolvedReason = pollError ?? "IPC disconnected while detached Windows servicing was running.";
++            lock (_stateLock)
++            {
++                _unresolvedDetachedOperations.Add(new DetachedServicingReconciliationRecord(
++                    OperationId: def.OperationId,
++                    PrivilegedOperation: privilegedOp,
++                    JobId: job.JobId,
++                    StartedAtUtc: started,
++                    DetachedProcessId: observedDetachedPid,
++                    CaptureFilePath: lastObservedStatus?.CaptureFilePath,
++                    Reason: unresolvedReason,
++                    RequestId: startResult.RequestId,
++                    StartupIndeterminate: !confirmedDetachedLaunch));
++            }
++
++            var details = new List<string>
++            {
++                confirmedDetachedLaunch
++                    ? "The Windows servicing process was confirmed launched detached from VERGIL's Job Object and was NOT forcibly terminated."
++                    : "The servicing job was accepted by Vergil.Elevated, but the connection ended before detached process creation could be confirmed; no servicing process was forcibly terminated.",
++                "Outcome is PendingReconciliation (not Completed) because the elevated worker exited or disconnected before exit status could be observed.",
++                $"RequestId: {startResult.RequestId}; JobId: {job.JobId}",
++                "Inspect C:\\Windows\\Logs\\DISM\\dism.log or C:\\Windows\\Logs\\CBS\\CBS.log to verify final completion."
++            };
++            if (observedDetachedPid is int detachedPid)
++            {
++                details.Add($"Detached servicing PID: {detachedPid}.");
++            }
++
+             return CreateResult(
+-                def, MaintenanceOperationStatus.Inconclusive, started, completedAt, sw.ElapsedMilliseconds,
++                def, MaintenanceOperationStatus.PendingReconciliation, started, completedAt, sw.ElapsedMilliseconds,
+                 usedElevation: true, exitCode: null, 0, 0, 0, 0, false,
+                 dataSource: $"Vergil.Elevated ({def.ExactCommandOrScope})",
+-                summary: pollError ?? "IPC disconnected while servicing was running.",
+-                details:
+-                [
+-                    "The Windows servicing process was launched detached from VERGIL's Job Object and was NOT forcibly terminated.",
+-                    "Inspect C:\\Windows\\Logs\\DISM\\dism.log or C:\\Windows\\Logs\\CBS\\CBS.log to verify final completion."
+-                ]);
++                summary: unresolvedReason,
++                details: details);
+         }
+ 
+         string combinedOutput = CombineOutput(finalStatus.StdOut, finalStatus.StdErr);
+@@ -623,7 +780,9 @@ public sealed class MaintenanceService : IMaintenanceService
+         NotificationSeverity notifSeverity = result.Status switch
+         {
+             MaintenanceOperationStatus.Failed => NotificationSeverity.Critical,
+-            MaintenanceOperationStatus.PartiallyCompleted or MaintenanceOperationStatus.Inconclusive => NotificationSeverity.Warning,
++            MaintenanceOperationStatus.PartiallyCompleted
++            or MaintenanceOperationStatus.Inconclusive
++            or MaintenanceOperationStatus.PendingReconciliation => NotificationSeverity.Warning,
+             _ => NotificationSeverity.Info
+         };
+         _notificationService?.NotifyOperationCompleted(
+@@ -643,14 +802,18 @@ public sealed class MaintenanceService : IMaintenanceService
+         ActivitySeverity severity = result.Status switch
+         {
+             MaintenanceOperationStatus.Failed => ActivitySeverity.Critical,
+-            MaintenanceOperationStatus.PartiallyCompleted or MaintenanceOperationStatus.Inconclusive => ActivitySeverity.Warning,
++            MaintenanceOperationStatus.PartiallyCompleted
++            or MaintenanceOperationStatus.Inconclusive
++            or MaintenanceOperationStatus.PendingReconciliation => ActivitySeverity.Warning,
+             _ => ActivitySeverity.Info
+         };
+ 
+         ActivityResult actResult = result.Status switch
+         {
+             MaintenanceOperationStatus.Completed => ActivityResult.Success,
+-            MaintenanceOperationStatus.PartiallyCompleted or MaintenanceOperationStatus.Inconclusive => ActivityResult.Warning,
++            MaintenanceOperationStatus.PartiallyCompleted
++            or MaintenanceOperationStatus.Inconclusive
++            or MaintenanceOperationStatus.PendingReconciliation => ActivityResult.Warning,
+             MaintenanceOperationStatus.Failed => ActivityResult.Failed,
+             _ => ActivityResult.Info
+         };
+@@ -661,6 +824,7 @@ public sealed class MaintenanceService : IMaintenanceService
+             MaintenanceOperationStatus.PartiallyCompleted => "maintenance:partial",
+             MaintenanceOperationStatus.Skipped => "maintenance:skipped",
+             MaintenanceOperationStatus.Failed => "maintenance:failed",
++            MaintenanceOperationStatus.PendingReconciliation => "maintenance:pendingReconciliation",
+             _ => "maintenance:finished"
+         };
+ 
+diff --git a/src/Vergil.Infrastructure/Privilege/ElevatedPipeTransport.cs b/src/Vergil.Infrastructure/Privilege/ElevatedPipeTransport.cs
+new file mode 100644
+index 0000000..26e2ce1
+--- /dev/null
++++ b/src/Vergil.Infrastructure/Privilege/ElevatedPipeTransport.cs
+@@ -0,0 +1,620 @@
++using System.IO.Pipes;
++using System.Runtime.InteropServices;
++using System.Security.Principal;
++using System.Text.Json;
++using System.Text.Json.Serialization;
++using Vergil.Core.Contracts;
++using Vergil.Core.Privilege;
++
++namespace Vergil.Infrastructure.Privilege;
++
++public sealed record PipeServerIdentityCheckResult(
++    bool IsVerified,
++    int ServerPid,
++    string? FailureReason = null);
++
++public interface IPipeServerIdentityVerifier
++{
++    PipeServerIdentityCheckResult VerifyConnectedServer(
++        NamedPipeClientStream clientStream,
++        int? expectedPinnedServerPid);
++}
++
++/// <summary>
++/// Verifies the server endpoint of a connected named pipe BEFORE the client transmits any bytes (V-13):
++/// 1. Reads the kernel pipe object's OWNER_SECURITY_INFORMATION and requires the owner SID to be
++///    trusted (Administrators or SYSTEM in production; configurable for unprivileged loopback tests).
++/// 2. Queries GetNamedPipeServerProcessId and enforces session PID pinning (rejects mid-session changes).
++/// 3. When OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) is permitted (e.g., split-token UAC),
++///    verifies the server process image path matches the expected trusted Vergil.Elevated.exe binary.
++///    Under alternate-administrator UAC where cross-account OpenProcess returns ACCESS_DENIED,
++///    the pipe owner SID check (Administrators/SYSTEM) + mutual HMAC-SHA256 ServerAuthProof
++///    establish server authenticity without breaking alternate-admin elevation.
++/// </summary>
++public sealed class WindowsPipeServerIdentityVerifier : IPipeServerIdentityVerifier
++{
++    private const uint SeKernelObject = 6;
++    private const uint OwnerSecurityInformation = 0x00000001;
++    private const uint ProcessQueryLimitedInformation = 0x1000;
++    private const int ErrorAccessDenied = 5;
++
++    private readonly IReadOnlySet<string> _allowedOwnerSids;
++    private readonly string? _expectedServerImagePath;
++    private readonly bool _rejectSameProcessAsServer;
++
++    public WindowsPipeServerIdentityVerifier(
++        string? expectedServerImagePath = null,
++        IReadOnlySet<string>? allowedOwnerSids = null,
++        bool rejectSameProcessAsServer = true)
++    {
++        _expectedServerImagePath = expectedServerImagePath;
++        _allowedOwnerSids = allowedOwnerSids ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
++        {
++            TrustedPrincipalPolicy.BuiltinAdministratorsSid,
++            TrustedPrincipalPolicy.LocalSystemSid
++        };
++        _rejectSameProcessAsServer = rejectSameProcessAsServer;
++    }
++
++    public PipeServerIdentityCheckResult VerifyConnectedServer(
++        NamedPipeClientStream clientStream,
++        int? expectedPinnedServerPid)
++    {
++        IntPtr pipeHandle = clientStream.SafePipeHandle.DangerousGetHandle();
++
++        if (!TryGetKernelObjectOwnerSid(pipeHandle, out string? ownerSid) || string.IsNullOrWhiteSpace(ownerSid))
++        {
++            return new PipeServerIdentityCheckResult(false, 0, "Unable to query named pipe server owner SID.");
++        }
++
++        if (!_allowedOwnerSids.Contains(ownerSid))
++        {
++            return new PipeServerIdentityCheckResult(
++                false,
++                0,
++                $"Named pipe owner SID '{ownerSid}' is not an authorized elevated server principal.");
++        }
++
++        if (!GetNamedPipeServerProcessId(pipeHandle, out uint rawServerPid) || rawServerPid == 0)
++        {
++            int err = Marshal.GetLastWin32Error();
++            return new PipeServerIdentityCheckResult(false, 0, $"GetNamedPipeServerProcessId failed (Win32 error {err}).");
++        }
++
++        int serverPid = unchecked((int)rawServerPid);
++        if (_rejectSameProcessAsServer && serverPid == Environment.ProcessId)
++        {
++            return new PipeServerIdentityCheckResult(false, serverPid, "Named pipe server PID unexpectedly matches the standard-user desktop PID.");
++        }
++
++        if (expectedPinnedServerPid.HasValue && serverPid != expectedPinnedServerPid.Value)
++        {
++            return new PipeServerIdentityCheckResult(
++                false,
++                serverPid,
++                $"Named pipe server PID changed unexpectedly ({serverPid} != expected {expectedPinnedServerPid.Value}).");
++        }
++
++        if (!string.IsNullOrWhiteSpace(_expectedServerImagePath))
++        {
++            IntPtr hProc = OpenProcess(ProcessQueryLimitedInformation, false, rawServerPid);
++            if (hProc == IntPtr.Zero)
++            {
++                int err = Marshal.GetLastWin32Error();
++                if (err != ErrorAccessDenied)
++                {
++                    return new PipeServerIdentityCheckResult(
++                        false,
++                        serverPid,
++                        $"Unable to inspect server process {serverPid} (Win32 error {err}).");
++                }
++                // ERROR_ACCESS_DENIED is expected when elevated under an alternate administrator account;
++                // owner SID check above + mutual HMAC ServerAuthProof still verify server provenance.
++            }
++            else
++            {
++                try
++                {
++                    char[] buf = new char[1024];
++                    uint len = (uint)buf.Length;
++                    if (!QueryFullProcessImageNameW(hProc, 0, buf, ref len) || len == 0)
++                    {
++                        return new PipeServerIdentityCheckResult(false, serverPid, "Unable to query server process executable image path.");
++                    }
++
++                    string actualPath = Path.GetFullPath(new string(buf, 0, (int)len));
++                    string expectedPath = Path.GetFullPath(_expectedServerImagePath);
++                    if (!actualPath.Equals(expectedPath, StringComparison.OrdinalIgnoreCase))
++                    {
++                        return new PipeServerIdentityCheckResult(
++                            false,
++                            serverPid,
++                            $"Named pipe server executable mismatch (unexpected peer '{Path.GetFileName(actualPath)}').");
++                    }
++                }
++                finally
++                {
++                    CloseHandle(hProc);
++                }
++            }
++        }
++
++        return new PipeServerIdentityCheckResult(true, serverPid);
++    }
++
++    private static bool TryGetKernelObjectOwnerSid(IntPtr handle, out string? ownerSid)
++    {
++        ownerSid = null;
++        IntPtr sd = IntPtr.Zero;
++        try
++        {
++            uint status = GetSecurityInfo(
++                handle,
++                SeKernelObject,
++                OwnerSecurityInformation,
++                out IntPtr ownerSidPtr,
++                out _,
++                out _,
++                out _,
++                out sd);
++
++            if (status != 0 || ownerSidPtr == IntPtr.Zero)
++            {
++                return false;
++            }
++
++            ownerSid = new SecurityIdentifier(ownerSidPtr).Value;
++            return true;
++        }
++        catch
++        {
++            return false;
++        }
++        finally
++        {
++            if (sd != IntPtr.Zero)
++            {
++                LocalFree(sd);
++            }
++        }
++    }
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool GetNamedPipeServerProcessId(IntPtr pipe, out uint serverProcessId);
++
++    [DllImport("advapi32.dll")]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    private static extern uint GetSecurityInfo(
++        IntPtr handle,
++        uint objectType,
++        uint securityInfo,
++        out IntPtr ppsidOwner,
++        out IntPtr ppsidGroup,
++        out IntPtr ppDacl,
++        out IntPtr ppSacl,
++        out IntPtr ppSecurityDescriptor);
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
++
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, [Out] char[] lpExeName, ref uint lpdwSize);
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool CloseHandle(IntPtr hObject);
++
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
++    private static extern IntPtr LocalFree(IntPtr hMem);
++}
++
++public sealed record PipeExchangeResult(
++    bool Succeeded,
++    PrivilegedResponse? Response,
++    int VerifiedServerPid,
++    string? FailureStage,
++    string? RequestId = null,
++    bool RequestTransmissionAttempted = false);
++
++/// <summary>
++/// Bounded, mutually authenticated, cancellable Named Pipe exchange client (V-13, V-14, R-011A-03).
++/// Enforces early server identity verification, HMAC-SHA256 request signing, bounded framed I/O,
++/// explicit connect/write/read deadlines, transmission-phase tracking, and strict response correlation
++/// (RequestId, Operation, pinned ServerPid, and constant-time ServerAuthProof).
++/// </summary>
++public static class ElevatedPipeTransport
++{
++    private static readonly JsonSerializerOptions PayloadDeserializerOptions = new()
++    {
++        PropertyNameCaseInsensitive = true,
++        Converters = { new JsonStringEnumConverter() }
++    };
++
++    public static async Task<PipeExchangeResult> SendRequestAsync(
++        string pipeName,
++        string sessionSecret,
++        string operation,
++        IPipeServerIdentityVerifier serverIdentityVerifier,
++        int? pinnedServerPid = null,
++        bool allowActiveGpuPolling = false,
++        bool includeMotherboardFans = false,
++        string? volumeLetter = null,
++        string? jobId = null,
++        string? explicitRequestId = null,
++        TimeSpan? connectTimeout = null,
++        TimeSpan? writeTimeout = null,
++        TimeSpan? readTimeout = null,
++        CancellationToken cancellationToken = default)
++    {
++        string requestId = string.IsNullOrWhiteSpace(explicitRequestId)
++            ? Guid.NewGuid().ToString("N")
++            : explicitRequestId;
++
++        if (string.IsNullOrWhiteSpace(pipeName) || string.IsNullOrWhiteSpace(sessionSecret))
++        {
++            return new PipeExchangeResult(false, null, 0, "ipc-setup: pipe or session state not initialized", requestId, RequestTransmissionAttempted: false);
++        }
++
++        TimeSpan effectiveConnect = connectTimeout ?? PrivilegedIpcFraming.DefaultConnectTimeout;
++        TimeSpan effectiveWrite = writeTimeout ?? PrivilegedIpcFraming.DefaultClientWriteTimeout;
++        TimeSpan effectiveRead = readTimeout ?? PrivilegedIpcFraming.DefaultClientReadTimeout;
++        bool transmissionAttempted = false;
++
++        try
++        {
++            await using var client = new NamedPipeClientStream(
++                ".",
++                pipeName,
++                PipeDirection.InOut,
++                PipeOptions.Asynchronous);
++
++            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
++            {
++                connectCts.CancelAfter(effectiveConnect);
++                try
++                {
++                    await client.ConnectAsync(connectCts.Token).ConfigureAwait(false);
++                }
++                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
++                {
++                    return new PipeExchangeResult(false, null, 0, "pipe-connect: cancelled", requestId, RequestTransmissionAttempted: false);
++                }
++                catch (OperationCanceledException)
++                {
++                    return new PipeExchangeResult(false, null, 0, "pipe-connect: timed out waiting for Vergil.Elevated pipe server", requestId, RequestTransmissionAttempted: false);
++                }
++                catch (TimeoutException)
++                {
++                    return new PipeExchangeResult(false, null, 0, "pipe-connect: timed out waiting for Vergil.Elevated pipe server", requestId, RequestTransmissionAttempted: false);
++                }
++                catch (UnauthorizedAccessException)
++                {
++                    return new PipeExchangeResult(false, null, 0, "pipe-connect: access denied opening Vergil.Elevated named pipe", requestId, RequestTransmissionAttempted: false);
++                }
++            }
++
++            // V-13: Verify server endpoint identity BEFORE sending any bytes!
++            PipeServerIdentityCheckResult serverCheck = serverIdentityVerifier.VerifyConnectedServer(client, pinnedServerPid);
++            if (!serverCheck.IsVerified)
++            {
++                return new PipeExchangeResult(
++                    false,
++                    null,
++                    serverCheck.ServerPid,
++                    $"ipc-server-identity: {serverCheck.FailureReason ?? "unexpected named pipe server"}",
++                    requestId,
++                    RequestTransmissionAttempted: false);
++            }
++
++            PrivilegedRequest req = PrivilegedIpcAuthenticator.CreateSignedRequest(
++                sessionSecret: sessionSecret,
++                operation: operation,
++                requestId: requestId,
++                allowActiveGpuPolling: allowActiveGpuPolling,
++                includeMotherboardFans: includeMotherboardFans,
++                volumeLetter: volumeLetter,
++                jobId: jobId);
++
++            string reqJson = JsonSerializer.Serialize(req, PrivilegedJson.SerializerOptions);
++
++            // V-14 & R-011A-03: Bounded write with explicit deadline & transmission-phase tracking.
++            IpcFrameWriteResult writeRes = await PrivilegedIpcFraming.WriteFrameAsync(
++                client,
++                reqJson,
++                PrivilegedIpcFraming.MaxRequestBytes,
++                effectiveWrite,
++                cancellationToken).ConfigureAwait(false);
++
++            transmissionAttempted = writeRes.TransmissionAttempted;
++
++            if (writeRes.Status != IpcFrameWriteStatus.Ok)
++            {
++                return new PipeExchangeResult(
++                    false,
++                    null,
++                    serverCheck.ServerPid,
++                    $"ipc-write({writeRes.Status}): {writeRes.Error}",
++                    requestId,
++                    RequestTransmissionAttempted: transmissionAttempted);
++            }
++
++            // V-14: Bounded read with header-level size rejection BEFORE payload allocation & explicit deadline.
++            IpcFrameReadResult readRes = await PrivilegedIpcFraming.ReadFrameAsync(
++                client,
++                PrivilegedIpcFraming.MaxResponseBytes,
++                effectiveRead,
++                cancellationToken).ConfigureAwait(false);
++
++            if (readRes.Status != IpcFrameReadStatus.Ok || string.IsNullOrWhiteSpace(readRes.Payload))
++            {
++                return new PipeExchangeResult(
++                    false,
++                    null,
++                    serverCheck.ServerPid,
++                    $"ipc-read({readRes.Status}): {readRes.Error ?? "no response from server"}",
++                    requestId,
++                    RequestTransmissionAttempted: true);
++            }
++
++            PrivilegedResponse? response;
++            try
++            {
++                response = JsonSerializer.Deserialize<PrivilegedResponse>(readRes.Payload, PrivilegedJson.DeserializerOptions);
++            }
++            catch (JsonException)
++            {
++                return new PipeExchangeResult(false, null, serverCheck.ServerPid, "ipc-protocol: malformed JSON response", requestId, RequestTransmissionAttempted: true);
++            }
++
++            if (response is null)
++            {
++                return new PipeExchangeResult(false, null, serverCheck.ServerPid, "ipc-protocol: null IPC response", requestId, RequestTransmissionAttempted: true);
++            }
++
++            // V-13: Verify mutual response correlation & server HMAC proof!
++            if (response.Ok)
++            {
++                if (!PrivilegedIpcAuthenticator.VerifyResponseProof(
++                        sessionSecret,
++                        response,
++                        expectedOperation: operation,
++                        expectedRequestId: requestId,
++                        expectedServerPid: serverCheck.ServerPid))
++                {
++                    return new PipeExchangeResult(
++                        false,
++                        null,
++                        serverCheck.ServerPid,
++                        "ipc-auth: response failed correlation (requestId, operation, serverPid) or server HMAC verification",
++                        requestId,
++                        RequestTransmissionAttempted: true);
++                }
++            }
++            else
++            {
++                bool errorProofValid = PrivilegedIpcAuthenticator.VerifyResponseProof(
++                    sessionSecret,
++                    response,
++                    expectedOperation: response.Operation,
++                    expectedRequestId: response.RequestId ?? string.Empty,
++                    expectedServerPid: serverCheck.ServerPid);
++
++                if (!errorProofValid)
++                {
++                    return new PipeExchangeResult(
++                        false,
++                        null,
++                        serverCheck.ServerPid,
++                        "ipc-auth: error response failed server HMAC authentication",
++                        requestId,
++                        RequestTransmissionAttempted: true);
++                }
++
++                if (response.RequestId is not null && !string.Equals(response.RequestId, requestId, StringComparison.Ordinal))
++                {
++                    return new PipeExchangeResult(
++                        false,
++                        null,
++                        serverCheck.ServerPid,
++                        "ipc-correlation: mismatched requestId in server error response",
++                        requestId,
++                        RequestTransmissionAttempted: true);
++                }
++
++                if (!string.Equals(response.Operation, "unknown", StringComparison.Ordinal)
++                    && !string.Equals(response.Operation, operation, StringComparison.Ordinal))
++                {
++                    return new PipeExchangeResult(
++                        false,
++                        null,
++                        serverCheck.ServerPid,
++                        "ipc-correlation: mismatched operation in server error response",
++                        requestId,
++                        RequestTransmissionAttempted: true);
++                }
++            }
++
++            return new PipeExchangeResult(true, response, serverCheck.ServerPid, null, requestId, RequestTransmissionAttempted: true);
++        }
++        catch (OperationCanceledException)
++        {
++            return new PipeExchangeResult(false, null, 0, "ipc-protocol: cancelled", requestId, RequestTransmissionAttempted: transmissionAttempted);
++        }
++        catch (Exception ex)
++        {
++            return new PipeExchangeResult(false, null, 0, $"ipc-protocol: {ex.GetType().Name}", requestId, RequestTransmissionAttempted: transmissionAttempted);
++        }
++    }
++
++    /// <summary>
++    /// Classifies a mutating-operation startup exchange strictly into NotStarted, Started, or Indeterminate (R-011A-03 / R-011A-03-R2).
++    /// Conservative rule:
++    /// - Any failure strictly BEFORE request transmission began -> NotStarted.
++    /// - An authenticated, strictly correlated negative response (Ok=false) proves NotStarted ONLY when the signed
++    ///   ExecutionDisposition is explicitly PrivilegedExecutionDisposition.NotDispatched AND RequestId, Operation,
++    ///   and ServerPid all match exactly (free-text error messages are NEVER trusted as proof of non-execution).
++    /// - Any negative response with Unknown/Indeterminate/Accepted disposition, missing or mismatched correlation,
++    ///   duplicate-request rejection, post-dispatch handler exception, or post-acceptance serialization error -> Indeterminate.
++    /// - An authenticated, strictly correlated response with Ok=true and valid payload -> Started.
++    /// - Any uncertain partial write, lost/timed-out/malformed/unauthenticated/mismatched response AFTER
++    ///   transmission may have begun -> Indeterminate (execution cannot be excluded; never retry automatically).
++    /// </summary>
++    public static PrivilegedOperationStartResult ClassifyScopedMutationStartExchange(
++        string operation,
++        string requestId,
++        DateTimeOffset attemptedAtUtc,
++        PipeExchangeResult exchange,
++        IElevatedScopedOperationSession? session,
++        out bool shouldDisposeSession)
++    {
++        shouldDisposeSession = true;
++
++        // 1. Failure established strictly BEFORE any request bytes were written -> NotStarted.
++        if (!exchange.RequestTransmissionAttempted)
++        {
++            return new PrivilegedOperationStartResult(
++                Outcome: PrivilegedOperationStartOutcome.NotStarted,
++                Operation: operation,
++                RequestId: requestId,
++                AttemptedAtUtc: attemptedAtUtc,
++                Session: null,
++                Payload: null,
++                Error: exchange.FailureStage ?? "Failed to dispatch privileged operation before request transmission.",
++                RequestTransmissionAttempted: false);
++        }
++
++        // 2. Transmission was attempted (or completed), but no authenticated correlated response arrived -> Indeterminate!
++        if (!exchange.Succeeded || exchange.Response is null)
++        {
++            return new PrivilegedOperationStartResult(
++                Outcome: PrivilegedOperationStartOutcome.Indeterminate,
++                Operation: operation,
++                RequestId: requestId,
++                AttemptedAtUtc: attemptedAtUtc,
++                Session: null,
++                Payload: null,
++                Error: $"Privileged operation startup is indeterminate after request transmission ({exchange.FailureStage ?? "unconfirmed response"}). The operation may already be running in the background and was NOT retried.",
++                RequestTransmissionAttempted: true);
++        }
++
++        bool strictlyCorrelated =
++            !string.IsNullOrWhiteSpace(requestId)
++            && !string.IsNullOrWhiteSpace(operation)
++            && string.Equals(exchange.Response.RequestId, requestId, StringComparison.Ordinal)
++            && string.Equals(exchange.Response.Operation, operation, StringComparison.Ordinal)
++            && exchange.Response.ServerPid.HasValue
++            && exchange.Response.ServerPid.Value > 0
++            && (exchange.VerifiedServerPid <= 0 || exchange.Response.ServerPid.Value == exchange.VerifiedServerPid);
++
++        // 3. Authenticated negative response (Ok=false):
++        //    Response authenticity and non-execution certainty are separate properties (R-011A-03-R2).
++        //    Classify as NotStarted ONLY when strictly correlated AND cryptographically signed as NotDispatched.
++        if (!exchange.Response.Ok)
++        {
++            if (strictlyCorrelated
++                && exchange.Response.ExecutionDisposition == PrivilegedExecutionDisposition.NotDispatched)
++            {
++                return new PrivilegedOperationStartResult(
++                    Outcome: PrivilegedOperationStartOutcome.NotStarted,
++                    Operation: operation,
++                    RequestId: requestId,
++                    AttemptedAtUtc: attemptedAtUtc,
++                    Session: null,
++                    Payload: null,
++                    Error: exchange.Response.Error ?? "Vergil.Elevated rejected the privileged operation before execution.",
++                    RequestTransmissionAttempted: true);
++            }
++
++            string ambiguityDetail = !strictlyCorrelated
++                ? "missing or mismatched response correlation (requestId/operation/serverPid)"
++                : $"execution disposition is '{exchange.Response.ExecutionDisposition}'";
++
++            return new PrivilegedOperationStartResult(
++                Outcome: PrivilegedOperationStartOutcome.Indeterminate,
++                Operation: operation,
++                RequestId: requestId,
++                AttemptedAtUtc: attemptedAtUtc,
++                Session: null,
++                Payload: null,
++                Error: $"Privileged operation returned an error whose execution state cannot be excluded ({ambiguityDetail}): {exchange.Response.Error ?? "unspecified error"}. The operation may still be running in the background and was NOT retried.",
++                RequestTransmissionAttempted: true);
++        }
++
++        // 4. Authenticated server confirmed Ok=true; enforce strict correlation and parse payload carefully.
++        if (!strictlyCorrelated)
++        {
++            return new PrivilegedOperationStartResult(
++                Outcome: PrivilegedOperationStartOutcome.Indeterminate,
++                Operation: operation,
++                RequestId: requestId,
++                AttemptedAtUtc: attemptedAtUtc,
++                Session: null,
++                Payload: null,
++                Error: "Vergil.Elevated returned Ok=true with missing or mismatched correlation; operation may still be running in the background.",
++                RequestTransmissionAttempted: true);
++        }
++
++        if (string.IsNullOrWhiteSpace(exchange.Response.PayloadJson))
++        {
++            return new PrivilegedOperationStartResult(
++                Outcome: PrivilegedOperationStartOutcome.Indeterminate,
++                Operation: operation,
++                RequestId: requestId,
++                AttemptedAtUtc: attemptedAtUtc,
++                Session: null,
++                Payload: null,
++                Error: "Vergil.Elevated acknowledged startup without a job payload; operation may still be running in the background.",
++                RequestTransmissionAttempted: true);
++        }
++
++        try
++        {
++            ElevatedDiagnosticJobStartPayload? payload = JsonSerializer.Deserialize<ElevatedDiagnosticJobStartPayload>(
++                exchange.Response.PayloadJson,
++                PayloadDeserializerOptions);
++
++            if (payload is null || string.IsNullOrWhiteSpace(payload.JobId))
++            {
++                return new PrivilegedOperationStartResult(
++                    Outcome: PrivilegedOperationStartOutcome.Indeterminate,
++                    Operation: operation,
++                    RequestId: requestId,
++                    AttemptedAtUtc: attemptedAtUtc,
++                    Session: null,
++                    Payload: null,
++                    Error: "Vergil.Elevated acknowledged startup but job identifier could not be parsed; operation may still be running in the background.",
++                    RequestTransmissionAttempted: true);
++            }
++
++            shouldDisposeSession = false;
++            return new PrivilegedOperationStartResult(
++                Outcome: PrivilegedOperationStartOutcome.Started,
++                Operation: operation,
++                RequestId: requestId,
++                AttemptedAtUtc: attemptedAtUtc,
++                Session: session,
++                Payload: payload,
++                Error: null,
++                RequestTransmissionAttempted: true);
++        }
++        catch (Exception ex)
++        {
++            return new PrivilegedOperationStartResult(
++                Outcome: PrivilegedOperationStartOutcome.Indeterminate,
++                Operation: operation,
++                RequestId: requestId,
++                AttemptedAtUtc: attemptedAtUtc,
++                Session: null,
++                Payload: null,
++                Error: $"Vergil.Elevated acknowledged startup but response payload could not be parsed ({ex.Message}); operation may still be running in the background.",
++                RequestTransmissionAttempted: true);
++        }
++    }
++}
+diff --git a/tests/Vergil.Tests/SecurityHardening011AR2Tests.cs b/tests/Vergil.Tests/SecurityHardening011AR2Tests.cs
+new file mode 100644
+index 0000000..646485c
+--- /dev/null
++++ b/tests/Vergil.Tests/SecurityHardening011AR2Tests.cs
+@@ -0,0 +1,819 @@
++using System.Diagnostics;
++using System.IO;
++using System.IO.Pipes;
++using System.Security.Principal;
++using System.Text.Json;
++using Vergil.Core.Contracts;
++using Vergil.Core.Maintenance;
++using Vergil.Core.Privilege;
++using Vergil.Core.Security;
++using Vergil.Elevated;
++using Vergil.Infrastructure.Maintenance;
++using Vergil.Infrastructure.Privilege;
++using Xunit;
++
++namespace Vergil.Tests;
++
++/// <summary>
++/// Targeted regression suite for Task 011A-R2:
++/// - R-011A-03-R2: Negative IPC startup response classification (V-13, V-15)
++/// - R-011A-05: Servicing capture-file sharing compatibility while detached child is actively writing (V-05)
++/// </summary>
++public sealed class SecurityHardening011AR2Tests
++{
++    private const string TestSecret = "A0B1C2D3E4F5061728394A5B6C7D8E9FA0B1C2D3E4F5061728394A5B6C7D8E9F";
++
++    // =========================================================================
++    // R-011A-03-R2 — Negative IPC startup response classification (9 scenarios)
++    // =========================================================================
++
++    [Fact]
++    public void R011A03R2_01_ConfirmedFailureBeforeRequestTransmission_ReturnsNotStarted()
++    {
++        var exchange = new PipeExchangeResult(
++            Succeeded: false,
++            Response: null,
++            VerifiedServerPid: 0,
++            FailureStage: "pipe-connect: timed out waiting for Vergil.Elevated pipe server",
++            RequestId: "req-before-tx-1",
++            RequestTransmissionAttempted: false);
++
++        PrivilegedOperationStartResult result = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++            PrivilegedOperations.MaintSfcScanNow,
++            "req-before-tx-1",
++            DateTimeOffset.UtcNow,
++            exchange,
++            session: null,
++            out bool shouldDispose);
++
++        Assert.Equal(PrivilegedOperationStartOutcome.NotStarted, result.Outcome);
++        Assert.False(result.RequestTransmissionAttempted);
++        Assert.True(shouldDispose);
++    }
++
++    [Fact]
++    public async Task R011A03R2_02_AuthenticatedCorrelatedPreExecutionRejection_ReturnsNotStarted()
++    {
++        // Use real ElevatedDiagnosticRunner with externalServicingActiveCheck = true so StartJob throws
++        // PreExecutionRejectedException strictly BEFORE accepting the job or starting any process!
++        string tempDir = Path.Combine(Path.GetTempPath(), $"vergil-r2-preexec-{Guid.NewGuid():N}");
++        Directory.CreateDirectory(tempDir);
++        try
++        {
++            using var runner = new ElevatedDiagnosticRunner(
++                servicingLogDirectory: tempDir,
++                externalServicingActiveCheck: () => true,
++                directoryProtector: new PassThroughProtector(),
++                applyRestrictiveCaptureFileAcl: false);
++
++            var handlers = new RunnerBackedHandlers(runner);
++            var dispatcher = new PrivilegedRequestDispatcher(
++                TestSecret,
++                expectedCallerPid: Environment.ProcessId,
++                handlers: handlers,
++                sessionScope: ElevatedSessionScope.MaintenanceDismStartComponentCleanup,
++                serverPid: Environment.ProcessId);
++
++            PipeExchangeResult exchange = await SendThroughLivePipeDispatcherAsync(
++                dispatcher,
++                PrivilegedOperations.MaintDismStartComponentCleanup);
++
++            Assert.True(exchange.Succeeded);
++            Assert.NotNull(exchange.Response);
++            Assert.False(exchange.Response!.Ok);
++            Assert.Equal(PrivilegedExecutionDisposition.NotDispatched, exchange.Response.ExecutionDisposition);
++
++            PrivilegedOperationStartResult classified = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++                PrivilegedOperations.MaintDismStartComponentCleanup,
++                exchange.RequestId!,
++                DateTimeOffset.UtcNow,
++                exchange,
++                session: null,
++                out bool shouldDispose);
++
++            Assert.Equal(PrivilegedOperationStartOutcome.NotStarted, classified.Outcome);
++            Assert.True(shouldDispose);
++        }
++        finally
++        {
++            try { Directory.Delete(tempDir, recursive: true); } catch { }
++        }
++    }
++
++    [Fact]
++    public async Task R011A03R2_03_HandlerStartsInertOperationAndThenThrows_ReturnsIndeterminate()
++    {
++        string pingExe = Path.Combine(Environment.SystemDirectory, "ping.exe");
++        Process? inertChild = null;
++
++        try
++        {
++            var handlers = new CustomStartHandlers((_, _) =>
++            {
++                // Simulate a handler that launches an inert operation and THEN throws an exception!
++                inertChild = Process.Start(new ProcessStartInfo
++                {
++                    FileName = pingExe,
++                    Arguments = "-n 2 127.0.0.1",
++                    UseShellExecute = false,
++                    CreateNoWindow = true
++                })!;
++                throw new InvalidOperationException("Simulated fault after launching inert operation");
++            });
++
++            var dispatcher = new PrivilegedRequestDispatcher(
++                TestSecret,
++                expectedCallerPid: Environment.ProcessId,
++                handlers: handlers,
++                sessionScope: ElevatedSessionScope.MaintenanceSfcScanNow,
++                serverPid: Environment.ProcessId);
++
++            PipeExchangeResult exchange = await SendThroughLivePipeDispatcherAsync(
++                dispatcher,
++                PrivilegedOperations.MaintSfcScanNow);
++
++            Assert.True(exchange.Succeeded);
++            Assert.NotNull(exchange.Response);
++            Assert.False(exchange.Response!.Ok);
++            Assert.Equal(PrivilegedExecutionDisposition.Indeterminate, exchange.Response.ExecutionDisposition);
++
++            PrivilegedOperationStartResult classified = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++                PrivilegedOperations.MaintSfcScanNow,
++                exchange.RequestId!,
++                DateTimeOffset.UtcNow,
++                exchange,
++                session: null,
++                out bool shouldDispose);
++
++            Assert.Equal(PrivilegedOperationStartOutcome.Indeterminate, classified.Outcome);
++            Assert.True(shouldDispose);
++
++            // Inert child must NOT have been killed; let it finish cleanly.
++            Assert.NotNull(inertChild);
++            Assert.True(inertChild!.WaitForExit(8000));
++            Assert.Equal(0, inertChild.ExitCode);
++        }
++        finally
++        {
++            if (inertChild is not null)
++            {
++                try { if (!inertChild.HasExited) inertChild.Kill(); } catch { }
++                inertChild.Dispose();
++            }
++        }
++    }
++
++    [Fact]
++    public async Task R011A03R2_04_ResponseSerializationFailsAfterOperationAcceptance_ReturnsIndeterminate()
++    {
++        int acceptedCount = 0;
++        var handlers = new CustomStartHandlers((op, _) =>
++        {
++            acceptedCount++;
++            return new ElevatedDiagnosticJobStartPayload(
++                "aaaa1111bbbb2222cccc3333dddd4444",
++                op,
++                IsServicingOperation: true,
++                StartedAtUtc: DateTimeOffset.UtcNow,
++                DetachedProcessStarted: false,
++                DetachedProcessId: null);
++        });
++
++        // Deterministically inject a payload serialization failure AFTER _handlers.StartDiagnosticJob returns!
++        var dispatcher = new PrivilegedRequestDispatcher(
++            TestSecret,
++            expectedCallerPid: Environment.ProcessId,
++            handlers: handlers,
++            sessionScope: ElevatedSessionScope.MaintenanceDismRestoreHealth,
++            serverPid: Environment.ProcessId,
++            payloadSerializer: _ => throw new JsonException("Simulated response payload serialization failure"));
++
++        PipeExchangeResult exchange = await SendThroughLivePipeDispatcherAsync(
++            dispatcher,
++            PrivilegedOperations.MaintDismRestoreHealth);
++
++        Assert.Equal(1, acceptedCount);
++        Assert.True(exchange.Succeeded);
++        Assert.NotNull(exchange.Response);
++        Assert.False(exchange.Response!.Ok);
++        Assert.Equal(PrivilegedExecutionDisposition.Indeterminate, exchange.Response.ExecutionDisposition);
++
++        PrivilegedOperationStartResult classified = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++            PrivilegedOperations.MaintDismRestoreHealth,
++            exchange.RequestId!,
++            DateTimeOffset.UtcNow,
++            exchange,
++            session: null,
++            out bool shouldDispose);
++
++        Assert.Equal(PrivilegedOperationStartOutcome.Indeterminate, classified.Outcome);
++        Assert.True(shouldDispose);
++    }
++
++    [Theory]
++    [InlineData(PrivilegedExecutionDisposition.Unknown)]
++    [InlineData(PrivilegedExecutionDisposition.Indeterminate)]
++    [InlineData(PrivilegedExecutionDisposition.Accepted)]
++    public void R011A03R2_05_AuthenticatedNegativeResponseWithAmbiguousDisposition_ReturnsIndeterminate_EvenIfErrorTextSaysNotStarted(
++        PrivilegedExecutionDisposition disposition)
++    {
++        const string reqId = "req-ambig-1";
++        const string op = PrivilegedOperations.MaintSfcScanNow;
++        int pid = Environment.ProcessId;
++
++        // Deliberately use free-text claiming "not started / rejected" to prove text is NEVER trusted!
++        PrivilegedResponse resp = BuildSignedResponse(
++            TestSecret,
++            op,
++            ok: false,
++            requestId: reqId,
++            error: "Operation rejected before execution (not started)",
++            serverPid: pid,
++            disposition: disposition);
++
++        var exchange = new PipeExchangeResult(
++            Succeeded: true,
++            Response: resp,
++            VerifiedServerPid: pid,
++            FailureStage: null,
++            RequestId: reqId,
++            RequestTransmissionAttempted: true);
++
++        PrivilegedOperationStartResult classified = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++            op,
++            reqId,
++            DateTimeOffset.UtcNow,
++            exchange,
++            session: null,
++            out bool shouldDispose);
++
++        Assert.Equal(PrivilegedOperationStartOutcome.Indeterminate, classified.Outcome);
++        Assert.True(shouldDispose);
++    }
++
++    [Fact]
++    public void R011A03R2_06_NegativeResponseWithMissingOrMismatchedCorrelation_CannotEstablishNotStarted()
++    {
++        const string reqId = "req-corr-expected";
++        const string op = PrivilegedOperations.MaintDismStartComponentCleanup;
++        int pid = Environment.ProcessId;
++
++        // Even when ExecutionDisposition == NotDispatched, missing or mismatched correlation MUST NOT return NotStarted!
++        PrivilegedResponse[] badResponses =
++        [
++            // Missing RequestId (null)
++            BuildSignedResponse(TestSecret, op, ok: false, requestId: null, error: "Rejected", serverPid: pid, disposition: PrivilegedExecutionDisposition.NotDispatched),
++            // Mismatched RequestId
++            BuildSignedResponse(TestSecret, op, ok: false, requestId: "req-other-999", error: "Rejected", serverPid: pid, disposition: PrivilegedExecutionDisposition.NotDispatched),
++            // Unknown Operation
++            BuildSignedResponse(TestSecret, "unknown", ok: false, requestId: reqId, error: "Rejected", serverPid: pid, disposition: PrivilegedExecutionDisposition.NotDispatched),
++            // Mismatched Operation
++            BuildSignedResponse(TestSecret, PrivilegedOperations.MaintSfcScanNow, ok: false, requestId: reqId, error: "Rejected", serverPid: pid, disposition: PrivilegedExecutionDisposition.NotDispatched),
++            // Mismatched ServerPid
++            BuildSignedResponse(TestSecret, op, ok: false, requestId: reqId, error: "Rejected", serverPid: pid + 100, disposition: PrivilegedExecutionDisposition.NotDispatched)
++        ];
++
++        foreach (PrivilegedResponse resp in badResponses)
++        {
++            var exchange = new PipeExchangeResult(
++                Succeeded: true,
++                Response: resp,
++                VerifiedServerPid: pid,
++                FailureStage: null,
++                RequestId: reqId,
++                RequestTransmissionAttempted: true);
++
++            PrivilegedOperationStartResult classified = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++                op,
++                reqId,
++                DateTimeOffset.UtcNow,
++                exchange,
++                session: null,
++                out bool shouldDispose);
++
++            Assert.Equal(PrivilegedOperationStartOutcome.Indeterminate, classified.Outcome);
++            Assert.True(shouldDispose);
++        }
++    }
++
++    [Fact]
++    public void R011A03R2_07_DuplicateRequestRejection_DoesNotEstablishNonExecutionOfOriginalRequest()
++    {
++        int startCalls = 0;
++        var handlers = new CustomStartHandlers((op, _) =>
++        {
++            startCalls++;
++            return new ElevatedDiagnosticJobStartPayload("1234567890abcdef1234567890abcdef", op, true, DateTimeOffset.UtcNow);
++        });
++
++        var dispatcher = new PrivilegedRequestDispatcher(
++            TestSecret,
++            expectedCallerPid: Environment.ProcessId,
++            handlers: handlers,
++            sessionScope: ElevatedSessionScope.MaintenanceSfcScanNow,
++            serverPid: Environment.ProcessId);
++
++        const string dupReqId = "dup-req-0001";
++        string signedReq = JsonSerializer.Serialize(
++            PrivilegedIpcAuthenticator.CreateSignedRequest(TestSecret, PrivilegedOperations.MaintSfcScanNow, dupReqId),
++            PrivilegedJson.SerializerOptions);
++
++        // First dispatch executes once and succeeds.
++        string firstRespJson = dispatcher.HandleRawMessage(signedReq, Environment.ProcessId);
++        PrivilegedResponse firstResp = JsonSerializer.Deserialize<PrivilegedResponse>(firstRespJson, PrivilegedJson.DeserializerOptions)!;
++        Assert.True(firstResp.Ok);
++        Assert.Equal(PrivilegedExecutionDisposition.Accepted, firstResp.ExecutionDisposition);
++        Assert.Equal(1, startCalls);
++
++        // Duplicate request with the SAME RequestId is rejected (re-execution prevented),
++        // AND its signed ExecutionDisposition is Indeterminate (NEVER NotDispatched)!
++        string dupRespJson = dispatcher.HandleRawMessage(signedReq, Environment.ProcessId);
++        PrivilegedResponse dupResp = JsonSerializer.Deserialize<PrivilegedResponse>(dupRespJson, PrivilegedJson.DeserializerOptions)!;
++        Assert.False(dupResp.Ok);
++        Assert.Equal(PrivilegedExecutionDisposition.Indeterminate, dupResp.ExecutionDisposition);
++        Assert.Equal(1, startCalls); // Re-execution prevented!
++
++        // Client classification of the duplicate rejection MUST be Indeterminate (never NotStarted!).
++        var dupExchange = new PipeExchangeResult(
++            Succeeded: true,
++            Response: dupResp,
++            VerifiedServerPid: Environment.ProcessId,
++            FailureStage: null,
++            RequestId: dupReqId,
++            RequestTransmissionAttempted: true);
++
++        PrivilegedOperationStartResult classified = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++            PrivilegedOperations.MaintSfcScanNow,
++            dupReqId,
++            DateTimeOffset.UtcNow,
++            dupExchange,
++            session: null,
++            out _);
++
++        Assert.Equal(PrivilegedOperationStartOutcome.Indeterminate, classified.Outcome);
++    }
++
++    [Fact]
++    public async Task R011A03R2_08_SuccessfulAuthenticatedStartup_IsClassifiedAsStarted_AndDistinguishesJobAcceptance()
++    {
++        var handlers = new CustomStartHandlers((op, _) =>
++            new ElevatedDiagnosticJobStartPayload(
++                "00112233445566778899aabbccddeeff",
++                op,
++                IsServicingOperation: true,
++                StartedAtUtc: DateTimeOffset.UtcNow,
++                DetachedProcessStarted: false,
++                DetachedProcessId: null));
++
++        var dispatcher = new PrivilegedRequestDispatcher(
++            TestSecret,
++            expectedCallerPid: Environment.ProcessId,
++            handlers: handlers,
++            sessionScope: ElevatedSessionScope.MaintenanceDismStartComponentCleanup,
++            serverPid: Environment.ProcessId);
++
++        PipeExchangeResult exchange = await SendThroughLivePipeDispatcherAsync(
++            dispatcher,
++            PrivilegedOperations.MaintDismStartComponentCleanup);
++
++        Assert.True(exchange.Succeeded);
++        Assert.True(exchange.Response!.Ok);
++        Assert.Equal(PrivilegedExecutionDisposition.Accepted, exchange.Response.ExecutionDisposition);
++
++        var session = new StubScopedSession(ElevatedSessionScope.MaintenanceDismStartComponentCleanup);
++        PrivilegedOperationStartResult classified = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++            PrivilegedOperations.MaintDismStartComponentCleanup,
++            exchange.RequestId!,
++            DateTimeOffset.UtcNow,
++            exchange,
++            session: session,
++            out bool shouldDispose);
++
++        Assert.Equal(PrivilegedOperationStartOutcome.Started, classified.Outcome);
++        Assert.False(shouldDispose);
++        Assert.Same(session, classified.Session);
++        Assert.NotNull(classified.Payload);
++        Assert.Equal("00112233445566778899aabbccddeeff", classified.Payload!.JobId);
++        Assert.False(classified.Payload.DetachedProcessStarted);
++        Assert.Null(classified.Payload.DetachedProcessId);
++    }
++
++    [Fact]
++    public async Task R011A03R2_09_IndeterminateNegativeResponse_ProducesPendingReconciliation_BlocksIncompatibleServicing_AndNoAutoRetry()
++    {
++        // End-to-end through real PrivilegedRequestDispatcher (serialization failure after acceptance)
++        // -> ClassifyScopedMutationStartExchange -> MaintenanceService!
++        var handlers = new CustomStartHandlers((op, _) =>
++            new ElevatedDiagnosticJobStartPayload("abcdef1234567890abcdef1234567890", op, true, DateTimeOffset.UtcNow));
++
++        var dispatcher = new PrivilegedRequestDispatcher(
++            TestSecret,
++            expectedCallerPid: Environment.ProcessId,
++            handlers: handlers,
++            sessionScope: ElevatedSessionScope.MaintenanceSfcScanNow,
++            serverPid: Environment.ProcessId,
++            payloadSerializer: _ => throw new InvalidOperationException("Simulated post-acceptance serialization error"));
++
++        PipeExchangeResult exchange = await SendThroughLivePipeDispatcherAsync(
++            dispatcher,
++            PrivilegedOperations.MaintSfcScanNow);
++
++        PrivilegedOperationStartResult classified = ElevatedPipeTransport.ClassifyScopedMutationStartExchange(
++            PrivilegedOperations.MaintSfcScanNow,
++            exchange.RequestId!,
++            DateTimeOffset.UtcNow,
++            exchange,
++            session: null,
++            out _);
++
++        Assert.Equal(PrivilegedOperationStartOutcome.Indeterminate, classified.Outcome);
++
++        var elevatedClient = new SingleResultElevatedClient(classified);
++        using var service = new MaintenanceService(
++            elevatedClient,
++            mutationAuthorizer: new AllowAllAuthorizer());
++
++        MaintenanceExecuteResponse first = service.ExecuteOperation(
++            new MaintenanceExecuteRequest(MaintenanceOperationIds.SfcScanNow, Confirmed: true));
++        Assert.True(first.Started);
++
++        await WaitForMaintenanceIdleAsync(service);
++
++        // 1. Exactly one dispatch call (zero automatic retries!)
++        Assert.Equal(1, elevatedClient.ScopedStartCalls);
++
++        // 2. Result mapped strictly to PendingReconciliation
++        MaintenanceExecutionResult latest = service.GetStateSnapshot().LatestByOperationId[MaintenanceOperationIds.SfcScanNow];
++        Assert.Equal(MaintenanceOperationStatus.PendingReconciliation, latest.Status);
++
++        DetachedServicingReconciliationRecord rec = Assert.Single(service.GetUnresolvedDetachedOperations());
++        Assert.True(rec.StartupIndeterminate);
++        Assert.Equal(exchange.RequestId, rec.RequestId);
++
++        // 3. Incompatible servicing operation blocked while pending!
++        MaintenanceExecuteResponse blocked = service.ExecuteOperation(
++            new MaintenanceExecuteRequest(MaintenanceOperationIds.DismRestoreHealth, Confirmed: true));
++        Assert.False(blocked.Started);
++        Assert.Contains("PendingReconciliation", blocked.Message, StringComparison.OrdinalIgnoreCase);
++        Assert.Equal(1, elevatedClient.ScopedStartCalls);
++    }
++
++    // =========================================================================
++    // R-011A-05 — Servicing capture-file sharing & live read regression tests
++    // =========================================================================
++
++    [Fact]
++    public async Task R011A05_CaptureFileIsReadableWhileInertDetachedChildIsActivelyRunning_BlocksConcurrentWriters_AndPreservesExclusiveCreationAndPreLaunchCleanup()
++    {
++        string tempDir = Path.Combine(Path.GetTempPath(), $"vergil-r011a05-{Guid.NewGuid():N}");
++        Directory.CreateDirectory(tempDir);
++        string pingExe = Path.Combine(Environment.SystemDirectory, "ping.exe");
++        Assert.True(File.Exists(pingExe));
++
++        try
++        {
++            // 1-5. Launch a real inert child (ping.exe -n 4 127.0.0.1) using the PRODUCTION capture-file
++            //      configuration (CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, parent DELETE
++            //      handle + narrowed write-only child handle + PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
++            //      read output BEFORE exit while verifying the child is STILL RUNNING, verify concurrent
++            //      writers are blocked, verify incremental output growth, and verify final output after exit!
++            bool ambientAllowsBreakaway = CanCurrentProcessBreakAwayFromAmbientJob();
++            string capturePath;
++            using (var detached = ambientAllowsBreakaway
++                       ? ServicingProcessLauncher.StartDetached(
++                           executablePath: pingExe,
++                           arguments: "-n 4 127.0.0.1",
++                           workingDirectory: Environment.SystemDirectory,
++                           outputDirectory: tempDir,
++                           jobId: "live01",
++                           applyRestrictiveFileAcl: false)
++                       : ServicingProcessLauncher.StartForCaptureSharingTest(
++                           executablePath: pingExe,
++                           arguments: "-n 4 127.0.0.1",
++                           workingDirectory: Environment.SystemDirectory,
++                           outputDirectory: tempDir,
++                           jobId: "live01",
++                           requireBreakawayFromJob: false,
++                           applyRestrictiveFileAcl: false))
++            {
++                capturePath = detached.OutputFilePath;
++                Assert.True(File.Exists(capturePath));
++
++                // Poll for initial output BEFORE child exits!
++                string liveOutputFirst = string.Empty;
++                bool childStillRunningDuringFirstRead = false;
++                var firstReadDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
++                while (DateTimeOffset.UtcNow < firstReadDeadline)
++                {
++                    string candidate = ServicingProcessLauncher.ReadBoundedCaptureFile(capturePath, isUtf16: false, maxChars: 4096);
++                    if (!string.IsNullOrEmpty(candidate) && candidate.Contains("127.0.0.1", StringComparison.Ordinal))
++                    {
++                        childStillRunningDuringFirstRead = !detached.WaitForExit(0);
++                        liveOutputFirst = candidate;
++                        break;
++                    }
++                    await Task.Delay(50);
++                }
++
++                Assert.False(string.IsNullOrEmpty(liveOutputFirst), "Expected non-empty live capture output while child is running.");
++                Assert.Contains("127.0.0.1", liveOutputFirst, StringComparison.Ordinal);
++                Assert.True(childStillRunningDuringFirstRead, "Inert detached child process MUST still be running during the first successful live read!");
++
++                // While the child is actively running, verify concurrent writer is STILL blocked by FileShareRead!
++                Assert.Throws<IOException>(() =>
++                {
++                    using var blockedWriter = new FileStream(
++                        capturePath,
++                        FileMode.Open,
++                        FileAccess.Write,
++                        FileShare.ReadWrite | FileShare.Delete);
++                });
++
++                // Wait for subsequent output growth while child continues running (or completes cleanly).
++                await Task.Delay(1200);
++                string liveOutputSecond = ServicingProcessLauncher.ReadBoundedCaptureFile(capturePath, isUtf16: false, maxChars: 4096);
++                Assert.True(
++                    liveOutputSecond.Length >= liveOutputFirst.Length,
++                    $"Expected subsequent live read ({liveOutputSecond.Length} chars) >= first read ({liveOutputFirst.Length} chars).");
++
++                // Wait for clean child exit and verify final complete output!
++                Assert.True(detached.WaitForExit(10_000), "Inert ping.exe child did not exit within 10s.");
++                Assert.True(detached.TryGetExitCode(out int exitCode));
++                Assert.Equal(0, exitCode);
++            }
++
++            string finalOutput = ServicingProcessLauncher.ReadBoundedCaptureFile(capturePath, isUtf16: false, maxChars: 8192);
++            Assert.Contains("127.0.0.1", finalOutput, StringComparison.Ordinal);
++            Assert.True(finalOutput.Length > 0);
++            // Active servicing capture file MUST NOT be deleted after successful child launch/exit!
++            Assert.True(File.Exists(capturePath));
++
++            // 6. Exclusive CREATE_NEW creation rejects existing capture file without overwriting!
++            string existingFile = Path.Combine(tempDir, "servicing-exist01.log");
++            File.WriteAllText(existingFile, "DO-NOT-OVERWRITE");
++            var existEx = Assert.Throws<InvalidOperationException>(() =>
++                ServicingProcessLauncher.StartDetached(
++                    executablePath: pingExe,
++                    arguments: "-n 1 127.0.0.1",
++                    workingDirectory: Environment.SystemDirectory,
++                    outputDirectory: tempDir,
++                    jobId: "exist01",
++                    applyRestrictiveFileAcl: false));
++            Assert.Contains("already exists", existEx.Message, StringComparison.OrdinalIgnoreCase);
++            Assert.Equal("DO-NOT-OVERWRITE", File.ReadAllText(existingFile));
++
++            // 7. Safe handle-bound cleanup on pre-launch CreateProcessW failure:
++            //    Pass a non-existent executable so CreateFileW + DuplicateHandle + PROC_THREAD_ATTRIBUTE_HANDLE_LIST
++            //    all succeed, CreateProcessW fails with ERROR_FILE_NOT_FOUND, and the pre-created empty capture file
++            //    is unlinked by handle (SetFileInformationByHandle / FileDispositionInfo)!
++            string missingExe = Path.Combine(Environment.SystemDirectory, $"vergil-nonexistent-{Guid.NewGuid():N}.exe");
++            string failedCapturePath = Path.Combine(tempDir, "servicing-failclean01.log");
++            Assert.ThrowsAny<Exception>(() =>
++                ServicingProcessLauncher.StartForCaptureSharingTest(
++                    executablePath: missingExe,
++                    arguments: string.Empty,
++                    workingDirectory: Environment.SystemDirectory,
++                    outputDirectory: tempDir,
++                    jobId: "failclean01",
++                    requireBreakawayFromJob: ambientAllowsBreakaway,
++                    applyRestrictiveFileAcl: false));
++            Assert.False(File.Exists(failedCapturePath), "Pre-created capture file must be cleaned up by handle when CreateProcessW fails.");
++
++            // 8. When ambient test runner denies breakaway, verify production StartDetached STILL fails closed
++            //    AND cleans up its pre-created capture file by handle!
++            if (!ambientAllowsBreakaway)
++            {
++                string breakawayFailCapture = Path.Combine(tempDir, "servicing-brkfail01.log");
++                var brkEx = Assert.Throws<InvalidOperationException>(() =>
++                    ServicingProcessLauncher.StartDetached(
++                        executablePath: pingExe,
++                        arguments: "-n 1 127.0.0.1",
++                        workingDirectory: Environment.SystemDirectory,
++                        outputDirectory: tempDir,
++                        jobId: "brkfail01",
++                        applyRestrictiveFileAcl: false));
++                Assert.Contains("CREATE_BREAKAWAY_FROM_JOB", brkEx.Message, StringComparison.Ordinal);
++                Assert.False(File.Exists(breakawayFailCapture), "Pre-created capture file must be cleaned up when breakaway is denied.");
++            }
++        }
++        finally
++        {
++            try { Directory.Delete(tempDir, recursive: true); } catch { }
++        }
++    }
++
++    private static bool CanCurrentProcessBreakAwayFromAmbientJob()
++    {
++        if (!IsProcessInJob(Process.GetCurrentProcess().Handle, IntPtr.Zero, out bool inJob) || !inJob)
++        {
++            return true;
++        }
++        if (QueryInformationJobObject(
++                IntPtr.Zero,
++                9,
++                out JobObjectExtendedLimitInformation info,
++                System.Runtime.InteropServices.Marshal.SizeOf<JobObjectExtendedLimitInformation>(),
++                out _))
++        {
++            return (info.BasicLimitInformation.LimitFlags & 0x00000800u /* JOB_OBJECT_LIMIT_BREAKAWAY_OK */) != 0;
++        }
++        return false;
++    }
++
++    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
++    private struct JobObjectBasicLimitInformation
++    {
++        public long PerProcessUserTimeLimit;
++        public long PerJobUserTimeLimit;
++        public uint LimitFlags;
++        public UIntPtr MinimumWorkingSetSize;
++        public UIntPtr MaximumWorkingSetSize;
++        public uint ActiveProcessLimit;
++        public UIntPtr Affinity;
++        public uint PriorityClass;
++        public uint SchedulingClass;
++    }
++
++    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
++    private struct IoCounters
++    {
++        public ulong ReadOperationCount;
++        public ulong WriteOperationCount;
++        public ulong OtherOperationCount;
++        public ulong ReadTransferCount;
++        public ulong WriteTransferCount;
++        public ulong OtherTransferCount;
++    }
++
++    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
++    private struct JobObjectExtendedLimitInformation
++    {
++        public JobObjectBasicLimitInformation BasicLimitInformation;
++        public IoCounters IoInfo;
++        public UIntPtr ProcessMemoryLimit;
++        public UIntPtr JobMemoryLimit;
++        public UIntPtr PeakProcessMemoryUsed;
++        public UIntPtr PeakJobMemoryUsed;
++    }
++
++    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
++    private static extern bool IsProcessInJob(IntPtr hProcess, IntPtr hJob, out bool result);
++
++    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
++    private static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, out JobObjectExtendedLimitInformation info, int cbInfo, out uint returnLength);
++
++    // =========================================================================
++    // Helpers & Test Doubles
++    // =========================================================================
++
++    private static async Task<PipeExchangeResult> SendThroughLivePipeDispatcherAsync(
++        PrivilegedRequestDispatcher dispatcher,
++        string operation)
++    {
++        var userSid = WindowsIdentity.GetCurrent().User!;
++        var verifier = new WindowsPipeServerIdentityVerifier(
++            expectedServerImagePath: Environment.ProcessPath,
++            allowedOwnerSids: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { userSid.Value },
++            rejectSameProcessAsServer: false);
++
++        string pipeName = $"vergil-elevated-r2-{Guid.NewGuid():N}";
++        Task serverTask = Task.Run(async () =>
++        {
++            await using var s = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
++            await s.WaitForConnectionAsync();
++            IpcFrameReadResult frame = await PrivilegedIpcFraming.ReadFrameAsync(s, PrivilegedIpcFraming.MaxRequestBytes, TimeSpan.FromSeconds(3));
++            if (frame.Status != IpcFrameReadStatus.Ok || frame.Payload is null) return;
++            string responseJson = dispatcher.HandleRawMessage(frame.Payload, Environment.ProcessId);
++            await PrivilegedIpcFraming.WriteFrameAsync(s, responseJson, PrivilegedIpcFraming.MaxResponseBytes, TimeSpan.FromSeconds(3));
++            await Task.Delay(80);
++        });
++
++        PipeExchangeResult exchange = await ElevatedPipeTransport.SendRequestAsync(
++            pipeName,
++            TestSecret,
++            operation,
++            verifier,
++            readTimeout: TimeSpan.FromSeconds(3));
++
++        await serverTask.WaitAsync(TimeSpan.FromSeconds(3));
++        return exchange;
++    }
++
++    private static PrivilegedResponse BuildSignedResponse(
++        string secret,
++        string operation,
++        bool ok,
++        string? requestId,
++        string? error = null,
++        string? payloadJson = null,
++        int? serverPid = null,
++        PrivilegedExecutionDisposition disposition = PrivilegedExecutionDisposition.Unknown)
++    {
++        int pid = serverPid ?? Environment.ProcessId;
++        string proof = PrivilegedIpcAuthenticator.ComputeResponseProof(
++            secret, operation, ok, requestId, error, payloadJson, pid, disposition);
++        return new PrivilegedResponse(operation, ok, requestId, error, payloadJson, pid, proof, disposition);
++    }
++
++    private static async Task WaitForMaintenanceIdleAsync(IMaintenanceService service)
++    {
++        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
++        while (DateTimeOffset.UtcNow < deadline && service.GetStateSnapshot().Progress.IsRunning)
++        {
++            await Task.Delay(25);
++        }
++        Assert.False(service.GetStateSnapshot().Progress.IsRunning);
++    }
++
++    private sealed class PassThroughProtector : IServicingOutputDirectoryProtector
++    {
++        public VerifiedServicingDirectory EnsureAndValidateProtectedDirectory(string directory)
++        {
++            Directory.CreateDirectory(directory);
++            return new VerifiedServicingDirectory(Path.GetFullPath(directory), 1, 1);
++        }
++    }
++
++    private sealed class RunnerBackedHandlers(ElevatedDiagnosticRunner runner) : IElevatedOperationHandlers
++    {
++        public HelperCapabilitiesPayload GetCapabilities() => new(true, false, null, false, PrivilegedOperations.AllowedOperations.ToList());
++        public AdvancedSensorSnapshotPayload SampleAdvancedSensors(bool allowActiveGpuPolling, bool includeMotherboardFans) =>
++            new(DateTimeOffset.UtcNow, false, null, null, null, null, null, [], [], [], []);
++        public DefenderStatus GetDefenderStatus() =>
++            new(DateTimeOffset.UtcNow, DefenderProtectionState.Active, "Active", "Normal", true, true, true, true, true, null, null, null, null, [], "Fixture", true);
++        public ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter) =>
++            runner.StartJob(operation, volumeLetter);
++        public ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId) => runner.PollJob(jobId);
++        public ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId) => runner.CancelJob(jobId);
++        public void RequestShutdown() { }
++    }
++
++    private sealed class CustomStartHandlers(Func<string, string?, ElevatedDiagnosticJobStartPayload> onStart) : IElevatedOperationHandlers
++    {
++        public HelperCapabilitiesPayload GetCapabilities() => new(true, false, null, false, PrivilegedOperations.AllowedOperations.ToList());
++        public AdvancedSensorSnapshotPayload SampleAdvancedSensors(bool allowActiveGpuPolling, bool includeMotherboardFans) =>
++            new(DateTimeOffset.UtcNow, false, null, null, null, null, null, [], [], [], []);
++        public DefenderStatus GetDefenderStatus() =>
++            new(DateTimeOffset.UtcNow, DefenderProtectionState.Active, "Active", "Normal", true, true, true, true, true, null, null, null, null, [], "Fixture", true);
++        public ElevatedDiagnosticJobStartPayload StartDiagnosticJob(string operation, string? volumeLetter) =>
++            onStart(operation, volumeLetter);
++        public ElevatedDiagnosticJobStatusPayload PollDiagnosticJob(string jobId) =>
++            new(jobId, PrivilegedOperations.MaintSfcScanNow, false, false, true, null, null, null, 10);
++        public ElevatedDiagnosticCancelPayload CancelDiagnosticJob(string jobId) =>
++            new(jobId, false, true, "Deferred");
++        public void RequestShutdown() { }
++    }
++
++    private sealed class StubScopedSession(ElevatedSessionScope scope) : IElevatedScopedOperationSession
++    {
++        public ElevatedSessionScope Scope => scope;
++        public bool TryPollJob(string jobId, out ElevatedDiagnosticJobStatusPayload? payload, out string? error)
++        {
++            payload = null;
++            error = "Stub";
++            return false;
++        }
++        public bool TryCancelJob(string jobId, out ElevatedDiagnosticCancelPayload? payload, out string? error)
++        {
++            payload = new(jobId, false, true, "Deferred");
++            error = null;
++            return true;
++        }
++        public void Dispose() { }
++    }
++
++    private sealed class AllowAllAuthorizer : IPrivilegedMutationAuthorizer
++    {
++        public bool ConfirmPrivilegedMutation(string operationId, string displayName, string exactCommandOrScope, string consequences) => true;
++    }
++
++    private sealed class SingleResultElevatedClient(PrivilegedOperationStartResult result) : IElevatedDiagnosticsClient
++    {
++        public int ScopedStartCalls { get; private set; }
++        public bool IsElevatedHelperConnected => false;
++        public bool EnsureElevatedForDiagnostics(out string? failureReason) { failureReason = "Not used"; return false; }
++        public bool TryStartDiagnosticJob(string operation, string? volumeLetter, out ElevatedDiagnosticJobStartPayload? payload, out string? error)
++        {
++            payload = null;
++            error = "Not used";
++            return false;
++        }
++        public bool TryPollDiagnosticJob(string jobId, out ElevatedDiagnosticJobStatusPayload? payload, out string? error)
++        {
++            payload = null;
++            error = "Not used";
++            return false;
++        }
++        public bool TryCancelDiagnosticJob(string jobId, out ElevatedDiagnosticCancelPayload? payload, out string? error)
++        {
++            payload = null;
++            error = "Not used";
++            return false;
++        }
++        public PrivilegedOperationStartResult StartScopedMutatingOperation(string operation)
++        {
++            ScopedStartCalls++;
++            return result;
++        }
++    }
++}
