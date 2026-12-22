@@ -38,7 +38,7 @@ These notices accompany the VERGIL `0.1.0-alpha` package and apply to the listed
 
 ## 2. Redistribution & Licensing Verification Note (Visual C++ Static CRT)
 
-The Release x64 launcher project requests `v143` and the multithreaded static C/C++ runtime (`/MT`). Packaging discovers MSBuild on the build host. The owner must identify the Visual Studio or Build Tools edition, actual compiler/toolset version and linked runtime used for the candidate, and confirm eligibility under the applicable Microsoft terms before distributing compiled binaries. That decision remains open.
+The Release x64 launcher project requests `v143` and the multithreaded static C/C++ runtime (`/MT`). The local toolchain inventory identified Visual Studio Community 2022 (17.14.38010.16), while launcher build tracking logs recorded MSVC 14.44.35207. Candidate provenance records MSBuild 17.14.60.43110. Microsoft runtime components are not covered by the VERGIL MIT license. Redistribution remains subject to the applicable Microsoft Visual Studio license and distribution terms.
 
 ---
 
@@ -81,6 +81,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### .NET Runtime, WPF, Microsoft.Data.Sqlite, System.*, React, React-DOM, Scheduler — MIT License
 
 Applicable copyright holders:
+- Microsoft Corporation. All rights reserved (Microsoft.Data.Sqlite and Microsoft.Data.Sqlite.Core 10.0.0, as declared in NuGet package metadata).
 - `.NET Foundation and Contributors` (`.NET 10 Runtime`, `WPF`, `Microsoft.Data.Sqlite`, `System.Diagnostics.EventLog`, `System.Diagnostics.PerformanceCounter`, `System.Management`, `System.CodeDom`)
 - `Meta Platforms, Inc. and affiliates.` (`react`, `react-dom`, `scheduler`)
 - `Cole Bemis 2013-2022` (Feather portions included in `lucide-react`)
