@@ -1,6 +1,6 @@
 # Build and deployment
 
-The target is **Windows 11 x64**. Source builds are for development. The packaging and deployment commands below document the candidate workflow for controlled acceptance. **Release remains NO-GO.** [Release status](RELEASE_STATUS.md)
+The target is **Windows 11 x64**. Source builds are for development. The packaging and deployment commands below document the candidate workflow for controlled acceptance. **The candidate is approved only for educational alpha distribution, pending publication. Production release remains NO-GO.** [Release status](RELEASE_STATUS.md)
 
 ## Build from a checkout
 

@@ -1,6 +1,6 @@
 # VERGIL documentation
 
-Use the references below for the consolidated Windows 11 x64 educational alpha. **Global release status is NO-GO pending Task 014 acceptance.**
+Use the references below for the consolidated Windows 11 x64 educational alpha. **Educational alpha distribution is owner-approved, pending publication. Production release remains NO-GO.** See the [final acceptance report](reviews/014D-final-acceptance.md).
 
 | Current reference | What it covers |
 | --- | --- |

@@ -1,6 +1,6 @@
 # Third-Party License Notices
 
-These notices accompany the VERGIL `0.1.0-alpha` package and apply to the listed third-party components. The repository has no separate license declaration for VERGIL's own code. Reconcile this inventory with the actual candidate before distribution.
+These notices accompany the VERGIL `0.1.0-alpha` package and apply to the listed third-party components. VERGIL's own code is distributed under the [MIT License](LICENSE). Third-party components retain their respective licenses. Reconcile this inventory with the actual candidate before distribution.
 
 ---
 
@@ -10,7 +10,7 @@ These notices accompany the VERGIL `0.1.0-alpha` package and apply to the listed
 
 | Component | Resolved Version | License |
 | :--- | :--- | :--- |
-| `.NET 10 Self-Contained Runtime` (`Microsoft.NETCore.App.Runtime.win-x64`) & `WindowsDesktop / WPF Runtime` (`Microsoft.WindowsDesktop.App.Runtime.win-x64`) | `.NET 10` (`net10.0-windows`, SDK `10.0.x`) | MIT License |
+| `.NET 10 Self-Contained Runtime` (`Microsoft.NETCore.App.Runtime.win-x64`) & `WindowsDesktop / WPF Runtime` (`Microsoft.WindowsDesktop.App.Runtime.win-x64`) | `10.0.16` (runtime packs; build SDK `10.0.405`) | MIT License |
 | `Microsoft.Web.WebView2` | `1.0.4370.26` | BSD-3-Clause (Microsoft WebView2 SDK `LICENSE.txt`) |
 | `Microsoft.Data.Sqlite` & `Microsoft.Data.Sqlite.Core` | `10.0.0` | MIT License |
 | `System.Diagnostics.EventLog` | `10.0.15` | MIT License |

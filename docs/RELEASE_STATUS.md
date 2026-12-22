@@ -1,6 +1,6 @@
 # Release evidence and Task 014
 
-**Global release decision: NO-GO.** The consolidated source targets the unsigned `0.1.0-alpha` Windows 11 x64 candidate. Task 013G is a static documentation review. Task 014 functional acceptance and the owner's distribution decision remain outstanding.
+**Production release decision: NO-GO. Educational alpha distribution: owner-approved, pending publication.** The unsigned `0.1.0-alpha` Windows 11 x64 candidate completed limited acceptance as documented in the [final acceptance report](reviews/014D-final-acceptance.md).
 
 ## From findings to consolidated source
 
@@ -23,7 +23,7 @@ The commits establish consolidation. Archived patches preserve what was submitte
 - The 011E-R2 baseline reported 75 PowerShell cases passing on each of Windows PowerShell 5.1 and PowerShell 7, and 18 frontend tests. The 368 managed and 128 native passes were explicitly carried forward. The archive does not establish a cumulative passing count for the 013F-R1 consolidation. [011E-R2 baseline](prompts/antigravity/011E-R2_packaging_exit_code_recovery_identity.md)
 - The 013F-R1 record explicitly carries forward sandbox restrictions on junctions, hard links and browser verification. The deployed scripts, security policies and modal behavior require controlled Windows acceptance. The 013G checks supply no build, test-suite, deployment or live hardware result. [013F-R1 verification boundaries](prompts/codex/013F-R1_interrupted_write_cleanup_recovery.md)
 
-## Outstanding acceptance
+## Acceptance coverage not fully established
 
 | Area | Evidence still needed for the candidate |
 | --- | --- |
@@ -34,4 +34,4 @@ The commits establish consolidation. Archived patches preserve what was submitte
 | Operations and persistence | Verify selected temporary-file cleanup, native Recycle Bin confirmation and outcomes, active/passive Defender, selected WinGet install and interrupted-update recovery. Exercise persistence, clear/export, startup, tray, shutdown and restart with pending work. |
 | UI and accessibility | Walk all seven sections in English and Italian in the installed WebView2 host. Verify nested modal ownership, keyboard focus, Escape, focus restoration and assistive-technology behavior in the live UI. |
 
-Record each executed, blocked or unexecuted case against the specific candidate and environment. These are outstanding acceptance items from the remediation and verification records. The project owner determines whether the resulting evidence supports distribution.
+Record each executed, blocked or unexecuted case against the specific candidate and environment. These are the broader acceptance requirements from earlier remediation records. Consult the final acceptance report for completed cases. Unexecuted cases remain unverified.
