@@ -1,6 +1,6 @@
 # VERGIL
 
-VERGIL is a local-first hardware monitor and system management desktop application for **Windows 11 x64**. It is an educational project developed for the Boolean AI Web Developer course. **Release status: owner-approved educational pre-release (`0.1.0-alpha`), pending publication.** The candidate is unsigned and is not approved for production use.
+VERGIL is a local-first hardware monitor and system management desktop application for **Windows 11 x64**. It is an educational project developed for the Boolean AI Web Developer course. **Release status: published educational pre-release ([`0.1.0-alpha`](https://github.com/Andrepava/Vergil/releases/tag/v0.1.0-alpha)).** The candidate is unsigned and is not approved for production use.
 
 The Dashboard and Hardware views show live readings and history where Windows, firmware and drivers expose usable measurements. Diagnostics runs read-only checks. Maintenance supports selected temporary-file cleanup, direct Recycle Bin emptying and confirmed Windows servicing. Security & Updates offers Microsoft Defender operations and individually selected WinGet updates. Activity Log and Settings provide local history, export, notifications, startup and tray preferences. The interface supports English and Italian.
 

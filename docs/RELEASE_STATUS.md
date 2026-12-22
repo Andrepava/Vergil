@@ -1,6 +1,6 @@
 # Release evidence and Task 014
 
-**Production release decision: NO-GO. Educational alpha distribution: owner-approved, pending publication.** The unsigned `0.1.0-alpha` Windows 11 x64 candidate completed limited acceptance as documented in the [final acceptance report](reviews/014D-final-acceptance.md).
+**Production release decision: NO-GO. Educational alpha distribution: owner-approved and [published on GitHub](https://github.com/Andrepava/Vergil/releases/tag/v0.1.0-alpha).** The unsigned `0.1.0-alpha` Windows 11 x64 candidate completed limited acceptance as documented in the [final acceptance report](reviews/014D-final-acceptance.md).
 
 ## From findings to consolidated source
 
@@ -25,7 +25,7 @@ The commits establish consolidation. Archived patches preserve what was submitte
 
 ## Acceptance coverage not fully established
 
-| Area | Evidence still needed for the candidate |
+| Area | Broader acceptance requirements (see final report for completed cases) |
 | --- | --- |
 | Candidate identity and distribution | Identify the exact source SHA, version, embedded assembly revisions, archive digest and provenance. Reconcile the actual packaged dependency inventory and notices, MSVC toolchain, static runtime and redistribution eligibility. Exercise the unsigned candidate with antivirus and SmartScreen protections active. |
 | Installation and recovery | Clean install, upgrade, interrupted installation, rollback, repeat recovery and uninstall on disposable Windows systems. Exercise real ACLs, ownership, junctions and hard links, interrupted writes, shortcut ownership, account-specific startup state and preservation of unrelated files and user data. Cover supported PowerShell hosts. |

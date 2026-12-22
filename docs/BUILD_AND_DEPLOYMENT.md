@@ -1,6 +1,6 @@
 # Build and deployment
 
-The target is **Windows 11 x64**. Source builds are for development. The packaging and deployment commands below document the candidate workflow for controlled acceptance. **The candidate is approved only for educational alpha distribution, pending publication. Production release remains NO-GO.** [Release status](RELEASE_STATUS.md)
+The target is **Windows 11 x64**. Source builds are for development. The packaging and deployment commands below document the candidate workflow for controlled acceptance. **The candidate is published as an educational pre-release only. Production release remains NO-GO.** [Release status](RELEASE_STATUS.md)
 
 ## Build from a checkout
 
@@ -31,7 +31,7 @@ Use Git and the build tools above. The packager rejects staged, unstaged or non-
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-alpha-release.ps1
 ```
 
-Packaging rebuilds the native launcher, restores frontend dependencies using `npm ci`, builds the UI, then builds and publishes the managed hosts self-contained for `win-x64`. It checks the embedded `version+fullCommit` of the VERGIL managed assemblies. The release tree contains a distribution directory and ZIP named for the version and architecture. Inside are `Desktop\`, `Elevated\`, both deployment scripts at the package root, release notes, third-party notices, `RELEASE_PROVENANCE.json` and `SHA256SUMS.txt`. The packager verifies ZIP contents and writes external `.zip.sha256` and `.zip.provenance.json` sidecars. Package cleanup checks ownership and uses a receipt to resume interrupted removal of verified outputs. Conflicting artifacts can stop a subsequent run. [Packaging implementation](../scripts/package-alpha-release.ps1)
+Packaging rebuilds the native launcher, restores frontend dependencies using `npm ci`, builds the UI, then builds and publishes the managed hosts self-contained for `win-x64`. It checks the embedded `version+fullCommit` of the VERGIL managed assemblies. The release tree contains a distribution directory and ZIP named for the version and architecture. Inside are `Desktop\`, `Elevated\`, both deployment scripts at the package root, release notes, third-party notices, `RELEASE_PROVENANCE.json` and `SHA256SUMS.txt`. The packager verifies ZIP contents and writes external `.zip.sha256` and `.provenance.json` sidecars. Package cleanup checks ownership and uses a receipt to resume interrupted removal of verified outputs. Conflicting artifacts can stop a subsequent run. [Packaging implementation](../scripts/package-alpha-release.ps1)
 
 Before extraction, compare the computed SHA-256 with the digest obtained for the intended candidate, and verify the source revision in its provenance. From the repository root, for the default output:
 
@@ -41,6 +41,19 @@ Get-Content -LiteralPath .\release\VERGIL-0.1.0-alpha-win-x64.zip.sha256
 ```
 
 The binaries and deployment scripts are unsigned. A matching digest ties the archive to the reference supplied. A replacement archive and matching replacement checksum can agree. Check candidate identity through a trusted channel and keep endpoint protections enabled.
+
+## Download the published alpha
+
+The public distribution is available from the
+[GitHub pre-release](https://github.com/Andrepava/Vergil/releases/tag/v0.1.0-alpha).
+
+Download the distribution ZIP and its matching SHA-256 checksum.
+Verify the distribution archive, then extract it. It contains the
+unchanged original installer ZIP, its checksum and provenance,
+the project license, third-party notices and the acceptance report.
+
+Review the included README and verify the original installer ZIP
+before extracting it and following the installation procedure below.
 
 ## Install or upgrade
 
