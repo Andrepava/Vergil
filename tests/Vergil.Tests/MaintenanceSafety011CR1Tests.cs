@@ -306,7 +306,8 @@ public sealed class MaintenanceSafety011CR1Tests
         var inspector = new WindowsUpdateProcessInspector(
             snapshotReaderOverride: () => new(true, childPresent ? [new(childPid, parentPid, "installer")] : []),
             childProbeOverride: _ => new(true, true, true, 120, null),
-            readExitCode: ReadStatus, readProcessTimes: ReadTimes);
+            readExitCode: ReadStatus, readProcessTimes: ReadTimes,
+            wait: (_, _) => exited ? 0u : 258u);
 
         var duringExit = inspector.InspectProcessTree(parentPid, 100, null);
         Assert.Equal(childPid, Assert.Single(duringExit.ActiveDescendants!).ProcessId);

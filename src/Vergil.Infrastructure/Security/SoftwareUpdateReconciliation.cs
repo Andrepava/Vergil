@@ -1,6 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using FILETIME = System.Runtime.InteropServices.ComTypes.FILETIME;
+using Microsoft.Win32.SafeHandles;
 using Vergil.Core.Persistence;
 using Vergil.Core.Security;
 
@@ -53,7 +54,7 @@ public interface IUpdateProcessInspector
 
 /// <summary>
 /// Read-only Windows process and installer-descendant identity verifier for WinGet operations (V-10 / R-011C-02).
-/// - Uses OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION), GetProcessTimes (64-bit 100ns FILETIME),
+/// - Uses OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE), WaitForSingleObject, GetProcessTimes,
 ///   QueryFullProcessImageNameW, GetExitCodeProcess, and CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS).
 /// - Explicitly distinguishes confirmed absence, confirmed exit, active process, PID reuse,
 ///   unverifiable process, and incomplete process-tree observation.
@@ -63,12 +64,15 @@ public interface IUpdateProcessInspector
 public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
 {
     private const uint ProcessQueryLimitedInformation = 0x1000u;
+    private const uint Synchronize = 0x00100000u;
+    private const uint WaitObject0 = 0;
+    private const uint WaitTimeout = 258;
     private const uint StillActive = 259u;
     private const uint Th32csSnapProcess = 0x00000002u;
     private const int ErrorAccessDenied = 5;
     private const int ErrorInvalidParameter = 87;
 
-    // Narrowly scoped internal delegates used solely by R-011C-02 failure-injection tests.
+    // Narrow seams for deterministic native observation and failure-injection tests.
     private readonly Func<ProcessSnapshotReadResult>? _snapshotReaderOverride;
     private readonly Func<int, ChildProcessProbeResult>? _childProbeOverride;
     private readonly Func<int, long, string?, SingleProcessInspectionOutcome>? _singleProcessOverride;
@@ -76,6 +80,8 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
     internal delegate bool ProcessTimesReader(IntPtr handle, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
     private readonly ExitCodeReader _readExitCode;
     private readonly ProcessTimesReader _readProcessTimes;
+    private readonly Func<IntPtr, uint, uint> _wait;
+    private readonly Func<uint, bool, uint, SafeProcessHandle> _openProcess;
 
     internal sealed record SnapshotProcessEntry(int Pid, int ParentPid, string ExeName);
     internal sealed record ProcessSnapshotReadResult(bool Succeeded, IReadOnlyList<SnapshotProcessEntry> Entries, string? Error = null);
@@ -85,7 +91,8 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         bool IsStillActive,
         long? CreationTime100ns,
         string? ImagePath,
-        string? Error = null);
+        string? Error = null,
+        long? ExitTime100ns = null);
     internal sealed record SingleProcessInspectionOutcome(
         UpdateProcessInspectionStatus Status,
         long? ObservedCreationTime100ns,
@@ -103,13 +110,33 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         Func<int, ChildProcessProbeResult>? childProbeOverride = null,
         Func<int, long, string?, SingleProcessInspectionOutcome>? singleProcessOverride = null,
         ExitCodeReader? readExitCode = null,
-        ProcessTimesReader? readProcessTimes = null)
+        ProcessTimesReader? readProcessTimes = null,
+        Func<IntPtr, uint, uint>? wait = null,
+        Func<uint, bool, uint, SafeProcessHandle>? openProcess = null)
     {
         _snapshotReaderOverride = snapshotReaderOverride;
         _childProbeOverride = childProbeOverride;
         _singleProcessOverride = singleProcessOverride;
         _readExitCode = readExitCode ?? GetExitCodeProcess;
         _readProcessTimes = readProcessTimes ?? GetProcessTimes;
+        _wait = wait ?? WaitForSingleObject;
+        _openProcess = openProcess ?? OpenProcess;
+    }
+
+    // Per tree, never shared between samples or concurrent inspections.
+    private sealed class Observation : IDisposable
+    {
+        // Reserve at most two 50 ms waits across the entire tree. A signaled
+        // object with inconsistent times needs only a fresh nonblocking sample.
+        public int RemainingWaits = 2;
+        public readonly List<string> Transitions = [];
+        public readonly Dictionary<int, SafeProcessHandle> VerifiedDescendants = [];
+
+        public void Dispose()
+        {
+            foreach (var handle in VerifiedDescendants.Values)
+                handle.Dispose();
+        }
     }
 
     public UpdateProcessInspectionResult InspectProcessTree(
@@ -118,10 +145,12 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         string? expectedExecutableName,
         IReadOnlyList<TrackedUpdateProcessIdentity>? knownDescendants = null)
     {
+        using var observation = new Observation();
         SingleProcessInspectionOutcome rootOutcome = InspectSingleProcess(
             processId,
             expectedCreationTime100ns,
-            expectedExecutableName);
+            expectedExecutableName,
+            observation);
 
         var activeDescendants = new Dictionary<(int Pid, long CreationTime100ns), TrackedUpdateProcessIdentity>();
         bool hasUnverifiableDescendant = false;
@@ -145,11 +174,13 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                 SingleProcessInspectionOutcome descOutcome = InspectSingleProcess(
                     desc.ProcessId,
                     desc.CreationTime100ns,
-                    desc.ExecutableName);
+                    desc.ExecutableName,
+                    observation,
+                    retainDescendant: true);
 
                 rootsToWalk.Add((desc.ProcessId, desc.CreationTime100ns,
                     descOutcome.Status == UpdateProcessInspectionStatus.PidReusedByDifferentProcess
-                        ? descOutcome.ObservedCreationTime100ns : descOutcome.ExitTime100ns));
+                        ? descOutcome.ObservedCreationTime100ns : ExclusiveExitBound(descOutcome.ExitTime100ns)));
 
                 if (descOutcome.Status == UpdateProcessInspectionStatus.RunningMatchingProcess)
                 {
@@ -175,7 +206,7 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         {
             long? upperBound = rootOutcome.Status == UpdateProcessInspectionStatus.PidReusedByDifferentProcess
                 ? rootOutcome.ObservedCreationTime100ns
-                : rootOutcome.ExitTime100ns;
+                : ExclusiveExitBound(rootOutcome.ExitTime100ns);
             rootsToWalk.Add((processId, expectedCreationTime100ns, upperBound));
         }
         else
@@ -187,7 +218,7 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
 
         if (rootsToWalk.Count > 0)
         {
-            DescendantDiscoveryResult discovered = DiscoverDescendantsFromRoots(rootsToWalk);
+            DescendantDiscoveryResult discovered = DiscoverDescendantsFromRoots(rootsToWalk, observation);
             foreach (TrackedUpdateProcessIdentity child in discovered.ActiveDescendants)
             {
                 activeDescendants.TryAdd((child.ProcessId, child.CreationTime100ns), child);
@@ -237,7 +268,8 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                 Detail: "Cannot enumerate descendants without valid root PID and creation time.");
         }
 
-        return DiscoverDescendantsFromRoots([(rootProcessId, rootCreationTime100ns, null)]);
+        using var observation = new Observation();
+        return DiscoverDescendantsFromRoots([(rootProcessId, rootCreationTime100ns, null)], observation);
     }
 
     internal static bool TryReadProcessCreationTime(IntPtr processHandle, out long creationTime100ns, out DateTimeOffset creationTimeUtc)
@@ -273,26 +305,21 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
             return false;
         }
 
-        IntPtr hProc = OpenProcess(ProcessQueryLimitedInformation, false, unchecked((uint)processId));
-        if (hProc == IntPtr.Zero)
+        using var hProc = OpenProcess(ProcessQueryLimitedInformation, false, unchecked((uint)processId));
+        if (hProc.IsInvalid)
         {
             return false;
         }
 
-        try
-        {
-            return TryReadProcessCreationTime(hProc, out creationTime100ns, out creationTimeUtc);
-        }
-        finally
-        {
-            CloseHandle(hProc);
-        }
+        return TryReadProcessCreationTime(hProc.DangerousGetHandle(), out creationTime100ns, out creationTimeUtc);
     }
 
     private SingleProcessInspectionOutcome InspectSingleProcess(
         int processId,
         long expectedCreationTime100ns,
-        string? expectedExecutableName)
+        string? expectedExecutableName,
+        Observation observation,
+        bool retainDescendant = false)
     {
         if (_singleProcessOverride is not null)
         {
@@ -308,10 +335,18 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                 "Persisted process identity is incomplete (missing PID or creation time).");
         }
 
-        IntPtr hProc = OpenProcess(ProcessQueryLimitedInformation, false, unchecked((uint)processId));
-        if (hProc == IntPtr.Zero)
+        return InspectOnWindows(processId, expectedCreationTime100ns, expectedExecutableName, observation, retainDescendant);
+    }
+
+    private SingleProcessInspectionOutcome InspectOnWindows(
+        int processId, long? expectedCreationTime100ns, string? expectedExecutableName,
+        Observation observation, bool retainDescendant)
+    {
+        var handle = _openProcess(ProcessQueryLimitedInformation | Synchronize, false, unchecked((uint)processId));
+        if (handle.IsInvalid)
         {
             int err = Marshal.GetLastWin32Error();
+            handle.Dispose();
             if (err == ErrorInvalidParameter)
             {
                 return new SingleProcessInspectionOutcome(
@@ -337,93 +372,149 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                 $"OpenProcess failed for PID {processId} (Win32 error {err}).");
         }
 
+        bool pinned = false;
         try
         {
-            // lpExitTime is undefined for a live process. Only consume it if this same
-            // handle was already observed terminated before the timing sample.
-            bool statusAvailable = _readExitCode(hProc, out uint exitCode);
-            int statusError = statusAvailable ? 0 : Marshal.GetLastWin32Error();
-            if (!_readProcessTimes(hProc, out var creation, out var exitTime, out _, out _))
+            var result = InspectHandle(handle.DangerousGetHandle(), processId, expectedCreationTime100ns,
+                expectedExecutableName, observation);
+            if (retainDescendant && result.Status is (UpdateProcessInspectionStatus.RunningMatchingProcess
+                or UpdateProcessInspectionStatus.ConfirmedProcessExited))
             {
-                int err = Marshal.GetLastWin32Error();
-                return new SingleProcessInspectionOutcome(
-                    UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
-                    null,
-                    null,
-                    $"GetProcessTimes failed for PID {processId} (Win32 error {err}).");
+                pinned = observation.VerifiedDescendants.TryAdd(processId, handle);
+            }
+            return result;
+        }
+        finally
+        {
+            if (!pinned)
+                handle.Dispose();
+        }
+    }
+
+    private readonly record struct ProcessSample(bool Signaled, uint ExitCode, long Creation, long Exit)
+    {
+        public bool CoherentExit => Signaled && Exit >= Creation;
+        public override string ToString() =>
+            $"{(Signaled ? "Signaled" : "NotSignaled")} code={ExitCode} creation={Creation} exit=0x{Exit:X16}";
+    }
+
+    private ProcessSample? ReadSample(IntPtr handle, uint timeoutMs, out string? error)
+    {
+        // The signal must precede the timing query. An unsignaled object's exit
+        // FILETIME is useful for diagnostics only, even when it looks plausible.
+        uint wait = _wait(handle, timeoutMs);
+        if (wait is not (WaitObject0 or WaitTimeout))
+        {
+            error = $"WaitForSingleObject returned 0x{wait:X8} (Win32 error {Marshal.GetLastWin32Error()}).";
+            return null;
+        }
+        if (!_readExitCode(handle, out uint code))
+        {
+            error = $"GetExitCodeProcess failed (Win32 error {Marshal.GetLastWin32Error()}).";
+            return null;
+        }
+        if (!_readProcessTimes(handle, out var creation, out var exit, out _, out _))
+        {
+            error = $"GetProcessTimes failed (Win32 error {Marshal.GetLastWin32Error()}).";
+            return null;
+        }
+
+        static long FileTime(FILETIME time) => ((long)time.dwHighDateTime << 32) | (uint)time.dwLowDateTime;
+        error = null;
+        return new ProcessSample(wait == WaitObject0, code, FileTime(creation), FileTime(exit));
+    }
+
+    private SingleProcessInspectionOutcome InspectHandle(
+        IntPtr hProc, int processId, long? expectedCreationTime100ns, string? expectedExecutableName,
+        Observation observation)
+    {
+        SingleProcessInspectionOutcome Unverified(string reason, long? creation = null) =>
+            new(UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable, creation, null, $"PID {processId}: {reason}");
+
+        if (ReadSample(hProc, 0, out var error) is not { } sample)
+            return Unverified(error!);
+
+        long actualCreationTime100ns = sample.Creation;
+        if (actualCreationTime100ns <= 0)
+            return Unverified($"Invalid creation time ({sample}).");
+        if (expectedCreationTime100ns.HasValue && actualCreationTime100ns != expectedCreationTime100ns)
+        {
+            return new SingleProcessInspectionOutcome(
+                UpdateProcessInspectionStatus.PidReusedByDifferentProcess,
+                actualCreationTime100ns,
+                null,
+                $"PID {processId} creation time mismatch (expected {expectedCreationTime100ns}, observed {actualCreationTime100ns}); PID was reused by a different process.");
+        }
+
+        if (sample.Signaled || sample.ExitCode != StillActive)
+        {
+            if (!sample.CoherentExit)
+            {
+                uint timeoutMs = 0;
+                if (!sample.Signaled)
+                {
+                    if (observation.RemainingWaits == 0)
+                        return Unverified($"Verification wait budget exhausted ({sample}).", actualCreationTime100ns);
+                    observation.RemainingWaits--;
+                    timeoutMs = 50;
+                }
+
+                var followUp = ReadSample(hProc, timeoutMs, out error);
+                observation.Transitions.Add($"PID {processId} verification ({timeoutMs} ms): {sample} -> {followUp?.ToString() ?? error}.");
+                if (followUp is not { } verified || !verified.CoherentExit
+                    || verified.Creation != actualCreationTime100ns || verified.ExitCode != sample.ExitCode)
+                {
+                    return Unverified("Termination evidence remained inconsistent or unavailable.",
+                        followUp?.Creation == actualCreationTime100ns ? actualCreationTime100ns : null);
+                }
+                sample = verified;
             }
 
-            long actualCreationTime100ns = (((long)creation.dwHighDateTime) << 32) | unchecked((uint)creation.dwLowDateTime);
-            if (actualCreationTime100ns != expectedCreationTime100ns)
+            return new SingleProcessInspectionOutcome(
+                UpdateProcessInspectionStatus.ConfirmedProcessExited,
+                actualCreationTime100ns,
+                null,
+                $"Process PID {processId} confirmed exited (exit code {unchecked((int)sample.ExitCode)}).",
+                sample.Exit);
+        }
+
+        string? observedImage = TryQueryFullProcessImageName(hProc);
+        if (!string.IsNullOrWhiteSpace(expectedExecutableName))
+        {
+            if (string.IsNullOrWhiteSpace(observedImage))
+            {
+                return new SingleProcessInspectionOutcome(
+                    UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
+                    actualCreationTime100ns,
+                    null,
+                    $"Unable to verify executable image path for PID {processId}.");
+            }
+
+            string actualFileName = Path.GetFileName(observedImage);
+            if (!actualFileName.Equals(expectedExecutableName, StringComparison.OrdinalIgnoreCase))
             {
                 return new SingleProcessInspectionOutcome(
                     UpdateProcessInspectionStatus.PidReusedByDifferentProcess,
                     actualCreationTime100ns,
-                    null,
-                    $"PID {processId} creation time mismatch (expected {expectedCreationTime100ns}, observed {actualCreationTime100ns}); PID was reused by a different process.");
+                    observedImage,
+                    $"PID {processId} image mismatch (expected '{expectedExecutableName}', observed '{actualFileName}').");
             }
-
-            if (!statusAvailable)
-            {
-                return new SingleProcessInspectionOutcome(
-                    UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
-                    actualCreationTime100ns,
-                    null,
-                    $"GetExitCodeProcess failed for PID {processId} (Win32 error {statusError}).");
-            }
-
-            if (exitCode != StillActive)
-            {
-                long exitTime100ns = ((long)exitTime.dwHighDateTime << 32) | (uint)exitTime.dwLowDateTime;
-                if (exitTime100ns < actualCreationTime100ns)
-                    return new SingleProcessInspectionOutcome(UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
-                        actualCreationTime100ns, null, $"Exit time for PID {processId} precedes its creation time.");
-
-                return new SingleProcessInspectionOutcome(
-                    UpdateProcessInspectionStatus.ConfirmedProcessExited,
-                    actualCreationTime100ns,
-                    null,
-                    $"Process PID {processId} confirmed exited (exit code {unchecked((int)exitCode)}).",
-                    exitTime100ns);
-            }
-
-            string? observedImage = TryQueryFullProcessImageName(hProc);
-            if (!string.IsNullOrWhiteSpace(expectedExecutableName))
-            {
-                if (string.IsNullOrWhiteSpace(observedImage))
-                {
-                    return new SingleProcessInspectionOutcome(
-                        UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable,
-                        actualCreationTime100ns,
-                        null,
-                        $"Unable to verify executable image path for PID {processId}.");
-                }
-
-                string actualFileName = Path.GetFileName(observedImage);
-                if (!actualFileName.Equals(expectedExecutableName, StringComparison.OrdinalIgnoreCase))
-                {
-                    return new SingleProcessInspectionOutcome(
-                        UpdateProcessInspectionStatus.PidReusedByDifferentProcess,
-                        actualCreationTime100ns,
-                        observedImage,
-                        $"PID {processId} image mismatch (expected '{expectedExecutableName}', observed '{actualFileName}').");
-                }
-            }
-
-            return new SingleProcessInspectionOutcome(
-                UpdateProcessInspectionStatus.RunningMatchingProcess,
-                actualCreationTime100ns,
-                observedImage,
-                $"Confirmed active matching process PID {processId} ({observedImage ?? expectedExecutableName ?? "verified"}).");
         }
-        finally
-        {
-            CloseHandle(hProc);
-        }
+
+        return new SingleProcessInspectionOutcome(
+            UpdateProcessInspectionStatus.RunningMatchingProcess,
+            actualCreationTime100ns,
+            observedImage,
+            $"Confirmed active matching process PID {processId} ({observedImage ?? expectedExecutableName ?? "verified"}).");
     }
 
+    // Traversal uses exclusive upper bounds for PID reuse. A child created on the
+    // same clock tick as its parent's exit, however, cannot safely be excluded.
+    private static long? ExclusiveExitBound(long? exit) => exit is < long.MaxValue ? exit + 1 : null;
+
     private DescendantDiscoveryResult DiscoverDescendantsFromRoots(
-        IReadOnlyList<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)> roots)
+        IReadOnlyList<(int Pid, long MinCreationTime100ns, long? MaxCreationTime100ns)> roots,
+        Observation observation)
     {
         var results = new List<TrackedUpdateProcessIdentity>();
         var issues = new List<string>();
@@ -475,10 +566,15 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
 
             foreach (var (childPid, exeName) in children)
             {
+                // A matched, still-open process object pins the PID across the snapshot.
+                // Its identity is already a traversal root. Keep an active sample active
+                // until the next inspection, even if it exits during enumeration.
+                if (observation.VerifiedDescendants.ContainsKey(childPid))
+                    continue;
 
                 ChildProcessProbeResult probe = _childProbeOverride is not null
                     ? _childProbeOverride(childPid)
-                    : ProbeChildProcessOnWindows(childPid);
+                    : ProbeChildProcessOnWindows(childPid, observation);
 
                 if (!probe.Exists)
                 {
@@ -488,13 +584,16 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                     continue;
                 }
 
-                if (!probe.Accessible || !probe.CreationTime100ns.HasValue)
+                if (!probe.Accessible || probe.CreationTime100ns is not > 0)
                 {
                     // R-011C-02: NEVER silently omit an inaccessible/unverifiable descendant (e.g. elevated child)!
                     hasUnverifiableDescendant = true;
                     observationIncomplete = true;
                     issues.Add($"Inaccessible candidate descendant PID {childPid} ({exeName}): {probe.Error ?? "access denied or creation time unreadable"}.");
-                    continue;
+                    // A failed termination check need not invalidate a stable creation
+                    // identity. Still look for surviving workers, keeping uncertainty set.
+                    if (probe.CreationTime100ns is not > 0)
+                        continue;
                 }
 
                 long childCreation100ns = probe.CreationTime100ns.Value;
@@ -516,10 +615,10 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                     continue;
                 }
 
-                if (!probe.IsStillActive)
+                if (!probe.Accessible || !probe.IsStillActive)
                 {
-                    // Confirmed exited child: still walk its children in case a grandchild outlived it!
-                    queue.Enqueue((childPid, childCreation100ns, null));
+                    queue.Enqueue((childPid, childCreation100ns,
+                        probe.Accessible ? ExclusiveExitBound(probe.ExitTime100ns) : null));
                     continue;
                 }
 
@@ -537,6 +636,7 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
             }
         }
 
+        issues.AddRange(observation.Transitions);
         return new DescendantDiscoveryResult(
             ActiveDescendants: results,
             ObservationIncomplete: observationIncomplete,
@@ -589,64 +689,18 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         }
     }
 
-    private static ChildProcessProbeResult ProbeChildProcessOnWindows(int childPid)
+    private ChildProcessProbeResult ProbeChildProcessOnWindows(int childPid, Observation observation)
     {
-        IntPtr hChild = OpenProcess(ProcessQueryLimitedInformation, false, unchecked((uint)childPid));
-        if (hChild == IntPtr.Zero)
-        {
-            int err = Marshal.GetLastWin32Error();
-            if (err == ErrorInvalidParameter)
-            {
-                return new ChildProcessProbeResult(Exists: false, Accessible: true, IsStillActive: false, CreationTime100ns: null, ImagePath: null);
-            }
-
-            return new ChildProcessProbeResult(
-                Exists: true,
-                Accessible: false,
-                IsStillActive: true,
-                CreationTime100ns: null,
-                ImagePath: null,
-                Error: err == ErrorAccessDenied ? "Access denied (e.g. elevated installer child)" : $"OpenProcess failed (Win32 error {err})");
-        }
-
-        try
-        {
-            if (!TryReadProcessCreationTime(hChild, out long childCreation100ns, out _))
-            {
-                int err = Marshal.GetLastWin32Error();
-                return new ChildProcessProbeResult(
-                    Exists: true,
-                    Accessible: false,
-                    IsStillActive: true,
-                    CreationTime100ns: null,
-                    ImagePath: null,
-                    Error: $"GetProcessTimes failed (Win32 error {err})");
-            }
-
-            if (!GetExitCodeProcess(hChild, out uint exitCode))
-            {
-                int err = Marshal.GetLastWin32Error();
-                return new ChildProcessProbeResult(
-                    Exists: true,
-                    Accessible: false,
-                    IsStillActive: true,
-                    CreationTime100ns: childCreation100ns,
-                    ImagePath: null,
-                    Error: $"GetExitCodeProcess failed (Win32 error {err})");
-            }
-
-            string? imagePath = TryQueryFullProcessImageName(hChild);
-            return new ChildProcessProbeResult(
-                Exists: true,
-                Accessible: true,
-                IsStillActive: exitCode == StillActive,
-                CreationTime100ns: childCreation100ns,
-                ImagePath: imagePath);
-        }
-        finally
-        {
-            CloseHandle(hChild);
-        }
+        var result = InspectOnWindows(childPid, null, null, observation, retainDescendant: false);
+        return new ChildProcessProbeResult(
+            Exists: result.Status != UpdateProcessInspectionStatus.ProcessNotFound,
+            Accessible: result.Status is UpdateProcessInspectionStatus.RunningMatchingProcess
+                or UpdateProcessInspectionStatus.ConfirmedProcessExited,
+            IsStillActive: result.Status == UpdateProcessInspectionStatus.RunningMatchingProcess,
+            CreationTime100ns: result.ObservedCreationTime100ns,
+            ImagePath: result.ObservedImagePath,
+            Error: result.Status == UpdateProcessInspectionStatus.AccessDeniedOrUnverifiable ? result.Detail : null,
+            ExitTime100ns: result.ExitTime100ns);
     }
 
     private static string? TryQueryFullProcessImageName(IntPtr hProc)
@@ -678,7 +732,11 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+    private static extern SafeProcessHandle OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

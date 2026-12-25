@@ -1,4 +1,5 @@
 using System.Text.Json;
+using FILETIME = System.Runtime.InteropServices.ComTypes.FILETIME;
 using Vergil.Desktop.Services;
 using Vergil.Infrastructure;
 using System.Diagnostics;
@@ -321,6 +322,66 @@ public sealed class DurableEvidencePreservation011CR4Tests
         {
             CleanupDbPath(dbPath);
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void R4_015C_OnlyUnresolvedTransitionRequiresRebootAfterCleanFollowUp(bool resolves)
+    {
+        string dbPath = CreateTempDbPath("r4-transition.db");
+        try
+        {
+            using var store = new SqlitePersistenceStore(dbPath);
+            int root = Environment.ProcessId + 1;
+            var record = CreateUnresolvedRecord("op-transition", DateTimeOffset.UtcNow.AddHours(-1), root, 100, 500);
+            Assert.True(store.SaveSoftwareUpdateOperationDurable(record).Succeeded);
+            var authorizer = new RecordingMutationAuthorizer(approveRecovery: true);
+            bool candidatePresent = true;
+            bool signaled = false;
+            // Use the test process for a valid handle only. Script the 015B native transition.
+            var inspector = new WindowsUpdateProcessInspector(
+                snapshotReaderOverride: () => new(true, candidatePresent ? [new(Environment.ProcessId, root, "worker")] : []),
+                singleProcessOverride: (_, _, _) => new(UpdateProcessInspectionStatus.ProcessNotFound, null, null, "Root gone."),
+                readExitCode: (IntPtr _, out uint code) => { code = 0; return true; },
+                readProcessTimes: (IntPtr _, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user) =>
+                {
+                    creation = new() { dwLowDateTime = 200 };
+                    exit = new() { dwLowDateTime = signaled && resolves ? 300 : 0 };
+                    kernel = user = default;
+                    return true;
+                },
+                wait: (_, timeout) =>
+                {
+                    signaled = timeout != 0;
+                    return signaled ? 0u : 258u;
+                });
+            using var service = new SecurityUpdateService(new ActiveDefenderStub(), new InertElevatedClient(),
+                persistenceStore: store, commandRunner: new CountingWinGetCommandRunner(),
+                processInspector: inspector, mutationAuthorizer: authorizer,
+                bootSessionProvider: new FixedBootSessionProvider(new(true, DateTimeOffset.UtcNow.AddHours(-4), 500, "Same boot")));
+
+            var persisted = Assert.Single(store.QueryUnresolvedSoftwareUpdateOperations());
+            Assert.Equal(!resolves, persisted.ProcessTreeObservationIncomplete);
+            Assert.Contains("NotSignaled code=0", persisted.Reason);
+            Assert.Contains("-> Signaled code=0", persisted.Reason);
+            candidatePresent = false;
+            service.ReconcileSoftwareUpdates();
+            var current = Assert.Single(service.GetStateSnapshot().UnresolvedWinGetOperations!);
+            Assert.Equal(!resolves, current.ProcessTreeObservationIncomplete);
+            Assert.Equal(!resolves, current.RebootEvidenceRequired);
+            Assert.Equal(resolves, current.RecoveryEligible);
+            if (!resolves)
+            {
+                var response = service.AcknowledgeAndClearInterruptedUpdateLock(record.OperationInstanceId, confirmed: true);
+                Assert.False(response.Cleared);
+                Assert.True(response.RebootEvidenceRequired);
+                Assert.False(response.RebootEvidenceEstablished);
+            }
+            Assert.Equal(0, authorizer.RecoveryConfirmCalls);
+            Assert.Single(store.QueryUnresolvedSoftwareUpdateOperations());
+        }
+        finally { CleanupDbPath(dbPath); }
     }
 
     [Fact]
