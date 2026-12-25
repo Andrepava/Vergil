@@ -566,12 +566,12 @@ export const EN_TRANSLATIONS = {
   'security.op.Failed': 'Failed',
   'security.op.Unavailable': 'Unavailable',
   'security.op.Inconclusive': 'Inconclusive',
-  'security.op.PendingReconciliation': 'Pending reconciliation (may still be running)',
+  'security.op.PendingReconciliation': 'Pending reconciliation',
   'security.defender.openWindowsSecurity': 'Open Windows Security',
   'security.defender.stateUnknown': 'Unknown state',
   'security.defender.defsUnknown': 'Unknown',
   'security.winget.reconcileButton': 'Verify Update Status',
-  'security.winget.reconcileBanner': 'Unresolved WinGet software update detected. Additional WinGet updates remain blocked until read-only verification confirms completion.',
+  'security.winget.reconcileBanner': 'An earlier update is unresolved. New updates are blocked. Verify status to check recovery eligibility.',
   'security.winget.directWithheldNotice': 'Direct WinGet package installation is withheld in this release because Windows installers can delegate work outside WinGet\'s observable process tree. Read-only discovery remains active; update packages manually via Microsoft Store or the exact command below in your terminal.',
   'security.winget.openStoreUpdatesButton': 'Open Microsoft Store Updates',
   'security.winget.colManualCommand': 'Manual WinGet Command',
@@ -827,6 +827,40 @@ export const EN_TRANSLATIONS = {
   'security.winget.manualRestartRequired': 'Manual Windows restart required (never automatic)',
   'security.winget.rawOutputTitle': 'Bounded Command Output Excerpt',
   'security.winget.startingUpdates': 'Starting WinGet updates...',
+  'notif.winget.title': 'WinGet update batch',
+  'notif.winget.summary': 'Verified {verified}, failed {failed}, skipped {skipped}, inconclusive {inconclusive}, pending reconciliation {pending}, withheld {withheldCount}.',
+  'notif.winget.halted': 'Batch stopped.',
+  'notif.winget.intentPersistence': 'VERGIL could not save the update intent for {stopPackage}. WinGet was not launched for this package.',
+  'notif.winget.dispatchPersistence': 'VERGIL could not save the dispatch record for {stopPackage}. WinGet was not launched for this package.',
+  'notif.winget.runningPersistence': 'VERGIL could not save the running state for {stopPackage}. Further updates remain blocked.',
+  'notif.winget.terminalPersistence': 'VERGIL could not save the final state for {stopPackage}. Further updates remain blocked.',
+  'notif.winget.timeout': 'The wait for {stopPackage} timed out. The installer may still be running.',
+  'notif.winget.observation': 'VERGIL lost contact with the installer or could not verify execution for {stopPackage}.',
+  'notif.winget.descendants': 'VERGIL could not confirm that all installer processes for {stopPackage} had exited.',
+  'notif.winget.unexpected': 'An unexpected error interrupted the updates.',
+  'notif.winget.restartPending': 'A Windows restart is also required to finish installing {deferred}.',
+  'notif.winget.deferred': 'Restart Windows manually to finish installing {deferred}.',
+  'notif.winget.prerequisite': 'Windows must restart before installing {prerequisite}.',
+  'notif.winget.initiated': 'The installer for {initiated} initiated a Windows restart.',
+  'notif.winget.busy': 'Another installation blocked {busy}. Wait until it finishes.',
+  'notif.winget.withheld': 'Packages not started — {withheld}.',
+  'security.winget.InstallerActive': 'The latest check found an active installer process. Wait for it to finish and verify again.',
+  'security.winget.InspectionUnavailable': 'The latest check could not verify installer activity. Recovery remains blocked.',
+  'security.winget.RebootRequired': 'Safe lock recovery requires a verified Windows restart after the interruption. Restarting VERGIL alone is insufficient. After Windows restarts, verify update status again.',
+  'security.winget.BacklogUnavailable': 'Update history could not be read. Recovery is unavailable.',
+  'security.winget.BatchRunning': 'Recovery is unavailable during an active operation.',
+  'security.winget.NativeUnavailable': 'Desktop confirmation is unavailable. The lock remains active.',
+  'security.winget.PersistenceFailed': 'The lock removal could not be saved. The lock remains active.',
+  'security.winget.observationDetails': 'Recorded diagnostics at the last check (original text)',
+  'security.winget.recoverHistory': 'Earlier process records are incomplete. They do not establish current installer activity.',
+  'security.winget.recoverInactive': 'The latest check found no active tracked processes. The installation outcome remains unknown.',
+  'security.winget.recoverCancelled': 'Confirmation cancelled. The lock remains active.',
+  'security.winget.recoverUnavailable': 'Lock removal could not be confirmed. Verify update status again.',
+  'security.winget.recoverAudit': 'The lock was cleared. The installation outcome remains unknown. The activity log could not be saved.',
+  'security.winget.reconcileClear': 'No unresolved WinGet operations remain.',
+  'security.winget.reconcilePending': 'Unresolved WinGet operations remaining — {count}. Review the recovery requirements below.',
+  'security.winget.historicalPending': 'This update was unresolved when recorded. Check current status before taking action.',
+  'security.winget.versionUnverified': 'The target version is unverified. Check again after Windows restarts.',
   'security.winget.recoverAction': 'Acknowledge and Clear Interrupted Update Lock',
   'security.winget.recoverConfirmNativeButton': 'Continue to Desktop Confirmation',
   'security.winget.recoverProcessing': 'Waiting for desktop confirmation...',
@@ -834,7 +868,7 @@ export const EN_TRANSLATIONS = {
   'security.winget.recoverEligibleBadge': 'Eligible for controlled recovery',
   'security.winget.recoverRebootVerifiedBadge': 'Windows reboot verified',
   'security.winget.recoverBlockedBadge': 'Recovery blocked',
-  'security.winget.recoverVerifyFirstHint': 'Click "Verify Update Status" to refresh live process and reboot eligibility, or continue to let the backend verify before confirmation.',
+  'security.winget.recoverVerifyFirstHint': 'Select “Verify Update Status” to check whether the lock can be cleared.',
   'security.winget.recoverDisclosureTitle': 'Interrupted Update Lock Recovery — Required Disclosures',
   'security.winget.recoverDisclosure1': 'The previous update was interrupted or its outcome could not be established.',
   'security.winget.recoverDisclosure2': 'The package may have been fully updated, partially updated, or left unchanged.',
@@ -1414,12 +1448,12 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'security.op.Failed': 'Fallito',
   'security.op.Unavailable': 'Non disponibile',
   'security.op.Inconclusive': 'Non conclusivo',
-  'security.op.PendingReconciliation': 'In attesa di riconciliazione (potrebbe essere ancora in esecuzione)',
+  'security.op.PendingReconciliation': 'In attesa di verifica',
   'security.defender.openWindowsSecurity': 'Apri Sicurezza di Windows',
   'security.defender.stateUnknown': 'Stato sconosciuto',
   'security.defender.defsUnknown': 'Sconosciuto',
   'security.winget.reconcileButton': 'Verifica Stato Aggiornamenti',
-  'security.winget.reconcileBanner': 'Rilevato aggiornamento software WinGet non risolto. Gli aggiornamenti WinGet successivi restano bloccati fino alla verifica in sola lettura.',
+  'security.winget.reconcileBanner': 'Un aggiornamento precedente ha esito incerto. I nuovi aggiornamenti sono bloccati. Verifica lo stato per controllare se puoi rimuovere il blocco.',
   'security.winget.directWithheldNotice': 'L\'esecuzione diretta degli aggiornamenti WinGet è sospesa in questa versione perché gli installer Windows possono delegare operazioni fuori dall\'albero processi osservabile di WinGet. La ricerca in sola lettura resta attiva; aggiorna manualmente tramite Microsoft Store o il comando esatto nel tuo terminale.',
   'security.winget.openStoreUpdatesButton': 'Apri Aggiornamenti Microsoft Store',
   'security.winget.colManualCommand': 'Comando WinGet Manuale',
@@ -1675,6 +1709,40 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'security.winget.manualRestartRequired': 'Riavvio manuale di Windows necessario (mai automatico)',
   'security.winget.rawOutputTitle': 'Estratto limitato dell\'output del comando',
   'security.winget.startingUpdates': 'Avvio aggiornamenti WinGet...',
+  'notif.winget.title': 'Aggiornamenti WinGet',
+  'notif.winget.summary': 'Verificati {verified}, non riusciti {failed}, ignorati {skipped}, con esito incerto {inconclusive}, in attesa di verifica {pending}, non avviati {withheldCount}.',
+  'notif.winget.halted': 'Sequenza interrotta.',
+  'notif.winget.intentPersistence': 'VERGIL non ha potuto salvare la richiesta di aggiornamento di {stopPackage}. WinGet non è stato avviato per questo pacchetto.',
+  'notif.winget.dispatchPersistence': 'VERGIL non ha potuto registrare l’avvio previsto di {stopPackage}. WinGet non è stato avviato per questo pacchetto.',
+  'notif.winget.runningPersistence': 'VERGIL non ha potuto salvare lo stato di esecuzione di {stopPackage}. Gli aggiornamenti restano bloccati.',
+  'notif.winget.terminalPersistence': 'VERGIL non ha potuto salvare lo stato finale di {stopPackage}. Gli aggiornamenti restano bloccati.',
+  'notif.winget.timeout': 'Tempo di attesa scaduto per {stopPackage}. L’installazione potrebbe essere ancora in corso.',
+  'notif.winget.observation': 'VERGIL ha perso il contatto con il programma di installazione o non ha potuto verificare l’esecuzione di {stopPackage}.',
+  'notif.winget.descendants': 'VERGIL non ha potuto confermare la chiusura di tutti i processi di installazione di {stopPackage}.',
+  'notif.winget.unexpected': 'Un errore imprevisto ha interrotto gli aggiornamenti.',
+  'notif.winget.restartPending': 'Il riavvio di Windows è necessario anche per completare l’installazione di {deferred}.',
+  'notif.winget.deferred': 'Riavvia Windows manualmente per completare l’installazione di {deferred}.',
+  'notif.winget.prerequisite': 'Windows deve essere riavviato prima di installare {prerequisite}.',
+  'notif.winget.initiated': 'Il programma di installazione di {initiated} ha avviato il riavvio di Windows.',
+  'notif.winget.busy': 'Un’altra installazione ha bloccato {busy}. Attendi che termini.',
+  'notif.winget.withheld': 'Pacchetti non avviati — {withheld}.',
+  'security.winget.InstallerActive': 'L’ultima verifica ha rilevato un processo di installazione attivo. Attendi che termini e verifica di nuovo.',
+  'security.winget.InspectionUnavailable': 'L’ultima verifica non ha potuto accertare lo stato del programma di installazione. Il blocco rimane attivo.',
+  'security.winget.RebootRequired': 'Per rimuovere il blocco in sicurezza è necessario verificare un riavvio di Windows successivo all’interruzione. Riavviare solo VERGIL non basta. Dopo il riavvio di Windows, verifica di nuovo lo stato dell’aggiornamento.',
+  'security.winget.BacklogUnavailable': 'Impossibile leggere la cronologia degli aggiornamenti. Rimozione del blocco non disponibile.',
+  'security.winget.BatchRunning': 'Non puoi rimuovere il blocco durante un’operazione in corso.',
+  'security.winget.NativeUnavailable': 'Conferma desktop non disponibile. Il blocco rimane attivo.',
+  'security.winget.PersistenceFailed': 'Impossibile salvare la rimozione del blocco. Il blocco rimane attivo.',
+  'security.winget.observationDetails': 'Diagnostica registrata all’ultima verifica (testo originale)',
+  'security.winget.recoverHistory': 'I dati precedenti sui processi sono incompleti. Non dimostrano che l’installazione sia ancora in corso.',
+  'security.winget.recoverInactive': 'L’ultima verifica non ha rilevato processi monitorati attivi. L’esito dell’installazione rimane sconosciuto.',
+  'security.winget.recoverCancelled': 'Conferma annullata. Il blocco rimane attivo.',
+  'security.winget.recoverUnavailable': 'Impossibile confermare la rimozione del blocco. Verifica di nuovo lo stato dell’aggiornamento.',
+  'security.winget.recoverAudit': 'Blocco rimosso. L’esito dell’installazione rimane sconosciuto. Impossibile salvare il registro attività.',
+  'security.winget.reconcileClear': 'Non restano operazioni WinGet in sospeso.',
+  'security.winget.reconcilePending': 'Operazioni WinGet ancora in sospeso — {count}. Controlla i requisiti per la rimozione del blocco.',
+  'security.winget.historicalPending': 'Al momento della registrazione l’esito era incerto. Verifica lo stato attuale prima di intervenire.',
+  'security.winget.versionUnverified': 'Versione richiesta non verificata. Controlla di nuovo dopo il riavvio di Windows.',
   'security.winget.recoverAction': 'Riconosci e rimuovi blocco aggiornamento interrotto',
   'security.winget.recoverConfirmNativeButton': 'Continua alla conferma desktop',
   'security.winget.recoverProcessing': 'In attesa della conferma desktop...',
@@ -1682,7 +1750,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'security.winget.recoverEligibleBadge': 'Idoneo al ripristino controllato',
   'security.winget.recoverRebootVerifiedBadge': 'Riavvio di Windows verificato',
   'security.winget.recoverBlockedBadge': 'Ripristino bloccato',
-  'security.winget.recoverVerifyFirstHint': 'Fai clic su "Verifica stato aggiornamento" per aggiornare lo stato di processi e riavvio, oppure continua per far verificare al backend prima della conferma.',
+  'security.winget.recoverVerifyFirstHint': 'Seleziona “Verifica Stato Aggiornamenti” per controllare se puoi rimuovere il blocco.',
   'security.winget.recoverDisclosureTitle': 'Rimozione blocco aggiornamento interrotto — Informazioni obbligatorie',
   'security.winget.recoverDisclosure1': 'L\'aggiornamento precedente è stato interrotto o il suo esito non può essere stabilito.',
   'security.winget.recoverDisclosure2': 'Il pacchetto potrebbe essere stato aggiornato completamente, parzialmente o lasciato invariato.',
@@ -1706,13 +1774,29 @@ export function translateMessage(
   fallback?: string
 ): string {
   const dict = TRANSLATIONS[language] ?? EN_TRANSLATIONS;
-  const template = (dict as Record<string, string>)[key]
+  let template = (dict as Record<string, string>)[key]
     ?? (EN_TRANSLATIONS as Record<string, string>)[key]
     ?? fallback
     ?? key;
 
   if (!params) {
     return template;
+  }
+
+  if (key === 'notif.winget.summary') {
+    if (params.halted === '1') {
+      template += ' ' + dict['notif.winget.halted'];
+      const reasons = ['intentPersistence', 'dispatchPersistence', 'runningPersistence', 'terminalPersistence',
+        'timeout', 'observation', 'descendants', 'unexpected'] as const;
+      const reason = reasons.find(value => value === params.stopReason);
+      if (reason) template += ' ' + dict[`notif.winget.${reason}`];
+    }
+    for (const field of ['initiated', 'prerequisite', 'busy', 'deferred', 'withheld'] as const) {
+      if (params[field]) {
+        const suffix = field === 'deferred' && params.initiated ? 'restartPending' : field;
+        template += ' ' + dict[`notif.winget.${suffix}`];
+      }
+    }
   }
 
   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, token: string) => {

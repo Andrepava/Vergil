@@ -143,6 +143,12 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
             Assert.Null(latestResult.ExitCode);
             Assert.Null(latestResult.InstalledVersionAfter);
 
+            using var reopened = new SecurityUpdateService(new ActiveDefenderStub(), new InertElevatedClient(),
+                persistenceStore: store, commandRunner: runner);
+            var history = reopened.GetStateSnapshot().RecentResults[0];
+            Assert.Equal(SecurityOperationStatus.Inconclusive, history.Status);
+            Assert.Equal(SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared, history.ReconciliationState);
+
             // No automatic retry occurred!
             Assert.Equal(0, runner.UpgradeCalls);
         }
@@ -195,6 +201,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
 
             Assert.False(resp.Cleared);
             Assert.False(resp.CancelledByUser);
+            Assert.Equal(UpdateRecoveryReason.InstallerActive, resp.RecoveryReason);
             Assert.Contains("still running", resp.Message, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(0, authorizer.RecoveryConfirmCalls); // Rejected BEFORE prompting user!
             Assert.Single(service.GetUnresolvedSoftwareUpdateOperations());
@@ -388,7 +395,11 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
                 mutationAuthorizer: authorizer,
                 bootSessionProvider: new FixedBootSessionProvider(currentBoot));
 
+            var op = Assert.Single(service.GetStateSnapshot().UnresolvedWinGetOperations!);
+            Assert.False(op.RecoveryEligible);
+            Assert.Equal(UpdateRecoveryReason.RebootRequired, op.RecoveryReason);
             InterruptedUpdateRecoveryResponse resp = service.AcknowledgeAndClearInterruptedUpdateLock("op-missing-001", confirmed: true);
+            Assert.Equal(UpdateRecoveryReason.RebootRequired, resp.RecoveryReason);
 
             Assert.False(resp.Cleared);
             Assert.True(resp.RebootEvidenceRequired);
@@ -637,6 +648,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
             // Part A: Durable recovery commit fails -> lock MUST be retained!
             InterruptedUpdateRecoveryResponse failedCommitResp = service.AcknowledgeAndClearInterruptedUpdateLock("op-persist-001", confirmed: true);
             Assert.False(failedCommitResp.Cleared);
+            Assert.Equal(UpdateRecoveryReason.PersistenceFailed, failedCommitResp.RecoveryReason);
             Assert.Contains("durably commit", failedCommitResp.Message, StringComparison.OrdinalIgnoreCase);
             Assert.Single(service.GetUnresolvedSoftwareUpdateOperations());
             Assert.Single(innerStore.QueryUnresolvedSoftwareUpdateOperations());
@@ -647,6 +659,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
 
             InterruptedUpdateRecoveryResponse clearedWithActivityWarn = service.AcknowledgeAndClearInterruptedUpdateLock("op-persist-001", confirmed: true);
             Assert.True(clearedWithActivityWarn.Cleared);
+            Assert.True(clearedWithActivityWarn.AuditWriteFailed);
             Assert.Contains("activity-log", clearedWithActivityWarn.Message, StringComparison.OrdinalIgnoreCase);
             Assert.True(faultyStore.ActivityWriteFailureObserved);
             Assert.Empty(service.GetUnresolvedSoftwareUpdateOperations());

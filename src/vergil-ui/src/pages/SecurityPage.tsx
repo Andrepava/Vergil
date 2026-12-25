@@ -13,7 +13,9 @@ import {
 import type {
   DefenderProtectionState,
   DefenderStatus,
+  DurableSoftwareUpdateOperationRecord,
   SecurityAndUpdatesStateSnapshot,
+  SecurityOperationResult,
   SecurityOperationStatus,
   WinGetAvailableUpdate
 } from '../types/telemetry';
@@ -123,6 +125,9 @@ export function SecurityPage({
 
   const [expandedRowKey, setExpandedRowKey] = useState<string | null>(null);
   const wasRunningRef = useRef(false);
+  const stateRequest = useRef(0);
+  const appliedRequest = useRef(0);
+  const [snapshotAvailable, setSnapshotAvailable] = useState(false);
   const progressBannerRef = useRef<HTMLElement | null>(null);
 
   const scrollToProgress = useCallback(() => {
@@ -132,31 +137,42 @@ export function SecurityPage({
   }, []);
 
   const refreshSecState = useCallback(async () => {
-    if (!hostAvailable) return;
-    const snap = await requestSecurityUpdatesState();
+    const request = ++stateRequest.current;
+    if (!hostAvailable) {
+      appliedRequest.current = request;
+      setSnapshotAvailable(false);
+      return;
+    }
+    const snap = await requestSecurityUpdatesState().catch(() => null);
+    if (request < appliedRequest.current) return;
+    appliedRequest.current = request;
+    setSnapshotAvailable(!!snap);
     if (snap) {
       setSecState(snap);
       if (wasRunningRef.current && !snap.progress.isRunning) {
         const latest = snap.recentResults[0];
-        const completionMsg = snap.progress.statusMessage
+        const batch = snap.progress.batchSummary;
+        const completionMsg = batch ? t('notif.winget.summary', batch) : snap.progress.statusMessage
           ? localizeRuntimeText(language, snap.progress.statusMessage)
           : latest
             ? localizeRuntimeText(language, latest.summary)
             : null;
         if (completionMsg) {
-          const isFailureOrWarn =
-            latest?.status === 'Failed' ||
-            latest?.status === 'PartiallyCompleted' ||
-            latest?.status === 'RestartRequired' ||
-            latest?.status === 'Inconclusive' ||
-            latest?.status === 'PendingReconciliation';
+          if (batch) setWinGetInlineFeedback(null);
+          const isFailureOrWarn = batch
+            ? batch.halted === '1' || !!batch.deferred || Number(batch.verified) !== snap.progress.totalCount
+            : latest?.status === 'Failed' ||
+              latest?.status === 'PartiallyCompleted' ||
+              latest?.status === 'RestartRequired' ||
+              latest?.status === 'Inconclusive' ||
+              latest?.status === 'PendingReconciliation';
           setBanner({ text: completionMsg, tone: isFailureOrWarn ? 'warning' : 'normal' });
         }
         onOperationCompleted?.();
       }
       wasRunningRef.current = snap.progress.isRunning;
     }
-  }, [hostAvailable, language, onOperationCompleted]);
+  }, [hostAvailable, language, onOperationCompleted, t]);
 
   useEffect(() => {
     void refreshSecState();
@@ -192,6 +208,18 @@ export function SecurityPage({
   const localizeOpStatus = (status: SecurityOperationStatus): string =>
     t(`security.op.${status}` as Parameters<typeof t>[0]);
 
+  const historySummary = (res: SecurityOperationResult) => {
+    if (res.reconciliationState === 'UserAcknowledgedLockCleared') return t('security.winget.recoverStateLabel');
+    if (res.status === 'PendingReconciliation') return t('security.winget.historicalPending');
+    if (res.restartDisposition === 'Initiated') return t('notif.winget.initiated', { initiated: res.targetId });
+    if (res.restartDisposition === 'Prerequisite') return t('notif.winget.prerequisite', { prerequisite: res.targetId });
+    if (res.restartDisposition === 'Deferred') {
+      return t('notif.winget.deferred', { deferred: res.targetId }) +
+        (res.status === 'Inconclusive' ? ' ' + t('security.winget.versionUnverified') : '');
+    }
+    return localizeRuntimeText(language, res.summary);
+  };
+
   const winGetCap = secState?.winGetCapability;
   const winGetDirectWithheld = winGetCap?.directExecutionWithheld === true;
   const discovery = secState?.latestWinGetDiscovery ?? null;
@@ -200,6 +228,10 @@ export function SecurityPage({
   const recentResults = secState?.recentResults ?? [];
   const unresolvedWinGetOps = secState?.unresolvedWinGetOperations ?? [];
   const progress = secState?.progress;
+  const recoveryEligible = (op: DurableSoftwareUpdateOperationRecord) =>
+    snapshotAvailable && !secState?.winGetBacklogReadError && op.recoveryEligible === true &&
+    !op.recoveryReason && !op.recoveryBlockedReason &&
+    (!op.rebootEvidenceRequired || op.rebootEvidenceEstablished === true);
 
   const handleOpenWindowsSecurity = async () => {
     if (!hostAvailable || busyAction) return;
@@ -235,7 +267,10 @@ export function SecurityPage({
     setBanner(null);
     try {
       const resp = await reconcileSoftwareUpdates();
-      const msg = localizeRuntimeText(language, resp.message);
+      const msg = !resp.attempted || resp.remainingUnresolvedCount == null
+        ? t('security.winget.BacklogUnavailable')
+        : resp.remainingUnresolvedCount === 0 ? t('security.winget.reconcileClear')
+        : t('security.winget.reconcilePending', { count: resp.remainingUnresolvedCount });
       setBanner({ text: msg, tone: resp.remainingUnresolvedCount === 0 ? 'normal' : 'warning' });
       setWinGetInlineFeedback({ text: msg, tone: resp.remainingUnresolvedCount === 0 ? 'normal' : 'warning' });
       await refreshSecState();
@@ -246,13 +281,20 @@ export function SecurityPage({
 
   const handleRecoverInterruptedUpdate = async (operationInstanceId: string) => {
     if (!hostAvailable || busyAction || isRunning || recoveryInFlight) return;
+    const op = unresolvedWinGetOps.find(item => item.operationInstanceId === operationInstanceId);
+    if (!op || !recoveryEligible(op)) return;
     setRecoveryInFlight(true);
     setBusyAction(true);
     setBanner(null);
     try {
       const resp = await recoverInterruptedSoftwareUpdate(operationInstanceId, true);
-      const msg = localizeRuntimeText(language, resp.message);
-      const tone: BadgeTone = resp.cleared ? 'normal' : 'warning';
+      const msg = resp.cleared
+        ? t(resp.auditWriteFailed ? 'security.winget.recoverAudit' : 'security.winget.recoverStateLabel')
+        : resp.cancelledByUser ? t('security.winget.recoverCancelled')
+        : resp.recoveryReason ? t(`security.winget.${resp.recoveryReason}`)
+        : resp.rebootEvidenceRequired && !resp.rebootEvidenceEstablished ? t('security.winget.RebootRequired')
+        : t('security.winget.recoverUnavailable');
+      const tone: BadgeTone = resp.cleared && !resp.auditWriteFailed ? 'normal' : 'warning';
       setBanner({ text: msg, tone });
       setWinGetInlineFeedback({ text: msg, tone });
       if (resp.cleared) {
@@ -867,7 +909,7 @@ export function SecurityPage({
                 <AlertTriangle size={14} color="#D29922" />
                 <span>
                   {secState?.winGetBacklogReadError
-                    ? localizeRuntimeText(language, secState.winGetBacklogReadError)
+                    ? t('security.winget.BacklogUnavailable')
                     : `${t('security.winget.reconcileBanner')} (${unresolvedWinGetOps.map((u) => `${u.packageId} → ${u.targetVersion}`).join(', ')})`}
                 </span>
               </div>
@@ -884,7 +926,9 @@ export function SecurityPage({
 
             {unresolvedWinGetOps.map((op) => {
               const isExpanded = recoveringOpId === op.operationInstanceId;
-              const isExplicitlyBlocked = op.recoveryEligible === false && Boolean(op.recoveryBlockedReason);
+              const eligible = recoveryEligible(op);
+              const disabled = !hostAvailable || isRunning || busyAction || recoveryInFlight || !eligible;
+              const needsReboot = op.rebootEvidenceRequired && !op.rebootEvidenceEstablished;
               return (
                 <div
                   key={op.operationInstanceId}
@@ -907,30 +951,38 @@ export function SecurityPage({
                         <span className="vergil-mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
                           {t('security.winget.recoverOperationId')}: {op.operationInstanceId}
                         </span>
-                        {op.recoveryEligible && (
+                        {eligible && (
                           <StatusBadge label={t('security.winget.recoverEligibleBadge')} tone="accent" />
                         )}
                         {op.rebootEvidenceRequired && op.rebootEvidenceEstablished && (
                           <StatusBadge label={t('security.winget.recoverRebootVerifiedBadge')} tone="normal" />
                         )}
-                        {isExplicitlyBlocked && (
+                        {!eligible && (
                           <StatusBadge label={t('security.winget.recoverBlockedBadge')} tone="warning" />
                         )}
                       </div>
-                      {op.reason && (
-                        <div style={{ color: 'var(--text-secondary)', fontSize: '11.5px' }}>
-                          {localizeRuntimeText(language, op.reason)}
-                        </div>
+                      {needsReboot && (
+                        <strong role="alert" style={{ color: 'var(--text-primary)', fontSize: '13px' }}>
+                          {t('security.winget.RebootRequired')}
+                        </strong>
                       )}
-                      {isExplicitlyBlocked && op.recoveryBlockedReason && (
-                        <div style={{ color: '#D29922', fontSize: '11.5px' }}>
-                          {localizeRuntimeText(language, op.recoveryBlockedReason)}
-                        </div>
+                      {(op.processTreeObservationIncomplete || op.descendantEvidenceCorrupted) && (
+                        <span>{t('security.winget.recoverHistory')}</span>
                       )}
-                      {!op.recoveryEligible && !op.recoveryBlockedReason && (
-                        <div style={{ color: 'var(--text-secondary)', fontSize: '11.5px' }}>
-                          {t('security.winget.recoverVerifyFirstHint')}
-                        </div>
+                      {(!snapshotAvailable || op.recoveryReason !== 'RebootRequired') && (
+                        <span role="status">
+                          {!snapshotAvailable ? t('security.winget.InspectionUnavailable')
+                            : eligible ? t('security.winget.recoverInactive')
+                            : op.recoveryReason ? t(`security.winget.${op.recoveryReason}`)
+                            : t('security.winget.recoverVerifyFirstHint')}
+                        </span>
+                      )}
+                      {(op.reason || op.recoveryBlockedReason) && (
+                        <details style={{ color: 'var(--text-secondary)', overflowWrap: 'anywhere' }}>
+                          <summary>{t('security.winget.observationDetails')}</summary>
+                          <div>{op.reason}</div>
+                          <div>{op.recoveryBlockedReason}</div>
+                        </details>
                       )}
                     </div>
 
@@ -938,7 +990,8 @@ export function SecurityPage({
                       type="button"
                       className="vergil-btn vergil-btn-secondary"
                       style={{ height: '28px', fontSize: '12px' }}
-                      disabled={!hostAvailable || isRunning || busyAction || recoveryInFlight || isExplicitlyBlocked}
+                      aria-expanded={isExpanded}
+                      disabled={disabled}
                       onClick={() => setRecoveringOpId(isExpanded ? null : op.operationInstanceId)}
                     >
                       <span>{t('security.winget.recoverAction')}</span>
@@ -985,7 +1038,7 @@ export function SecurityPage({
                           type="button"
                           className="vergil-btn vergil-btn-primary"
                           style={{ height: '28px', fontSize: '12px' }}
-                          disabled={!hostAvailable || isRunning || busyAction || recoveryInFlight}
+                          disabled={disabled}
                           onClick={() => void handleRecoverInterruptedUpdate(op.operationInstanceId)}
                         >
                           <span>
@@ -1275,15 +1328,10 @@ export function SecurityPage({
                       <td>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
                           <StatusBadge label={localizeOpStatus(res.status)} tone={opStatusTone(res.status)} />
-                          {res.reconciliationState === 'UserAcknowledgedLockCleared' && (
-                            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                              {t('security.winget.recoverStateLabel')}
-                            </span>
-                          )}
                         </div>
                       </td>
                       <td style={{ maxWidth: '380px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                        {localizeRuntimeText(language, res.summary)}
+                        {historySummary(res)}
                       </td>
                       <td style={{ fontSize: '12px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
                         {formatDateTime(res.completedAtUtc)}
@@ -1332,7 +1380,7 @@ export function SecurityPage({
                                   <strong>{t('security.winget.versionAfter')}:</strong> <span className="vergil-mono">{res.installedVersionAfter}</span>
                                 </span>
                               )}
-                              {res.restartRequired && (
+                              {res.restartDisposition === 'Deferred' && (
                                 <span style={{ color: '#D29922' }}>
                                   {t('security.winget.manualRestartRequired')}
                                 </span>

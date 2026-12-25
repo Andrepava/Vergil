@@ -22,7 +22,7 @@ namespace Vergil.Infrastructure.Persistence;
 /// </summary>
 public sealed class SqlitePersistenceStore : IPersistenceStore
 {
-    public const int CurrentSchemaVersion = 8;
+    public const int CurrentSchemaVersion = 9;
     public const int DefaultTelemetryRetentionDays = 7;
     public const int DefaultActivityRetentionDays = 90;
     public const int DefaultTelemetryQueueCapacity = 256;
@@ -450,38 +450,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         if (currentVersion < 4)
         {
             using SqliteTransaction tx = conn.BeginTransaction();
-            using var mig4 = conn.CreateCommand();
-            mig4.Transaction = tx;
-            mig4.CommandText = """
-                CREATE TABLE IF NOT EXISTS security_update_runs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    operation_kind TEXT NOT NULL,
-                    target_id TEXT NOT NULL,
-                    display_name TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    started_at_utc TEXT NOT NULL,
-                    completed_at_utc TEXT NOT NULL,
-                    completed_at_ms INTEGER NOT NULL,
-                    duration_ms INTEGER NOT NULL,
-                    used_elevation INTEGER NOT NULL,
-                    exit_code INTEGER NULL,
-                    installed_version_before TEXT NULL,
-                    target_version TEXT NULL,
-                    installed_version_after TEXT NULL,
-                    restart_required INTEGER NOT NULL,
-                    data_source TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    details_json TEXT NOT NULL,
-                    raw_output_excerpt TEXT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_sec_completed
-                    ON security_update_runs (completed_at_ms DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_sec_target_completed
-                    ON security_update_runs (target_id, completed_at_ms DESC);
-                """;
-            mig4.ExecuteNonQuery();
+            EnsureSecurityUpdateRunsTable(conn, tx);
 
             using var recordMig4 = conn.CreateCommand();
             recordMig4.Transaction = tx;
@@ -680,6 +649,25 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             currentVersion = 8;
         }
 
+        if (currentVersion < 9)
+        {
+            using var tx = conn.BeginTransaction();
+            // Early v7 databases may lack the history table. Leave pre-migration dispositions NULL.
+            EnsureSecurityUpdateRunsTable(conn, tx);
+            using var migration = conn.CreateCommand();
+            migration.Transaction = tx;
+            migration.CommandText = """
+                ALTER TABLE security_update_runs ADD COLUMN restart_disposition TEXT NULL;
+                ALTER TABLE software_update_operations ADD COLUMN restart_disposition TEXT NULL;
+                INSERT INTO schema_migrations(version, applied_at_utc, description)
+                VALUES (9, @now, 'Preserve WinGet Windows restart dispositions');
+                """;
+            migration.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToString("O"));
+            migration.ExecuteNonQuery();
+            tx.Commit();
+            currentVersion = 9;
+        }
+
         // Non-destructive column guard for any pre-R3 local v7 database created during 011C development.
         EnsureSoftwareUpdateRecoveryColumns(conn);
 
@@ -687,6 +675,42 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         {
             _schemaVersion = currentVersion;
         }
+    }
+
+    private static void EnsureSecurityUpdateRunsTable(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var command = conn.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = """
+            CREATE TABLE IF NOT EXISTS security_update_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                operation_kind TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at_utc TEXT NOT NULL,
+                completed_at_utc TEXT NOT NULL,
+                completed_at_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                used_elevation INTEGER NOT NULL,
+                exit_code INTEGER NULL,
+                installed_version_before TEXT NULL,
+                target_version TEXT NULL,
+                installed_version_after TEXT NULL,
+                restart_required INTEGER NOT NULL,
+                data_source TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                raw_output_excerpt TEXT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sec_completed
+                ON security_update_runs (completed_at_ms DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_sec_target_completed
+                ON security_update_runs (target_id, completed_at_ms DESC);
+            """;
+        command.ExecuteNonQuery();
     }
 
     private static void EnsureMaintenanceRunsTable(SqliteConnection conn, SqliteTransaction tx)
@@ -2803,13 +2827,13 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 operation_kind, target_id, display_name, status,
                 started_at_utc, completed_at_utc, completed_at_ms, duration_ms,
                 used_elevation, exit_code, installed_version_before, target_version,
-                installed_version_after, restart_required, data_source, summary,
+                installed_version_after, restart_required, restart_disposition, data_source, summary,
                 details_json, raw_output_excerpt)
             VALUES (
                 @kind, @targetId, @name, @status,
                 @startedUtc, @completedUtc, @completedMs, @durationMs,
                 @usedElev, @exitCode, @verBefore, @verTarget,
-                @verAfter, @restart, @source, @summary,
+                @verAfter, @restart, @restartDisposition, @source, @summary,
                 @detailsJson, @rawOut);
             """;
         cmd.Parameters.AddWithValue("@kind", result.OperationKind.ToString());
@@ -2826,6 +2850,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         cmd.Parameters.AddWithValue("@verTarget", (object?)result.TargetVersion ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@verAfter", (object?)result.InstalledVersionAfter ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@restart", result.RestartRequired ? 1 : 0);
+        cmd.Parameters.AddWithValue("@restartDisposition", result.RestartDisposition.ToString());
         cmd.Parameters.AddWithValue("@source", result.DataSource);
         cmd.Parameters.AddWithValue("@summary", result.Summary);
         cmd.Parameters.AddWithValue("@detailsJson", JsonSerializer.Serialize(result.Details));
@@ -2834,6 +2859,22 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
         tx.Commit();
         MarkHealthy();
+    }
+
+    private static WindowsRestartDisposition ReadRestartDisposition(
+        SqliteDataReader reader, int ordinal, bool restartRequired, int? exitCode)
+    {
+        if (!restartRequired) return WindowsRestartDisposition.None;
+        // Only documented codes can disambiguate legacy rows. Never reinterpret old free text.
+        if (reader.IsDBNull(ordinal)) return WinGetOutputParser.RestartFromExitCode(exitCode);
+
+        return reader.GetString(ordinal) switch
+        {
+            nameof(WindowsRestartDisposition.Deferred) => WindowsRestartDisposition.Deferred,
+            nameof(WindowsRestartDisposition.Prerequisite) => WindowsRestartDisposition.Prerequisite,
+            nameof(WindowsRestartDisposition.Initiated) => WindowsRestartDisposition.Initiated,
+            _ => WindowsRestartDisposition.None
+        };
     }
 
     public IReadOnlyList<SecurityOperationResult> QueryRecentSecurityUpdateResults(int maxRows = 50)
@@ -2848,7 +2889,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                 SELECT id, operation_kind, target_id, display_name, status,
                        started_at_utc, completed_at_utc, duration_ms, used_elevation,
                        exit_code, installed_version_before, target_version, installed_version_after,
-                       restart_required, data_source, summary, details_json, raw_output_excerpt
+                       restart_required, data_source, summary, details_json, raw_output_excerpt, restart_disposition
                 FROM security_update_runs
                 ORDER BY completed_at_ms DESC, id DESC
                 LIMIT @limit;
@@ -2889,7 +2930,10 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
 
                 list.Add(new SecurityOperationResult(
                     id, kind, targetId, name, status, started, completed, durationMs, usedElev, exitCode,
-                    verBefore, verTarget, verAfter, restart, source, summary, details, rawOut));
+                    verBefore, verTarget, verAfter, restart, source, summary, details, rawOut)
+                {
+                    RestartDisposition = ReadRestartDisposition(reader, 18, restart, exitCode)
+                });
             }
             return list;
         }
@@ -3258,7 +3302,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     reconciliation_state, is_resolved, terminal_status, exit_code, restart_required,
                     terminal_evidence, reason,
                     boot_id, recovery_timestamp_utc, reboot_evidence_required, reboot_evidence_established,
-                    descendant_evidence_corrupted, process_tree_observation_incomplete)
+                    descendant_evidence_corrupted, process_tree_observation_incomplete, restart_disposition)
                 VALUES (
                     @instanceId, @batchId, @pkgId, @pkgName, @source,
                     @verBefore, @targetVer, @observedAfter,
@@ -3268,7 +3312,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     @state, @isResolved, @terminalStatus, @exitCode, @restartRequired,
                     @terminalEvidence, @reason,
                     @bootId, @recoveryTsUtc, @rebootReq, @rebootEst,
-                    @descCorrupted, @obsIncomplete)
+                    @descCorrupted, @obsIncomplete, @restartDisposition)
                 ON CONFLICT(operation_instance_id) DO UPDATE SET
                     observed_installed_version_after = COALESCE(excluded.observed_installed_version_after, software_update_operations.observed_installed_version_after),
                     dispatched_at_utc = COALESCE(excluded.dispatched_at_utc, software_update_operations.dispatched_at_utc),
@@ -3283,6 +3327,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                     is_resolved = excluded.is_resolved,
                     terminal_status = COALESCE(excluded.terminal_status, software_update_operations.terminal_status),
                     exit_code = COALESCE(excluded.exit_code, software_update_operations.exit_code),
+                    restart_disposition = COALESCE(NULLIF(excluded.restart_disposition, 'None'), software_update_operations.restart_disposition),
                     restart_required = CASE WHEN excluded.restart_required <> 0 THEN 1 ELSE software_update_operations.restart_required END,
                     terminal_evidence = COALESCE(excluded.terminal_evidence, software_update_operations.terminal_evidence),
                     reason = excluded.reason,
@@ -3316,6 +3361,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             cmd.Parameters.AddWithValue("@terminalStatus", record.TerminalStatus.HasValue ? record.TerminalStatus.Value.ToString() : DBNull.Value);
             cmd.Parameters.AddWithValue("@exitCode", record.ExitCode.HasValue ? record.ExitCode.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("@restartRequired", record.RestartRequired ? 1 : 0);
+            cmd.Parameters.AddWithValue("@restartDisposition", record.RestartDisposition.ToString());
             cmd.Parameters.AddWithValue("@terminalEvidence", (object?)record.TerminalEvidence ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@reason", (object?)record.Reason ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@bootId", record.BootId.HasValue ? record.BootId.Value : DBNull.Value);
@@ -3353,7 +3399,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                        reconciliation_state, is_resolved, terminal_status, exit_code, restart_required,
                        terminal_evidence, reason,
                        boot_id, recovery_timestamp_utc, reboot_evidence_required, reboot_evidence_established,
-                       descendant_evidence_corrupted, process_tree_observation_incomplete
+                       descendant_evidence_corrupted, process_tree_observation_incomplete, restart_disposition
                 FROM software_update_operations
                 WHERE is_resolved = 0
                 ORDER BY created_at_ms ASC, operation_instance_id ASC;
@@ -3389,7 +3435,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                        reconciliation_state, is_resolved, terminal_status, exit_code, restart_required,
                        terminal_evidence, reason,
                        boot_id, recovery_timestamp_utc, reboot_evidence_required, reboot_evidence_established,
-                       descendant_evidence_corrupted, process_tree_observation_incomplete
+                       descendant_evidence_corrupted, process_tree_observation_incomplete, restart_disposition
                 FROM software_update_operations
                 ORDER BY updated_at_ms DESC, operation_instance_id DESC
                 LIMIT @limit;
@@ -3488,7 +3534,8 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
             BootId: bootId,
             RecoveryTimestampUtc: recoveryTsUtc,
             RebootEvidenceRequired: rebootReq,
-            RebootEvidenceEstablished: rebootEst);
+            RebootEvidenceEstablished: rebootEst,
+            RestartDisposition: ReadRestartDisposition(reader, 29, restartRequired, exitCode));
     }
 
     private static (IReadOnlyList<TrackedUpdateProcessIdentity> Valid, bool Corrupted) ParsePersistedDescendants(string? rawDescJson)

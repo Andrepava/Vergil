@@ -917,6 +917,7 @@ export interface WinGetSelectedPackageRequest {
 }
 
 export interface SecurityOperationProgress {
+  batchSummary?: Record<string, string> | null;
   isRunning: boolean;
   activeKind?: SecurityOperationKind | null;
   activeLabel?: string | null;
@@ -928,6 +929,7 @@ export interface SecurityOperationProgress {
 }
 
 export interface SecurityOperationResult {
+  restartDisposition?: 'None' | 'Deferred' | 'Initiated' | 'Prerequisite';
   id: number;
   operationKind: SecurityOperationKind;
   targetId: string;
@@ -949,7 +951,13 @@ export interface SecurityOperationResult {
   reconciliationState?: string | null;
 }
 
+export type UpdateRecoveryReason = 'InstallerActive' | 'InspectionUnavailable' | 'RebootRequired'
+  | 'BacklogUnavailable' | 'BatchRunning' | 'NativeUnavailable' | 'PersistenceFailed';
+
 export interface DurableSoftwareUpdateOperationRecord {
+  recoveryReason?: UpdateRecoveryReason | null;
+  processTreeObservationIncomplete?: boolean;
+  descendantEvidenceCorrupted?: boolean;
   operationInstanceId: string;
   batchId: string;
   packageId: string;
@@ -981,6 +989,8 @@ export interface SoftwareUpdateReconcileResponse {
 }
 
 export interface InterruptedUpdateRecoveryResponse {
+  recoveryReason?: UpdateRecoveryReason | null;
+  auditWriteFailed?: boolean;
   cleared: boolean;
   cancelledByUser: boolean;
   operationInstanceId: string;

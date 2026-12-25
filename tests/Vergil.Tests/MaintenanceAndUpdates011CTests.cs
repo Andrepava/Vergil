@@ -1293,7 +1293,7 @@ public sealed class MaintenanceAndUpdates011CTests
             // Migrate through both the recovery and maintenance-metric schemas.
             using var store = new SqlitePersistenceStore(dbPath);
             Assert.True(store.IsHealthy, store.LastError);
-            Assert.Equal(8, store.GetStorageStatistics().SchemaVersion);
+            Assert.Equal(9, store.GetStorageStatistics().SchemaVersion);
             Assert.Equal(1, store.QueryActivityEvents(new ActivityLogQuery(Keyword: "Legacy V6 Event", Range: "24h")).TotalCount);
 
             // Persist an old UNRESOLVED update safety record AND an old RESOLVED update record.

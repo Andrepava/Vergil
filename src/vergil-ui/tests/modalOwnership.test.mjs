@@ -9,9 +9,14 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
-test('mounted Settings and Quick Jump retain exclusive keyboard ownership in English and Italian', async () => {
+test('mounted Settings and Quick Jump retain exclusive keyboard ownership in English and Italian',
+  () => runFixture('modalOwnership'));
+test('WinGet recovery controls follow backend eligibility in English and Italian',
+  () => runFixture('winGetRecovery'));
+
+async function runFixture(name) {
   const bundle = await build({
-    entryPoints: [fileURLToPath(new URL('./fixtures/modalOwnership.jsx', import.meta.url))],
+    entryPoints: [fileURLToPath(new URL(`./fixtures/${name}.jsx`, import.meta.url))],
     bundle: true, write: false, jsx: 'automatic', define: { 'process.env.NODE_ENV': '"production"' }
   });
   const base = resolve(tmpdir());
@@ -49,4 +54,4 @@ test('mounted Settings and Quick Jump retain exclusive keyboard ownership in Eng
     }
     if (dirname(dir) === base) rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }
-});
+}

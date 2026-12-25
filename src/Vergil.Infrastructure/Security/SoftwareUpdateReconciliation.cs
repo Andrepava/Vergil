@@ -819,20 +819,19 @@ internal sealed class WinGetCommandPackageVersionProvider : IWinGetPackageVersio
             ["list", "--id", packageId.Trim(), "--exact", "--source", source.Trim(), "--disable-interactivity"],
             TimeSpan.FromSeconds(30));
 
-        if (!output.Started || output.TimedOut || output.CommunicationFailed || !string.IsNullOrWhiteSpace(output.LaunchError))
+        if (!output.Started || output.ExitCode != 0 || output.TimedOut || output.CommunicationFailed
+            || output.LaunchUncertain || output.OutputObservationFailed || output.ProcessTreeObservationIncomplete
+            || output.HasUnverifiableDescendant || output.ActiveDescendants is { Count: > 0 }
+            || !string.IsNullOrWhiteSpace(output.LaunchError))
         {
             return new InstalledPackageVersionObservation(
                 false,
                 false,
                 null,
-                output.LaunchError ?? "WinGet version query did not complete cleanly.");
+                output.LaunchError ?? $"WinGet version query did not complete cleanly (exit code 0x{output.ExitCode:X8}).");
         }
 
-        string combined = string.IsNullOrWhiteSpace(output.StdErr)
-            ? output.StdOut
-            : output.StdOut + "\n" + output.StdErr;
-
-        ParsedInstalledPackageQuery parsed = WinGetOutputParser.ParseInstalledPackageList(combined, packageId, source);
+        ParsedInstalledPackageQuery parsed = WinGetOutputParser.ParseInstalledPackageList(output.StdOut, packageId, source);
         if (!parsed.HeaderRecognized)
         {
             return new InstalledPackageVersionObservation(

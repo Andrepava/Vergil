@@ -130,7 +130,14 @@ public sealed record DurableSoftwareUpdateOperationRecord(
     bool RebootEvidenceRequired = false,
     bool RebootEvidenceEstablished = false,
     bool RecoveryEligible = false,
-    string? RecoveryBlockedReason = null);
+    string? RecoveryBlockedReason = null,
+    UpdateRecoveryReason? RecoveryReason = null,
+    WindowsRestartDisposition RestartDisposition = WindowsRestartDisposition.None);
+
+public enum UpdateRecoveryReason
+{
+    InstallerActive, InspectionUnavailable, RebootRequired, BacklogUnavailable, BatchRunning, NativeUnavailable, PersistenceFailed
+}
 
 public sealed record SoftwareUpdateReconcileResponse(
     bool Attempted,
@@ -145,7 +152,9 @@ public sealed record InterruptedUpdateRecoveryResponse(
     string? PackageId,
     bool RebootEvidenceRequired,
     bool RebootEvidenceEstablished,
-    string Message);
+    string Message,
+    UpdateRecoveryReason? RecoveryReason = null,
+    bool AuditWriteFailed = false);
 
 public static class SecurityActionIds
 {
@@ -209,7 +218,8 @@ public sealed record SecurityOperationProgress(
     int TotalCount,
     int? ProgressPercent,
     string? StatusMessage,
-    DateTimeOffset? StartedAtUtc);
+    DateTimeOffset? StartedAtUtc,
+    IReadOnlyDictionary<string, string>? BatchSummary = null);
 
 public sealed record SecurityOperationResult(
     long Id,
@@ -230,7 +240,11 @@ public sealed record SecurityOperationResult(
     string Summary,
     IReadOnlyList<string> Details,
     string? RawOutputExcerpt = null,
-    SoftwareUpdateReconciliationState? ReconciliationState = null);
+    SoftwareUpdateReconciliationState? ReconciliationState = null)
+{
+    public WindowsRestartDisposition RestartDisposition { get; init; } =
+        RestartRequired ? WinGetOutputParser.RestartFromExitCode(ExitCode) : WindowsRestartDisposition.None;
+}
 
 public sealed record DefenderActionAvailability(
     bool CanUpdateSignatures,

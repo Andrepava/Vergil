@@ -19,11 +19,21 @@ public sealed record ParsedInstalledPackageQuery(
     bool IsAmbiguous,
     string? AmbiguityReason = null);
 
+public enum WindowsRestartDisposition { None, Deferred, Prerequisite, Initiated }
+
 public sealed record ClassifiedWinGetInstallOutcome(
     SecurityOperationStatus Status,
-    bool RestartRequired,
+    WindowsRestartDisposition Restart,
     string Summary,
-    IReadOnlyList<string> Details);
+    IReadOnlyList<string> Details,
+    bool InstallerBusy = false)
+{
+    public bool RestartRequired => Restart != WindowsRestartDisposition.None;
+
+    // Applies only after verified termination and a durable terminal transition.
+    public bool AllowsNextPackage => !InstallerBusy &&
+        Restart is WindowsRestartDisposition.None or WindowsRestartDisposition.Deferred;
+}
 
 /// <summary>
 /// Locale-aware, conservative parser and exit-code classifier for Windows Package Manager (winget.exe)
@@ -324,6 +334,14 @@ public static partial class WinGetOutputParser
             null);
     }
 
+    public static WindowsRestartDisposition RestartFromExitCode(int? exitCode) => exitCode switch
+    {
+        ExitRebootInitiated or ExitMsiRebootInitiated => WindowsRestartDisposition.Initiated,
+        ExitRebootRequiredForInstall => WindowsRestartDisposition.Prerequisite,
+        ExitRebootRequiredToFinish or ExitMsiRebootRequired => WindowsRestartDisposition.Deferred,
+        _ => WindowsRestartDisposition.None
+    };
+
     public static ClassifiedWinGetInstallOutcome ClassifyWinGetUpgradeResult(
         string packageId,
         string targetVersion,
@@ -334,9 +352,23 @@ public static partial class WinGetOutputParser
         string text = CleanTerminalOutput(Combine(rawStdOut, rawStdErr));
         string lower = text.ToLowerInvariant();
 
-        if (exitCode == ExitRebootRequiredForInstall)
+        // Microsoft winget-cli returnCodes.md and Windows Installer error-codes:
+        // 1641 has initiated a restart, whereas 3010 allows a manual restart later.
+        var restart = RestartFromExitCode(exitCode);
+        string[] statements = lower.Replace('’', '\'').Split(['\n', '.'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (restart == WindowsRestartDisposition.Initiated
+            || (exitCode == 0 && statements.Any(line => line is "your pc will restart to finish installation"
+                or "windows restart initiated" or "riavvio di windows avviato")))
         {
-            return new(SecurityOperationStatus.Failed, true, $"{packageId} requires a restart before installation can proceed.",
+            return new(SecurityOperationStatus.RestartRequired, WindowsRestartDisposition.Initiated,
+                $"{packageId} initiated a Windows restart.", ["Further installations have been stopped."]);
+        }
+
+        if (restart == WindowsRestartDisposition.Prerequisite
+            || (exitCode == 0 && statements.Any(line => line is "restart your pc then try again"
+                or "restart windows before installation" or "riavviare windows prima dell'installazione")))
+        {
+            return new(SecurityOperationStatus.Failed, WindowsRestartDisposition.Prerequisite, $"{packageId} requires a restart before installation can proceed.",
                 ["Restart Windows manually before retrying this update."]);
         }
 
@@ -349,14 +381,14 @@ public static partial class WinGetOutputParser
         };
         if (failure is not null)
         {
-            return new(SecurityOperationStatus.Failed, false, $"{packageId}: {failure}", [$"WinGet exit code: 0x{exitCode:X8}"]);
+            return new(SecurityOperationStatus.Failed, WindowsRestartDisposition.None, $"{packageId}: {failure}", [$"WinGet exit code: 0x{exitCode:X8}"]);
         }
 
-        if (exitCode is ExitRebootInitiated or ExitRebootRequiredToFinish or ExitMsiRebootRequired or ExitMsiRebootInitiated)
+        if (restart == WindowsRestartDisposition.Deferred)
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.RestartRequired,
-                RestartRequired: true,
+                Restart: WindowsRestartDisposition.Deferred,
                 Summary: $"{packageId} ({targetVersion}) requires a restart to finish installation.",
                 Details: ["Restart Windows manually when convenient (VERGIL never restarts automatically)."]);
         }
@@ -365,7 +397,7 @@ public static partial class WinGetOutputParser
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Skipped,
-                RestartRequired: false,
+                Restart: WindowsRestartDisposition.None,
                 Summary: $"{packageId} has no applicable upgrade (already up to date or superseded).",
                 Details: [$"WinGet exit code: 0x{unchecked((uint)exitCode):X8}"]);
         }
@@ -374,7 +406,7 @@ public static partial class WinGetOutputParser
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Skipped,
-                RestartRequired: false,
+                Restart: WindowsRestartDisposition.None,
                 Summary: $"{packageId} was skipped because it is pinned by WinGet policy.",
                 Details: ["VERGIL strictly respects WinGet package pins and never forces pinned upgrades."]);
         }
@@ -383,7 +415,7 @@ public static partial class WinGetOutputParser
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Skipped,
-                RestartRequired: false,
+                Restart: WindowsRestartDisposition.None,
                 Summary: $"Upgrade of {packageId} was cancelled by the user or installer prompt.",
                 Details: [$"Exit code: {exitCode}"]);
         }
@@ -392,25 +424,27 @@ public static partial class WinGetOutputParser
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Failed,
-                RestartRequired: false,
+                Restart: WindowsRestartDisposition.None,
                 Summary: $"Unable to upgrade {packageId} because the application is currently in use.",
                 Details: ["Close the running application manually and retry the update."]);
         }
 
-        if (exitCode is ExitInstallInProgress or 1618)
+        if (exitCode is ExitInstallInProgress or 1618
+            || (exitCode == 0 && statements.Any(line => line is "another installation is already in progress"
+                or "è già in corso un'altra installazione")))
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Failed,
-                RestartRequired: false,
+                Restart: WindowsRestartDisposition.None,
                 Summary: $"Unable to upgrade {packageId} because another Windows installation is currently in progress.",
-                Details: ["Wait for the other installer to finish, then retry."]);
+                Details: ["Wait for the other installer to finish, then retry."], InstallerBusy: true);
         }
 
         if (exitCode == ExitSourceAgreementsNotAccepted)
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Failed,
-                RestartRequired: false,
+                Restart: WindowsRestartDisposition.None,
                 Summary: $"WinGet source agreements have not been accepted for {packageId}.",
                 Details: ["VERGIL never accepts license or source agreements automatically. Accept source agreements interactively in WinGet first."]);
         }
@@ -419,24 +453,24 @@ public static partial class WinGetOutputParser
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Failed,
-                RestartRequired: false,
+                Restart: WindowsRestartDisposition.None,
                 Summary: $"WinGet reported an unsuccessful upgrade of {packageId} (exit code 0x{unchecked((uint)exitCode):X8}).",
                 Details: [string.IsNullOrWhiteSpace(text) ? $"WinGet exited with code {exitCode}." : Truncate(text, 400)]);
         }
 
         // Exit code == 0: conservatively verify positive installation confirmation across locales.
-        bool explicitRestartMention =
-            lower.Contains("reboot", StringComparison.Ordinal)
-            || lower.Contains("restart", StringComparison.Ordinal)
-            || lower.Contains("riavvi", StringComparison.Ordinal);
-
-        bool explicitInstalled =
-            lower.Contains("successfully installed", StringComparison.Ordinal)
-            || lower.Contains("installazione riuscita", StringComparison.Ordinal)
-            || lower.Contains("installato correttamente", StringComparison.Ordinal)
-            || lower.Contains("erfolgreich installiert", StringComparison.Ordinal)
-            || lower.Contains("installé avec succès", StringComparison.Ordinal)
-            || lower.Contains("instalado correctamente", StringComparison.Ordinal);
+        // Match affirmative system instructions as whole statements. Application
+        // restarts, negations and unspecified restart mentions are insufficient.
+        bool explicitRestartMention = statements.Any(line => line is
+            "restart your pc to finish installation" or "restart windows to finish installation"
+            or "a windows restart is required" or "a system reboot is required"
+            or "you must restart your computer to complete the installation"
+            or "restart your computer to complete the installation" or "windows restart required"
+            or "riavviare il pc per completare l'installazione" or "riavviare windows per completare l'installazione"
+            or "è necessario riavviare windows");
+        bool explicitInstalled = statements.Any(line => line is
+            "successfully installed" or "installazione riuscita" or "installato correttamente"
+            or "installazione completata" or "erfolgreich installiert" or "installé avec succès" or "instalado correctamente");
 
         bool explicitAlreadyInstalled =
             lower.Contains("no available upgrade found", StringComparison.Ordinal)
@@ -448,7 +482,7 @@ public static partial class WinGetOutputParser
         {
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Skipped,
-                RestartRequired: false,
+                Restart: WindowsRestartDisposition.None,
                 Summary: $"{packageId} is already at version {targetVersion} or has no available upgrade.",
                 Details: ["No installation was required."]);
         }
@@ -457,9 +491,9 @@ public static partial class WinGetOutputParser
         {
             return new ClassifiedWinGetInstallOutcome(
                 explicitRestartMention ? SecurityOperationStatus.RestartRequired : SecurityOperationStatus.Completed,
-                RestartRequired: explicitRestartMention,
+                Restart: explicitRestartMention ? WindowsRestartDisposition.Deferred : WindowsRestartDisposition.None,
                 Summary: explicitRestartMention
-                    ? $"{packageId} ({targetVersion}) installed successfully; a manual restart is recommended."
+                    ? $"{packageId} ({targetVersion}) requires a Windows restart to finish installation."
                     : $"{packageId} ({targetVersion}) installed successfully.",
                 Details: [explicitRestartMention ? "Restart Windows manually when ready." : "Verified WinGet installation confirmation."]);
         }
@@ -467,7 +501,7 @@ public static partial class WinGetOutputParser
         // Conservative: exit code 0 with unrecognized localized output -> Inconclusive (never falsely Completed!)
         return new ClassifiedWinGetInstallOutcome(
             SecurityOperationStatus.Inconclusive,
-            RestartRequired: false,
+            Restart: WindowsRestartDisposition.None,
             Summary: $"WinGet exited with code 0 for {packageId}, but localized output did not conclusively confirm installation.",
             Details: ["Refresh available updates and inspect the captured WinGet output excerpt to verify the installed version."]);
     }

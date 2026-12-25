@@ -8,6 +8,7 @@ using Vergil.Core.Security;
 using Vergil.Desktop.Services;
 using Vergil.Elevated;
 using Vergil.Infrastructure;
+using Vergil.Infrastructure.Notifications;
 using Vergil.Infrastructure.Persistence;
 using Vergil.Infrastructure.Security;
 using Xunit;
@@ -292,6 +293,292 @@ public sealed class SecurityAndUpdatesTests
     [InlineData(1u, WinGetSignatureValidationStatus.InvalidOrUntrusted)]
     public void CachedTrustCodes(uint code, WinGetSignatureValidationStatus expected)
         => Assert.Equal(expected, WindowsAuthenticodeSignatureVerifier.ClassifyCachedTrust(code));
+
+    [Theory]
+    [InlineData("No restart required.")]
+    [InlineData("Restart the application.")]
+    [InlineData("Nessun riavvio richiesto.")]
+    [InlineData("Riavviare l'applicazione.")]
+    [InlineData("You may need to reboot.")]
+    [InlineData("Restart required.")]
+    public void WinGet015D_AmbiguousOrNegativeRestartIsNotWindowsEvidence(string statement)
+    {
+        var result = WinGetOutputParser.ClassifyWinGetUpgradeResult("Test.App", "2", 0,
+            "Successfully installed. " + statement, null);
+        Assert.Equal(SecurityOperationStatus.Completed, result.Status);
+        Assert.Equal(WindowsRestartDisposition.None, result.Restart);
+        Assert.Equal(SecurityOperationStatus.Inconclusive,
+            WinGetOutputParser.ClassifyWinGetUpgradeResult("Test.App", "2", 0, statement, null).Status);
+    }
+
+    [Theory]
+    [InlineData("Restart your PC to finish installation.", WindowsRestartDisposition.Deferred)]
+    [InlineData("È necessario riavviare Windows.", WindowsRestartDisposition.Deferred)]
+    [InlineData("Your PC will restart to finish installation.", WindowsRestartDisposition.Initiated)]
+    [InlineData("Restart your PC then try again.", WindowsRestartDisposition.Prerequisite)]
+    public void WinGet015D_ExplicitWindowsInstructions(string statement, WindowsRestartDisposition disposition)
+    {
+        var result = WinGetOutputParser.ClassifyWinGetUpgradeResult("Test.App", "2", 0,
+            "Successfully installed. " + statement, null);
+        Assert.Equal(disposition, result.Restart);
+        Assert.Equal(disposition == WindowsRestartDisposition.Deferred, result.AllowsNextPackage);
+    }
+
+    private static Task<SecurityAndUpdatesStateSnapshot> Run015DBatch(
+        FakeSecurityCommandRunner runner, params CommandExecutionOutput[] commands) =>
+        Run015DBatch(runner, null, commands);
+
+    private static async Task<SecurityAndUpdatesStateSnapshot> Run015DBatch(
+        FakeSecurityCommandRunner runner, IPersistenceStore? store, params CommandExecutionOutput[] commands)
+    {
+        var packages = commands.Select((command, i) =>
+        {
+            string id = $"Test.App{i}";
+            runner.InstallResultsByPackageId[id] = command;
+            return new WinGetSelectedPackageRequest(id, "winget", "2.0");
+        }).ToArray();
+        runner.WinGetUpgradeListOutput =
+            "Name             Id                    Version  Available  Source\n" +
+            "-----------------------------------------------------------------\n" +
+            string.Concat(packages.Select(pkg => $"Fixture          {pkg.PackageId,-22}1.0      2.0        winget\n"));
+        var notifications = new NotificationService();
+        using var service = new SecurityUpdateService(
+            new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active)),
+            new FakeSecurityElevatedClient(), persistenceStore: store, commandRunner: runner, notificationService: notifications);
+        Assert.True(service.DiscoverWinGetUpdates().Succeeded);
+        Assert.True(service.StartWinGetUpdates(packages, confirmed: true).Started);
+        await WaitForSecurityIdleAsync(service);
+        var state = service.GetStateSnapshot();
+        var summary = Assert.Single(notifications.GetSnapshot().Items);
+        Assert.Equal("notif.winget.summary", summary.MessageKey);
+        Assert.Equal(state.Progress.BatchSummary, summary.Parameters);
+        Assert.Equal(state.Progress.StatusMessage, summary.Message);
+        return state;
+    }
+
+    private static CommandExecutionOutput Command(int code) => new(true, code, "Successfully installed", "");
+
+    [Theory]
+    [InlineData("Restart your PC to finish installation.", WindowsRestartDisposition.Deferred)]
+    [InlineData("Restart your PC then try again.", WindowsRestartDisposition.Prerequisite)]
+    [InlineData("Your PC will restart to finish installation.", WindowsRestartDisposition.Initiated)]
+    public async Task WinGet015DR1_TextDispositionSurvivesReopeningHistoryAndOperations(
+        string instruction, WindowsRestartDisposition expected)
+    {
+        var dir = Directory.CreateTempSubdirectory("vergil-restart-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, "fixture.db");
+            using (var store = new SqlitePersistenceStore(path))
+            {
+                var state = await Run015DBatch(new FakeSecurityCommandRunner(), store,
+                    Command(0) with { StdOut = "Successfully installed. " + instruction });
+                Assert.Equal(expected, Assert.Single(state.RecentResults).RestartDisposition);
+                await store.FlushAsync();
+            }
+
+            using var reopened = new SqlitePersistenceStore(path);
+            using var service = new SecurityUpdateService(
+                new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active)),
+                new FakeSecurityElevatedClient(), persistenceStore: reopened, commandRunner: new FakeSecurityCommandRunner());
+            var history = Assert.Single(service.GetStateSnapshot().RecentResults);
+            var durable = Assert.Single(reopened.QueryRecentSoftwareUpdateOperations());
+            Assert.Equal(0, history.ExitCode);
+            Assert.Equal(expected, history.RestartDisposition);
+            Assert.Equal(expected, durable.RestartDisposition);
+            Assert.Equal(history.Status, durable.TerminalStatus);
+            Assert.True(durable.IsResolved);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task WinGet015DR1_MigrationPreservesKnownCodesWithoutInferringFromLegacyText()
+    {
+        var dir = Directory.CreateTempSubdirectory("vergil-legacy-restart-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, "fixture.db");
+            using (var store = new SqlitePersistenceStore(path))
+            {
+                await Run015DBatch(new FakeSecurityCommandRunner(), store, Command(3010), Command(0));
+                await store.FlushAsync();
+            }
+            // Recreate v8 rows with the old broad text classifier's false positive.
+            using (var conn = new SqliteConnection($"Data Source={path};Pooling=False"))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    ALTER TABLE security_update_runs DROP COLUMN restart_disposition;
+                    ALTER TABLE software_update_operations DROP COLUMN restart_disposition;
+                    DELETE FROM schema_migrations WHERE version = 9;
+                    UPDATE security_update_runs SET restart_required = 1, status = 'RestartRequired',
+                        raw_output_excerpt = 'Successfully installed. No restart required.' WHERE exit_code = 0;
+                    UPDATE software_update_operations SET restart_required = 1 WHERE exit_code = 0;
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+            using var migrated = new SqlitePersistenceStore(path);
+            Assert.Equal(9, migrated.GetStorageStatistics().SchemaVersion);
+            var rows = migrated.QueryRecentSecurityUpdateResults();
+            var operations = migrated.QueryRecentSoftwareUpdateOperations();
+            Assert.Equal(WindowsRestartDisposition.None, rows.Single(r => r.ExitCode == 0).RestartDisposition);
+            Assert.Equal(WindowsRestartDisposition.None, operations.Single(r => r.ExitCode == 0).RestartDisposition);
+            Assert.Equal(WindowsRestartDisposition.Deferred, rows.Single(r => r.ExitCode == 3010).RestartDisposition);
+            Assert.Equal(WindowsRestartDisposition.Deferred, operations.Single(r => r.ExitCode == 3010).RestartDisposition);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(1, "intentPersistence", 0)]
+    [InlineData(2, "dispatchPersistence", 0)]
+    [InlineData(4, "intentPersistence", 1)]
+    [InlineData(5, "dispatchPersistence", 1)]
+    [InlineData(6, "terminalPersistence", 1)]
+    public async Task WinGet015DR1_FailedPersistenceCountsEachPackageOnce(
+        int failedWrite, string reason, int priorSuccesses)
+    {
+        var dir = Directory.CreateTempSubdirectory("vergil-dispatch-");
+        try
+        {
+            int writes = 0;
+            const string diagnostic = "Injected durable write failure";
+            using var store = new SqlitePersistenceStore(Path.Combine(dir.FullName, "fixture.db"), 7, 90, 16, 64, 32,
+                beforeOperationHook: op =>
+                {
+                    if (op == "write:softwareUpdate" && Interlocked.Increment(ref writes) == failedWrite)
+                        throw new IOException(diagnostic);
+                });
+            var runner = new FakeSecurityCommandRunner();
+            var state = await Run015DBatch(runner, store, Command(3010), Command(0), Command(0));
+            bool terminal = reason == "terminalPersistence";
+            var summary = state.Progress.BatchSummary!;
+            Assert.Equal("1", summary["halted"]);
+            Assert.Equal(reason, summary["stopReason"]);
+            Assert.Equal($"Test.App{priorSuccesses}", summary["stopPackage"]);
+            Assert.Equal(priorSuccesses == 0 ? "" : "Test.App0", summary["deferred"]);
+            Assert.Equal(priorSuccesses.ToString(), summary["verified"]);
+            Assert.Equal(terminal ? "0" : "1", summary["failed"]);
+            Assert.Equal(terminal ? "1" : "0", summary["pending"]);
+            Assert.Equal(priorSuccesses == 0 ? "Test.App1, Test.App2" : "Test.App2", summary["withheld"]);
+            Assert.Equal((2 - priorSuccesses).ToString(), summary["withheldCount"]);
+            string[] counts = ["verified", "failed", "skipped", "inconclusive", "pending", "withheldCount"];
+            Assert.Equal(state.Progress.TotalCount, counts.Sum(key => int.Parse(summary[key])));
+            Assert.Equal(priorSuccesses + (terminal ? 1 : 0),
+                runner.Invocations.Count(c => c.Args[0] == "upgrade" && c.Args.Contains("--id")));
+            Assert.Contains(diagnostic, state.RecentResults[0].Summary);
+            if (terminal)
+                Assert.Single(state.UnresolvedWinGetOperations!);
+            else
+            {
+                Assert.Contains(diagnostic, state.Progress.StatusMessage);
+                Assert.Equal(priorSuccesses + 1, state.Progress.CompletedCount);
+                Assert.Equal(SoftwareUpdateReconciliationState.ConfirmedLaunchFailure, state.RecentResults[0].ReconciliationState);
+                Assert.DoesNotContain(runner.Invocations, c => c.Args.Contains(summary["stopPackage"]));
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task WinGet015D_SequentialSuccessAndMultipleDeferralsPublishOneSummary()
+    {
+        var runner = new FakeSecurityCommandRunner();
+        var state = await Run015DBatch(runner, Command(0), Command(3010), Command(0),
+            Command(WinGetOutputParser.ExitRebootRequiredToFinish), Command(0));
+        Assert.Equal(5, state.RecentResults.Count);
+        Assert.Equal(["upgrade", "list", "upgrade", "list", "upgrade", "list", "upgrade", "list", "upgrade", "list"],
+            runner.Invocations.Where(call => call.Args.Contains("--id")).Select(call => call.Args[0]));
+        Assert.All(state.RecentResults, result => Assert.Equal("2.0", result.InstalledVersionAfter));
+        Assert.Equal("5", state.Progress.BatchSummary!["verified"]);
+        Assert.Equal("Test.App1, Test.App3", state.Progress.BatchSummary["deferred"]);
+        Assert.Equal("0", state.Progress.BatchSummary["withheldCount"]);
+        Assert.Equal(100, state.Progress.ProgressPercent);
+    }
+
+    [Theory]
+    [InlineData(1641, "initiated")]
+    [InlineData(WinGetOutputParser.ExitRebootInitiated, "initiated")]
+    [InlineData(WinGetOutputParser.ExitRebootRequiredForInstall, "prerequisite")]
+    [InlineData(WinGetOutputParser.ExitInstallInProgress, "busy")]
+    [InlineData(1618, "busy")]
+    public async Task WinGet015D_StopConditionsRetainPriorDeferral(int exitCode, string reason)
+    {
+        var runner = new FakeSecurityCommandRunner();
+        var state = await Run015DBatch(runner, Command(3010), Command(exitCode), Command(0), Command(0));
+        Assert.Equal(["Test.App0", "Test.App1"], runner.Invocations
+            .Where(c => c.Args[0] == "upgrade" && c.Args.Contains("--id")).Select(c => c.Args[2]));
+        var summary = state.Progress.BatchSummary!;
+        Assert.Equal("Test.App0", summary["deferred"]);
+        Assert.Equal("Test.App1", summary[reason]);
+        Assert.Equal("Test.App2, Test.App3", summary["withheld"]);
+        Assert.Equal("2", summary["withheldCount"]);
+        Assert.Equal("1", summary["verified"]);
+        Assert.Equal("1", summary[reason == "initiated" ? "inconclusive" : "failed"]);
+        Assert.Empty(state.UnresolvedWinGetOperations!);
+    }
+
+    [Theory]
+    [InlineData(3010, "")]
+    [InlineData(1641, "Test.App0")]
+    public async Task WinGet015D_UnresolvedRestartNeverVerifiesOrDefers(int code, string initiated)
+    {
+        var runner = new FakeSecurityCommandRunner();
+        var state = await Run015DBatch(runner, Command(code) with
+        {
+            ActiveDescendants = [new TrackedUpdateProcessIdentity(101, 500, "fixture.exe")]
+        }, Command(0));
+        Assert.Single(state.UnresolvedWinGetOperations!);
+        Assert.Equal(SecurityOperationStatus.PendingReconciliation, Assert.Single(state.RecentResults).Status);
+        Assert.Equal(initiated, state.Progress.BatchSummary!["initiated"]);
+        Assert.Equal("", state.Progress.BatchSummary["deferred"]);
+        Assert.Equal("0", state.Progress.BatchSummary["verified"]);
+        Assert.Equal("Test.App1", state.Progress.BatchSummary["withheld"]);
+        Assert.Single(runner.Invocations, c => c.Args.Contains("--id"));
+    }
+
+    [Fact]
+    public async Task WinGet015D_PendingOverridesSuccessAndStopsWithoutProbing()
+    {
+        var runner = new FakeSecurityCommandRunner();
+        var state = await Run015DBatch(runner, Command(3010), Command(1603), Command(1602),
+            Command(0) with { ProcessTreeObservationIncomplete = true }, Command(0));
+        Assert.Single(state.UnresolvedWinGetOperations!);
+        Assert.Equal(SecurityOperationStatus.PendingReconciliation, state.RecentResults[0].Status);
+        Assert.DoesNotContain(runner.Invocations, c => c.Args.Contains("Test.App4")
+            || (c.Args[0] == "list" && c.Args.Contains("Test.App3")));
+        var summary = state.Progress.BatchSummary!;
+        foreach (string key in new[] { "verified", "skipped", "failed", "pending", "withheldCount" })
+            Assert.Equal("1", summary[key]);
+        Assert.Equal("Test.App0", summary["deferred"]);
+        Assert.Equal("Test.App4", summary["withheld"]);
+    }
+
+    [Theory]
+    [InlineData(0, 1, "2.0", null)]
+    [InlineData(3010, 1, "2.0", null)]
+    [InlineData(3010, 0, "1.0", "1.0")]
+    [InlineData(3010, 0, "", null)]
+    [InlineData(0, 0, "", null)]
+    [InlineData(0, 0, "1.0", "1.0")]
+    public async Task WinGet015D_UnverifiedTargetIsNotSuccessOrAnActiveInstaller(
+        int code, int queryExit, string reported, string? observed)
+    {
+        var runner = new FakeSecurityCommandRunner { QueryExit = queryExit, QueryVersion = reported };
+        var state = await Run015DBatch(runner, Command(code), Command(0));
+        Assert.Equal(2, state.RecentResults.Count);
+        Assert.All(state.RecentResults, result =>
+        {
+            Assert.Equal(SecurityOperationStatus.Inconclusive, result.Status);
+            Assert.Equal(observed, result.InstalledVersionAfter);
+        });
+        Assert.Empty(state.UnresolvedWinGetOperations!);
+        Assert.Equal("0", state.Progress.BatchSummary!["verified"]);
+        Assert.Equal("2", state.Progress.BatchSummary["inconclusive"]);
+        Assert.Equal(code == 3010 ? "Test.App0" : "", state.Progress.BatchSummary["deferred"]);
+    }
 
     // 3. Simulated Sequential WinGet Updates, Exact Flags & No Elevation
     // -------------------------------------------------------------------------
@@ -734,6 +1021,8 @@ public sealed class SecurityAndUpdatesTests
     private sealed class FakeSecurityCommandRunner : ISecurityCommandRunner
     {
         public List<(string Exe, string[] Args)> Invocations { get; } = new();
+        public int QueryExit { get; init; }
+        public string? QueryVersion { get; init; }
         public string? WinGetPath { get; set; } = @"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\winget.exe";
         public string WinGetUpgradeListOutput { get; set; } = "No applicable upgrade found.";
         public CommandExecutionOutput NextPowerShellOutput { get; set; } = new(true, 0, string.Empty, string.Empty);
@@ -774,11 +1063,12 @@ public sealed class SecurityAndUpdatesTests
                 string pkgId = arr[2];
                 string ver = InstalledVersionByPackageId.TryGetValue(pkgId, out string? v) ? v : "1.0.0";
                 string source = arr[Array.IndexOf(arr, "--source") + 1];
+                ver = QueryVersion ?? ver;
                 string listTable =
                     "Name             Id                    Version  Source\n" +
                     "------------------------------------------------------\n" +
                     $"FixtureApp       {pkgId,-20}  {ver,-7}  {source}\n";
-                return new CommandExecutionOutput(true, 0, listTable, string.Empty);
+                return new CommandExecutionOutput(true, QueryExit, listTable, string.Empty);
             }
 
             if (arr.Length >= 3 && arr[0] == "upgrade" && arr[1] == "--id")
@@ -788,7 +1078,7 @@ public sealed class SecurityAndUpdatesTests
                 string? targetVer = verIdx >= 0 && verIdx + 1 < arr.Length ? arr[verIdx + 1] : null;
                 if (InstallResultsByPackageId.TryGetValue(pkgId, out var res))
                 {
-                    if (res.Started && (res.ExitCode == 0 || res.ExitCode == 3010) && targetVer is not null)
+                    if (res.Started && (res.ExitCode is 0 or 3010 or WinGetOutputParser.ExitRebootRequiredToFinish) && targetVer is not null)
                     {
                         InstalledVersionByPackageId[pkgId] = targetVer;
                     }

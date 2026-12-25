@@ -872,6 +872,7 @@ internal sealed class WindowsSecurityCommandRunner : ISecurityCommandRunner
 public sealed class SecurityUpdateService : ISecurityUpdateService
 {
     private const int MaxStoredRecentResults = 50;
+    private const string RecoveryDataSource = "VERGIL Interrupted Update Recovery";
     private const int MaxRawOutputExcerptChars = 12_000;
     public static readonly TimeSpan DefaultWinGetOperationTimeout = TimeSpan.FromMinutes(15);
 
@@ -957,15 +958,23 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         lock (_stateLock)
         {
             bool batchActive = _progress.IsRunning || _activeUpdateInstanceIds.Count > 0;
-            IReadOnlyList<DurableSoftwareUpdateOperationRecord> unresolved = batchActive || _backlogReadError is not null
-                ? _unresolvedUpdateOperations
-                    .Select(r => r with
-                    {
-                        RecoveryEligible = false,
-                        RecoveryBlockedReason = _backlogReadError ?? "Interrupted update lock recovery is unavailable while a WinGet update batch is actively executing."
-                    })
-                    .ToList()
-                : _unresolvedUpdateOperations.ToList();
+            var unresolved = _unresolvedUpdateOperations.Select(record =>
+            {
+                // A snapshot can withhold recovery but cannot establish eligibility.
+                UpdateRecoveryReason? reason = _backlogReadError is not null ? UpdateRecoveryReason.BacklogUnavailable
+                    : batchActive ? UpdateRecoveryReason.BatchRunning
+                    : record.RecoveryEligible && _mutationAuthorizer is null ? UpdateRecoveryReason.NativeUnavailable
+                    : record.RecoveryReason;
+                return record with
+                {
+                    RecoveryEligible = record.RecoveryEligible && reason is null,
+                    RecoveryReason = reason,
+                    RecoveryBlockedReason = _backlogReadError ?? (batchActive
+                        ? "Interrupted update lock recovery is unavailable while a WinGet update batch is actively executing."
+                        : record.RecoveryBlockedReason),
+                    RebootEvidenceRequired = record.RebootEvidenceRequired || RequiresRecoveryReboot(record)
+                };
+            }).ToList();
 
             var defenderAvailability = SecurityUpdateValidator.EvaluateDefenderAvailability(_latestDefenderStatus);
             if (defenderAvailability.ElevatedFallbackAvailable && _mutationAuthorizer is null)
@@ -1314,7 +1323,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         bool RebootEvidenceEstablished,
         string? BlockedReason,
         string? BootSessionDetail,
-        IReadOnlyList<TrackedUpdateProcessIdentity> UpdatedDescendants);
+        IReadOnlyList<TrackedUpdateProcessIdentity> UpdatedDescendants,
+        UpdateRecoveryReason? Reason = null);
 
     /// <summary>
     /// Controlled, owner-approved recovery path for unresolved interrupted WinGet operations (Task 011C-R3).
@@ -1397,7 +1407,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             // Step 1: Fresh backend reconciliation strictly before eligibility evaluation and user authorization.
             var initial = ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
             if (initial.RemainingUnresolvedCount is null)
-                return new InterruptedUpdateRecoveryResponse(false, false, trimmedId, null, false, false, initial.Message);
+                return new InterruptedUpdateRecoveryResponse(false, false, trimmedId, null, false, false, initial.Message, RecoveryReason: UpdateRecoveryReason.BacklogUnavailable);
 
             DurableSoftwareUpdateOperationRecord? targetRecord;
             lock (_stateLock)
@@ -1441,7 +1451,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     PackageId: targetRecord.PackageId,
                     RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
                     RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
-                    Message: preCheck.BlockedReason ?? "Recovery is not currently eligible for this interrupted WinGet operation.");
+                    Message: preCheck.BlockedReason ?? "Recovery is not currently eligible for this interrupted WinGet operation.",
+                    RecoveryReason: preCheck.Reason);
             }
 
             // Step 2: Trusted native desktop confirmation outside WebView2 (fail-closed if unavailable or cancelled).
@@ -1454,7 +1465,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     PackageId: targetRecord.PackageId,
                     RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
                     RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
-                    Message: "Recovery rejected: trusted native desktop confirmation is unavailable in this host.");
+                    Message: "Recovery rejected: trusted native desktop confirmation is unavailable in this host.",
+                    RecoveryReason: UpdateRecoveryReason.NativeUnavailable);
             }
 
             bool nativeConfirmed;
@@ -1478,7 +1490,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     PackageId: targetRecord.PackageId,
                     RebootEvidenceRequired: preCheck.RebootEvidenceRequired,
                     RebootEvidenceEstablished: preCheck.RebootEvidenceEstablished,
-                    Message: $"Recovery rejected: native desktop confirmation failed ({ex.Message}).");
+                    Message: $"Recovery rejected: native desktop confirmation failed ({ex.Message}).",
+                    RecoveryReason: UpdateRecoveryReason.NativeUnavailable);
             }
 
             if (!nativeConfirmed)
@@ -1504,7 +1517,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 var refreshed = ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
                 if (refreshed.RemainingUnresolvedCount is null)
                     return new InterruptedUpdateRecoveryResponse(false, false, trimmedId, targetRecord.PackageId,
-                        preCheck.RebootEvidenceRequired, preCheck.RebootEvidenceEstablished, refreshed.Message);
+                        preCheck.RebootEvidenceRequired, preCheck.RebootEvidenceEstablished, refreshed.Message, RecoveryReason: UpdateRecoveryReason.BacklogUnavailable);
 
                 DurableSoftwareUpdateOperationRecord? latestRecord;
                 lock (_stateLock)
@@ -1548,7 +1561,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         PackageId: latestRecord.PackageId,
                         RebootEvidenceRequired: finalCheck.RebootEvidenceRequired,
                         RebootEvidenceEstablished: finalCheck.RebootEvidenceEstablished,
-                        Message: finalCheck.BlockedReason ?? "Recovery aborted because process or reboot eligibility changed before commit.");
+                        Message: finalCheck.BlockedReason ?? "Recovery aborted because process or reboot eligibility changed before commit.",
+                        RecoveryReason: finalCheck.Reason);
                 }
 
                 recoveryUtc = DateTimeOffset.UtcNow;
@@ -1597,7 +1611,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         PackageId: latestRecord.PackageId,
                         RebootEvidenceRequired: finalCheck.RebootEvidenceRequired,
                         RebootEvidenceEstablished: finalCheck.RebootEvidenceEstablished,
-                        Message: $"Recovery failed: unable to durably commit lock removal ({err}). The interrupted update lock remains active.");
+                        Message: $"Recovery failed: unable to durably commit lock removal ({err}). The interrupted update lock remains active.",
+                        RecoveryReason: UpdateRecoveryReason.PersistenceFailed);
                 }
 
                 lock (_stateLock)
@@ -1640,11 +1655,12 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 verTarget: recoveredRecord.TargetVersion,
                 verAfter: recoveredRecord.ObservedInstalledVersionAfter,
                 restartRequired: recoveredRecord.RestartRequired,
-                dataSource: "VERGIL Interrupted Update Recovery",
+                dataSource: RecoveryDataSource,
                 summary: summary,
                 details: details,
                 rawOutput: null,
-                reconciliationState: SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared);
+                reconciliationState: SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared)
+                with { RestartDisposition = recoveredRecord.RestartDisposition };
 
             PersistenceWriteResult activityWrite = RecordResultWithActivityStatus(
                 recoveryResult,
@@ -1670,7 +1686,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 PackageId: recoveredRecord.PackageId,
                 RebootEvidenceRequired: finalCheck.RebootEvidenceRequired,
                 RebootEvidenceEstablished: finalCheck.RebootEvidenceEstablished,
-                Message: responseMessage);
+                Message: responseMessage,
+                AuditWriteFailed: !activityWrite.Succeeded);
         }
     }
 
@@ -1695,6 +1712,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
     private static bool HasInterruptedObservation(DurableSoftwareUpdateOperationRecord record) =>
         record.ProcessTreeObservationIncomplete || record.ReconciliationState is
             SoftwareUpdateReconciliationState.Dispatching or SoftwareUpdateReconciliationState.Running;
+
+    private static bool RequiresRecoveryReboot(DurableSoftwareUpdateOperationRecord record) =>
+        !record.ProcessId.HasValue || !record.ProcessCreationTime100ns.HasValue
+        || record.DescendantEvidenceCorrupted || HasInterruptedObservation(record);
 
     private RecoveryEligibilityAssessment EvaluateRecoveryEligibility(
         DurableSoftwareUpdateOperationRecord record,
@@ -1779,11 +1800,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             }
         }
 
-        bool missingOrCorruptedEvidence =
-            !record.ProcessId.HasValue
-            || !record.ProcessCreationTime100ns.HasValue
-            || record.DescendantEvidenceCorrupted
-            || HasInterruptedObservation(record);
+        bool missingOrCorruptedEvidence = RequiresRecoveryReboot(record);
 
         if (activeProcessConfirmed)
         {
@@ -1793,7 +1810,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 RebootEvidenceEstablished: false,
                 BlockedReason: $"Recovery blocked: {string.Join(" ", liveIssues)} Wait for the installer to finish before clearing the lock.",
                 BootSessionDetail: null,
-                UpdatedDescendants: updatedDescendants);
+                UpdatedDescendants: updatedDescendants,
+                Reason: UpdateRecoveryReason.InstallerActive);
         }
 
         if (liveProcessUnverifiable)
@@ -1804,7 +1822,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 RebootEvidenceEstablished: false,
                 BlockedReason: $"Recovery blocked: {string.Join(" ", liveIssues)} Correlated live process state could not be verified.",
                 BootSessionDetail: null,
-                UpdatedDescendants: updatedDescendants);
+                UpdatedDescendants: updatedDescendants,
+                Reason: UpdateRecoveryReason.InspectionUnavailable);
         }
 
         if (!missingOrCorruptedEvidence)
@@ -1854,7 +1873,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 $"Recovery blocked: {string.Join("; ", missingReasons)}. Because missing or corrupted process history cannot prove installer absence, " +
                 $"a positively verified Windows reboot after the interrupted operation is required (an application restart alone is insufficient). {bootDetail}",
             BootSessionDetail: bootDetail,
-            UpdatedDescendants: updatedDescendants);
+            UpdatedDescendants: updatedDescendants,
+            Reason: UpdateRecoveryReason.RebootRequired);
     }
 
     private SoftwareUpdateReconcileResponse ReconcileSoftwareUpdatesInternal(bool allowPackageProbe)
@@ -2074,6 +2094,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         IsResolved = false,
                         Reason = $"Active WinGet or installer descendant process still running; updates remain blocked. {inspectionNote}",
                         RecoveryEligible = false,
+                        RecoveryReason = UpdateRecoveryReason.InstallerActive,
                         RecoveryBlockedReason = $"Recovery blocked: active WinGet or installer descendant process is still running. {inspectionNote}"
                     };
                     _ = TryCommitDurableUpdateTransition(stillRunning);
@@ -2098,6 +2119,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         RebootEvidenceRequired = elig.RebootEvidenceRequired,
                         RebootEvidenceEstablished = elig.RebootEvidenceEstablished,
                         RecoveryEligible = elig.Eligible,
+                        RecoveryReason = elig.Reason,
                         RecoveryBlockedReason = elig.BlockedReason
                     };
                     _ = TryCommitDurableUpdateTransition(unverifiable);
@@ -2158,6 +2180,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     RebootEvidenceRequired = false,
                     RebootEvidenceEstablished = false,
                     RecoveryEligible = true,
+                    RecoveryReason = null,
                     RecoveryBlockedReason = null
                 };
                 _ = TryCommitDurableUpdateTransition(preservedUncertainty);
@@ -2354,7 +2377,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         int completed = 0;
         var batchResults = new List<SecurityOperationResult>(total);
         string finalSummary = string.Empty;
-        bool batchHaltedIndeterminate = false;
+        bool halted = false;
+        var deferred = new List<string>();
+        string? prerequisite = null, initiated = null, busy = null;
+        string stopReason = string.Empty;
 
         try
         {
@@ -2432,7 +2458,9 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                                 reconciliationState: SoftwareUpdateReconciliationState.ConfirmedLaunchFailure);
                             RecordResult(blockedRes);
                             batchResults.Add(blockedRes);
-                            batchHaltedIndeterminate = true;
+                            completed++;
+                            halted = true;
+                            stopReason = "intentPersistence";
                             finalSummary = $"WinGet update batch stopped before dispatching {pkg.PackageId}: durable intent persistence failed ({err}).";
                             break;
                         }
@@ -2483,8 +2511,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                                 SoftwareUpdateReconciliationState.ConfirmedLaunchFailure);
                             RecordResult(blockedRes);
                             batchResults.Add(blockedRes);
-                            batchHaltedIndeterminate = true;
-                            finalSummary = $"WinGet update batch stopped before launching {pkg.PackageId}: {err}";
+                            completed++;
+                            halted = true;
+                            stopReason = "dispatchPersistence";
+                            finalSummary = $"WinGet update batch stopped before launching {pkg.PackageId}: dispatch boundary persistence failed ({err})";
                             break;
                         }
                     }
@@ -2608,8 +2638,9 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         PersistenceWriteResult commit = TryCommitDurableUpdateTransition(launchFailRecord);
                         if (!commit.Succeeded)
                         {
-                            batchHaltedIndeterminate = true;
+                            halted = true;
                             HandleTerminalPersistenceFailure(pkg, currentRecord, started, finished, sw.ElapsedMilliseconds, commit.Error, batchResults);
+                            stopReason = "terminalPersistence";
                             finalSummary = $"Stopped WinGet batch after durable persistence failure for {pkg.PackageId}; incompatible-operation protection retained.";
                             break;
                         }
@@ -2679,13 +2710,14 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                             reconciliationState: SoftwareUpdateReconciliationState.TimedOutPendingReconciliation);
                         RecordResult(pendingRes);
                         batchResults.Add(pendingRes);
-                        batchHaltedIndeterminate = true;
+                        halted = true;
+                        stopReason = "timeout";
                         finalSummary = $"Stopped WinGet batch at {pkg.PackageId} (TimedOutPendingReconciliation); {Math.Max(0, total - i - 1)} subsequent package(s) were not started.";
                         break;
                     }
 
                     // Branch 3: Uncertain dispatch, communication/observation failure, output drain failure, or durable Running persistence failure -> STOP BATCH IMMEDIATELY!
-                    if (output.LaunchUncertain || output.CommunicationFailed || output.OutputObservationFailed || runningPersistFailed)
+                    if (!output.Started || output.LaunchUncertain || output.CommunicationFailed || output.OutputObservationFailed || runningPersistFailed)
                     {
                         string reason = output.LaunchError
                             ?? output.ObservationFailureDetail
@@ -2725,8 +2757,11 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                             reconciliationState: SoftwareUpdateReconciliationState.CommunicationOrObservationFailed);
                         RecordResult(pendingRes);
                         batchResults.Add(pendingRes);
-                        batchHaltedIndeterminate = true;
-                        finalSummary = $"Stopped WinGet batch at {pkg.PackageId} (CommunicationOrObservationFailed); subsequent packages were not started.";
+                        halted = true;
+                        stopReason = runningPersistFailed ? "runningPersistence" : "observation";
+                        finalSummary = runningPersistFailed
+                            ? $"Failed to persist the running state for {pkg.PackageId} ({runningPersistError}). Protection retained."
+                            : $"Stopped WinGet batch at {pkg.PackageId} (CommunicationOrObservationFailed); subsequent packages were not started.";
                         break;
                     }
 
@@ -2735,6 +2770,13 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         || output.HasUnverifiableDescendant
                         || currentRecord.ProcessTreeObservationIncomplete)
                     {
+                        // Report explicit stop codes even when installer activity remains unresolved.
+                        // This never establishes termination, a deferral, or package success.
+                        if (output.ExitCode == WinGetOutputParser.ExitRebootRequiredForInstall) prerequisite = pkg.PackageId;
+                        if (output.ExitCode is WinGetOutputParser.ExitRebootInitiated or WinGetOutputParser.ExitMsiRebootInitiated)
+                            initiated = pkg.PackageId;
+                        if (output.ExitCode is WinGetOutputParser.ExitInstallInProgress or 1618) busy = pkg.PackageId;
+
                         string descSummary = output.ActiveDescendants is { Count: > 0 }
                             ? string.Join(", ", output.ActiveDescendants.Select(d => $"{d.ExecutableName ?? "installer"} (PID {d.ProcessId})"))
                             : (output.ObservationFailureDetail ?? "unverifiable or incomplete installer process-tree observation");
@@ -2779,34 +2821,38 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                             reconciliationState: SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation);
                         RecordResult(pendingRes);
                         batchResults.Add(pendingRes);
-                        batchHaltedIndeterminate = true;
+                        halted = true;
+                        stopReason = "descendants";
                         finalSummary = $"Stopped WinGet batch at {pkg.PackageId}: installer descendant completion is active or unverifiable.";
                         break;
                     }
 
                     // Branch 5: Confirmed terminal WinGet process exit with no active descendants.
                     // Obtain fresh package-version observation BEFORE reporting an installed version!
-                    ClassifiedWinGetInstallOutcome classified = !string.IsNullOrWhiteSpace(output.LaunchError)
-                        ? new ClassifiedWinGetInstallOutcome(
-                            SecurityOperationStatus.Failed,
-                            false,
-                            $"Failed to run WinGet for {pkg.PackageId}: {output.LaunchError}",
-                            [output.LaunchError])
-                        : WinGetOutputParser.ClassifyWinGetUpgradeResult(
-                            pkg.PackageId,
-                            pkg.AvailableVersion,
-                            output.ExitCode,
-                            output.StdOut,
-                            output.StdErr);
-
-                    InstalledPackageVersionObservation versionObs;
-                    try
+                    var classified = WinGetOutputParser.ClassifyWinGetUpgradeResult(
+                        pkg.PackageId, pkg.AvailableVersion, output.ExitCode, output.StdOut, output.StdErr);
+                    if (!string.IsNullOrWhiteSpace(output.LaunchError) && classified.AllowsNextPackage)
                     {
-                        versionObs = _packageVersionProvider.QueryInstalledVersion(winGetExe, pkg.PackageId, pkg.Source);
+                        classified = new(SecurityOperationStatus.Failed, WindowsRestartDisposition.None,
+                            $"Failed to run WinGet for {pkg.PackageId}: {output.LaunchError}", [output.LaunchError]);
                     }
-                    catch (Exception ex)
+                    if (classified.Restart == WindowsRestartDisposition.Deferred) deferred.Add(pkg.PackageId);
+                    if (classified.Restart == WindowsRestartDisposition.Prerequisite) prerequisite = pkg.PackageId;
+                    if (classified.Restart == WindowsRestartDisposition.Initiated) initiated = pkg.PackageId;
+                    if (classified.InstallerBusy) busy = pkg.PackageId;
+
+                    // Avoid even a read-only WinGet launch when a restart or competing install blocks dispatch.
+                    InstalledPackageVersionObservation versionObs = new(false, false, null);
+                    if (classified.AllowsNextPackage)
                     {
-                        versionObs = new InstalledPackageVersionObservation(false, false, null, ex.Message);
+                        try
+                        {
+                            versionObs = _packageVersionProvider.QueryInstalledVersion(winGetExe, pkg.PackageId, pkg.Source);
+                        }
+                        catch (Exception ex)
+                        {
+                            versionObs = new InstalledPackageVersionObservation(false, false, null, ex.Message);
+                        }
                     }
 
                     string? observedAfter = versionObs.QuerySucceeded && versionObs.PackageFound
@@ -2839,6 +2885,13 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                             finalDetails.Add($"WinGet reported installation success and fresh WinGet inspection observed installed version '{observedAfter}' (supporting evidence; VERGIL does not claim verification of every possible third-party installer side effect).");
                         }
                     }
+                    else if (classified.Status == SecurityOperationStatus.RestartRequired
+                        && !string.Equals(observedAfter, pkg.AvailableVersion, StringComparison.OrdinalIgnoreCase))
+                    {
+                        finalStatus = SecurityOperationStatus.Inconclusive;
+                        finalPkgSummary += $" Target version {pkg.AvailableVersion} is unverified. Check again after Windows restarts.";
+                        finalDetails.Add(versionObs.ErrorMessage ?? $"Observed installed version: {observedAfter ?? "unobserved"}.");
+                    }
                     else if (versionObs.QuerySucceeded && !string.IsNullOrWhiteSpace(observedAfter))
                     {
                         finalDetails.Add($"Fresh WinGet inspection observed installed version: {observedAfter}.");
@@ -2866,6 +2919,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         TerminalStatus = finalStatus,
                         ExitCode = output.ExitCode,
                         RestartRequired = classified.RestartRequired,
+                        RestartDisposition = classified.Restart,
                         TerminalEvidence = $"Process exited with code {output.ExitCode}; fresh version observation: {observedAfter ?? "unobserved"}.",
                         Reason = finalPkgSummary
                     };
@@ -2874,8 +2928,15 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     PersistenceWriteResult terminalCommit = TryCommitDurableUpdateTransition(terminalRecord);
                     if (!terminalCommit.Succeeded)
                     {
-                        batchHaltedIndeterminate = true;
-                        HandleTerminalPersistenceFailure(pkg, currentRecord with { ObservedInstalledVersionAfter = observedAfter, ExitCode = output.ExitCode }, started, finished, sw.ElapsedMilliseconds, terminalCommit.Error, batchResults);
+                        halted = true;
+                        HandleTerminalPersistenceFailure(pkg, currentRecord with
+                        {
+                            ObservedInstalledVersionAfter = observedAfter,
+                            ExitCode = output.ExitCode,
+                            RestartRequired = classified.RestartRequired,
+                            RestartDisposition = classified.Restart
+                        }, started, finished, sw.ElapsedMilliseconds, terminalCommit.Error, batchResults);
+                        stopReason = "terminalPersistence";
                         finalSummary = $"Stopped WinGet batch at {pkg.PackageId}: durable terminal persistence failed; incompatible-operation protection retained.";
                         break;
                     }
@@ -2898,11 +2959,17 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         summary: finalPkgSummary,
                         details: finalDetails,
                         rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)),
-                        reconciliationState: terminalState);
+                        reconciliationState: terminalState) with { RestartDisposition = classified.Restart };
 
                     RecordResult(res);
                     batchResults.Add(res);
                     completed++;
+                    if (!classified.AllowsNextPackage)
+                    {
+                        halted = true;
+                        finalSummary = string.Empty;
+                        break;
+                    }
                 }
                 finally
                 {
@@ -2913,7 +2980,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 }
             }
 
-            if (!batchHaltedIndeterminate)
+            if (!halted)
             {
                 // Refresh installed/available versions via WinGet discovery only when batch finished cleanly without unresolved operations.
                 UpdateProgress(completed, total, 95, "Refreshing available WinGet updates after installation...");
@@ -2925,29 +2992,66 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 {
                     // Preserve completed batch results even if post-update refresh fails transiently.
                 }
-
-                int okCount = batchResults.Count(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired);
-                int restartCount = batchResults.Count(r => r.Status == SecurityOperationStatus.RestartRequired);
-                int failCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Failed);
-                int skipCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Skipped);
-                int inconclusiveCount = batchResults.Count(r => r.Status == SecurityOperationStatus.Inconclusive);
-
-                finalSummary =
-                    $"Finished {total} package update(s): {okCount} succeeded"
-                    + (restartCount > 0 ? $" ({restartCount} require manual restart)" : string.Empty)
-                    + (skipCount > 0 ? $", {skipCount} skipped" : string.Empty)
-                    + (inconclusiveCount > 0 ? $", {inconclusiveCount} inconclusive" : string.Empty)
-                    + (failCount > 0 ? $", {failCount} failed" : string.Empty)
-                    + ".";
             }
         }
         catch (Exception ex)
         {
+            halted = true;
+            stopReason = "unexpected";
             finalSummary = $"WinGet update batch stopped unexpectedly: {ex.Message}";
         }
         finally
         {
             updateLease.Dispose();
+            // Each processed package has one outcome, including a failed pre-launch guard.
+            // Only the untouched tail of the sequential selection is withheld.
+            var withheld = batch.Skip(batchResults.Count).Select(p => p.PackageId).ToArray();
+            int Count(SecurityOperationStatus status) => batchResults.Count(r => r.Status == status);
+            int verified = Count(SecurityOperationStatus.Completed) + Count(SecurityOperationStatus.RestartRequired);
+            int failed = Count(SecurityOperationStatus.Failed);
+            int skipped = Count(SecurityOperationStatus.Skipped);
+            int inconclusive = Count(SecurityOperationStatus.Inconclusive);
+            int pending = Count(SecurityOperationStatus.PendingReconciliation);
+            string deferredIds = string.Join(", ", deferred);
+            string withheldIds = string.Join(", ", withheld);
+            var parameters = new Dictionary<string, string>
+            {
+                ["verified"] = verified.ToString(CultureInfo.InvariantCulture),
+                ["failed"] = failed.ToString(CultureInfo.InvariantCulture),
+                ["skipped"] = skipped.ToString(CultureInfo.InvariantCulture),
+                ["inconclusive"] = inconclusive.ToString(CultureInfo.InvariantCulture),
+                ["pending"] = pending.ToString(CultureInfo.InvariantCulture),
+                ["deferred"] = deferredIds,
+                ["prerequisite"] = prerequisite ?? "",
+                ["initiated"] = initiated ?? "",
+                ["busy"] = busy ?? "",
+                ["withheld"] = withheldIds,
+                ["withheldCount"] = withheld.Length.ToString(CultureInfo.InvariantCulture),
+                ["stopReason"] = stopReason,
+                ["stopPackage"] = halted ? batchResults.LastOrDefault()?.TargetId ?? "" : "",
+                ["halted"] = halted ? "1" : "0"
+            };
+            finalSummary = $"{verified} succeeded (verified), {failed} failed, {skipped} skipped, "
+                + $"{inconclusive} inconclusive, {pending} pending reconciliation, {withheld.Length} withheld"
+                + (withheld.Length > 0 ? $" ({withheldIds})" : "") + "."
+                + (deferred.Count > 0 ? $" Windows restart required to finish installation of {deferredIds}." : "")
+                + (prerequisite is not null ? $" Restart Windows before installation of {prerequisite}." : "")
+                + (initiated is not null ? $" The installer for {initiated} initiated a Windows restart." : "")
+                + (busy is not null ? $" Another installation is already in progress and blocked {busy}." : "")
+                + (halted ? $" Batch stopped. {finalSummary}".TrimEnd() : "");
+
+            try
+            {
+                _notificationService?.NotifyOperationCompleted(
+                    $"security:winget:{batchId}", "notif.winget.title", "notif.winget.summary", parameters,
+                    "WinGet update batch", finalSummary,
+                    failed > 0 ? NotificationSeverity.Critical :
+                    halted || verified < total || deferred.Count > 0 ? NotificationSeverity.Warning : NotificationSeverity.Info);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"Unable to publish WinGet batch notification: {ex.Message}");
+            }
             lock (_stateLock)
             {
                 _progress = new SecurityOperationProgress(
@@ -2956,9 +3060,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     ActiveLabel: null,
                     CompletedCount: completed,
                     TotalCount: total,
-                    ProgressPercent: !batchHaltedIndeterminate && batchResults.Count > 0 && batchResults.All(r => r.Status is SecurityOperationStatus.Completed or SecurityOperationStatus.RestartRequired) ? 100 : null,
-                    StatusMessage: string.IsNullOrWhiteSpace(finalSummary) ? "WinGet update batch finished." : finalSummary,
-                    StartedAtUtc: _progress.StartedAtUtc);
+                    ProgressPercent: !halted && verified == total ? 100 : null,
+                    StatusMessage: finalSummary,
+                    StartedAtUtc: _progress.StartedAtUtc,
+                    BatchSummary: parameters);
             }
         }
     }
@@ -2995,12 +3100,13 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             verBefore: pkg.InstalledVersion,
             verTarget: pkg.AvailableVersion,
             verAfter: currentRecord.ObservedInstalledVersionAfter,
-            restartRequired: false,
+            restartRequired: currentRecord.RestartRequired,
             dataSource: FormatWinGetDataSource(pkg),
             summary: $"Update for {pkg.PackageId} could not durably commit terminal state ({err}); incompatible-operation protection remains active.",
             details: [err, "Run 'Verify Update Status' once local SQLite storage is healthy."],
             rawOutput: null,
-            reconciliationState: SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation);
+            reconciliationState: SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation)
+            with { RestartDisposition = currentRecord.RestartDisposition };
         RecordResult(pendingRes);
         batchResults.Add(pendingRes);
     }
@@ -3091,6 +3197,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             IsResolved = false,
             ExitCode = inMemoryNewer ? (inMemory.ExitCode ?? durable.ExitCode) : (durable.ExitCode ?? inMemory.ExitCode),
             RestartRequired = durable.RestartRequired || inMemory.RestartRequired,
+            RestartDisposition = inMemory.RestartDisposition != WindowsRestartDisposition.None
+                ? inMemory.RestartDisposition : durable.RestartDisposition,
             Reason = mergedReason,
             DescendantEvidenceCorrupted = durable.DescendantEvidenceCorrupted || inMemory.DescendantEvidenceCorrupted,
             ProcessTreeObservationIncomplete = durable.ProcessTreeObservationIncomplete || inMemory.ProcessTreeObservationIncomplete,
@@ -3253,28 +3361,32 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             Trace.TraceWarning($"[VERGIL] Security/update result persistence threw for '{result.TargetId}': {ex.Message}");
         }
 
-        NotificationSeverity notifSeverity = result.Status switch
+        // WinGet batches publish once in their finally block. Keep individual history and activity below.
+        if (result.OperationKind != SecurityOperationKind.WinGetPackageUpdate || overrideEventType is not null)
         {
-            SecurityOperationStatus.Failed => NotificationSeverity.Critical,
-            SecurityOperationStatus.RestartRequired
-            or SecurityOperationStatus.Inconclusive
-            or SecurityOperationStatus.PartiallyCompleted
-            or SecurityOperationStatus.PendingReconciliation => NotificationSeverity.Warning,
-            _ => NotificationSeverity.Info
-        };
-        _notificationService?.NotifyOperationCompleted(
-            notificationKey: $"security:{result.OperationKind}:{result.TargetId}",
-            titleKey: "notif.op.security.title",
-            messageKey: "notif.op.security.completed",
-            parameters: new Dictionary<string, string>(StringComparer.Ordinal)
+            NotificationSeverity notifSeverity = result.Status switch
             {
-                ["operation"] = result.DisplayName,
-                ["status"] = result.Status.ToString()
-            },
-            fallbackTitle: $"Security & Updates: {result.DisplayName}",
-            fallbackMessage: result.Summary,
-            severity: notifSeverity,
-            recordActivity: false);
+                SecurityOperationStatus.Failed => NotificationSeverity.Critical,
+                SecurityOperationStatus.RestartRequired
+                or SecurityOperationStatus.Inconclusive
+                or SecurityOperationStatus.PartiallyCompleted
+                or SecurityOperationStatus.PendingReconciliation => NotificationSeverity.Warning,
+                _ => NotificationSeverity.Info
+            };
+            _notificationService?.NotifyOperationCompleted(
+                notificationKey: $"security:{result.OperationKind}:{result.TargetId}",
+                titleKey: "notif.op.security.title",
+                messageKey: "notif.op.security.completed",
+                parameters: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["operation"] = result.DisplayName,
+                    ["status"] = result.Status.ToString()
+                },
+                fallbackTitle: $"Security & Updates: {result.DisplayName}",
+                fallbackMessage: result.Summary,
+                severity: notifSeverity,
+                recordActivity: false);
+        }
 
         ActivitySeverity severity = result.Status switch
         {
@@ -3342,7 +3454,11 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             lock (_stateLock)
             {
                 _recentResults.Clear();
-                _recentResults.AddRange(persisted);
+                // The history table preserves the operation source but has no reconciliation-state column.
+                _recentResults.AddRange(persisted.Select(r =>
+                    r.OperationKind == SecurityOperationKind.WinGetPackageUpdate && r.DataSource == RecoveryDataSource
+                        ? r with { ReconciliationState = SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared }
+                        : r));
             }
         }
         catch { }
