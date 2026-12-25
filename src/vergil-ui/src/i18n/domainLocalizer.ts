@@ -317,6 +317,7 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
     'Unable to start maintenance operation.': 'Impossibile avviare l\'operazione di manutenzione.',
     'Unable to generate maintenance preview.': 'Impossibile generare l\'anteprima di manutenzione.',
     'Unable to start WinGet package updates.': 'Impossibile avviare gli aggiornamenti pacchetti WinGet.',
+    'Review the current update and confirm a separate retry.': 'Controlla l’elenco aggiornato e conferma separatamente il nuovo tentativo.',
     'Unable to start Microsoft Defender action.': 'Impossibile avviare l\'azione Microsoft Defender.',
     'Unable to open native Windows tool from the desktop host.': 'Impossibile aprire lo strumento nativo di Windows dall\'host desktop.',
     'Opened Windows Event Viewer.': 'Visualizzatore eventi di Windows aperto.',

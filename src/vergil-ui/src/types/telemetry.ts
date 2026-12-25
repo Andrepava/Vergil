@@ -889,7 +889,13 @@ export interface WinGetCapabilityInfo {
   directExecutionWithheldReason?: string | null;
 }
 
+export type WinGetOutcomeReason = 'NoInstaller' | 'Integrity' | 'NotApplicable' | 'InUse'
+  | 'Pinned' | 'Cancelled' | 'Busy' | 'Agreements' | 'DifferentVersion' | 'ReportedSuccess' | 'HistoryUnavailable';
+
 export interface WinGetAvailableUpdate {
+  selectionReason?: WinGetOutcomeReason | null;
+  selectable?: boolean;
+  retryOperationId?: string | null;
   name: string;
   packageId: string;
   installedVersion: string;
@@ -911,6 +917,7 @@ export interface WinGetDiscoveryResult {
 }
 
 export interface WinGetSelectedPackageRequest {
+  retryOperationId?: string;
   packageId: string;
   source: string;
   targetVersion: string;
@@ -929,6 +936,7 @@ export interface SecurityOperationProgress {
 }
 
 export interface SecurityOperationResult {
+  winGetReason?: WinGetOutcomeReason | null;
   restartDisposition?: 'None' | 'Deferred' | 'Initiated' | 'Prerequisite';
   id: number;
   operationKind: SecurityOperationKind;
@@ -982,6 +990,7 @@ export interface DurableSoftwareUpdateOperationRecord {
 }
 
 export interface SoftwareUpdateReconcileResponse {
+  targetVersionVerified?: boolean | null;
   attempted: boolean;
   remainingUnresolvedCount: number | null;
   resolvedCount: number;
@@ -1008,7 +1017,16 @@ export interface DefenderActionAvailability {
   elevatedFallbackUnavailableReason?: string | null;
 }
 
+export interface WinGetRestartNotice {
+  operationInstanceId: string;
+  packageId: string;
+  targetVersion: string;
+  disposition: 'None' | 'Deferred' | 'Prerequisite' | 'Initiated';
+  rebootVerified: boolean;
+}
+
 export interface SecurityAndUpdatesStateSnapshot {
+  winGetRestartNotices?: WinGetRestartNotice[];
   defenderStatus?: DefenderStatus | null;
   defenderAvailability: DefenderActionAvailability;
   winGetCapability: WinGetCapabilityInfo;

@@ -271,6 +271,9 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
     IReadOnlyList<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord> QueryRecentSoftwareUpdateOperations(int maxRows = 50) =>
         Array.Empty<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord>();
 
+    IReadOnlyList<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord> QuerySoftwareUpdateOutcomes() =>
+        QueryRecentSoftwareUpdateOperations(500);
+
     long RecordNotification(Vergil.Core.Notifications.AppNotification notification);
     IReadOnlyList<Vergil.Core.Notifications.AppNotification> QueryActiveNotifications(int maxRows = 100);
     void MarkNotificationsRead(long? notificationId = null);

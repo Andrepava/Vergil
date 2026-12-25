@@ -478,6 +478,12 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
             Assert.True(snapshotOp.RebootEvidenceRequired);
             Assert.True(snapshotOp.RebootEvidenceEstablished);
 
+            var notice = Assert.Single(service.GetStateSnapshot().WinGetRestartNotices!);
+            Assert.True(notice.RebootVerified);
+            Assert.Equal(snapshotOp.OperationInstanceId, notice.OperationInstanceId);
+            Assert.False(service.ReconcileSoftwareUpdates(notice.OperationInstanceId).Attempted);
+            Assert.Single(service.GetStateSnapshot().UnresolvedWinGetOperations!);
+
             InterruptedUpdateRecoveryResponse resp = service.AcknowledgeAndClearInterruptedUpdateLock("op-reboot-001", confirmed: true);
 
             Assert.True(resp.Cleared);
@@ -486,6 +492,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
             Assert.Equal(1, authorizer.RecoveryConfirmCalls);
             Assert.True(authorizer.LastRebootRequired);
             Assert.True(authorizer.LastRebootEstablished);
+            Assert.Empty(service.GetStateSnapshot().WinGetRestartNotices!);
 
             DurableSoftwareUpdateOperationRecord persisted = Assert.Single(store.QueryRecentSoftwareUpdateOperations(10));
             Assert.Equal(SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared, persisted.ReconciliationState);
@@ -947,6 +954,87 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
 
         Assert.False(WindowsBootSessionProvider.IsConfirmedSubsequentReboot(currentSessionRecord, boot, out string detail));
         Assert.False(string.IsNullOrWhiteSpace(detail));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WinGet015HR1_ReconciliationPreservesAuthoritativeHistory(bool atStartup)
+    {
+        string path = CreateTempDbPath("015hr1-history.db");
+        try
+        {
+            using var store = new SqlitePersistenceStore(path);
+            var now = DateTimeOffset.UtcNow.AddMinutes(-10);
+            var interrupted = CreateUnresolvedRecord("interrupted", "Contoso.AppA", "2.0.0", now,
+                424242, 133800000000000000L, 100,
+                state: SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation) with { ExitCode = 3010 };
+            var failure = interrupted with
+            {
+                OperationInstanceId = "blocked", UpdatedAtUtc = now.AddMinutes(-1), CreatedAtUtc = now.AddMinutes(-2),
+                DispatchedAtUtc = now.AddMinutes(-2), IsResolved = true, ExitCode = unchecked((int)0x8A150011),
+                ReconciliationState = SoftwareUpdateReconciliationState.Failed, TerminalStatus = SecurityOperationStatus.Failed
+            };
+            var deferred = failure with
+            {
+                OperationInstanceId = "deferred", PackageId = "Contoso.AppB", ExitCode = 3010,
+                ReconciliationState = SoftwareUpdateReconciliationState.RestartRequired,
+                TerminalStatus = SecurityOperationStatus.RestartRequired, RestartRequired = true,
+                RestartDisposition = WindowsRestartDisposition.Deferred
+            };
+            var intent = CreateUnresolvedRecord("intent", "Contoso.AppA", "2.0.0", now, null, null, 100,
+                state: SoftwareUpdateReconciliationState.IntentPersisted) with { DispatchedAtUtc = null };
+            Assert.True(store.SaveSoftwareUpdateOperationDurable(failure).Succeeded);
+            Assert.True(store.SaveSoftwareUpdateOperationDurable(deferred).Succeeded);
+            void SeedPending()
+            {
+                Assert.True(store.SaveSoftwareUpdateOperationDurable(intent).Succeeded);
+                Assert.True(store.SaveSoftwareUpdateOperationDurable(interrupted).Succeeded);
+            }
+            var runner = new CountingWinGetCommandRunner();
+            SecurityUpdateService Open() => new(new ActiveDefenderStub(), new InertElevatedClient(),
+                persistenceStore: store, commandRunner: runner,
+                processInspector: new StubProcessInspector(pid => new(UpdateProcessInspectionStatus.ProcessNotFound, pid)),
+                packageVersionProvider: new FixedPackageVersionProvider("2.0.0"),
+                mutationAuthorizer: new RecordingMutationAuthorizer(approveRecovery: true),
+                bootSessionProvider: new FixedBootSessionProvider(new(true, now.AddHours(-1), 100, "fixture")));
+            if (atStartup) SeedPending();
+            using var service = Open();
+            if (!atStartup)
+            {
+                SeedPending();
+                Assert.Equal(1, service.ReconcileSoftwareUpdates().ResolvedCount);
+            }
+            Assert.Equal(SoftwareUpdateReconciliationState.ConfirmedLaunchFailure,
+                store.QueryRecentSoftwareUpdateOperations().Single(r => r.OperationInstanceId == "intent").ReconciliationState);
+            Assert.Equal(0, service.ReconcileSoftwareUpdates().ResolvedCount);
+            var remaining = Assert.Single(service.GetUnresolvedSoftwareUpdateOperations());
+            Assert.Equal("2.0.0", remaining.ObservedInstalledVersionAfter);
+            Assert.False(remaining.IsResolved);
+            void CheckHistory(SecurityUpdateService instance)
+            {
+                var row = Assert.Single(instance.DiscoverWinGetUpdates().Updates);
+                Assert.False(row.Selectable);
+                Assert.Equal(WinGetOutcomeReason.Integrity, row.SelectionReason);
+                Assert.Equal("blocked", row.RetryOperationId);
+                Assert.Equal(new WinGetRestartNotice("deferred", "Contoso.AppB", "2.0.0",
+                    WindowsRestartDisposition.Deferred, false), Assert.Single(instance.GetStateSnapshot().WinGetRestartNotices!));
+                Assert.Equal(["blocked", "deferred"], store.QuerySoftwareUpdateOutcomes().Select(r => r.OperationInstanceId).Order());
+            }
+            CheckHistory(service);
+            using (var pending = Open()) CheckHistory(pending);
+            Assert.True(service.AcknowledgeAndClearInterruptedUpdateLock("interrupted", confirmed: true).Cleared);
+            var acknowledged = store.QueryRecentSoftwareUpdateOperations().Single(r => r.OperationInstanceId == "interrupted");
+            Assert.Equal(SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared, acknowledged.ReconciliationState);
+            Assert.Equal(3010, acknowledged.ExitCode);
+            Assert.False(acknowledged.RestartRequired);
+            Assert.False(store.SaveSoftwareUpdateOperationDurable(deferred with { OperationInstanceId = "interrupted" }).Succeeded);
+            CheckHistory(service);
+            using var reopened = Open();
+            CheckHistory(reopened);
+            Assert.Equal(0, runner.UpgradeCalls);
+        }
+        finally { CleanupDbPath(path); }
     }
 
     // =========================================================================

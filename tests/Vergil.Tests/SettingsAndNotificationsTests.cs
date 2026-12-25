@@ -400,8 +400,8 @@ public sealed class SettingsAndNotificationsTests
         // Reject build output, temp, UNC, and reparse-point paths.
         string[] invalidPaths =
         [
-            @"C:\Users\andre\Boolean\VERGIL\src\Vergil.Desktop\bin\Release\net10.0-windows\Vergil.Desktop.exe",
-            @"C:\Users\andre\Boolean\VERGIL\src\Vergil.Desktop\bin\Debug\net10.0-windows\Vergil.Desktop.exe",
+            @"C:\Users\demo\Projects\VERGIL\src\Vergil.Desktop\bin\Release\net10.0-windows\Vergil.Desktop.exe",
+            @"C:\Users\demo\Projects\VERGIL\src\Vergil.Desktop\bin\Debug\net10.0-windows\Vergil.Desktop.exe",
             Path.Combine(Path.GetTempPath(), "VERGIL", "Vergil.Desktop.exe"),
             @"\\fileserver\share\VERGIL\Vergil.Desktop.exe",
             Path.Combine(programFiles, "VERGIL", "OtherBinary.exe")

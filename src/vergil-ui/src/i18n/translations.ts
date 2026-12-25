@@ -827,6 +827,42 @@ export const EN_TRANSLATIONS = {
   'security.winget.manualRestartRequired': 'Manual Windows restart required (never automatic)',
   'security.winget.rawOutputTitle': 'Bounded Command Output Excerpt',
   'security.winget.startingUpdates': 'Starting WinGet updates...',
+  'security.winget.NoInstaller': 'No applicable installer is available for this installation.',
+  'security.winget.Integrity': 'Installation blocked. The integrity check failed.',
+  'security.winget.NotApplicable': 'Upgrade not applicable. A manual reinstall may be required.',
+  'security.winget.InUse': 'A required file or application is in use. Close it before retrying.',
+  'security.winget.Pinned': 'Excluded by a WinGet pin.',
+  'security.winget.Cancelled': 'Installation cancelled by the user or installer.',
+  'security.winget.Busy': 'Another installation is in progress. Wait for it to finish.',
+  'security.winget.Agreements': 'Review the source agreements in WinGet.',
+  'security.winget.DifferentVersion': 'The detected version differs from the requested version. Outcome unverified.',
+  'security.winget.ReportedSuccess': 'WinGet reported success. The final version could not be uniquely verified.',
+  'security.winget.HistoryUnavailable': 'Previous outcomes unavailable. Refresh before selecting.',
+  'security.winget.verified': 'Installed version verified.',
+  'security.winget.failure': 'Update failed. Inspect the details for more information.',
+  'security.winget.skipped': 'Update skipped.',
+  'security.winget.uncertain': 'The installation could not be verified.',
+  'security.winget.manual': 'Manual review',
+  'security.winget.blocked': 'Blocked',
+  'security.winget.retryable': 'Failed · Can retry',
+  'security.winget.ambiguous': 'Excluded. Package, source or version is ambiguous.',
+  'security.winget.selection': 'Catalog offers {offered} · Selectable {actionable} (including {retryable} retryable) · Blocked {blocked} · Excluded {excluded}. A listing does not guarantee installation.',
+  'security.winget.omitted': 'WinGet also reports {unknown} unknown versions and {pins} pinned or filtered packages.',
+  'security.winget.retry': 'Review separate retry',
+  'security.winget.retryReview': 'This retries only this update with normal WinGet integrity checks. No forced installation or automatic removal.',
+  'security.winget.later': 'Later',
+  'security.winget.pendingRestart': 'Windows restart pending',
+  'security.winget.howRestart': 'If you have not restarted yet, save your work and choose Start → Power → Restart. VERGIL never restarts Windows automatically.',
+  'security.winget.wasDeferred': 'A restart was required to finish installation.',
+  'security.winget.wasPrerequisite': 'A required restart prevented installation.',
+  'security.winget.wasInitiated': 'The installer initiated a Windows restart. Target version unverified.',
+  'security.winget.recordedRestart': 'Restart requested',
+  'security.winget.rebooted': 'Windows restart verified.',
+  'security.winget.checkedAfter': 'Target version verified after restart.',
+  'security.winget.uncheckedAfter': 'Target version unverified.',
+  'security.winget.checkFailed': 'Check completed without confirming the target version.',
+  'security.winget.retryAfter': 'The update was blocked before installation. Check available updates before retrying.',
+  'security.winget.dismiss': 'Dismiss',
   'notif.winget.title': 'WinGet update batch',
   'notif.winget.summary': 'Verified {verified}, failed {failed}, skipped {skipped}, inconclusive {inconclusive}, pending reconciliation {pending}, withheld {withheldCount}.',
   'notif.winget.halted': 'Batch stopped.',
@@ -838,7 +874,7 @@ export const EN_TRANSLATIONS = {
   'notif.winget.observation': 'VERGIL lost contact with the installer or could not verify execution for {stopPackage}.',
   'notif.winget.descendants': 'VERGIL could not confirm that all installer processes for {stopPackage} had exited.',
   'notif.winget.unexpected': 'An unexpected error interrupted the updates.',
-  'notif.winget.restartPending': 'A Windows restart is also required to finish installing {deferred}.',
+  'notif.winget.restartPending': 'A Windows restart is required to finish installing {deferred}.',
   'notif.winget.deferred': 'Restart Windows manually to finish installing {deferred}.',
   'notif.winget.prerequisite': 'Windows must restart before installing {prerequisite}.',
   'notif.winget.initiated': 'The installer for {initiated} initiated a Windows restart.',
@@ -1709,6 +1745,42 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'security.winget.manualRestartRequired': 'Riavvio manuale di Windows necessario (mai automatico)',
   'security.winget.rawOutputTitle': 'Estratto limitato dell\'output del comando',
   'security.winget.startingUpdates': 'Avvio aggiornamenti WinGet...',
+  'security.winget.NoInstaller': 'Nessun installer applicabile disponibile per questa installazione.',
+  'security.winget.Integrity': 'Installazione bloccata. Verifica di integrità non superata.',
+  'security.winget.NotApplicable': 'Aggiornamento non applicabile. Potrebbe essere necessaria una reinstallazione manuale.',
+  'security.winget.InUse': 'Un file o un’applicazione è in uso. Chiudi il programma interessato e riprova.',
+  'security.winget.Pinned': 'Escluso da un vincolo di versione di WinGet.',
+  'security.winget.Cancelled': 'Installazione annullata dall’utente o dal programma di installazione.',
+  'security.winget.Busy': 'Un’altra installazione è in corso. Attendi che termini.',
+  'security.winget.Agreements': 'Verifica gli accordi dell’origine in WinGet.',
+  'security.winget.DifferentVersion': 'La versione rilevata è diversa da quella richiesta. Esito non verificato.',
+  'security.winget.ReportedSuccess': 'WinGet segnala un’installazione riuscita. Impossibile verificare univocamente la versione finale.',
+  'security.winget.HistoryUnavailable': 'Esiti precedenti non disponibili. Aggiorna l’elenco prima di selezionare.',
+  'security.winget.verified': 'Versione installata verificata.',
+  'security.winget.failure': 'Aggiornamento non riuscito. Consulta i dettagli con Ispeziona.',
+  'security.winget.skipped': 'Aggiornamento ignorato.',
+  'security.winget.uncertain': 'Impossibile confermare l’esito dell’installazione.',
+  'security.winget.manual': 'Verifica manuale',
+  'security.winget.blocked': 'Bloccato',
+  'security.winget.retryable': 'Non riuscito · Riprovabile',
+  'security.winget.ambiguous': 'Escluso. Pacchetto, origine o versione non identificabili con certezza.',
+  'security.winget.selection': 'Offerti dal catalogo {offered} · Selezionabili {actionable} (di cui {retryable} riprovabili) · Bloccati {blocked} · Esclusi {excluded}. La presenza in catalogo non garantisce l’installazione.',
+  'security.winget.omitted': 'WinGet segnala anche {unknown} versioni sconosciute e {pins} pacchetti vincolati o filtrati.',
+  'security.winget.retry': 'Esamina nuovo tentativo',
+  'security.winget.retryReview': 'Il nuovo tentativo riguarda solo questo aggiornamento e mantiene i controlli di integrità di WinGet. Nessuna installazione forzata o rimozione automatica.',
+  'security.winget.later': 'Più tardi',
+  'security.winget.pendingRestart': 'Riavvio di Windows in sospeso',
+  'security.winget.howRestart': 'Se non hai già riavviato, salva il lavoro e scegli Start → pulsante di alimentazione → Riavvia il sistema. VERGIL non riavvia mai Windows automaticamente.',
+  'security.winget.wasDeferred': 'Era richiesto un riavvio per completare l’installazione.',
+  'security.winget.wasPrerequisite': 'Installazione non eseguita perché era necessario riavviare Windows.',
+  'security.winget.wasInitiated': 'L’installer ha avviato il riavvio di Windows. Versione richiesta non verificata.',
+  'security.winget.recordedRestart': 'Riavvio richiesto all’installazione',
+  'security.winget.rebooted': 'Riavvio di Windows verificato.',
+  'security.winget.checkedAfter': 'Versione richiesta verificata dopo il riavvio.',
+  'security.winget.uncheckedAfter': 'Versione richiesta non verificata.',
+  'security.winget.checkFailed': 'Il controllo non ha confermato la versione richiesta.',
+  'security.winget.retryAfter': 'Il riavvio era un prerequisito. Controlla gli aggiornamenti disponibili prima di riprovare.',
+  'security.winget.dismiss': 'Chiudi',
   'notif.winget.title': 'Aggiornamenti WinGet',
   'notif.winget.summary': 'Verificati {verified}, non riusciti {failed}, ignorati {skipped}, con esito incerto {inconclusive}, in attesa di verifica {pending}, non avviati {withheldCount}.',
   'notif.winget.halted': 'Sequenza interrotta.',
@@ -1720,7 +1792,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
   'notif.winget.observation': 'VERGIL ha perso il contatto con il programma di installazione o non ha potuto verificare l’esecuzione di {stopPackage}.',
   'notif.winget.descendants': 'VERGIL non ha potuto confermare la chiusura di tutti i processi di installazione di {stopPackage}.',
   'notif.winget.unexpected': 'Un errore imprevisto ha interrotto gli aggiornamenti.',
-  'notif.winget.restartPending': 'Il riavvio di Windows è necessario anche per completare l’installazione di {deferred}.',
+  'notif.winget.restartPending': 'È necessario riavviare Windows per completare l’installazione di {deferred}.',
   'notif.winget.deferred': 'Riavvia Windows manualmente per completare l’installazione di {deferred}.',
   'notif.winget.prerequisite': 'Windows deve essere riavviato prima di installare {prerequisite}.',
   'notif.winget.initiated': 'Il programma di installazione di {initiated} ha avviato il riavvio di Windows.',
@@ -1784,6 +1856,7 @@ export function translateMessage(
   }
 
   if (key === 'notif.winget.summary') {
+    const installerActive = params.installerActive === '1';
     if (params.halted === '1') {
       template += ' ' + dict['notif.winget.halted'];
       const reasons = ['intentPersistence', 'dispatchPersistence', 'runningPersistence', 'terminalPersistence',
@@ -1793,9 +1866,13 @@ export function translateMessage(
     }
     for (const field of ['initiated', 'prerequisite', 'busy', 'deferred', 'withheld'] as const) {
       if (params[field]) {
-        const suffix = field === 'deferred' && params.initiated ? 'restartPending' : field;
+        const suffix = field === 'deferred' && (params.initiated || installerActive) ? 'restartPending' : field;
         template += ' ' + dict[`notif.winget.${suffix}`];
       }
+    }
+    if (params.deferred || params.prerequisite) {
+      if (installerActive) template += ' ' + dict['security.winget.InstallerActive'];
+      else if (!params.initiated) template += ' ' + dict['security.winget.howRestart'];
     }
   }
 

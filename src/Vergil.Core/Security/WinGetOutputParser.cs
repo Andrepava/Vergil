@@ -57,6 +57,20 @@ public static partial class WinGetOutputParser
     public const int ExitMsiRebootInitiated = 1641;
     public const int ExitMsiRebootRequired = 3010;
 
+    public static WinGetOutcomeReason? OutcomeReason(SecurityOperationStatus? status, int? code) =>
+        (status, code) switch
+        {
+            (SecurityOperationStatus.Failed, unchecked((int)0x8A150010)) => WinGetOutcomeReason.NoInstaller,
+            (SecurityOperationStatus.Failed, unchecked((int)0x8A150011)) => WinGetOutcomeReason.Integrity,
+            (SecurityOperationStatus.Failed, ExitPackageInUse or unchecked((int)0x80070020)) => WinGetOutcomeReason.InUse,
+            (SecurityOperationStatus.Failed, ExitInstallInProgress or 1618) => WinGetOutcomeReason.Busy,
+            (SecurityOperationStatus.Failed, ExitSourceAgreementsNotAccepted) => WinGetOutcomeReason.Agreements,
+            (SecurityOperationStatus.Skipped, ExitUpdateNotApplicable) => WinGetOutcomeReason.NotApplicable,
+            (SecurityOperationStatus.Skipped, ExitPackagePinned) => WinGetOutcomeReason.Pinned,
+            (SecurityOperationStatus.Skipped, ExitInstallerCancelled or ExitMsiUserExit) => WinGetOutcomeReason.Cancelled,
+            _ => null
+        };
+
     public static string CleanTerminalOutput(string? raw)
     {
         if (string.IsNullOrEmpty(raw))
@@ -398,7 +412,7 @@ public static partial class WinGetOutputParser
             return new ClassifiedWinGetInstallOutcome(
                 SecurityOperationStatus.Skipped,
                 Restart: WindowsRestartDisposition.None,
-                Summary: $"{packageId} has no applicable upgrade (already up to date or superseded).",
+                Summary: $"{packageId} has no applicable upgrade for this installation.",
                 Details: [$"WinGet exit code: 0x{unchecked((uint)exitCode):X8}"]);
         }
 

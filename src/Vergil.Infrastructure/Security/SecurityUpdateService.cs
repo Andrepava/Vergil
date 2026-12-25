@@ -893,6 +893,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
     private readonly object _stateLock = new();
     private readonly object _reconciliationSync = new();
     private readonly List<SecurityOperationResult> _recentResults = new();
+    private readonly List<DurableSoftwareUpdateOperationRecord> _outcomes = new();
+    private bool _outcomesUnavailable;
     private readonly List<DurableSoftwareUpdateOperationRecord> _unresolvedUpdateOperations = new();
     private readonly HashSet<string> _activeUpdateInstanceIds = new(StringComparer.Ordinal);
 
@@ -940,6 +942,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         _updateCoordinator.RegisterInMemoryUnresolvedCheck(GetUnresolvedSoftwareUpdateOperations);
 
         HydrateFromPersistence();
+        LoadUpdateOutcomes();
         ProbeWinGetCapabilityLight();
         // Startup reconciliation is strictly passive (process inspection only; never launches WinGet or retries).
         ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
@@ -989,7 +992,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 Progress: _progress,
                 RecentResults: _recentResults.ToList(),
                 UnresolvedWinGetOperations: unresolved,
-                WinGetBacklogReadError: _backlogReadError);
+                WinGetBacklogReadError: _backlogReadError,
+                WinGetRestartNotices: batchActive ? [] : RestartNotices());
         }
     }
 
@@ -1105,27 +1109,93 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             return ambiguousRes;
         }
 
-        int selectableCount = parsed.Updates.Count(u => !u.IsAmbiguous);
-        string summary = parsed.Updates.Count == 0
-            ? "No available software updates were reported by WinGet."
-            : $"Found {parsed.Updates.Count} available update(s) ({selectableCount} selectable)"
-              + (parsed.UnknownVersionCount > 0 ? $"; {parsed.UnknownVersionCount} package(s) with unknown versions omitted." : ".");
-
-        var result = new WinGetDiscoveryResult(
-            DiscoveredAtUtc: now,
-            Succeeded: true,
-            Capability: cap,
-            Updates: parsed.Updates,
-            UnknownVersionCount: parsed.UnknownVersionCount,
-            PinnedOrFilteredCount: parsed.PinnedCount,
-            Summary: summary);
-
         lock (_stateLock)
         {
+            if (_outcomesUnavailable) LoadUpdateOutcomes();
             _winGetCapability = cap;
-            _latestWinGetDiscovery = result;
+            return _latestWinGetDiscovery = ApplySelectionPolicy(new WinGetDiscoveryResult(
+                now, true, cap, parsed.Updates, parsed.UnknownVersionCount, parsed.PinnedCount, ""));
         }
-        return result;
+    }
+
+    private void LoadUpdateOutcomes()
+    {
+        if (_persistenceStore is null) return;
+        try
+        {
+            var records = _persistenceStore.QuerySoftwareUpdateOutcomes();
+            _outcomes.Clear();
+            _outcomes.AddRange(records.Where(r => r.IsResolved && r.ExitCode.HasValue
+                && r.ReconciliationState is SoftwareUpdateReconciliationState.Completed
+                    or SoftwareUpdateReconciliationState.RestartRequired or SoftwareUpdateReconciliationState.Failed
+                    or SoftwareUpdateReconciliationState.Skipped or SoftwareUpdateReconciliationState.Inconclusive)
+                .OrderByDescending(r => r.UpdatedAtUtc));
+            _outcomesUnavailable = false;
+        }
+        catch (Exception ex)
+        {
+            _outcomesUnavailable = true;
+            Trace.TraceWarning($"Unable to read WinGet outcome history: {ex.Message}");
+        }
+    }
+
+    private WinGetDiscoveryResult ApplySelectionPolicy(WinGetDiscoveryResult discovery)
+    {
+        static bool Unknown(string? version) => string.IsNullOrWhiteSpace(version)
+            || version.Equals("Unknown", StringComparison.OrdinalIgnoreCase);
+        var updates = discovery.Updates.Select(u =>
+        {
+            if (u.IsAmbiguous) return u;
+            var last = _outcomes.FirstOrDefault(r =>
+                r.PackageId.Equals(u.PackageId, StringComparison.OrdinalIgnoreCase)
+                && r.Source.Equals(u.Source, StringComparison.OrdinalIgnoreCase)
+                && r.TargetVersion == u.AvailableVersion
+                && (Unknown(r.InstalledVersionBefore) || Unknown(u.InstalledVersion)
+                    || r.InstalledVersionBefore == u.InstalledVersion));
+            var reason = _outcomesUnavailable ? WinGetOutcomeReason.HistoryUnavailable
+                : WinGetOutputParser.OutcomeReason(last?.TerminalStatus, last?.ExitCode);
+            bool retry = reason is WinGetOutcomeReason.NoInstaller or WinGetOutcomeReason.NotApplicable or WinGetOutcomeReason.Integrity;
+            return u with
+            {
+                SelectionReason = retry || reason is WinGetOutcomeReason.InUse or WinGetOutcomeReason.Pinned
+                    or WinGetOutcomeReason.HistoryUnavailable ? reason : null,
+                RetryOperationId = retry ? last!.OperationInstanceId : null
+            };
+        }).ToArray();
+        string summary = updates.Length == 0 ? "No available software updates were reported by WinGet."
+            : $"Found {updates.Length} available update(s) ({updates.Count(u => u.Selectable)} selectable)"
+              + (discovery.UnknownVersionCount > 0 ? $"; {discovery.UnknownVersionCount} package(s) with unknown versions omitted." : ".");
+        return discovery with { Updates = updates, Summary = summary };
+    }
+
+    private WinGetRestartNotice[] RestartNotices()
+    {
+        if (!_outcomes.Any(r => r.RestartRequired) && _unresolvedUpdateOperations.Count == 0) return [];
+        var boot = ReadCurrentBootSessionSafe();
+        var notices = new List<WinGetRestartNotice>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in _unresolvedUpdateOperations.Concat(_outcomes))
+        {
+            bool latest = seen.Add($"{r.Source}/{r.PackageId}");
+            var disposition = r.RestartRequired ? r.RestartDisposition : WindowsRestartDisposition.None;
+            // Mirror the batch's explicit stop codes even with active descendants. Never infer
+            // a deferral or authorize a terminal version check from an uncertain process tree.
+            if (!r.IsResolved && disposition == WindowsRestartDisposition.None)
+            {
+                var stop = WinGetOutputParser.RestartFromExitCode(r.ExitCode);
+                if (stop is WindowsRestartDisposition.Initiated or WindowsRestartDisposition.Prerequisite)
+                    disposition = stop;
+            }
+            bool recoveryReboot = !r.IsResolved && r.RebootEvidenceRequired && r.RebootEvidenceEstablished;
+            if (disposition == WindowsRestartDisposition.None && !recoveryReboot) continue;
+            bool rebooted = WindowsBootSessionProvider.IsConfirmedSubsequentReboot(r, boot, out _);
+            if (!rebooted && disposition == WindowsRestartDisposition.None) continue;
+            // A later install cannot cancel an outstanding reboot. After reboot, only the
+            // most recent attempt for this package/source can be meaningfully checked.
+            if (latest || !rebooted)
+                notices.Add(new(r.OperationInstanceId, r.PackageId, r.TargetVersion, disposition, rebooted));
+        }
+        return notices.ToArray();
     }
 
     public SecurityActionStartResponse StartDefenderAction(string actionId, bool confirmed)
@@ -1262,6 +1332,9 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     $"Package '{discovered.PackageId}' is marked ambiguous ({discovered.AmbiguityReason}) and cannot be updated automatically.");
             }
 
+            if (req.RetryOperationId != discovered.RetryOperationId
+                || (!discovered.Selectable && (packages.Count != 1 || discovered.RetryOperationId is null)))
+                return new(false, "Review the current update and confirm a separate retry.");
             validatedBatch.Add(discovered);
         }
 
@@ -1314,8 +1387,49 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
     /// Inspects tracked process/descendant identities and probes fresh installed package versions;
     /// never automatically retries updates or forcibly terminates processes.
     /// </summary>
-    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates() =>
-        ReconcileSoftwareUpdatesInternal(allowPackageProbe: true);
+    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates(string? operationInstanceId = null)
+    {
+        if (operationInstanceId is null) return ReconcileSoftwareUpdatesInternal(allowPackageProbe: true);
+
+        // A terminal restart record is not an interrupted operation. Probe only the explicitly
+        // requested version, never mutate history or release an interrupted-operation lock.
+        if (!_updateCoordinator.TryReserveUpdate("verify-" + Guid.NewGuid().ToString("N"), out var lease, out var reason))
+            return new(false, null, 0, reason ?? "Verification unavailable.");
+        using (lease)
+        {
+            DurableSoftwareUpdateOperationRecord record;
+            lock (_stateLock)
+            {
+                if (_progress.IsRunning || _outcomesUnavailable || _backlogReadError is not null || _unresolvedUpdateOperations.Count != 0
+                    || !RestartNotices().Any(n => n.OperationInstanceId == operationInstanceId && n.RebootVerified
+                        && n.Disposition is WindowsRestartDisposition.Deferred or WindowsRestartDisposition.Initiated))
+                    return new(false, null, 0, "No eligible update after restart.");
+                record = _outcomes.First(r => r.OperationInstanceId == operationInstanceId);
+                if (record.ProcessTreeObservationIncomplete || record.DescendantEvidenceCorrupted
+                    || record.ReconciliationState is not (SoftwareUpdateReconciliationState.RestartRequired
+                        or SoftwareUpdateReconciliationState.Inconclusive))
+                    return new(false, null, 0, "Insufficient terminal evidence.");
+            }
+            try
+            {
+                var identity = _runner.ResolveTrustedWinGetIdentity();
+                if (identity.IsTrusted && !string.IsNullOrWhiteSpace(identity.VerifiedExecutablePath))
+                {
+                    var observation = _packageVersionProvider.QueryInstalledVersion(
+                        identity.VerifiedExecutablePath, record.PackageId, record.Source);
+                    bool match = observation.QuerySucceeded && observation.PackageFound
+                        && !string.IsNullOrWhiteSpace(observation.ObservedVersion)
+                        && string.Equals(observation.ObservedVersion, record.TargetVersion, StringComparison.OrdinalIgnoreCase);
+                    return new(true, 0, 0, match ? "Target version verified." : "Target version unverified.", match);
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"Post-reboot version check failed: {ex.Message}");
+            }
+            return new(false, null, 0, "Version check unavailable.");
+        }
+    }
 
     private sealed record RecoveryEligibilityAssessment(
         bool Eligible,
@@ -2378,6 +2492,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
         var batchResults = new List<SecurityOperationResult>(total);
         string finalSummary = string.Empty;
         bool halted = false;
+        bool refreshed = false;
+        bool installerActive = false;
         var deferred = new List<string>();
         string? prerequisite = null, initiated = null, busy = null;
         string stopReason = string.Empty;
@@ -2596,10 +2712,14 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                     sw.Stop();
                     DateTimeOffset finished = DateTimeOffset.UtcNow;
 
-                    // Merge any process identity and descendant observation state returned by the runner into currentRecord.
+                    // Only the post-exit inspection reports still-active children. Timeout and
+                    // communication failures can return identities observed earlier in the run.
+                    installerActive = output.Started && !output.TimedOut && !output.CommunicationFailed
+                        && !output.LaunchUncertain && output.ActiveDescendants is { Count: > 0 };
                     currentRecord = currentRecord with
                     {
                         UpdatedAtUtc = finished,
+                        RecoveryReason = installerActive ? UpdateRecoveryReason.InstallerActive : null,
                         ProcessId = output.ProcessId ?? currentRecord.ProcessId,
                         ProcessCreationTime100ns = output.ProcessCreationTime100ns ?? currentRecord.ProcessCreationTime100ns,
                         ProcessCreationTimeUtc = output.ProcessCreationTimeUtc ?? currentRecord.ProcessCreationTimeUtc,
@@ -2961,6 +3081,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                         rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)),
                         reconciliationState: terminalState) with { RestartDisposition = classified.Restart };
 
+                    lock (_stateLock)
+                    {
+                        _outcomes.Insert(0, terminalRecord);
+                    }
                     RecordResult(res);
                     batchResults.Add(res);
                     completed++;
@@ -2987,6 +3111,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 try
                 {
                     _ = DiscoverWinGetUpdates();
+                    refreshed = true;
                 }
                 catch
                 {
@@ -3031,12 +3156,14 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
                 ["stopPackage"] = halted ? batchResults.LastOrDefault()?.TargetId ?? "" : "",
                 ["halted"] = halted ? "1" : "0"
             };
+            if (installerActive) parameters["installerActive"] = "1";
             finalSummary = $"{verified} succeeded (verified), {failed} failed, {skipped} skipped, "
                 + $"{inconclusive} inconclusive, {pending} pending reconciliation, {withheld.Length} withheld"
                 + (withheld.Length > 0 ? $" ({withheldIds})" : "") + "."
                 + (deferred.Count > 0 ? $" Windows restart required to finish installation of {deferredIds}." : "")
-                + (prerequisite is not null ? $" Restart Windows before installation of {prerequisite}." : "")
+                + (prerequisite is not null ? $" Windows must restart before installation of {prerequisite}." : "")
                 + (initiated is not null ? $" The installer for {initiated} initiated a Windows restart." : "")
+                + (installerActive ? " Wait for the active installer to finish and verify update status again." : "")
                 + (busy is not null ? $" Another installation is already in progress and blocked {busy}." : "")
                 + (halted ? $" Batch stopped. {finalSummary}".TrimEnd() : "");
 
@@ -3054,6 +3181,9 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
             }
             lock (_stateLock)
             {
+                // Retire stale selections on an early stop or if automatic discovery threw.
+                if (!refreshed && _latestWinGetDiscovery is { Succeeded: true } previous)
+                    _latestWinGetDiscovery = ApplySelectionPolicy(previous);
                 _progress = new SecurityOperationProgress(
                     IsRunning: false,
                     ActiveKind: null,

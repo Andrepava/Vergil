@@ -19,7 +19,7 @@ import type {
   SecurityOperationStatus,
   WinGetAvailableUpdate
 } from '../types/telemetry';
-import { candidateKey, selectedUpdates } from '../utils/winGetSelection';
+import { actionable, candidateKey, selectedUpdates, selectionCounts } from '../utils/winGetSelection';
 import { PageHeader } from '../components/PageHeader';
 import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
@@ -118,6 +118,13 @@ export function SecurityPage({
 
   // Explicit WinGet package selection & confirmation state (zero preselected!)
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [retryKey, setRetryKey] = useState<string | null>(null);
+  const [postponed, setPostponed] = useState('');
+  const [versionChecks, setVersionChecks] = useState<Record<string, boolean>>({});
+  const [dismissed, setDismissed] = useState<string[]>(() => {
+    try { return (localStorage.getItem('vergil.rebootNotices') ?? '').split(','); }
+    catch { return []; }
+  });
   const [reviewingWinGet, setReviewingWinGet] = useState(false);
   const [winGetConfirmed, setWinGetConfirmed] = useState(false);
   const [recoveringOpId, setRecoveringOpId] = useState<string | null>(null);
@@ -129,6 +136,10 @@ export function SecurityPage({
   const appliedRequest = useRef(0);
   const [snapshotAvailable, setSnapshotAvailable] = useState(false);
   const progressBannerRef = useRef<HTMLElement | null>(null);
+  const reviewHeading = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (reviewingWinGet) reviewHeading.current?.focus();
+  }, [reviewingWinGet, retryKey]);
 
   const scrollToProgress = useCallback(() => {
     window.setTimeout(() => {
@@ -152,7 +163,11 @@ export function SecurityPage({
       if (wasRunningRef.current && !snap.progress.isRunning) {
         const latest = snap.recentResults[0];
         const batch = snap.progress.batchSummary;
-        const completionMsg = batch ? t('notif.winget.summary', batch) : snap.progress.statusMessage
+        // The outstanding restart panel below survives navigation and includes earlier batches.
+        const pending = snap.winGetRestartNotices?.some(n => !n.rebootVerified);
+        const completionMsg = batch ? t('notif.winget.summary', pending ? {
+          ...batch, deferred: '', prerequisite: '', initiated: ''
+        } : batch) : snap.progress.statusMessage
           ? localizeRuntimeText(language, snap.progress.statusMessage)
           : latest
             ? localizeRuntimeText(language, latest.summary)
@@ -211,23 +226,50 @@ export function SecurityPage({
   const historySummary = (res: SecurityOperationResult) => {
     if (res.reconciliationState === 'UserAcknowledgedLockCleared') return t('security.winget.recoverStateLabel');
     if (res.status === 'PendingReconciliation') return t('security.winget.historicalPending');
-    if (res.restartDisposition === 'Initiated') return t('notif.winget.initiated', { initiated: res.targetId });
-    if (res.restartDisposition === 'Prerequisite') return t('notif.winget.prerequisite', { prerequisite: res.targetId });
+    if (res.operationKind !== 'WinGetPackageUpdate') return localizeRuntimeText(language, res.summary);
+    if (res.restartDisposition === 'Initiated') return t('security.winget.wasInitiated');
+    if (res.restartDisposition === 'Prerequisite') return t('security.winget.wasPrerequisite');
     if (res.restartDisposition === 'Deferred') {
-      return t('notif.winget.deferred', { deferred: res.targetId }) +
-        (res.status === 'Inconclusive' ? ' ' + t('security.winget.versionUnverified') : '');
+      return t('security.winget.wasDeferred') + ' ' + t(res.status === 'RestartRequired'
+        ? 'security.winget.verified' : 'security.winget.uncheckedAfter');
     }
-    return localizeRuntimeText(language, res.summary);
+    if (res.winGetReason) return t(`security.winget.${res.winGetReason}`);
+    if (res.status === 'Completed') return t('security.winget.verified');
+    if (res.status === 'Failed') return t('security.winget.failure');
+    if (res.status === 'Skipped') return t('security.winget.skipped');
+    return t('security.winget.uncertain');
+  };
+
+  const historyStatus = (res: SecurityOperationResult) => {
+    if (res.winGetReason === 'NotApplicable') return t('security.winget.manual');
+    if (res.winGetReason === 'Integrity') return t('security.winget.blocked');
+    if (res.winGetReason === 'InUse') return t('security.winget.retryable');
+    if (res.status === 'RestartRequired' && res.operationKind === 'WinGetPackageUpdate')
+      return t('security.winget.recordedRestart');
+    return localizeOpStatus(res.status);
   };
 
   const winGetCap = secState?.winGetCapability;
   const winGetDirectWithheld = winGetCap?.directExecutionWithheld === true;
   const discovery = secState?.latestWinGetDiscovery ?? null;
   const updates = discovery?.updates ?? [];
-  const selectableUpdates = useMemo(() => updates.filter((u) => !u.isAmbiguous), [updates]);
+  const selectableUpdates = useMemo(() => updates.filter(actionable), [updates]);
   const recentResults = secState?.recentResults ?? [];
   const unresolvedWinGetOps = secState?.unresolvedWinGetOperations ?? [];
   const progress = secState?.progress;
+  const locked = !snapshotAvailable || isRunning || busyAction || discovering || !!secState?.winGetBacklogReadError ||
+    unresolvedWinGetOps.length > 0;
+  const notices = secState?.winGetRestartNotices ?? [];
+  const pending = notices.filter(n => !n.rebootVerified);
+  const rebooted = notices.filter(n => n.rebootVerified && !dismissed.includes(n.operationInstanceId));
+  const pendingKey = pending.map(n => n.operationInstanceId).join(',');
+  const restartIds = (kind: typeof pending[number]['disposition']) =>
+    [...new Set(pending.filter(n => n.disposition === kind).map(n => n.packageId))].join(', ');
+  const initiated = restartIds('Initiated');
+  const installerActive = unresolvedWinGetOps.some(op => op.recoveryReason === 'InstallerActive');
+  const manualRestart = !initiated && !installerActive;
+  const deferred = restartIds('Deferred');
+  const prerequisite = restartIds('Prerequisite');
   const recoveryEligible = (op: DurableSoftwareUpdateOperationRecord) =>
     snapshotAvailable && !secState?.winGetBacklogReadError && op.recoveryEligible === true &&
     !op.recoveryReason && !op.recoveryBlockedReason &&
@@ -308,14 +350,24 @@ export function SecurityPage({
     }
   };
 
-  const selectedPackages: WinGetAvailableUpdate[] = useMemo(
-    () => selectedUpdates(selectableUpdates, selectedKeys),
-    [selectableUpdates, selectedKeys]
-  );
+  const selectedPackages: WinGetAvailableUpdate[] = retryKey
+    ? updates.filter(u => !u.isAmbiguous && u.retryOperationId && candidateKey(u) === retryKey)
+    : selectedUpdates(selectableUpdates, selectedKeys);
+
+  const verifyAfterRestart = async (id: string) => {
+    if (locked) return;
+    setBusyAction(true);
+    try {
+      const response = await reconcileSoftwareUpdates(id);
+      setVersionChecks(prev => ({ ...prev, [id]: response.attempted && response.targetVersionVerified === true }));
+      await refreshSecState();
+    } finally { setBusyAction(false); }
+  };
 
   const handleDiscoverUpdates = async () => {
     if (!hostAvailable || isRunning || discovering) return;
     setDiscovering(true);
+    setRetryKey(null);
     setBanner(null);
     setWinGetInlineFeedback(null);
     setSelectedKeys([]);
@@ -340,6 +392,7 @@ export function SecurityPage({
 
   const togglePackage = (key: string) => {
     if (isRunning) return;
+    setRetryKey(null);
     setWinGetConfirmed(false);
     setWinGetInlineFeedback(null);
     setSelectedKeys((prev) => {
@@ -358,6 +411,7 @@ export function SecurityPage({
 
   const selectAllSelectable = () => {
     if (isRunning) return;
+    setRetryKey(null);
     setWinGetConfirmed(false);
     setWinGetInlineFeedback(null);
     const capped = selectableUpdates.slice(0, MAX_WINGET_BATCH).map(candidateKey);
@@ -394,7 +448,7 @@ export function SecurityPage({
   };
 
   const handleConfirmWinGet = async () => {
-    if (selectedPackages.length === 0 || !winGetConfirmed || isRunning || busyAction) return;
+    if (selectedPackages.length === 0 || !winGetConfirmed || locked || winGetDirectWithheld) return;
     setBusyAction(true);
     setBanner(null);
     setWinGetInlineFeedback({ text: t('security.winget.startingUpdates'), tone: 'accent' });
@@ -402,12 +456,14 @@ export function SecurityPage({
       const payload = selectedPackages.map((p) => ({
         packageId: p.packageId,
         source: p.source,
-        targetVersion: p.availableVersion
+        targetVersion: p.availableVersion,
+        retryOperationId: p.retryOperationId ?? undefined
       }));
       const resp = await startWinGetUpdates(payload, true);
       const localizedMsg = localizeRuntimeText(language, resp.message);
       if (resp.started) {
         wasRunningRef.current = true;
+        setRetryKey(null);
         setReviewingWinGet(false);
         setWinGetConfirmed(false);
         setSelectedKeys([]);
@@ -442,7 +498,7 @@ export function SecurityPage({
       />
 
       {/* Active Progress / Status Banner */}
-      {(isRunning || banner) && (
+      {(isRunning || banner || pendingKey) && (
         <section ref={progressBannerRef} className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           {isRunning && progress && (
             <div
@@ -529,6 +585,27 @@ export function SecurityPage({
                 }
                 tone={banner.tone}
               />
+            </div>
+          )}
+          {pendingKey && !isRunning && (
+            <div role="status" className="vergil-notice warning">
+              {manualRestart && postponed === pendingKey ? (
+                <button type="button" className="vergil-btn vergil-btn-secondary" onClick={() => setPostponed('')}>
+                  {t('security.winget.pendingRestart')}
+                </button>
+              ) : (
+                <>
+                  <span>
+                    {initiated && t('notif.winget.initiated', { initiated })}{' '}
+                    {prerequisite && t('notif.winget.prerequisite', { prerequisite })}{' '}
+                    {deferred && t(manualRestart ? 'notif.winget.deferred' : 'notif.winget.restartPending', { deferred })}{' '}
+                    {installerActive && t('security.winget.InstallerActive')}
+                    {manualRestart && t('security.winget.howRestart')}
+                  </span>
+                  {manualRestart && <button type="button" className="vergil-btn vergil-btn-secondary"
+                    onClick={() => setPostponed(pendingKey)}>{t('security.winget.later')}</button>}
+                </>
+              )}
             </div>
           )}
         </section>
@@ -849,7 +926,7 @@ export function SecurityPage({
                   type="button"
                   className="vergil-btn vergil-btn-secondary"
                   style={{ height: '28px', fontSize: '12px' }}
-                  disabled={isRunning || selectableUpdates.length === 0}
+                  disabled={locked || selectableUpdates.length === 0}
                   onClick={selectAllSelectable}
                 >
                   {t('common.all')} ({Math.min(selectableUpdates.length, MAX_WINGET_BATCH)})
@@ -858,20 +935,21 @@ export function SecurityPage({
                   type="button"
                   className="vergil-btn vergil-btn-secondary"
                   style={{ height: '28px', fontSize: '12px' }}
-                  disabled={selectedKeys.length === 0 || isRunning}
+                  disabled={selectedPackages.length === 0 || isRunning}
                   onClick={() => {
+                    setRetryKey(null);
                     setSelectedKeys([]);
                     setReviewingWinGet(false);
                     setWinGetConfirmed(false);
                   }}
                 >
-                  {t('common.clear')} ({selectedKeys.length})
+                  {t('common.clear')} ({selectedPackages.length})
                 </button>
                 <button
                   type="button"
                   className="vergil-btn vergil-btn-primary"
                   style={{ height: '28px', fontSize: '12px' }}
-                  disabled={selectedPackages.length === 0 || isRunning || unresolvedWinGetOps.length > 0}
+                  disabled={selectedPackages.length === 0 || locked}
                   onClick={() => {
                     setReviewingWinGet(true);
                     setWinGetConfirmed(false);
@@ -1069,7 +1147,11 @@ export function SecurityPage({
 
         {discovery && (
           <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-            {t('security.winget.lastChecked')}: {formatDateTime(discovery.discoveredAtUtc)} — {localizeRuntimeText(language, discovery.summary)}
+            {t('security.winget.lastChecked')}: {formatDateTime(discovery.discoveredAtUtc)} — {discovery.succeeded && !winGetDirectWithheld
+              ? t('security.winget.selection', selectionCounts(updates)) : localizeRuntimeText(language, discovery.summary)}
+            {!!(discovery.unknownVersionCount || discovery.pinnedOrFilteredCount) && ' ' + t('security.winget.omitted', {
+              unknown: discovery.unknownVersionCount, pins: discovery.pinnedOrFilteredCount
+            })}
             {winGetCap?.configuredSources && winGetCap.configuredSources.length > 0
               ? ` · ${t('security.winget.sourcesLabel')}: ${winGetCap.configuredSources.join(', ')}`
               : ''}
@@ -1090,7 +1172,7 @@ export function SecurityPage({
         )}
 
         {/* Explicit Review & Confirmation Drawer for Selected WinGet Updates */}
-        {reviewingWinGet && selectedPackages.length > 0 && !isRunning && (
+        {reviewingWinGet && selectedPackages.length > 0 && !isRunning && !winGetDirectWithheld && (
           <div
             style={{
               padding: '12px 14px',
@@ -1103,7 +1185,7 @@ export function SecurityPage({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-              <strong style={{ fontSize: '13px' }}>
+              <strong ref={reviewHeading} tabIndex={-1} style={{ fontSize: '13px' }}>
                 {t('security.winget.reviewHeading', { count: selectedPackages.length })}
               </strong>
               <button
@@ -1112,6 +1194,7 @@ export function SecurityPage({
                 style={{ height: '26px', fontSize: '12px' }}
                 onClick={() => {
                   setReviewingWinGet(false);
+                  setRetryKey(null);
                   setWinGetConfirmed(false);
                 }}
               >
@@ -1120,6 +1203,7 @@ export function SecurityPage({
             </div>
 
             <div style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              {retryKey && <p role="status">{t('security.winget.retryReview')}</p>}
               <strong>{t('security.winget.networkInstallerLabel')}</strong>{' '}
               {t('security.winget.networkInstallerBody')}
             </div>
@@ -1137,7 +1221,9 @@ export function SecurityPage({
                 <tbody>
                   {selectedPackages.map((p) => (
                     <tr key={candidateKey(p)}>
-                      <td style={{ fontWeight: 500 }}>{p.name}</td>
+                      <td style={{ fontWeight: 500 }}>{p.name}
+                        {p.selectionReason && <div>{t(`security.winget.${p.selectionReason}`)}</div>}
+                      </td>
                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>{p.packageId}</td>
                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>
                         {p.installedVersion} → {p.availableVersion}
@@ -1175,7 +1261,7 @@ export function SecurityPage({
               <button
                 type="button"
                 className="vergil-btn vergil-btn-primary"
-                disabled={!winGetConfirmed || busyAction || isRunning}
+                disabled={!winGetConfirmed || locked}
                 onClick={() => void handleConfirmWinGet()}
               >
                 <Download size={13} />
@@ -1221,8 +1307,8 @@ export function SecurityPage({
                 </tr>
               ) : (
                 updates.map((u) => {
-                  const checked = selectedKeys.includes(candidateKey(u));
-                  const manualCmd = !u.isAmbiguous
+                  const checked = actionable(u) && selectedKeys.includes(candidateKey(u));
+                  const manualCmd = actionable(u)
                     ? `winget upgrade --id ${u.packageId} --exact --source ${u.source} --version ${u.availableVersion}`
                     : '';
                   return (
@@ -1235,7 +1321,8 @@ export function SecurityPage({
                           <input
                             type="checkbox"
                             checked={checked}
-                            disabled={isRunning || u.isAmbiguous}
+                            disabled={locked || !actionable(u)}
+                            aria-label={`${t('security.winget.colSelect')} ${u.packageId}`}
                             title={u.ambiguityReason ? localizeRuntimeText(language, u.ambiguityReason) : `${t('security.winget.colSelect')} ${u.packageId}`}
                             onChange={() => togglePackage(candidateKey(u))}
                           />
@@ -1243,8 +1330,21 @@ export function SecurityPage({
                       )}
                       <td>
                         <div style={{ fontWeight: 500 }}>{u.name}</div>
-                        {u.isAmbiguous && u.ambiguityReason && (
-                          <div style={{ fontSize: '11px', color: '#D29922' }}>{localizeRuntimeText(language, u.ambiguityReason)}</div>
+                        {(u.isAmbiguous || u.selectionReason) && (
+                          <div style={{ fontSize: '12px', color: '#D29922', whiteSpace: 'normal' }}>
+                            {u.isAmbiguous ? t('security.winget.ambiguous') : t(`security.winget.${u.selectionReason!}`)}
+                          </div>
+                        )}
+                        {!winGetDirectWithheld && !u.isAmbiguous && u.retryOperationId && (
+                          <button type="button" className="vergil-btn vergil-btn-secondary" disabled={locked}
+                            aria-label={`${t('security.winget.retry')} ${u.packageId}`}
+                            onClick={() => {
+                              setSelectedKeys([]);
+                              setRetryKey(candidateKey(u));
+                              setWinGetConfirmed(false);
+                              setWinGetInlineFeedback(null);
+                              setReviewingWinGet(true);
+                            }}>{t('security.winget.retry')}</button>
                         )}
                       </td>
                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>{u.packageId}</td>
@@ -1291,6 +1391,35 @@ export function SecurityPage({
             tone={recentResults.length > 0 ? 'accent' : 'neutral'}
           />
         </div>
+        {rebooted.length > 0 && (
+          <div className="vergil-notice" role="status">
+            <div>
+              <strong>{t('security.winget.rebooted')}</strong>
+              {rebooted.map(n => (
+                <div key={n.operationInstanceId}>
+                  {n.packageId} → {n.targetVersion} · {unresolvedWinGetOps.some(op => op.operationInstanceId === n.operationInstanceId)
+                    ? t('security.winget.reconcileBanner')
+                    : n.disposition === 'Prerequisite'
+                    ? t('security.winget.retryAfter')
+                    : versionChecks[n.operationInstanceId] === true ? t('security.winget.checkedAfter') : <>
+                      {t(versionChecks[n.operationInstanceId] === false ? 'security.winget.checkFailed' : 'security.winget.uncheckedAfter')}{' '}
+                      <button type="button" className="vergil-btn vergil-btn-secondary" disabled={locked}
+                        aria-label={`${t('security.winget.reconcileButton')} ${n.packageId}`}
+                        onClick={() => void verifyAfterRestart(n.operationInstanceId)}>
+                        {t('security.winget.reconcileButton')}
+                      </button>
+                    </>}
+                </div>
+              ))}
+            </div>
+            <button type="button" className="vergil-btn vergil-btn-secondary" onClick={() => {
+              const ids = notices.filter(n => n.rebootVerified).map(n => n.operationInstanceId);
+              setDismissed(ids);
+              try { localStorage.setItem('vergil.rebootNotices', ids.join(',')); }
+              catch { /* The notice stays dismissed for this view. */ }
+            }}>{t('security.winget.dismiss')}</button>
+          </div>
+        )}
         <table className="vergil-table">
           <thead>
             <tr>
@@ -1327,7 +1456,7 @@ export function SecurityPage({
                       </td>
                       <td>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
-                          <StatusBadge label={localizeOpStatus(res.status)} tone={opStatusTone(res.status)} />
+                          <StatusBadge label={historyStatus(res)} tone={opStatusTone(res.status)} />
                         </div>
                       </td>
                       <td style={{ maxWidth: '380px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
@@ -1373,24 +1502,22 @@ export function SecurityPage({
                                 <strong>{t('common.source')}:</strong> {res.dataSource}
                               </span>
                               <span>
-                                <strong>{t('common.exitCode')}:</strong> <span className="vergil-mono">{res.exitCode ?? 'n/a'}</span>
+                                <strong>{t('common.exitCode')}:</strong> <span className="vergil-mono">{res.exitCode ?? 'n/a'}
+                                  {res.exitCode != null && ` (0x${(res.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0')})`}
+                                </span>
                               </span>
                               {res.installedVersionAfter && (
                                 <span>
                                   <strong>{t('security.winget.versionAfter')}:</strong> <span className="vergil-mono">{res.installedVersionAfter}</span>
                                 </span>
                               )}
-                              {res.restartDisposition === 'Deferred' && (
-                                <span style={{ color: '#D29922' }}>
-                                  {t('security.winget.manualRestartRequired')}
-                                </span>
-                              )}
                             </div>
+                            <div>{res.summary}</div>
 
                             {res.details.length > 0 && (
                               <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
                                 {res.details.map((line, dIdx) => (
-                                  <li key={dIdx}>{localizeRuntimeText(language, line)}</li>
+                                  <li key={dIdx}>{line}</li>
                                 ))}
                               </ul>
                             )}

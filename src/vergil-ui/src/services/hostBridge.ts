@@ -522,9 +522,9 @@ export async function startWinGetUpdates(
   };
 }
 
-export async function reconcileSoftwareUpdates(): Promise<SoftwareUpdateReconcileResponse> {
+export async function reconcileSoftwareUpdates(operationInstanceId?: string): Promise<SoftwareUpdateReconcileResponse> {
   const resp = await sendHostRequest<SoftwareUpdateReconcileResponse>(
-    { action: 'updates:reconcile' },
+    { action: 'updates:reconcile', operationInstanceId },
     45000
   );
   if (resp?.payload) {

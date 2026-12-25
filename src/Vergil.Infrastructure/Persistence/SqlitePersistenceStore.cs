@@ -3418,9 +3418,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         }
     }
 
-    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> QueryRecentSoftwareUpdateOperations(int maxRows = 50)
+    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> QueryRecentSoftwareUpdateOperations(int maxRows = 50) =>
+        ReadSoftwareUpdateHistory(Math.Clamp(maxRows, 1, 500));
+
+    // The global recent-history limit can hide an outstanding restart or a package's last failure.
+    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> QuerySoftwareUpdateOutcomes() =>
+        ReadSoftwareUpdateHistory(null);
+
+    private IReadOnlyList<DurableSoftwareUpdateOperationRecord> ReadSoftwareUpdateHistory(int? limit)
     {
-        int capped = Math.Clamp(maxRows, 1, 500);
         try
         {
             using SqliteConnection conn = OpenConfiguredConnection();
@@ -3437,10 +3443,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
                        boot_id, recovery_timestamp_utc, reboot_evidence_required, reboot_evidence_established,
                        descendant_evidence_corrupted, process_tree_observation_incomplete, restart_disposition
                 FROM software_update_operations
-                ORDER BY updated_at_ms DESC, operation_instance_id DESC
-                LIMIT @limit;
-                """;
-            cmd.Parameters.AddWithValue("@limit", capped);
+                """ + (limit.HasValue
+                ? " ORDER BY updated_at_ms DESC, operation_instance_id DESC LIMIT @limit;"
+                : """
+
+                  WHERE is_resolved = 1 AND exit_code IS NOT NULL
+                    AND reconciliation_state IN ('Completed', 'RestartRequired', 'Failed', 'Skipped', 'Inconclusive')
+                  ORDER BY updated_at_ms DESC, operation_instance_id DESC;
+                  """);
+            if (limit.HasValue) cmd.Parameters.AddWithValue("@limit", limit.Value);
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
@@ -3451,6 +3462,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
         catch (Exception ex)
         {
             RecordFailure("Recent software update operations query failed", ex, attemptEventLog: false);
+            if (!limit.HasValue) throw;
             return Array.Empty<DurableSoftwareUpdateOperationRecord>();
         }
     }

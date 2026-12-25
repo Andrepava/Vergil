@@ -143,7 +143,12 @@ public sealed record SoftwareUpdateReconcileResponse(
     bool Attempted,
     int? RemainingUnresolvedCount,
     int ResolvedCount,
-    string Message);
+    string Message,
+    bool? TargetVersionVerified = null);
+
+public sealed record WinGetRestartNotice(
+    string OperationInstanceId, string PackageId, string TargetVersion,
+    WindowsRestartDisposition Disposition, bool RebootVerified);
 
 public sealed record InterruptedUpdateRecoveryResponse(
     bool Cleared,
@@ -193,7 +198,18 @@ public sealed record WinGetAvailableUpdate(
     string AvailableVersion,
     string Source,
     bool IsAmbiguous = false,
-    string? AmbiguityReason = null);
+    string? AmbiguityReason = null,
+    WinGetOutcomeReason? SelectionReason = null,
+    string? RetryOperationId = null)
+{
+    public bool Selectable => !IsAmbiguous && SelectionReason is null or WinGetOutcomeReason.InUse;
+}
+
+public enum WinGetOutcomeReason
+{
+    NoInstaller, Integrity, NotApplicable, InUse, Pinned, Cancelled, Busy, Agreements,
+    DifferentVersion, ReportedSuccess, HistoryUnavailable
+}
 
 public sealed record WinGetDiscoveryResult(
     DateTimeOffset DiscoveredAtUtc,
@@ -208,7 +224,8 @@ public sealed record WinGetDiscoveryResult(
 public sealed record WinGetSelectedPackageRequest(
     [property: JsonPropertyName("packageId")] string PackageId,
     [property: JsonPropertyName("source")] string Source,
-    [property: JsonPropertyName("targetVersion")] string TargetVersion);
+    [property: JsonPropertyName("targetVersion")] string TargetVersion,
+    [property: JsonPropertyName("retryOperationId")] string? RetryOperationId = null);
 
 public sealed record SecurityOperationProgress(
     bool IsRunning,
@@ -244,6 +261,29 @@ public sealed record SecurityOperationResult(
 {
     public WindowsRestartDisposition RestartDisposition { get; init; } =
         RestartRequired ? WinGetOutputParser.RestartFromExitCode(ExitCode) : WindowsRestartDisposition.None;
+
+    // Presentation only. Never upgrade the recorded status or infer a restart from historical text.
+    public WinGetOutcomeReason? WinGetReason
+    {
+        get
+        {
+            if (OperationKind != SecurityOperationKind.WinGetPackageUpdate || RestartRequired
+                || ReconciliationState == SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared) return null;
+            if (Status != SecurityOperationStatus.Inconclusive)
+                return WinGetOutputParser.OutcomeReason(Status, ExitCode);
+            if (!string.IsNullOrWhiteSpace(InstalledVersionAfter) && !string.IsNullOrWhiteSpace(TargetVersion)
+                && !string.Equals(InstalledVersionAfter, TargetVersion, StringComparison.OrdinalIgnoreCase))
+                return WinGetOutcomeReason.DifferentVersion;
+            // An unrecognized exit-zero result is also inconclusive. Require the established
+            // positive classification before attributing an installation report to WinGet.
+            if (ExitCode == 0 && TargetVersion is not null && InstalledVersionAfter is null
+                && RawOutputExcerpt is not null && !RawOutputExcerpt.EndsWith("...[truncated]", StringComparison.Ordinal)
+                && WinGetOutputParser.ClassifyWinGetUpgradeResult(TargetId, TargetVersion, 0, RawOutputExcerpt, null)
+                    .Status == SecurityOperationStatus.Completed)
+                return WinGetOutcomeReason.ReportedSuccess;
+            return null;
+        }
+    }
 }
 
 public sealed record DefenderActionAvailability(
@@ -261,7 +301,8 @@ public sealed record SecurityAndUpdatesStateSnapshot(
     SecurityOperationProgress Progress,
     IReadOnlyList<SecurityOperationResult> RecentResults,
     IReadOnlyList<DurableSoftwareUpdateOperationRecord>? UnresolvedWinGetOperations = null,
-    string? WinGetBacklogReadError = null);
+    string? WinGetBacklogReadError = null,
+    IReadOnlyList<WinGetRestartNotice>? WinGetRestartNotices = null);
 
 public sealed record SecurityActionStartResponse(
     bool Started,
@@ -451,7 +492,7 @@ public interface ISecurityUpdateService : IDisposable
     /// Inspects tracked process/descendant identities and probes fresh installed package versions;
     /// never automatically retries updates or forcibly terminates processes.
     /// </summary>
-    SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates() =>
+    SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates(string? operationInstanceId = null) =>
         new(false, 0, 0, "Software update reconciliation is not supported by this service.");
 
     /// <summary>

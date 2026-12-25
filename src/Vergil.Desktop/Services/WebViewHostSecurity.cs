@@ -339,7 +339,7 @@ public sealed class WebViewHostSecurity
 
             HostBridgeActionKind.ExecuteWinGetUpdates => HandleExecuteWinGetUpdates(request.Packages, request.Confirmed, requestId),
 
-            HostBridgeActionKind.ReconcileSoftwareUpdates => HandleReconcileSoftwareUpdates(requestId),
+            HostBridgeActionKind.ReconcileSoftwareUpdates => HandleReconcileSoftwareUpdates(request.OperationInstanceId, requestId),
 
             HostBridgeActionKind.RecoverInterruptedSoftwareUpdate => HandleRecoverInterruptedSoftwareUpdate(request.OperationInstanceId, request.Confirmed, requestId),
 
@@ -1363,7 +1363,7 @@ public sealed class WebViewHostSecurity
             RequestId: requestId));
     }
 
-    private string HandleReconcileSoftwareUpdates(string? requestId)
+    private string HandleReconcileSoftwareUpdates(string? operationInstanceId, string? requestId)
     {
         if (_securityUpdateService is null)
         {
@@ -1374,7 +1374,7 @@ public sealed class WebViewHostSecurity
                 RequestId: requestId));
         }
 
-        SoftwareUpdateReconcileResponse result = _securityUpdateService.ReconcileSoftwareUpdates();
+        SoftwareUpdateReconcileResponse result = _securityUpdateService.ReconcileSoftwareUpdates(operationInstanceId);
         return SerializeResponse(new HostBridgeResponse(
             Action: HostBridgeActions.ReconcileSoftwareUpdates,
             Ok: result.Attempted && result.RemainingUnresolvedCount.HasValue,

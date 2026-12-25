@@ -359,6 +359,268 @@ public sealed class SecurityAndUpdatesTests
 
     private static CommandExecutionOutput Command(int code) => new(true, code, "Successfully installed", "");
 
+    private sealed class FixtureBoot(WindowsBootSessionInfo boot) : IWindowsBootSessionProvider
+    {
+        public WindowsBootSessionInfo GetCurrentBootSession() => boot;
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(WinGetOutputParser.ExitRebootRequiredForInstall, 2)]
+    [InlineData(1641, 2)]
+    public async Task WinGet015H_TerminalRestartNoticesSurviveReopenAndRequireIndependentProbe(int code, int notices)
+    {
+        var dir = Directory.CreateTempSubdirectory("vergil-015h-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, "fixture.db");
+            using (var store = new SqlitePersistenceStore(path))
+            {
+                var state = await Run015DBatch(new FakeSecurityCommandRunner { QueryExit = 1 }, store,
+                    Command(3010), Command(1603), Command(code), Command(0));
+                Assert.Equal(notices, state.WinGetRestartNotices!.Count);
+                Assert.Equal(code == 0 ? "0" : "1", state.Progress.BatchSummary!["withheldCount"]);
+                Assert.Equal("Test.App0", state.Progress.BatchSummary["deferred"]);
+                await store.FlushAsync();
+            }
+            using var reopened = new SqlitePersistenceStore(path);
+            var record = reopened.QueryRecentSoftwareUpdateOperations().Single(r => r.PackageId == "Test.App0");
+            Assert.Equal(SecurityOperationStatus.Inconclusive, record.TerminalStatus);
+            var defender = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active));
+            var runner = new FakeSecurityCommandRunner();
+            SecurityUpdateService Open(DateTimeOffset? boot, int? id) => new(defender, new FakeSecurityElevatedClient(),
+                persistenceStore: reopened, commandRunner: runner,
+                bootSessionProvider: new FixtureBoot(new(boot.HasValue, boot, id, "fixture")));
+            foreach (var time in new DateTimeOffset?[] { null, record.CreatedAtUtc.AddHours(-2) })
+            {
+                using var same = Open(time, record.BootId);
+                Assert.Equal(notices, same.GetStateSnapshot().WinGetRestartNotices!.Count);
+                Assert.All(same.GetStateSnapshot().WinGetRestartNotices!, n => Assert.False(n.RebootVerified));
+                Assert.False(same.ReconcileSoftwareUpdates(record.OperationInstanceId).Attempted);
+            }
+            using var delayed = Open(record.UpdatedAtUtc.AddDays(5), record.BootId + 3);
+            var bridge = new WebViewHostSecurity(new FoundationMetadataProvider(), defenderProvider: defender,
+                securityUpdateService: delayed);
+            JsonElement Request(object body) => JsonSerializer.Deserialize<JsonElement>(
+                bridge.HandleWebMessage(WebViewHostSecurity.EntryPointUrl, JsonSerializer.Serialize(body))).GetProperty("payload");
+            var items = Request(new { action = "security:getState" }).GetProperty("winGetRestartNotices");
+            Assert.Equal(notices, items.GetArrayLength());
+            Assert.All(items.EnumerateArray(), n => Assert.True(n.GetProperty("rebootVerified").GetBoolean()));
+            Assert.Contains(items.EnumerateArray(), n => n.GetProperty("disposition").GetString() == "Deferred");
+            Assert.Empty(runner.Invocations);
+            var probe = new { action = "updates:reconcile", operationInstanceId = record.OperationInstanceId };
+            runner.InstalledVersionByPackageId[record.PackageId] = "2.0.0";
+            Assert.False(Request(probe).GetProperty("targetVersionVerified").GetBoolean());
+            runner.InstalledVersionByPackageId[record.PackageId] = "2.0";
+            Assert.True(Request(probe).GetProperty("targetVersionVerified").GetBoolean());
+            Assert.False(delayed.ReconcileSoftwareUpdates("unrelated").Attempted);
+            if (code == WinGetOutputParser.ExitRebootRequiredForInstall)
+                Assert.False(delayed.ReconcileSoftwareUpdates(reopened.QueryRecentSoftwareUpdateOperations()
+                    .Single(r => r.PackageId == "Test.App2").OperationInstanceId).Attempted);
+            Assert.Equal(2, runner.Invocations.Count);
+            Assert.All(runner.Invocations, i => Assert.Equal("list", i.Args[0]));
+            Assert.Equal(SecurityOperationStatus.Inconclusive, reopened.QueryRecentSoftwareUpdateOperations()
+                .Single(r => r.PackageId == record.PackageId).TerminalStatus);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task WinGet015H_SelectionUsesLatestExactOutcomeAndSeparateConfirmedRetry()
+    {
+        var dir = Directory.CreateTempSubdirectory("vergil-015h-");
+        try
+        {
+            using var store = new SqlitePersistenceStore(Path.Combine(dir.FullName, "fixture.db"));
+            var runner = new FakeSecurityCommandRunner();
+            var state = await Run015DBatch(runner, store, Command(unchecked((int)0x8A150011)),
+                Command(unchecked((int)0x8A150010)), Command(WinGetOutputParser.ExitUpdateNotApplicable),
+                Command(unchecked((int)0x80070020)), Command(WinGetOutputParser.ExitPackagePinned), Command(0));
+            Assert.Empty(state.WinGetRestartNotices!);
+            var rows = state.LatestWinGetDiscovery!.Updates;
+            Assert.Equal([false, false, false, true, false, true], rows.Select(r => r.Selectable));
+            Assert.Equal([WinGetOutcomeReason.Integrity, WinGetOutcomeReason.NoInstaller, WinGetOutcomeReason.NotApplicable,
+                WinGetOutcomeReason.InUse, WinGetOutcomeReason.Pinned, null], rows.Select(r => r.SelectionReason));
+            Assert.Null(rows[4].RetryOperationId);
+            Assert.All(rows.Take(3), row => Assert.NotNull(row.RetryOperationId));
+            await store.FlushAsync();
+            var defender = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active));
+            using var service = new SecurityUpdateService(defender, new FakeSecurityElevatedClient(), store, commandRunner: runner);
+            string original = runner.WinGetUpgradeListOutput;
+            foreach (string changed in new[] { original.Replace("1.0", "1.1"), original.Replace("2.0", "2.0.0"),
+                original.Replace("winget", "msstore"), original.Replace("Test.App", "Test.Alt") })
+            {
+                runner.WinGetUpgradeListOutput = changed;
+                Assert.All(service.DiscoverWinGetUpdates().Updates, u => Assert.True(u.Selectable));
+            }
+            runner.WinGetUpgradeListOutput = original;
+            Assert.Equal(rows, service.DiscoverWinGetUpdates().Updates);
+            var ordinary = new WinGetSelectedPackageRequest("Test.App0", "winget", "2.0");
+            var retry = ordinary with { RetryOperationId = rows[0].RetryOperationId };
+            Assert.False(service.StartWinGetUpdates([ordinary], true).Started);
+            Assert.False(service.StartWinGetUpdates([retry], false).Started);
+            Assert.False(service.StartWinGetUpdates([retry with { RetryOperationId = "stale" }], true).Started);
+            Assert.False(service.StartWinGetUpdates([retry, ordinary with { PackageId = "Test.App3" }], true).Started);
+            runner.InstallResultsByPackageId[retry.PackageId] = Command(0);
+            runner.Invocations.Clear();
+            var bridge = new WebViewHostSecurity(new FoundationMetadataProvider(), defenderProvider: defender, securityUpdateService: service);
+            var snapshot = JsonSerializer.Deserialize<JsonElement>(bridge.HandleWebMessage(WebViewHostSecurity.EntryPointUrl,
+                """{"action":"security:getState"}""")).GetProperty("payload");
+            var blocked = snapshot.GetProperty("latestWinGetDiscovery").GetProperty("updates")[0];
+            Assert.False(blocked.GetProperty("selectable").GetBoolean());
+            Assert.Equal("Integrity", blocked.GetProperty("selectionReason").GetString());
+            Assert.Equal(retry.RetryOperationId, blocked.GetProperty("retryOperationId").GetString());
+            var history = snapshot.GetProperty("recentResults").EnumerateArray()
+                .Single(result => result.GetProperty("targetId").GetString() == retry.PackageId);
+            Assert.Equal("Integrity", history.GetProperty("winGetReason").GetString());
+            Assert.Equal(unchecked((int)0x8A150011), history.GetProperty("exitCode").GetInt32());
+            Assert.Equal("Successfully installed", history.GetProperty("rawOutputExcerpt").GetString());
+            var json = JsonSerializer.Serialize(new { action = "updates:installSelected", confirmed = true, packages = new[] { retry } });
+            Assert.True(JsonSerializer.Deserialize<JsonElement>(bridge.HandleWebMessage(WebViewHostSecurity.EntryPointUrl, json))
+                .GetProperty("ok").GetBoolean());
+            await WaitForSecurityIdleAsync(service);
+            var install = Assert.Single(runner.Invocations, i => i.Args[0] == "upgrade" && i.Args.Contains("--id"));
+            Assert.DoesNotContain("--ignore-security-hash", install.Args);
+            Assert.DoesNotContain("--force", install.Args);
+            Assert.True(service.DiscoverWinGetUpdates().Updates[0].Selectable);
+            Assert.False(service.StartWinGetUpdates([retry], true).Started);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task WinGet015H_FailedRefreshCannotReenableAnIntegrityFailure()
+    {
+        var runner = new FakeSecurityCommandRunner { ThrowOnRefresh = true };
+        var state = await Run015DBatch(runner, Command(unchecked((int)0x8A150011)), Command(0));
+        Assert.False(state.LatestWinGetDiscovery!.Updates[0].Selectable);
+        Assert.Equal(WinGetOutcomeReason.Integrity, state.LatestWinGetDiscovery.Updates[0].SelectionReason);
+        Assert.True(state.LatestWinGetDiscovery.Updates[1].Selectable);
+        Assert.Empty(state.WinGetRestartNotices!);
+    }
+
+    [Theory]
+    [InlineData(3010, WindowsRestartDisposition.None)]
+    [InlineData(1641, WindowsRestartDisposition.Initiated)]
+    [InlineData(WinGetOutputParser.ExitRebootRequiredForInstall, WindowsRestartDisposition.Prerequisite)]
+    public async Task WinGet015H_ActiveChildNeverCreatesDeferralOrSuccess(int code, WindowsRestartDisposition stop)
+    {
+        var state = await Run015DBatch(new FakeSecurityCommandRunner(), Command(3010), Command(code) with
+        {
+            ActiveDescendants = [new TrackedUpdateProcessIdentity(101, 500, "fixture.exe")]
+        }, Command(0));
+        var unresolved = Assert.Single(state.UnresolvedWinGetOperations!);
+        Assert.False(state.Progress.IsRunning);
+        Assert.Equal("Test.App1", unresolved.PackageId);
+        Assert.Equal(UpdateRecoveryReason.InstallerActive, unresolved.RecoveryReason);
+        Assert.Equal("1", state.Progress.BatchSummary!["installerActive"]);
+        Assert.Equal("Test.App2", state.Progress.BatchSummary["withheld"]);
+        Assert.Equal(SecurityOperationStatus.PendingReconciliation, state.RecentResults[0].Status);
+        var notices = state.WinGetRestartNotices!;
+        Assert.Equal("Test.App0", Assert.Single(notices, n => n.Disposition == WindowsRestartDisposition.Deferred).PackageId);
+        Assert.Equal(stop, notices.SingleOrDefault(n => n.PackageId == "Test.App1")?.Disposition ?? WindowsRestartDisposition.None);
+        Assert.All(notices, n => Assert.False(n.RebootVerified));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task WinGet015HR1_HistoricalObservationsAreNotConfirmedActivity(bool timeout, bool communicationFailed)
+    {
+        var state = await Run015DBatch(new FakeSecurityCommandRunner(), Command(3010), Command(-1) with
+        {
+            ProcessTreeObservationIncomplete = true, TimedOut = timeout, CommunicationFailed = communicationFailed,
+            ActiveDescendants = timeout || communicationFailed ? [new TrackedUpdateProcessIdentity(101, 500, "fixture.exe")] : []
+        });
+        Assert.NotEqual(UpdateRecoveryReason.InstallerActive, Assert.Single(state.UnresolvedWinGetOperations!).RecoveryReason);
+        Assert.False(state.Progress.BatchSummary!.TryGetValue("installerActive", out var active) && active == "1");
+        Assert.Equal("Test.App0", Assert.Single(state.WinGetRestartNotices!).PackageId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WinGet015HR1_OnlyCommittedRetrySupersedesHydratedFailure(bool rejectTerminal)
+    {
+        var dir = Directory.CreateTempSubdirectory("vergil-015hr1-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, "fixture.db");
+            var runner = new FakeSecurityCommandRunner();
+            using (var seed = new SqlitePersistenceStore(path))
+                await Run015DBatch(runner, seed, Command(unchecked((int)0x8A150011)));
+
+            int writes = 0;
+            using var store = new SqlitePersistenceStore(path, 7, 90, 16, 64, 32, beforeOperationHook: op =>
+            {
+                if (rejectTerminal && op == "write:softwareUpdate" && Interlocked.Increment(ref writes) == 3)
+                    throw new IOException("Fixture rejected terminal write");
+            });
+            SecurityUpdateService Open() => new(new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active)),
+                new FakeSecurityElevatedClient(), persistenceStore: store, commandRunner: runner);
+            using var service = Open();
+            var blocked = Assert.Single(service.DiscoverWinGetUpdates().Updates);
+            Assert.Equal(WinGetOutcomeReason.Integrity, blocked.SelectionReason);
+            Assert.False(blocked.Selectable);
+            Assert.NotNull(blocked.RetryOperationId);
+            runner.InstallResultsByPackageId[blocked.PackageId] = Command(rejectTerminal ? 0 : 3010);
+            var request = new WinGetSelectedPackageRequest(blocked.PackageId, blocked.Source, blocked.AvailableVersion,
+                blocked.RetryOperationId);
+            Assert.True(service.StartWinGetUpdates([request], confirmed: true).Started);
+            await WaitForSecurityIdleAsync(service);
+            var current = service.GetStateSnapshot();
+            var row = Assert.Single(current.LatestWinGetDiscovery!.Updates);
+            var outcomes = store.QuerySoftwareUpdateOutcomes();
+            if (rejectTerminal)
+            {
+                Assert.Equal("terminalPersistence", current.Progress.BatchSummary!["stopReason"]);
+                Assert.Single(current.UnresolvedWinGetOperations!);
+                Assert.Equal(blocked, row);
+                Assert.Equal(blocked.RetryOperationId, Assert.Single(outcomes).OperationInstanceId);
+                Assert.False(service.StartWinGetUpdates([request], confirmed: true).Started);
+                Assert.Empty(current.WinGetRestartNotices!);
+                using var pending = Open();
+                Assert.Single(pending.GetUnresolvedSoftwareUpdateOperations());
+                Assert.Equal(blocked, Assert.Single(pending.DiscoverWinGetUpdates().Updates));
+                Assert.Empty(pending.GetStateSnapshot().WinGetRestartNotices!);
+                return;
+            }
+
+            Assert.Equal(2, outcomes.Count);
+            Assert.Equal(SoftwareUpdateReconciliationState.RestartRequired, outcomes[0].ReconciliationState);
+            Assert.Equal(blocked.RetryOperationId, outcomes[1].OperationInstanceId);
+            Assert.True(row.Selectable);
+            Assert.Null(row.RetryOperationId);
+            var notice = Assert.Single(current.WinGetRestartNotices!);
+            Assert.Equal(outcomes[0].OperationInstanceId, notice.OperationInstanceId);
+            Assert.Equal(WindowsRestartDisposition.Deferred, notice.Disposition);
+            Assert.False(service.ReconcileSoftwareUpdates(notice.OperationInstanceId).Attempted);
+            using var reopened = Open();
+            Assert.Equal(row, Assert.Single(reopened.DiscoverWinGetUpdates().Updates));
+            Assert.Equal(notice, Assert.Single(reopened.GetStateSnapshot().WinGetRestartNotices!));
+            Assert.Equal(notice, Assert.Single(service.GetStateSnapshot().WinGetRestartNotices!));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task WinGet015H_InconclusiveReasonsRequirePositiveEvidence()
+    {
+        var state = await Run015DBatch(new FakeSecurityCommandRunner { QueryExit = 1 },
+            Command(0), Command(0) with { StdOut = "Unknown output" },
+            Command(3010) with { ProcessTreeObservationIncomplete = true });
+        Assert.Empty(state.WinGetRestartNotices!);
+        Assert.Single(state.UnresolvedWinGetOperations!);
+        Assert.Null(state.RecentResults[0].WinGetReason);
+        Assert.Null(state.RecentResults[1].WinGetReason);
+        Assert.Equal(WinGetOutcomeReason.ReportedSuccess, state.RecentResults[2].WinGetReason);
+        Assert.Equal("Successfully installed", state.RecentResults[2].RawOutputExcerpt);
+        var different = await Run015DBatch(new FakeSecurityCommandRunner { QueryVersion = "2.0.0" }, Command(0));
+        Assert.Equal(WinGetOutcomeReason.DifferentVersion, Assert.Single(different.RecentResults).WinGetReason);
+        Assert.Empty(different.WinGetRestartNotices!);
+    }
+
     [Theory]
     [InlineData("Restart your PC to finish installation.", WindowsRestartDisposition.Deferred)]
     [InlineData("Restart your PC then try again.", WindowsRestartDisposition.Prerequisite)]
@@ -1085,6 +1347,7 @@ public sealed class SecurityAndUpdatesTests
         public List<(string Exe, string[] Args)> Invocations { get; } = new();
         public int QueryExit { get; init; }
         public string? QueryVersion { get; init; }
+        public bool ThrowOnRefresh { get; init; }
         public string? WinGetPath { get; set; } = @"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\winget.exe";
         public string WinGetUpgradeListOutput { get; set; } = "No applicable upgrade found.";
         public CommandExecutionOutput NextPowerShellOutput { get; set; } = new(true, 0, string.Empty, string.Empty);
@@ -1117,6 +1380,8 @@ public sealed class SecurityAndUpdatesTests
 
             if (arr.Length >= 2 && arr[0] == "upgrade" && arr[1] == "--disable-interactivity")
             {
+                if (ThrowOnRefresh && Invocations.Count(i => i.Args.SequenceEqual(arr)) > 1)
+                    throw new IOException("Fixture refresh failed.");
                 return new CommandExecutionOutput(true, 0, WinGetUpgradeListOutput, string.Empty);
             }
 
