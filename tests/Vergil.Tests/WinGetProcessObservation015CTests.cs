@@ -73,7 +73,7 @@ public sealed class WinGetProcessObservation015CTests
     {
         var script = new Script(new(NotSignaled, code, 100, earlyExit), new(Signaled, code, 100, 140));
         var tree = script.Inspector(
-            () => new(true, [new(20, 10, "worker"), new(30, 10, "later")]),
+            () => new(true, [new(20, 10, "worker", 120), new(30, 10, "later", 150)]),
             pid => new(true, true, true, pid == 20 ? 120 : 150, null)).InspectProcessTree(10, 100, null);
 
         Assert.Equal(Status.ConfirmedProcessExited, tree.RootStatus);
@@ -149,7 +149,7 @@ public sealed class WinGetProcessObservation015CTests
     [InlineData(6)]
     public void OpenFailure_IsNotAbsence(int error)
     {
-        var inspector = new Inspector(() => new(true, [new(20, 10, "worker")]), openProcess: (rights, _, _) =>
+        var inspector = new Inspector(() => new(true, [new(20, 10, "worker", 200)]), openProcess: (rights, _, _) =>
         {
             Assert.Equal(0x00101000u, rights);
             var invalid = new SafeProcessHandle();
@@ -171,7 +171,7 @@ public sealed class WinGetProcessObservation015CTests
     {
         var sample = new Sample(signal, 0, 100, 200, failure);
         var script = new Script(sample, sample);
-        var tree = script.Inspector(() => new(true, [new(20, 10, "worker")])).InspectProcessTree(10, 100, null);
+        var tree = script.Inspector(() => new(true, [new(20, 10, "worker", 200)])).InspectProcessTree(10, 100, null);
         Assert.Equal(Status.AccessDeniedOrUnverifiable, tree.RootStatus);
         Assert.Contains(failure, tree.Detail);
         Assert.True(tree.HasUnverifiableDescendant);
@@ -184,7 +184,7 @@ public sealed class WinGetProcessObservation015CTests
     {
         var script = new Script(new Sample(NotSignaled, 259, 200, 0));
         var tree = script.Inspector(
-            () => new(true, [new(20, 10, "worker"), new(30, 10, "worker")]),
+            () => new(true, [new(20, 10, "worker", 150), new(30, 10, "worker", 200)]),
             pid => new(true, true, true, pid == 20 ? 150 : 200, null)).InspectProcessTree(10, 100, null);
         Assert.Equal(Status.PidReusedByDifferentProcess, tree.RootStatus);
         Assert.Equal(20, Assert.Single(tree.ActiveDescendants!).ProcessId);
@@ -198,7 +198,7 @@ public sealed class WinGetProcessObservation015CTests
         var tree = script.Inspector(() =>
         {
             Assert.False(script.Handles[1].IsClosed);
-            return new(true, [new(20, 10, "bootstrap"), new(30, 20, "worker"), new(40, 20, "later")]);
+            return new(true, [new(20, 10, "bootstrap", 200), new(30, 20, "worker", 300), new(40, 20, "later", 400)]);
         }, ProbeNew).InspectProcessTree(10, 100, null, [new(20, 200, "bootstrap")]);
 
         Inspector.ChildProcessProbeResult ProbeNew(int pid)
@@ -215,10 +215,26 @@ public sealed class WinGetProcessObservation015CTests
     }
 
     [Fact]
+    public void PinnedDescendant_ConflictingSnapshotIdentityRemainsIncompleteWithoutReopening()
+    {
+        var script = new Script(new(Signaled, 0, 100, 250), new(Signaled, 0, 200, 240));
+        var tree = script.Inspector(() =>
+        {
+            Assert.False(script.Handles[1].IsClosed);
+            return new(true, [new(20, 10, "bootstrap", 201)]);
+        }).InspectProcessTree(10, 100, null, [new(20, 200, "bootstrap")]);
+
+        Assert.True(tree.ProcessTreeObservationIncomplete);
+        Assert.Contains("Pinned descendant PID 20", tree.Detail);
+        Assert.Equal(2, script.Handles.Count);
+        Assert.All(script.Handles, h => Assert.True(h.IsClosed));
+    }
+
+    [Fact]
     public void ExitedCandidate_TraversesGrandchildBornOnSameClockTickButNotLaterPidReuse()
     {
         var discovery = new Inspector(
-            () => new(true, [new(20, 10, "bootstrap"), new(30, 20, "worker"), new(40, 20, "later")]),
+            () => new(true, [new(20, 10, "bootstrap", 200), new(30, 20, "worker", 300), new(40, 20, "later", 301)]),
             pid => pid == 20
                 ? new(true, true, false, 200, null, ExitTime100ns: 300)
                 : new(true, true, true, pid == 30 ? 300 : 301, null))
@@ -231,7 +247,7 @@ public sealed class WinGetProcessObservation015CTests
     public void InconsistentExit_WithStableIdentity_StillFindsWorkersAndBlocksRecovery()
     {
         var discovery = new Inspector(
-            () => new(true, [new(20, 10, "bootstrap"), new(30, 20, "worker")]),
+            () => new(true, [new(20, 10, "bootstrap", 200), new(30, 20, "worker", 300)]),
             pid => pid == 20
                 ? new(true, false, false, 200, null, "Invalid exit time")
                 : new(true, true, true, 300, null))
@@ -245,7 +261,7 @@ public sealed class WinGetProcessObservation015CTests
     public void NewlyDiscoveredChild_RequiresSignalEvenForZeroExitCode()
     {
         var script = new Script(new(NotSignaled, 0, 200, 0), new(Signaled, 0, 200, 350));
-        var discovery = script.Inspector(() => new(true, [new(20, 10, "bootstrap")]))
+        var discovery = script.Inspector(() => new(true, [new(20, 10, "bootstrap", 200)]))
             .DiscoverActiveDescendants(10, 100);
         Assert.False(discovery.ObservationIncomplete);
         Assert.False(discovery.HasUnverifiableDescendant);
@@ -261,7 +277,7 @@ public sealed class WinGetProcessObservation015CTests
     public void DisappearedCandidate_WithoutPinnedIdentity_RemainsIncomplete(bool historicalPid)
     {
         var inspector = new Inspector(
-            () => new(true, [new(20, 10, "worker"), new(30, 20, "grandchild")]),
+            () => new(true, [new(20, 10, "worker", 200), new(30, 20, "grandchild", 300)]),
             pid => pid == 20 ? new(false, true, false, null, null) : new(true, true, true, 300, null),
             (_, _, _) => new(Status.ProcessNotFound, null, null, "gone"));
         var tree = inspector.InspectProcessTree(10, 100, null, historicalPid ? [new(20, 200, "worker")] : null);
@@ -278,7 +294,7 @@ public sealed class WinGetProcessObservation015CTests
         var sample = new Sample(NotSignaled, 0, 200, 0);
         var script = new Script(sample, sample, sample, sample, sample);
         var discovery = script.Inspector(() => new(true,
-            [new(20, 10, "a"), new(30, 10, "b"), new(40, 10, "c")])).DiscoverActiveDescendants(10, 100);
+            [new(20, 10, "a", 200), new(30, 10, "b", 200), new(40, 10, "c", 200)])).DiscoverActiveDescendants(10, 100);
 
         Assert.Equal(new uint[] { 0, 50, 0, 50, 0 }, script.Waits);
         Assert.True(discovery.ObservationIncomplete);

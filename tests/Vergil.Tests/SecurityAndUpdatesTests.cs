@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using FILETIME = System.Runtime.InteropServices.ComTypes.FILETIME;
 using Microsoft.Data.Sqlite;
 using Vergil.Core.Contracts;
 using Vergil.Core.Persistence;
@@ -496,6 +497,67 @@ public sealed class SecurityAndUpdatesTests
         Assert.Equal("Test.App1, Test.App3", state.Progress.BatchSummary["deferred"]);
         Assert.Equal("0", state.Progress.BatchSummary["withheldCount"]);
         Assert.Equal(100, state.Progress.ProgressPercent);
+    }
+
+    [Theory]
+    [InlineData("resolved")]
+    [InlineData("persistent")]
+    [InlineData("replaced")]
+    public async Task WinGet015F_OnlyVerifiedSnapshotAndExitAllowContinuation(string scenario)
+    {
+        // Run an inert launcher through the production runner. Use our own PID only
+        // for a valid child handle and script the two native termination samples.
+        int root = 0;
+        long rootCreation = 0;
+        FILETIME AtOffset(int ticks) => new()
+        {
+            dwLowDateTime = unchecked((int)(rootCreation + ticks)),
+            dwHighDateTime = (int)((rootCreation + ticks) >> 32)
+        };
+        var waits = new List<uint>();
+        var inspector = new WindowsUpdateProcessInspector(
+            snapshotReaderOverride: () => new(true, waits.Count == 0 ? [new(Environment.ProcessId, root, "setup.exe", rootCreation + 100)] : []),
+            singleProcessOverride: (_, _, _) => new(UpdateProcessInspectionStatus.ConfirmedProcessExited, rootCreation, null, "Exited", rootCreation + 300),
+            readExitCode: (IntPtr _, out uint code) => { code = 0; return true; },
+            readProcessTimes: (IntPtr _, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user) =>
+            {
+                creation = AtOffset(scenario == "replaced" ? 101 : 100);
+                exit = waits[^1] == 50 && scenario != "persistent" ? AtOffset(200) : default;
+                kernel = user = default;
+                return true;
+            },
+            wait: (_, timeout) =>
+            {
+                waits.Add(timeout);
+                return timeout == 0 ? 258u : 0u;
+            });
+        var launcher = new WindowsSecurityCommandRunner(processInspector: inspector, allowInertTestExecutable: true);
+        var output = launcher.RunProcessWithTracking(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            ["/d", "/c", "echo", "Installazione", "riuscita"], TimeSpan.FromSeconds(10),
+            (pid, creation, _) => (root, rootCreation) = (pid, creation));
+        bool resolved = scenario == "resolved";
+        Assert.True(output.Started);
+        Assert.False(output.CommunicationFailed);
+        Assert.Equal(0, output.ExitCode);
+        Assert.Equal("Installazione riuscita", output.StdOut.Trim());
+        Assert.Equal(new uint[] { 0, 50 }, waits);
+        Assert.Equal(!resolved, output.ProcessTreeObservationIncomplete);
+
+        var runner = new FakeSecurityCommandRunner();
+        var state = await Run015DBatch(runner, Command(3010), output, Command(3010), Command(0));
+        var summary = state.Progress.BatchSummary!;
+        Assert.Equal(resolved ? "4" : "1", summary["verified"]);
+        Assert.Equal(resolved ? "0" : "1", summary["pending"]);
+        Assert.Equal("0", summary["failed"]);
+        Assert.Equal(resolved ? "Test.App0, Test.App2" : "Test.App0", summary["deferred"]);
+        Assert.Equal(resolved ? "" : "Test.App2, Test.App3", summary["withheld"]);
+        Assert.Equal(resolved ? "0" : "2", summary["withheldCount"]);
+        Assert.Equal(resolved ? 0 : 1, state.UnresolvedWinGetOperations!.Count);
+        string[] expected = resolved
+            ? ["Test.App0", "Test.App1", "Test.App2", "Test.App3"] : ["Test.App0", "Test.App1"];
+        Assert.Equal(expected, runner.Invocations.Where(c => c.Args[0] == "upgrade" && c.Args.Contains("--id"))
+            .Select(c => c.Args[2]));
+        Assert.Equal(resolved, runner.Invocations.Any(c => c.Args[0] == "list" && c.Args.Contains("Test.App1")));
     }
 
     [Theory]

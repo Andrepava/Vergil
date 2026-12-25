@@ -55,7 +55,7 @@ public interface IUpdateProcessInspector
 /// <summary>
 /// Read-only Windows process and installer-descendant identity verifier for WinGet operations (V-10 / R-011C-02).
 /// - Uses OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE), WaitForSingleObject, GetProcessTimes,
-///   QueryFullProcessImageNameW, GetExitCodeProcess, and CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS).
+///   QueryFullProcessImageNameW, GetExitCodeProcess, and NtQuerySystemInformation(SystemProcessInformation).
 /// - Explicitly distinguishes confirmed absence, confirmed exit, active process, PID reuse,
 ///   unverifiable process, and incomplete process-tree observation.
 /// - Propagates process snapshot failures and inaccessible descendants as uncertainty (never omitted).
@@ -68,7 +68,6 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
     private const uint WaitObject0 = 0;
     private const uint WaitTimeout = 258;
     private const uint StillActive = 259u;
-    private const uint Th32csSnapProcess = 0x00000002u;
     private const int ErrorAccessDenied = 5;
     private const int ErrorInvalidParameter = 87;
 
@@ -83,7 +82,7 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
     private readonly Func<IntPtr, uint, uint> _wait;
     private readonly Func<uint, bool, uint, SafeProcessHandle> _openProcess;
 
-    internal sealed record SnapshotProcessEntry(int Pid, int ParentPid, string ExeName);
+    internal sealed record SnapshotProcessEntry(int Pid, int ParentPid, string ExeName, long CreationTime100ns);
     internal sealed record ProcessSnapshotReadResult(bool Succeeded, IReadOnlyList<SnapshotProcessEntry> Entries, string? Error = null);
     internal sealed record ChildProcessProbeResult(
         bool Exists,
@@ -130,12 +129,12 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         // object with inconsistent times needs only a fresh nonblocking sample.
         public int RemainingWaits = 2;
         public readonly List<string> Transitions = [];
-        public readonly Dictionary<int, SafeProcessHandle> VerifiedDescendants = [];
+        public readonly Dictionary<int, (long Creation, SafeProcessHandle Handle)> VerifiedDescendants = [];
 
         public void Dispose()
         {
-            foreach (var handle in VerifiedDescendants.Values)
-                handle.Dispose();
+            foreach (var pinned in VerifiedDescendants.Values)
+                pinned.Handle.Dispose();
         }
     }
 
@@ -377,10 +376,11 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         {
             var result = InspectHandle(handle.DangerousGetHandle(), processId, expectedCreationTime100ns,
                 expectedExecutableName, observation);
-            if (retainDescendant && result.Status is (UpdateProcessInspectionStatus.RunningMatchingProcess
+            if (retainDescendant && result.ObservedCreationTime100ns is long creation
+                && result.Status is (UpdateProcessInspectionStatus.RunningMatchingProcess
                 or UpdateProcessInspectionStatus.ConfirmedProcessExited))
             {
-                pinned = observation.VerifiedDescendants.TryAdd(processId, handle);
+                pinned = observation.VerifiedDescendants.TryAdd(processId, (creation, handle));
             }
             return result;
         }
@@ -521,7 +521,6 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         bool observationIncomplete = false;
         bool hasUnverifiableDescendant = false;
 
-        long snapshotStarted = DateTime.UtcNow.ToFileTimeUtc();
         ProcessSnapshotReadResult snapshot = _snapshotReaderOverride is not null
             ? _snapshotReaderOverride()
             : ReadProcessSnapshotFromWindows();
@@ -532,17 +531,17 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
             issues.Add(snapshot.Error ?? "Process snapshot enumeration failed; installer descendants could not be fully observed.");
         }
 
-        var childrenByParent = new Dictionary<int, List<(int Pid, string ExeName)>>();
+        var childrenByParent = new Dictionary<int, List<SnapshotProcessEntry>>();
         foreach (SnapshotProcessEntry entry in snapshot.Entries)
         {
             if (entry.Pid > 0 && entry.ParentPid > 0 && entry.Pid != entry.ParentPid)
             {
                 if (!childrenByParent.TryGetValue(entry.ParentPid, out var list))
                 {
-                    list = new List<(int, string)>();
+                    list = [];
                     childrenByParent[entry.ParentPid] = list;
                 }
-                list.Add((entry.Pid, entry.ExeName));
+                list.Add(entry);
             }
         }
 
@@ -564,61 +563,77 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
                 continue;
             }
 
-            foreach (var (childPid, exeName) in children)
+            foreach (var child in children)
             {
+                int childPid = child.Pid;
+                string exeName = child.ExeName;
                 // A matched, still-open process object pins the PID across the snapshot.
                 // Its identity is already a traversal root. Keep an active sample active
                 // until the next inspection, even if it exits during enumeration.
-                if (observation.VerifiedDescendants.ContainsKey(childPid))
+                if (observation.VerifiedDescendants.TryGetValue(childPid, out var pinned))
+                {
+                    if (child.CreationTime100ns != pinned.Creation)
+                    {
+                        observationIncomplete = true;
+                        issues.Add($"Pinned descendant PID {childPid} disagrees with snapshot creation time.");
+                    }
                     continue;
+                }
+
+                long childCreation100ns = child.CreationTime100ns;
+                if (childCreation100ns <= 0)
+                {
+                    observationIncomplete = true;
+                    issues.Add($"Candidate descendant PID {childPid} lacks a snapshot creation identity.");
+                    continue;
+                }
+
+                // Exclude unrelated snapshot rows before a probe failure can mark the tree incomplete.
+                if (childCreation100ns < parentMinCreation100ns
+                    || (parentMaxCreation100ns.HasValue && childCreation100ns >= parentMaxCreation100ns.Value))
+                {
+                    continue;
+                }
 
                 ChildProcessProbeResult probe = _childProbeOverride is not null
                     ? _childProbeOverride(childPid)
                     : ProbeChildProcessOnWindows(childPid, observation);
 
+                // A child can start while Windows is collecting the snapshot. Correlate
+                // the handle with the original row, independent of wall-clock precision.
+                bool verified = probe.Exists && probe.Accessible && probe.CreationTime100ns == childCreation100ns;
                 if (!probe.Exists)
                 {
-                    // Its creation identity and children cannot now be verified.
                     observationIncomplete = true;
                     issues.Add($"Candidate descendant PID {childPid} disappeared during inspection.");
-                    continue;
                 }
-
-                if (!probe.Accessible || probe.CreationTime100ns is not > 0)
+                else if (!probe.Accessible || probe.CreationTime100ns is not > 0)
                 {
                     // R-011C-02: NEVER silently omit an inaccessible/unverifiable descendant (e.g. elevated child)!
                     hasUnverifiableDescendant = true;
                     observationIncomplete = true;
                     issues.Add($"Inaccessible candidate descendant PID {childPid} ({exeName}): {probe.Error ?? "access denied or creation time unreadable"}.");
-                    // A failed termination check need not invalidate a stable creation
-                    // identity. Still look for surviving workers, keeping uncertainty set.
-                    if (probe.CreationTime100ns is not > 0)
-                        continue;
                 }
-
-                long childCreation100ns = probe.CreationTime100ns.Value;
-
-                if (childCreation100ns > snapshotStarted)
+                else if (!verified)
                 {
                     observationIncomplete = true;
-                    issues.Add($"Candidate descendant PID {childPid} changed during enumeration.");
-                    continue;
+                    issues.Add($"Candidate descendant PID {childPid} changed during enumeration. " +
+                        $"Snapshot creation={childCreation100ns}, handle creation={probe.CreationTime100ns}.");
                 }
 
-                // Crucial PID-reuse guards:
-                // 1) A genuine descendant cannot have been created BEFORE its parent.
-                // 2) If parent PID was reused at parentMaxCreation100ns, any child created at/after that time belongs to the new unrelated process.
-                if (childCreation100ns < parentMinCreation100ns
-                    || (parentMaxCreation100ns.HasValue && childCreation100ns >= parentMaxCreation100ns.Value)
-                    || !visited.Add((childPid, childCreation100ns)))
+                if (!visited.Add((childPid, childCreation100ns)))
                 {
                     continue;
                 }
 
-                if (!probe.Accessible || !probe.IsStillActive)
+                // Still walk the original lineage on failure. A later replacement's
+                // creation bounds that lineage, but its exit proves nothing about it.
+                if (!verified || !probe.IsStillActive)
                 {
-                    queue.Enqueue((childPid, childCreation100ns,
-                        probe.Accessible ? ExclusiveExitBound(probe.ExitTime100ns) : null));
+                    long? upperBound = verified ? ExclusiveExitBound(probe.ExitTime100ns) : null;
+                    if (probe.CreationTime100ns > childCreation100ns)
+                        upperBound = probe.CreationTime100ns;
+                    queue.Enqueue((childPid, childCreation100ns, upperBound));
                     continue;
                 }
 
@@ -644,49 +659,75 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
             Detail: issues.Count > 0 ? string.Join(" ", issues) : null);
     }
 
-    private static ProcessSnapshotReadResult ReadProcessSnapshotFromWindows()
+    // Toolhelp has no creation time. A second PID/name/parent observation cannot
+    // distinguish two successive invocations of the same installer. Capture the
+    // creation FILETIME in the same native record as the parent and child PIDs.
+    internal static ProcessSnapshotReadResult ReadProcessSnapshotFromWindows(SystemInformationReader? query = null)
     {
-        IntPtr snapshot = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
-        if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1))
+        const int systemProcessInformation = 5;
+        const int statusInfoLengthMismatch = unchecked((int)0xC0000004);
+        const int maxBytes = 32 * 1024 * 1024;
+        query ??= NtQuerySystemInformation;
+        int capacity = 1024 * 1024;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            int err = Marshal.GetLastWin32Error();
-            return new ProcessSnapshotReadResult(
-                false,
-                Array.Empty<SnapshotProcessEntry>(),
-                $"CreateToolhelp32Snapshot failed (Win32 error {err}); process-tree observation is incomplete.");
-        }
-
-        try
-        {
-            var entries = new List<SnapshotProcessEntry>();
-            var entry = new ProcessEntry32W { dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>() };
-            if (!Process32FirstW(snapshot, ref entry))
+            IntPtr buffer = Marshal.AllocHGlobal(capacity);
+            try
             {
-                int err = Marshal.GetLastWin32Error();
-                return new ProcessSnapshotReadResult(
-                    false,
-                    Array.Empty<SnapshotProcessEntry>(),
-                    $"Process32FirstW failed (Win32 error {err}); process-tree observation is incomplete.");
+                int status = query(systemProcessInformation, buffer, capacity, out int length);
+                if (status == statusInfoLengthMismatch && length > 0 && length <= maxBytes)
+                {
+                    capacity = Math.Min(maxBytes, Math.Max(capacity * 2, length + 65536));
+                    continue;
+                }
+                if (status != 0 || length <= 0 || length > capacity)
+                    return new(false, [], $"SystemProcessInformation failed (NTSTATUS 0x{status:X8}, length {length}).");
+
+                return ParseProcessSnapshot(buffer, length);
             }
-
-            do
+            finally
             {
-                entries.Add(new SnapshotProcessEntry(
-                    unchecked((int)entry.th32ProcessID),
-                    unchecked((int)entry.th32ParentProcessID),
-                    entry.szExeFile ?? string.Empty));
-                entry.dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>();
-            } while (Process32NextW(snapshot, ref entry));
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        return new(false, [], "Process snapshot exceeded the bounded buffer retries.");
+    }
 
-            int endError = Marshal.GetLastWin32Error();
-            return endError == 18 // ERROR_NO_MORE_FILES
-                ? new ProcessSnapshotReadResult(true, entries)
-                : new ProcessSnapshotReadResult(false, entries, $"Process32NextW failed (Win32 error {endError}).");
-        }
-        finally
+    private static ProcessSnapshotReadResult ParseProcessSnapshot(IntPtr buffer, int length)
+    {
+        int headerSize = Marshal.SizeOf<ProcessInformationHeader>();
+        var entries = new List<SnapshotProcessEntry>();
+        int offset = 0;
+        while (offset <= length - headerSize)
         {
-            CloseHandle(snapshot);
+            var row = Marshal.PtrToStructure<ProcessInformationHeader>(buffer + offset);
+            int size = row.NextEntryOffset == 0 ? length - offset : row.NextEntryOffset;
+            if (size < headerSize || size > length - offset
+                || row.Pid < 0 || row.Pid > int.MaxValue || row.ParentPid < 0 || row.ParentPid > int.MaxValue)
+                break;
+
+            string name = string.Empty;
+            if (row.NameLength != 0)
+            {
+                long nameOffset = row.NameBuffer.ToInt64() - (buffer + offset).ToInt64();
+                if (row.NameLength % 2 != 0 || row.NameLength > row.NameCapacity
+                    || nameOffset < headerSize || nameOffset > size - row.NameLength)
+                    break;
+                name = Marshal.PtrToStringUni(row.NameBuffer, row.NameLength / 2)!;
+            }
+            entries.Add(new((int)row.Pid, (int)row.ParentPid, name, row.CreateTime));
+            if (row.NextEntryOffset == 0)
+            {
+                // CreateTime is in the SDK's reserved prefix. Fail closed if this
+                // Windows layout cannot reproduce our own independent handle time.
+                if (!TryReadProcessCreationTime(GetCurrentProcess(), out long creation, out _)
+                    || !entries.Any(e => e.Pid == Environment.ProcessId && e.CreationTime100ns == creation))
+                    return new(false, [], "Could not verify process snapshot creation-time layout.");
+                return new(true, entries);
+            }
+            offset += size;
         }
+        return new(false, [], "Malformed or truncated SystemProcessInformation snapshot.");
     }
 
     private ChildProcessProbeResult ProbeChildProcessOnWindows(int childPid, Observation observation)
@@ -714,20 +755,20 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
         return new string(buf, 0, (int)len);
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct ProcessEntry32W
+    // SYSTEM_PROCESS_INFORMATION through InheritedFromUniqueProcessId.
+    // The native UNICODE_STRING and HANDLE fields use platform pointer alignment.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformationHeader
     {
-        public uint dwSize;
-        public uint cntUsage;
-        public uint th32ProcessID;
-        public IntPtr th32DefaultHeapID;
-        public uint th32ModuleID;
-        public uint cntThreads;
-        public uint th32ParentProcessID;
-        public int pcPriClassBase;
-        public uint dwFlags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
-        public string szExeFile;
+        public int NextEntryOffset, NumberOfThreads;
+        public long WorkingSetPrivateSize;
+        public uint HardFaultCount, NumberOfThreadsHighWatermark;
+        public ulong CycleTime;
+        public long CreateTime, UserTime, KernelTime;
+        public ushort NameLength, NameCapacity;
+        public IntPtr NameBuffer;
+        public int BasePriority;
+        public nint Pid, ParentPid;
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -758,24 +799,15 @@ public sealed class WindowsUpdateProcessInspector : IUpdateProcessInspector
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+    internal delegate int SystemInformationReader(int infoClass, IntPtr buffer, int capacity, out int length);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("ntdll.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool Process32FirstW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
+    private static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int capacity, out int length);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DllImport("kernel32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool Process32NextW(IntPtr hSnapshot, ref ProcessEntry32W lppe);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseHandle(IntPtr hObject);
+    private static extern IntPtr GetCurrentProcess();
 }
 
 public sealed record InstalledPackageVersionObservation(

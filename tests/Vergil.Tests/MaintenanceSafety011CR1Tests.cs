@@ -264,7 +264,7 @@ public sealed class MaintenanceSafety011CR1Tests
     public void HistoricalBootstrapper_RetainsSurvivingTree(bool reused, bool partial)
     {
         var inspector = new WindowsUpdateProcessInspector(
-            () => new(!partial, [new(30, 20, "setup"), new(40, 30, "worker"), new(50, 20, "later")], partial ? "Enumeration failed" : null),
+            () => new(!partial, [new(30, 20, "setup", 300), new(40, 30, "worker", 400), new(50, 20, "later", 500)], partial ? "Enumeration failed" : null),
             pid => new(true, true, true, pid * 10, null),
             (pid, _, _) => pid == 20 && reused
                 ? new(UpdateProcessInspectionStatus.PidReusedByDifferentProcess, 450, null, "Reused")
@@ -304,7 +304,7 @@ public sealed class MaintenanceSafety011CR1Tests
         }
 
         var inspector = new WindowsUpdateProcessInspector(
-            snapshotReaderOverride: () => new(true, childPresent ? [new(childPid, parentPid, "installer")] : []),
+            snapshotReaderOverride: () => new(true, childPresent ? [new(childPid, parentPid, "installer", 120)] : []),
             childProbeOverride: _ => new(true, true, true, 120, null),
             readExitCode: ReadStatus, readProcessTimes: ReadTimes,
             wait: (_, _) => exited ? 0u : 258u);
@@ -365,7 +365,7 @@ public sealed class MaintenanceSafety011CR1Tests
         // 3. Inaccessible NEWLY DISCOVERED descendant (e.g. elevated child whose OpenProcess returns Access Denied)!
         var newInaccessibleInspector = new WindowsUpdateProcessInspector(
             snapshotReaderOverride: () => new WindowsUpdateProcessInspector.ProcessSnapshotReadResult(
-                true, [new WindowsUpdateProcessInspector.SnapshotProcessEntry(Pid: 6666, ParentPid: 1234, ExeName: "msiexec.exe")]),
+                true, [new WindowsUpdateProcessInspector.SnapshotProcessEntry(6666, 1234, "msiexec.exe", 133000000000001000L)]),
             childProbeOverride: pid => pid == 6666
                 ? new WindowsUpdateProcessInspector.ChildProcessProbeResult(
                     Exists: true, Accessible: false, IsStillActive: true, CreationTime100ns: null, ImagePath: null, Error: "Access denied (elevated installer)")

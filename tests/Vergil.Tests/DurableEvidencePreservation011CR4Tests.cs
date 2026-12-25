@@ -341,7 +341,7 @@ public sealed class DurableEvidencePreservation011CR4Tests
             bool signaled = false;
             // Use the test process for a valid handle only. Script the 015B native transition.
             var inspector = new WindowsUpdateProcessInspector(
-                snapshotReaderOverride: () => new(true, candidatePresent ? [new(Environment.ProcessId, root, "worker")] : []),
+                snapshotReaderOverride: () => new(true, candidatePresent ? [new(Environment.ProcessId, root, "worker", 200)] : []),
                 singleProcessOverride: (_, _, _) => new(UpdateProcessInspectionStatus.ProcessNotFound, null, null, "Root gone."),
                 readExitCode: (IntPtr _, out uint code) => { code = 0; return true; },
                 readProcessTimes: (IntPtr _, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user) =>
@@ -380,6 +380,55 @@ public sealed class DurableEvidencePreservation011CR4Tests
             }
             Assert.Equal(0, authorizer.RecoveryConfirmCalls);
             Assert.Single(store.QueryUnresolvedSoftwareUpdateOperations());
+        }
+        finally { CleanupDbPath(dbPath); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void R4_015F_EmptyFollowUpCannotRepairSnapshotIdentityMismatch(bool replaced)
+    {
+        string dbPath = CreateTempDbPath("r4-snapshot.db");
+        try
+        {
+            var record = CreateUnresolvedRecord("op-snapshot", DateTimeOffset.UtcNow.AddHours(-1), 10, 100, 500);
+            var boot = new FixedBootSessionProvider(new(true, DateTimeOffset.UtcNow.AddHours(-4), 500, "Same boot"));
+            var authorizer = new RecordingMutationAuthorizer(approveRecovery: true);
+            bool present = true;
+            var inspector = new WindowsUpdateProcessInspector(
+                () => new(true, present ? [new(20, 10, "setup.exe", 200)] : []),
+                _ => new(true, true, false, replaced ? 201 : 200, null, ExitTime100ns: 250),
+                (_, _, _) => new(UpdateProcessInspectionStatus.ConfirmedProcessExited, 100, null, "Root exited", 300));
+            SecurityUpdateService StartService(SqlitePersistenceStore store) =>
+                new(new ActiveDefenderStub(), new InertElevatedClient(), persistenceStore: store,
+                    commandRunner: new CountingWinGetCommandRunner(), processInspector: inspector,
+                    mutationAuthorizer: authorizer, bootSessionProvider: boot);
+
+            using (var first = new SqlitePersistenceStore(dbPath))
+            {
+                Assert.True(first.SaveSoftwareUpdateOperationDurable(record).Succeeded);
+                using var service = StartService(first);
+                var row = Assert.Single(first.QueryUnresolvedSoftwareUpdateOperations());
+                Assert.Equal(replaced, row.ProcessTreeObservationIncomplete);
+                Assert.False(row.RestartRequired);
+            }
+
+            present = false;
+            using var reopened = new SqlitePersistenceStore(dbPath);
+            using var restarted = StartService(reopened);
+            var pending = Assert.Single(restarted.GetUnresolvedSoftwareUpdateOperations());
+            Assert.Equal(replaced, pending.ProcessTreeObservationIncomplete);
+            Assert.Equal(replaced, pending.RebootEvidenceRequired);
+            Assert.Equal(!replaced, pending.RecoveryEligible);
+            Assert.Equal(0, authorizer.RecoveryConfirmCalls);
+            var response = restarted.AcknowledgeAndClearInterruptedUpdateLock(record.OperationInstanceId, confirmed: true);
+            Assert.Equal(!replaced, response.Cleared);
+            Assert.Equal(replaced ? 0 : 1, authorizer.RecoveryConfirmCalls);
+            var saved = Assert.Single(reopened.QueryRecentSoftwareUpdateOperations());
+            Assert.Equal(replaced, saved.ProcessTreeObservationIncomplete);
+            Assert.Equal(!replaced, saved.IsResolved);
+            if (!replaced) Assert.Equal(SecurityOperationStatus.Inconclusive, saved.TerminalStatus);
         }
         finally { CleanupDbPath(dbPath); }
     }
