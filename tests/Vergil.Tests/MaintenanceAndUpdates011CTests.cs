@@ -921,28 +921,66 @@ public sealed class MaintenanceAndUpdates011CTests
         }
     }
 
+    private static async Task AssertNativePidReuseDetectionAsync(WindowsUpdateProcessInspector inspector)
+    {
+        // Parallel tests start and stop children of the test host during native snapshots.
+        // Disable AutoRun and use only built-ins to signal readiness and wait for EOF.
+        const string image = "cmd.exe";
+        const string arguments = "/d /q /e:on /c \"echo ready&set /p fixture=\"";
+        using var root = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, image), arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        }) ?? throw new InvalidOperationException("Failed to start cmd.exe for native PID reuse checks.");
+
+        try
+        {
+            using (root.StandardInput)
+            {
+                int pid = root.Id;
+                // Process.Start can return before Windows has created the console host.
+                string? ready = await root.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("ready", ready);
+                Assert.True(WindowsUpdateProcessInspector.TryReadProcessCreationTimeByPid(pid, out long creation100ns, out _),
+                    $"Could not read the native creation time of {image} PID {pid}.");
+
+                // Change only the creation time so an image mismatch cannot satisfy this check.
+                UpdateProcessInspectionResult reusedByCtime = inspector.InspectProcessTree(
+                    pid, expectedCreationTime100ns: creation100ns - 50_000_000L, expectedExecutableName: image);
+                Assert.Equal(UpdateProcessInspectionStatus.PidReusedByDifferentProcess, reusedByCtime.RootStatus);
+                Assert.False(reusedByCtime.HasAnyActiveOrUnverifiableProcess,
+                    $"Unexpected process activity or uncertainty for {image} PID {pid} (creation {creation100ns}). " +
+                    $"Root={reusedByCtime.RootStatus}, active descendants={reusedByCtime.ActiveDescendants?.Count}, " +
+                    $"unverifiable={reusedByCtime.HasUnverifiableDescendant}, incomplete={reusedByCtime.ProcessTreeObservationIncomplete}. " +
+                    reusedByCtime.Detail);
+
+                // Keep the native creation time and change only the expected image.
+                UpdateProcessInspectionResult reusedByImage = inspector.InspectProcessTree(
+                    pid, expectedCreationTime100ns: creation100ns, expectedExecutableName: "winget.exe");
+                Assert.Equal(UpdateProcessInspectionStatus.PidReusedByDifferentProcess, reusedByImage.RootStatus);
+                Assert.Equal(image, Path.GetFileName(reusedByImage.ObservedImagePath), ignoreCase: true);
+                Assert.False(root.HasExited, $"{image} PID {pid} exited during native PID reuse checks.");
+            }
+        }
+        finally
+        {
+            if (!root.WaitForExit(3000))
+            {
+                root.Kill();
+                Assert.True(root.WaitForExit(3000), $"Failed to stop {image} PID {root.Id} after closing stdin.");
+            }
+        }
+    }
+
     [Fact]
     public async Task V10_WinGet_InstallerDescendantOutlivesLauncher_AndPidReuseDetection()
     {
-        // Part A: Real WindowsUpdateProcessInspector PID reuse check against current process!
+        // Part A: Verify PID reuse against a live, isolated Windows process.
         var realInspector = new WindowsUpdateProcessInspector();
-        int myPid = Environment.ProcessId;
-        Assert.True(WindowsUpdateProcessInspector.TryReadProcessCreationTimeByPid(myPid, out long myRealCreation100ns, out _));
-
-        // Same PID with a DIFFERENT creation time -> MUST classify as PidReusedByDifferentProcess (never PID alone!).
-        UpdateProcessInspectionResult reusedByCtime = realInspector.InspectProcessTree(
-            myPid,
-            expectedCreationTime100ns: myRealCreation100ns - 50_000_000L,
-            expectedExecutableName: "winget.exe");
-        Assert.Equal(UpdateProcessInspectionStatus.PidReusedByDifferentProcess, reusedByCtime.RootStatus);
-        Assert.False(reusedByCtime.HasAnyActiveOrUnverifiableProcess);
-
-        // Same PID + same creation time, but DIFFERENT executable image name -> MUST classify as PidReusedByDifferentProcess!
-        UpdateProcessInspectionResult reusedByImage = realInspector.InspectProcessTree(
-            myPid,
-            expectedCreationTime100ns: myRealCreation100ns,
-            expectedExecutableName: "winget.exe");
-        Assert.Equal(UpdateProcessInspectionStatus.PidReusedByDifferentProcess, reusedByImage.RootStatus);
+        await AssertNativePidReuseDetectionAsync(realInspector);
 
         // Part B: Real inert parent spawns an inert child (ping.exe) and exits while child remains alive!
         string dbPath = CreateTempDbPath("v10-descendant.db");
