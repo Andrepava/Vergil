@@ -792,7 +792,7 @@ try {
 # ==============================================================================
 
 Invoke-TestCase 'V-30.1 Repository version metadata is aligned across .csproj, package.json, and package-lock.json' {
-    Assert-True (Assert-VergilRepositoryVersionConsistency -RepoRoot $repoRoot -ExpectedVersion '0.1.0-alpha') 'Repository version metadata mismatch.'
+    Assert-True (Assert-VergilRepositoryVersionConsistency -RepoRoot $repoRoot -ExpectedVersion '0.1.1-alpha') 'Repository version metadata mismatch.'
 }
 
 Invoke-TestCase 'V-30.2 Documentation and scripts match actual deployment layout, parameters, and notices' {

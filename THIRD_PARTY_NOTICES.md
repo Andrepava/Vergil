@@ -1,6 +1,6 @@
 # Third-Party License Notices
 
-These notices accompany the VERGIL `0.1.0-alpha` package and apply to the listed third-party components. VERGIL's own code is distributed under the [MIT License](LICENSE). Third-party components retain their respective licenses. Reconcile this inventory with the actual candidate before distribution.
+These notices accompany the VERGIL `0.1.1-alpha` package and apply to the listed third-party components. VERGIL's own code is distributed under the [MIT License](LICENSE). Third-party components retain their respective licenses. Reconcile this inventory with the actual candidate before distribution.
 
 ---
 

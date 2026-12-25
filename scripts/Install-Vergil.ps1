@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Safely installs, upgrades, or recovers VERGIL 0.1.0-alpha (Windows 11 x64, Unsigned Educational Alpha)
+    Safely installs, upgrades, or recovers VERGIL 0.1.1-alpha (Windows 11 x64, Unsigned Educational Alpha)
     into the fixed trusted Program Files\VERGIL directory with complete SHA-256 integrity verification,
     persistent installation ownership inventory, shared deployment transaction locking, durable recovery,
     restrictive NTFS ACL hardening, and verified rollback.

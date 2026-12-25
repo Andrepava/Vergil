@@ -4,8 +4,8 @@
 1 RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION 0,1,1,0
+ PRODUCTVERSION 0,1,1,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x3L
@@ -22,11 +22,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "VERGIL"
             VALUE "FileDescription", "VERGIL Native UAC Elevation Launcher"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.1.1.0"
             VALUE "InternalName", "Vergil.Launcher.exe"
             VALUE "OriginalFilename", "Vergil.Launcher.exe"
             VALUE "ProductName", "VERGIL"
-            VALUE "ProductVersion", "0.1.0-alpha"
+            VALUE "ProductVersion", "0.1.1-alpha"
         END
     END
     BLOCK "VarFileInfo"

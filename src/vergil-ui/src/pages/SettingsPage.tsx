@@ -953,7 +953,7 @@ export function SettingsPage({
             <div className="vergil-panel-header">
               <span className="vergil-panel-title">{t('settings.about.title')}</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                <StatusBadge label="v0.1.0-alpha" tone="accent" />
+                <StatusBadge label="v0.1.1-alpha" tone="accent" />
                 <StatusBadge label={t('settings.about.signingNotice')} tone="warning" />
               </div>
             </div>
@@ -961,7 +961,7 @@ export function SettingsPage({
             <div className="vergil-grid-2" style={{ gap: '10px', marginBottom: '14px' }}>
               <div className="vergil-subpanel">
                 <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.about.version')}</div>
-                <div style={{ fontSize: '14px', fontWeight: 600, marginTop: '3px' }} className="font-mono">0.1.0-alpha</div>
+                <div style={{ fontSize: '14px', fontWeight: 600, marginTop: '3px' }} className="font-mono">0.1.1-alpha</div>
               </div>
               <div className="vergil-subpanel">
                 <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>{t('settings.about.runtime')}</div>

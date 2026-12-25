@@ -25,7 +25,7 @@ The native project produces the launcher. Native test source, frontend behaviora
 
 ## Package and identify a candidate
 
-Use Git and the build tools above. The packager rejects staged, unstaged or non-ignored untracked content, checks the release version across managed projects and frontend metadata, and rechecks the clean source revision. The default version is `0.1.0-alpha`. Run from the repository root using Windows PowerShell 5.1. The scripts also contain PowerShell 7 compatibility paths.
+Use Git and the build tools above. The packager rejects staged, unstaged or non-ignored untracked content, checks the release version across managed projects and frontend metadata, and rechecks the clean source revision. The default version is `0.1.1-alpha`. Run from the repository root using Windows PowerShell 5.1. The scripts also contain PowerShell 7 compatibility paths.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-alpha-release.ps1
@@ -36,8 +36,8 @@ Packaging rebuilds the native launcher, restores frontend dependencies using `np
 Before extraction, compare the computed SHA-256 with the digest obtained for the intended candidate, and verify the source revision in its provenance. From the repository root, for the default output:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\release\VERGIL-0.1.0-alpha-win-x64.zip
-Get-Content -LiteralPath .\release\VERGIL-0.1.0-alpha-win-x64.zip.sha256
+Get-FileHash -Algorithm SHA256 -LiteralPath .\release\VERGIL-0.1.1-alpha-win-x64.zip
+Get-Content -LiteralPath .\release\VERGIL-0.1.1-alpha-win-x64.zip.sha256
 ```
 
 The binaries and deployment scripts are unsigned. A matching digest ties the archive to the reference supplied. A replacement archive and matching replacement checksum can agree. Check candidate identity through a trusted channel and keep endpoint protections enabled.

@@ -19,7 +19,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.1.0-alpha'
+    [string]$Version = '0.1.1-alpha'
 )
 
 Set-StrictMode -Version Latest

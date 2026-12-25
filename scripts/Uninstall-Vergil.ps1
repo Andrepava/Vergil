@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Safely uninstalls VERGIL 0.1.0-alpha from the fixed trusted Program Files\VERGIL directory
+    Safely uninstalls VERGIL 0.1.1-alpha from the fixed trusted Program Files\VERGIL directory
     with persistent ownership verification, shared deployment transaction locking, and durable recovery.
 .DESCRIPTION
     - Resolves Program Files and ProgramData strictly via Win32 SHGetKnownFolderPath (no configurable install root).
