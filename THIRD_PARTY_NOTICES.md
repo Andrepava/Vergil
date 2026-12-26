@@ -1,6 +1,32 @@
 # Third-Party License Notices
 
-These notices accompany the VERGIL `0.1.1-alpha` package and apply to the listed third-party components. VERGIL's own code is distributed under the [MIT License](LICENSE). Third-party components retain their respective licenses. Reconcile this inventory with the actual candidate before distribution.
+VERGIL `0.1.1-alpha` includes the following third-party components under their respective licenses. The project license is reproduced here so this file can be read independently of the source checkout.
+
+## VERGIL project license
+
+```text
+MIT License
+
+Copyright (c) 2026 Andrea Pavanello
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ---
 
@@ -8,18 +34,23 @@ These notices accompany the VERGIL `0.1.1-alpha` package and apply to the listed
 
 ### .NET / Native Runtime Components
 
-| Component | Resolved Version | License |
-| :--- | :--- | :--- |
-| `.NET 10 Self-Contained Runtime` (`Microsoft.NETCore.App.Runtime.win-x64`) & `WindowsDesktop / WPF Runtime` (`Microsoft.WindowsDesktop.App.Runtime.win-x64`) | `10.0.16` (runtime packs; build SDK `10.0.405`) | MIT License |
-| `Microsoft.Web.WebView2` | `1.0.4370.26` | BSD-3-Clause (Microsoft WebView2 SDK `LICENSE.txt`) |
-| `Microsoft.Data.Sqlite` & `Microsoft.Data.Sqlite.Core` | `10.0.0` | MIT License |
-| `System.Diagnostics.EventLog` | `10.0.15` | MIT License |
-| `System.Diagnostics.PerformanceCounter` | `10.0.15` | MIT License |
-| `System.Management` | `10.0.2` | MIT License |
-| `System.CodeDom` | `10.0.2` | MIT License |
-| `SQLitePCLRaw.bundle_e_sqlite3`, `SQLitePCLRaw.core`, `SQLitePCLRaw.provider.e_sqlite3` | `2.1.11` | Apache License 2.0 |
-| `SQLitePCLRaw.lib.e_sqlite3` (`e_sqlite3.dll`) | `2.1.14` | Apache License 2.0 (wrapper) / Public Domain (SQLite) |
-| Microsoft Visual C++ Static Runtime (`/MT` linked into `Vergil.Launcher.exe`) | Release project selects the MSVC `v143` platform toolset | Microsoft Visual Studio License Terms (see Section 2) |
+Inventory baseline — unsigned 015I, Windows x64, commit `10780313d4e3cba9aa15153832c4b1b5cae4e4ee`, SDK `10.0.405`. The inputs below come from `RELEASE_PROVENANCE.json` (`dependencies.nugetDirect`). Brackets indicate exact package constraints. The shipped columns follow `Desktop/Vergil.Desktop.deps.json`, `Elevated/Vergil.Elevated.deps.json` and the published DLL product versions. A dash means no corresponding entry for that column. Recheck both hosts for every subsequent build.
+
+| Component | Direct NuGet input | Desktop | Elevated | License |
+| --- | --- | --- | --- | --- |
+| Microsoft.NETCore.App.Runtime.win-x64 | — | 10.0.16 | 10.0.16 | MIT |
+| Microsoft.WindowsDesktop.App.Runtime.win-x64 (WPF) | — | 10.0.16 | — | MIT |
+| Microsoft.Web.WebView2 | 1.0.4370.26 | 1.0.4370.26 | — | BSD-3-Clause (Microsoft WebView2 SDK `LICENSE.txt`) |
+| Microsoft.Data.Sqlite | 10.0.0 | 10.0.0 | — | MIT |
+| Microsoft.Data.Sqlite.Core | — | 10.0.0 | — | MIT |
+| System.Diagnostics.EventLog | `[10.0.15]` | 10.0.16 (WindowsDesktop) | — | MIT |
+| System.Diagnostics.PerformanceCounter | `[10.0.15]` | 10.0.16 (WindowsDesktop) | — | MIT |
+| System.Management | `[10.0.2]` | 10.0.2 | 10.0.2 | MIT |
+| System.CodeDom | — | 10.0.16 (WindowsDesktop) | 10.0.2 | MIT |
+| SQLitePCLRaw.bundle_e_sqlite3, SQLitePCLRaw.core, SQLitePCLRaw.provider.e_sqlite3 | — | 2.1.11 | — | Apache License 2.0 |
+| SQLitePCLRaw.lib.e_sqlite3 (`e_sqlite3.dll`) | 2.1.14 | 2.1.14 | — | Apache License 2.0 (wrapper) / Public Domain (SQLite) |
+
+The native launcher uses the Microsoft Visual C++ Static Runtime (`/MT`, MSVC `v143`). See Section 2 for the applicable Microsoft terms.
 
 ### Bundled Frontend Runtime Dependencies (`src/vergil-ui`, compiled into `wwwroot\`)
 

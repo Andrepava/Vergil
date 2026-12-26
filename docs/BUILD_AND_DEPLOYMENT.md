@@ -1,6 +1,6 @@
 # Build and deployment
 
-The target is **Windows 11 x64**. Source builds are for development. The packaging and deployment commands below document the candidate workflow for controlled acceptance. **The candidate is published as an educational pre-release only. Production release remains NO-GO.** [Release status](RELEASE_STATUS.md)
+The target is **Windows 11 x64**. Source builds are for development. The published educational pre-release is **0.1.0-alpha**. The **0.1.1-alpha** candidate has partial manual acceptance and remains unpublished. Production remains NO-GO. Check [release identities and limitations](RELEASE_STATUS.md) before choosing an archive.
 
 ## Build from a checkout
 
@@ -25,7 +25,19 @@ The native project produces the launcher. Native test source, frontend behaviora
 
 ## Package and identify a candidate
 
-Use Git and the build tools above. The packager rejects staged, unstaged or non-ignored untracked content, checks the release version across managed projects and frontend metadata, and rechecks the clean source revision. The default version is `0.1.1-alpha`. Run from the repository root using Windows PowerShell 5.1. The scripts also contain PowerShell 7 compatibility paths.
+### Isolated checkout and evidence retention
+
+The following procedure records the 015G and 015I workflow for an authorized packaging task. For 015J-R1, independent review and a committed revision must precede any new candidate. Existing packages remain unchanged.
+
+1. Record the approved branch, full commit, version, primary workspace status and hashes of records and candidates to preserve. Create an independent local clone with `git clone --no-hardlinks` into a unique, unused directory under `%TEMP%`. Use the local repository as the source. An unpushed commit may be absent from the remote.
+2. Verify the approved branch and exact SHA inside the clone. Check `git status --porcelain=v1 --untracked-files=all` for an empty result. Stop on any mismatch. Leave primary edits, untracked records and `release/` untouched. Keep the packager's cleanliness and provenance checks enabled.
+3. Run the existing packager from the clone root as described below. Save the toolchain versions, output and exit code. Check embedded and sidecar provenance, SHA-256, runtime, signing status, manifest coverage and expected payload. Inspect the extracted license text, dependency inventory, rendered release notes and unexpected files. Record discrepancies before proceeding.
+4. Under the private archive root (`ARCHIVE_ROOT`), use a fresh short-SHA and timestamp suffix for each run. Keep the ZIP, `.zip.sha256` and `.provenance.json` together in `candidates/VERGIL-candidate-<sha>-<timestamp>/`. Extract into `acceptance/VERGIL-acceptance-<sha>-<timestamp>/`. Retain preflight, logs, verification, warnings, inventories and final status under `diagnostic-evidence/VERGIL-<task>-<sha>-<timestamp>/`. Reserve `distribution/` for approved publication.
+5. Recheck the archived ZIP and extracted files against the trusted digest and manifest. Compare the primary workspace and preservation inventory with the baseline. Retain the temporary clone on failure. After successful transfer and verification, clean up only the temporary clone created for that task. Record functional acceptance separately.
+
+### Packaging command
+
+Use Git and the build tools above. The packager rejects staged, unstaged or non-ignored untracked content, checks the release version across managed projects and frontend metadata, and rechecks the clean source revision. The default version is `0.1.1-alpha`. Run from the verified clone root. The example uses Windows PowerShell 5.1. The 015I evidence records PowerShell 7.5.0.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-alpha-release.ps1
@@ -33,16 +45,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-alpha-
 
 Packaging rebuilds the native launcher, restores frontend dependencies using `npm ci`, builds the UI, then builds and publishes the managed hosts self-contained for `win-x64`. It checks the embedded `version+fullCommit` of the VERGIL managed assemblies. The release tree contains a distribution directory and ZIP named for the version and architecture. Inside are `Desktop\`, `Elevated\`, both deployment scripts at the package root, release notes, third-party notices, `RELEASE_PROVENANCE.json` and `SHA256SUMS.txt`. The packager verifies ZIP contents and writes external `.zip.sha256` and `.provenance.json` sidecars. Package cleanup checks ownership and uses a receipt to resume interrupted removal of verified outputs. Conflicting artifacts can stop a subsequent run. [Packaging implementation](../scripts/package-alpha-release.ps1)
 
-Before extraction, compare the computed SHA-256 with the digest obtained for the intended candidate, and verify the source revision in its provenance. From the repository root, for the default output:
+Before extraction, compare the computed SHA-256 with the trusted digest for the intended candidate and check the commit in its provenance. These commands refer only to the new clone's staging output. The primary checkout's identically named 0.1.1-alpha ZIP was built from `daae178`. The 015I archive came from `1078031`.
 
 ```powershell
 Get-FileHash -Algorithm SHA256 -LiteralPath .\release\VERGIL-0.1.1-alpha-win-x64.zip
 Get-Content -LiteralPath .\release\VERGIL-0.1.1-alpha-win-x64.zip.sha256
+Get-Content -LiteralPath .\release\VERGIL-0.1.1-alpha-win-x64.provenance.json
 ```
 
 The binaries and deployment scripts are unsigned. A matching digest ties the archive to the reference supplied. A replacement archive and matching replacement checksum can agree. Check candidate identity through a trusted channel and keep endpoint protections enabled.
 
-## Download the published alpha
+## Download the published 0.1.0-alpha
 
 The public distribution is available from the
 [GitHub pre-release](https://github.com/Andrepava/Vergil/releases/tag/v0.1.0-alpha).

@@ -1414,7 +1414,7 @@ function Invoke-VergilReleasePackaging {
 - ``Install-Vergil.ps1`` — Fixed-boundary installer/upgrader targeting ``C:\Program Files\VERGIL`` (flattening ``Desktop\`` into ``C:\Program Files\VERGIL\`` and placing elevated components under ``C:\Program Files\VERGIL\Elevated\``) with SHA-256 verification, persistent installation inventory, shared transaction locking, restrictive NTFS ACL enforcement, and recoverable rollback.
 - ``Uninstall-Vergil.ps1`` — Fixed-boundary uninstaller removing only verified VERGIL-owned content under ``C:\Program Files\VERGIL`` and verified VERGIL-owned shortcut/startup entries while preserving ``%LOCALAPPDATA%\VERGIL`` user data.
 - ``RELEASE_PROVENANCE.json`` — Build revision, toolchain, dependency, and component SHA-256 metadata.
-- ``THIRD_PARTY_NOTICES.md`` — Third-party open-source and Microsoft component notices.
+- ``THIRD_PARTY_NOTICES.md`` — VERGIL MIT license and third-party component notices.
 - ``SHA256SUMS.txt`` — Complete SHA-256 integrity manifest covering every distributed payload file.
 
 ## Prerequisites
@@ -1426,9 +1426,9 @@ function Invoke-VergilReleasePackaging {
 Close any running VERGIL instance first (the installer refuses to interrupt running VERGIL or Windows servicing processes).
 Do not change system-wide PowerShell execution policy. Run per-invocation from an **Administrator** Windows PowerShell prompt inside the extracted package folder:
 
-````powershell
+``````powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-Vergil.ps1
-````
+``````
 
 Close the elevated prompt and launch **VERGIL** from the Start Menu as a standard user.
 Existing ``%LOCALAPPDATA%\VERGIL`` user data is preserved across upgrades.
@@ -1436,17 +1436,17 @@ Existing ``%LOCALAPPDATA%\VERGIL`` user data is preserved across upgrades.
 ## Manual Uninstallation (Windows PowerShell 5.1 Compatible)
 Close any running VERGIL instance first. From an **Administrator** Windows PowerShell prompt:
 
-````powershell
+``````powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\VERGIL\Uninstall-Vergil.ps1"
-````
+``````
 
 ## Optional Standard-User Local Data Removal
 ``Uninstall-Vergil.ps1`` never deletes user-writable ``%LOCALAPPDATA%\VERGIL`` directories from an elevated process.
 To optionally delete local settings, SQLite history, and WebView2 cache, open a **standard (non-elevated)** Windows PowerShell prompt and run:
 
-````powershell
+``````powershell
 Remove-Item -LiteralPath (Join-Path `$env:LOCALAPPDATA 'VERGIL') -Recurse -Force
-````
+``````
 
 If "Start VERGIL with Windows" was enabled under another standard user account, disable it inside VERGIL Settings -> General before uninstalling, or verify that ``HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\VERGIL`` points to ``C:\Program Files\VERGIL\Vergil.Desktop.exe`` before removing it.
 "@

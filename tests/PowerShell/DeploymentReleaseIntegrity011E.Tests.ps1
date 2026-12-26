@@ -801,7 +801,15 @@ Invoke-TestCase 'V-30.2 Documentation and scripts match actual deployment layout
     Assert-True ($readme -notmatch 'copies `Desktop\\` to `C:\\Program Files\\VERGIL\\Desktop\\`') 'README must not describe outdated VERGIL\Desktop layout.'
     Assert-True ($readme -match 'flattens `Desktop\\` directly into `C:\\Program Files\\VERGIL\\`') 'README must document flattened Desktop deployment layout.'
     Assert-True ($readme -match 'External network traffic DOES occur') 'README must accurately disclose network activity for Windows operations.'
-    Assert-True ($readme -match 'WAL mode and schema version 8') 'README must document SQLite WAL mode and schema version 8.'
+    $store = Get-Content -LiteralPath (Join-Path $repoRoot 'src\Vergil.Infrastructure\Persistence\SqlitePersistenceStore.cs') -Raw -Encoding UTF8
+    $versions = [regex]::Matches($store, '(?m)^\s*public const int CurrentSchemaVersion\s*=\s*(\d+);')
+    Assert-True ($versions.Count -eq 1) 'Expected one authoritative SQLite schema version.'
+    $schema = $versions[0].Groups[1].Value
+    $operations = Get-Content -LiteralPath (Join-Path $repoRoot 'docs\OPERATIONS.md') -Raw -Encoding UTF8
+    foreach ($guide in @($readme, $operations)) {
+        Assert-True ($guide -match "WAL mode and schema version $schema\b") "Expected WAL mode and schema version $schema."
+        Assert-True ($guide -notmatch "schema (?:version |v)(?!$schema\b)\d+") 'Conflicting SQLite schema version in current documentation.'
+    }
     Assert-True ($readme -notmatch 'schema v5|WAL v5') 'README must not contain outdated SQLite schema v5 references.'
 
     $uninst = Get-Content -LiteralPath $uninstallScript -Raw -Encoding UTF8
@@ -1746,6 +1754,10 @@ Invoke-TestCase '013F Distributed notice survives package copy and verified ZIP 
         $path = Join-Path $extracted 'THIRD_PARTY_NOTICES.md'
         Assert-True ((Get-FileHash $path).Hash -eq (Get-FileHash (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md')).Hash) 'Distributed notices changed.'
         $notice = Get-Content $path -Raw -Encoding UTF8
+        $license = Get-Content -LiteralPath (Join-Path $repoRoot 'LICENSE') -Raw -Encoding UTF8
+        $embedded = [regex]::Match($notice, '(?s)## VERGIL project license\s+```text\r?\n(.*?)\r?\n```')
+        Assert-True ($embedded.Success -and ($embedded.Groups[1].Value.Replace("`r`n", "`n") -ceq $license.TrimEnd("`r", "`n").Replace("`r`n", "`n"))) 'Extracted notice must contain the exact VERGIL license.'
+        Assert-True ($notice -notmatch '\]\((?:\./)?LICENSE\)') 'Extracted notice cannot rely on a separate LICENSE file.'
         $block = [regex]::Match($notice,'(?s)### SQLitePCLRaw.*?```text\s*(Apache License.*?)```').Groups[1].Value
         $normalized = [regex]::Replace($block.Trim(),'\s+',' ')
         $sha = [Security.Cryptography.SHA256]::Create()

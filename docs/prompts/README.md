@@ -7,7 +7,9 @@ The tables below catalogue the early design and foundation work. For the full se
 
 ## Archival Conventions
 
-All archived prompts in `docs/prompts/` follow these rules:
+**Public copies from 015J-R2.** A prompt marked “Sanitized public derivative” preserves the request with local filesystem references generalized. Its verbatim original and checksum are retained privately. `REPO_ROOT`, `WORKSPACE_ROOT` and `ARCHIVE_ROOT` identify the repository, workspace and private archive without specifying their locations. Historical instructions about verbatim archiving apply to the preserved originals.
+
+The following conventions apply to the original records:
 
 1. **Preserve original prompts verbatim**: Archived prompts must reflect the exact text used at the time of execution or proposal.
 2. **Assign progressive identifiers**: Future prompts must use sequential numeric prefixes (e.g., `03_...`, `04_...`).

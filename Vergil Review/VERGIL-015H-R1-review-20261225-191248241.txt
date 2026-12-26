@@ -1,0 +1,1978 @@
+015J-R2 | Sanitized public derivative of a historical review. Original retained privately.
+Paths have been generalized. Diff headers describe the original submission. For reading only.
+
+Baseline 8448ebc348a97ad21406be1742672c3dcddc8721
+ M src/Vergil.Core/Persistence/PersistenceContracts.cs
+ M src/Vergil.Core/Security/SecurityUpdateContracts.cs
+ M src/Vergil.Core/Security/WinGetOutputParser.cs
+ M src/Vergil.Desktop/Services/WebViewHostSecurity.cs
+ M src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+ M src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
+ M src/vergil-ui/src/i18n/domainLocalizer.ts
+ M src/vergil-ui/src/i18n/translations.ts
+ M src/vergil-ui/src/pages/SecurityPage.tsx
+ M src/vergil-ui/src/services/hostBridge.ts
+ M src/vergil-ui/src/types/telemetry.ts
+ M src/vergil-ui/src/utils/winGetSelection.ts
+ M src/vergil-ui/tests/fixtures/winGetRecovery.jsx
+ M src/vergil-ui/tests/winGetSelection.test.ts
+ M tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
+ M tests/Vergil.Tests/SecurityAndUpdatesTests.cs
+?? "Vergil Review/VERGIL-015D-review.txt"
+?? "Vergil Review/VERGIL-015F-R1-review.txt"
+?? "Vergil Review/VERGIL-015H-review-20261225-185622379.txt"
+?? docs/prompts/codex/015E-A_release_candidate_version_preparation.md
+?? docs/prompts/codex/015G_approved_acceptance_candidate_preparation.md
+?? docs/prompts/codex/015H-R1_restart_guidance_and_outcome_cache_verification.md
+?? docs/prompts/codex/015H_restart_notification_and_update_actionability.md
+ .../Persistence/PersistenceContracts.cs            |   3 +
+ .../Security/SecurityUpdateContracts.cs            |  51 +++-
+ src/Vergil.Core/Security/WinGetOutputParser.cs     |  16 +-
+ src/Vergil.Desktop/Services/WebViewHostSecurity.cs |   6 +-
+ .../Persistence/SqlitePersistenceStore.cs          |  24 +-
+ .../Security/SecurityUpdateService.cs              | 174 ++++++++++++--
+ src/vergil-ui/src/i18n/domainLocalizer.ts          |   1 +
+ src/vergil-ui/src/i18n/translations.ts             |  83 ++++++-
+ src/vergil-ui/src/pages/SecurityPage.tsx           | 201 +++++++++++++---
+ src/vergil-ui/src/services/hostBridge.ts           |   4 +-
+ src/vergil-ui/src/types/telemetry.ts               |  18 ++
+ src/vergil-ui/src/utils/winGetSelection.ts         |  22 +-
+ src/vergil-ui/tests/fixtures/winGetRecovery.jsx    | 137 ++++++++++-
+ src/vergil-ui/tests/winGetSelection.test.ts        |  38 ++-
+ .../InterruptedUpdateRecovery011CR3Tests.cs        |  88 +++++++
+ tests/Vergil.Tests/SecurityAndUpdatesTests.cs      | 265 +++++++++++++++++++++
+ 16 files changed, 1045 insertions(+), 86 deletions(-)
+diff --git a/src/Vergil.Core/Persistence/PersistenceContracts.cs b/src/Vergil.Core/Persistence/PersistenceContracts.cs
+index 447b9ca8d7abd78165b533726e164d5f6e23ce6e..8b9609cfa6504a2b41c601a3a51f020c72b8417d 100644
+--- a/src/Vergil.Core/Persistence/PersistenceContracts.cs
++++ b/src/Vergil.Core/Persistence/PersistenceContracts.cs
+@@ -271,6 +271,9 @@ public interface IPersistenceStore : IActivityEventSink, IDisposable, IAsyncDisp
+     IReadOnlyList<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord> QueryRecentSoftwareUpdateOperations(int maxRows = 50) =>
+         Array.Empty<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord>();
+ 
++    IReadOnlyList<Vergil.Core.Security.DurableSoftwareUpdateOperationRecord> QuerySoftwareUpdateOutcomes() =>
++        QueryRecentSoftwareUpdateOperations(500);
++
+     long RecordNotification(Vergil.Core.Notifications.AppNotification notification);
+     IReadOnlyList<Vergil.Core.Notifications.AppNotification> QueryActiveNotifications(int maxRows = 100);
+     void MarkNotificationsRead(long? notificationId = null);
+diff --git a/src/Vergil.Core/Security/SecurityUpdateContracts.cs b/src/Vergil.Core/Security/SecurityUpdateContracts.cs
+index 37e587cb80a182f03c8c4ac034b3eb75e215c9e3..08e99eb49d0508b1c7013eab1f4bd0f4a40481d8 100644
+--- a/src/Vergil.Core/Security/SecurityUpdateContracts.cs
++++ b/src/Vergil.Core/Security/SecurityUpdateContracts.cs
+@@ -143,7 +143,12 @@ public sealed record SoftwareUpdateReconcileResponse(
+     bool Attempted,
+     int? RemainingUnresolvedCount,
+     int ResolvedCount,
+-    string Message);
++    string Message,
++    bool? TargetVersionVerified = null);
++
++public sealed record WinGetRestartNotice(
++    string OperationInstanceId, string PackageId, string TargetVersion,
++    WindowsRestartDisposition Disposition, bool RebootVerified);
+ 
+ public sealed record InterruptedUpdateRecoveryResponse(
+     bool Cleared,
+@@ -193,7 +198,18 @@ public sealed record WinGetAvailableUpdate(
+     string AvailableVersion,
+     string Source,
+     bool IsAmbiguous = false,
+-    string? AmbiguityReason = null);
++    string? AmbiguityReason = null,
++    WinGetOutcomeReason? SelectionReason = null,
++    string? RetryOperationId = null)
++{
++    public bool Selectable => !IsAmbiguous && SelectionReason is null or WinGetOutcomeReason.InUse;
++}
++
++public enum WinGetOutcomeReason
++{
++    NoInstaller, Integrity, NotApplicable, InUse, Pinned, Cancelled, Busy, Agreements,
++    DifferentVersion, ReportedSuccess, HistoryUnavailable
++}
+ 
+ public sealed record WinGetDiscoveryResult(
+     DateTimeOffset DiscoveredAtUtc,
+@@ -208,7 +224,8 @@ public sealed record WinGetDiscoveryResult(
+ public sealed record WinGetSelectedPackageRequest(
+     [property: JsonPropertyName("packageId")] string PackageId,
+     [property: JsonPropertyName("source")] string Source,
+-    [property: JsonPropertyName("targetVersion")] string TargetVersion);
++    [property: JsonPropertyName("targetVersion")] string TargetVersion,
++    [property: JsonPropertyName("retryOperationId")] string? RetryOperationId = null);
+ 
+ public sealed record SecurityOperationProgress(
+     bool IsRunning,
+@@ -244,6 +261,29 @@ public sealed record SecurityOperationResult(
+ {
+     public WindowsRestartDisposition RestartDisposition { get; init; } =
+         RestartRequired ? WinGetOutputParser.RestartFromExitCode(ExitCode) : WindowsRestartDisposition.None;
++
++    // Presentation only. Never upgrade the recorded status or infer a restart from historical text.
++    public WinGetOutcomeReason? WinGetReason
++    {
++        get
++        {
++            if (OperationKind != SecurityOperationKind.WinGetPackageUpdate || RestartRequired
++                || ReconciliationState == SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared) return null;
++            if (Status != SecurityOperationStatus.Inconclusive)
++                return WinGetOutputParser.OutcomeReason(Status, ExitCode);
++            if (!string.IsNullOrWhiteSpace(InstalledVersionAfter) && !string.IsNullOrWhiteSpace(TargetVersion)
++                && !string.Equals(InstalledVersionAfter, TargetVersion, StringComparison.OrdinalIgnoreCase))
++                return WinGetOutcomeReason.DifferentVersion;
++            // An unrecognized exit-zero result is also inconclusive. Require the established
++            // positive classification before attributing an installation report to WinGet.
++            if (ExitCode == 0 && TargetVersion is not null && InstalledVersionAfter is null
++                && RawOutputExcerpt is not null && !RawOutputExcerpt.EndsWith("...[truncated]", StringComparison.Ordinal)
++                && WinGetOutputParser.ClassifyWinGetUpgradeResult(TargetId, TargetVersion, 0, RawOutputExcerpt, null)
++                    .Status == SecurityOperationStatus.Completed)
++                return WinGetOutcomeReason.ReportedSuccess;
++            return null;
++        }
++    }
+ }
+ 
+ public sealed record DefenderActionAvailability(
+@@ -261,7 +301,8 @@ public sealed record SecurityAndUpdatesStateSnapshot(
+     SecurityOperationProgress Progress,
+     IReadOnlyList<SecurityOperationResult> RecentResults,
+     IReadOnlyList<DurableSoftwareUpdateOperationRecord>? UnresolvedWinGetOperations = null,
+-    string? WinGetBacklogReadError = null);
++    string? WinGetBacklogReadError = null,
++    IReadOnlyList<WinGetRestartNotice>? WinGetRestartNotices = null);
+ 
+ public sealed record SecurityActionStartResponse(
+     bool Started,
+@@ -451,7 +492,7 @@ public interface ISecurityUpdateService : IDisposable
+     /// Inspects tracked process/descendant identities and probes fresh installed package versions;
+     /// never automatically retries updates or forcibly terminates processes.
+     /// </summary>
+-    SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates() =>
++    SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates(string? operationInstanceId = null) =>
+         new(false, 0, 0, "Software update reconciliation is not supported by this service.");
+ 
+     /// <summary>
+diff --git a/src/Vergil.Core/Security/WinGetOutputParser.cs b/src/Vergil.Core/Security/WinGetOutputParser.cs
+index 18d2d8d571c78f35ab79fe7efa075b3b79d63557..fb68c49e4420a5e6930e0eec9616c7e681c8e5bd 100644
+--- a/src/Vergil.Core/Security/WinGetOutputParser.cs
++++ b/src/Vergil.Core/Security/WinGetOutputParser.cs
+@@ -57,6 +57,20 @@ public static partial class WinGetOutputParser
+     public const int ExitMsiRebootInitiated = 1641;
+     public const int ExitMsiRebootRequired = 3010;
+ 
++    public static WinGetOutcomeReason? OutcomeReason(SecurityOperationStatus? status, int? code) =>
++        (status, code) switch
++        {
++            (SecurityOperationStatus.Failed, unchecked((int)0x8A150010)) => WinGetOutcomeReason.NoInstaller,
++            (SecurityOperationStatus.Failed, unchecked((int)0x8A150011)) => WinGetOutcomeReason.Integrity,
++            (SecurityOperationStatus.Failed, ExitPackageInUse or unchecked((int)0x80070020)) => WinGetOutcomeReason.InUse,
++            (SecurityOperationStatus.Failed, ExitInstallInProgress or 1618) => WinGetOutcomeReason.Busy,
++            (SecurityOperationStatus.Failed, ExitSourceAgreementsNotAccepted) => WinGetOutcomeReason.Agreements,
++            (SecurityOperationStatus.Skipped, ExitUpdateNotApplicable) => WinGetOutcomeReason.NotApplicable,
++            (SecurityOperationStatus.Skipped, ExitPackagePinned) => WinGetOutcomeReason.Pinned,
++            (SecurityOperationStatus.Skipped, ExitInstallerCancelled or ExitMsiUserExit) => WinGetOutcomeReason.Cancelled,
++            _ => null
++        };
++
+     public static string CleanTerminalOutput(string? raw)
+     {
+         if (string.IsNullOrEmpty(raw))
+@@ -398,7 +412,7 @@ public static partial class WinGetOutputParser
+             return new ClassifiedWinGetInstallOutcome(
+                 SecurityOperationStatus.Skipped,
+                 Restart: WindowsRestartDisposition.None,
+-                Summary: $"{packageId} has no applicable upgrade (already up to date or superseded).",
++                Summary: $"{packageId} has no applicable upgrade for this installation.",
+                 Details: [$"WinGet exit code: 0x{unchecked((uint)exitCode):X8}"]);
+         }
+ 
+diff --git a/src/Vergil.Desktop/Services/WebViewHostSecurity.cs b/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
+index 3b412c9a4761e9d1d175569310c02023cd72ffa7..6d265c98e172716e5eef4c2a663f7104d1405775 100644
+--- a/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
++++ b/src/Vergil.Desktop/Services/WebViewHostSecurity.cs
+@@ -339,7 +339,7 @@ public sealed class WebViewHostSecurity
+ 
+             HostBridgeActionKind.ExecuteWinGetUpdates => HandleExecuteWinGetUpdates(request.Packages, request.Confirmed, requestId),
+ 
+-            HostBridgeActionKind.ReconcileSoftwareUpdates => HandleReconcileSoftwareUpdates(requestId),
++            HostBridgeActionKind.ReconcileSoftwareUpdates => HandleReconcileSoftwareUpdates(request.OperationInstanceId, requestId),
+ 
+             HostBridgeActionKind.RecoverInterruptedSoftwareUpdate => HandleRecoverInterruptedSoftwareUpdate(request.OperationInstanceId, request.Confirmed, requestId),
+ 
+@@ -1363,7 +1363,7 @@ public sealed class WebViewHostSecurity
+             RequestId: requestId));
+     }
+ 
+-    private string HandleReconcileSoftwareUpdates(string? requestId)
++    private string HandleReconcileSoftwareUpdates(string? operationInstanceId, string? requestId)
+     {
+         if (_securityUpdateService is null)
+         {
+@@ -1374,7 +1374,7 @@ public sealed class WebViewHostSecurity
+                 RequestId: requestId));
+         }
+ 
+-        SoftwareUpdateReconcileResponse result = _securityUpdateService.ReconcileSoftwareUpdates();
++        SoftwareUpdateReconcileResponse result = _securityUpdateService.ReconcileSoftwareUpdates(operationInstanceId);
+         return SerializeResponse(new HostBridgeResponse(
+             Action: HostBridgeActions.ReconcileSoftwareUpdates,
+             Ok: result.Attempted && result.RemainingUnresolvedCount.HasValue,
+diff --git a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+index 5b5c40c67c913f3e552e8c3f7387476e08df9556..0016ea9ed85dd3c373f49ce2293029af782a8d67 100644
+--- a/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
++++ b/src/Vergil.Infrastructure/Persistence/SqlitePersistenceStore.cs
+@@ -3418,9 +3418,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         }
+     }
+ 
+-    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> QueryRecentSoftwareUpdateOperations(int maxRows = 50)
++    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> QueryRecentSoftwareUpdateOperations(int maxRows = 50) =>
++        ReadSoftwareUpdateHistory(Math.Clamp(maxRows, 1, 500));
++
++    // The global recent-history limit can hide an outstanding restart or a package's last failure.
++    public IReadOnlyList<DurableSoftwareUpdateOperationRecord> QuerySoftwareUpdateOutcomes() =>
++        ReadSoftwareUpdateHistory(null);
++
++    private IReadOnlyList<DurableSoftwareUpdateOperationRecord> ReadSoftwareUpdateHistory(int? limit)
+     {
+-        int capped = Math.Clamp(maxRows, 1, 500);
+         try
+         {
+             using SqliteConnection conn = OpenConfiguredConnection();
+@@ -3437,10 +3443,15 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+                        boot_id, recovery_timestamp_utc, reboot_evidence_required, reboot_evidence_established,
+                        descendant_evidence_corrupted, process_tree_observation_incomplete, restart_disposition
+                 FROM software_update_operations
+-                ORDER BY updated_at_ms DESC, operation_instance_id DESC
+-                LIMIT @limit;
+-                """;
+-            cmd.Parameters.AddWithValue("@limit", capped);
++                """ + (limit.HasValue
++                ? " ORDER BY updated_at_ms DESC, operation_instance_id DESC LIMIT @limit;"
++                : """
++
++                  WHERE is_resolved = 1 AND exit_code IS NOT NULL
++                    AND reconciliation_state IN ('Completed', 'RestartRequired', 'Failed', 'Skipped', 'Inconclusive')
++                  ORDER BY updated_at_ms DESC, operation_instance_id DESC;
++                  """);
++            if (limit.HasValue) cmd.Parameters.AddWithValue("@limit", limit.Value);
+             using var reader = cmd.ExecuteReader();
+             while (reader.Read())
+             {
+@@ -3451,6 +3462,7 @@ public sealed class SqlitePersistenceStore : IPersistenceStore
+         catch (Exception ex)
+         {
+             RecordFailure("Recent software update operations query failed", ex, attemptEventLog: false);
++            if (!limit.HasValue) throw;
+             return Array.Empty<DurableSoftwareUpdateOperationRecord>();
+         }
+     }
+diff --git a/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs b/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
+index e4022a1123b73002b90539851d3fc5354cdbfd97..6c8308dcc7805f9e76dfab3cb9dc250b76389309 100644
+--- a/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
++++ b/src/Vergil.Infrastructure/Security/SecurityUpdateService.cs
+@@ -893,6 +893,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+     private readonly object _stateLock = new();
+     private readonly object _reconciliationSync = new();
+     private readonly List<SecurityOperationResult> _recentResults = new();
++    private readonly List<DurableSoftwareUpdateOperationRecord> _outcomes = new();
++    private bool _outcomesUnavailable;
+     private readonly List<DurableSoftwareUpdateOperationRecord> _unresolvedUpdateOperations = new();
+     private readonly HashSet<string> _activeUpdateInstanceIds = new(StringComparer.Ordinal);
+ 
+@@ -940,6 +942,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         _updateCoordinator.RegisterInMemoryUnresolvedCheck(GetUnresolvedSoftwareUpdateOperations);
+ 
+         HydrateFromPersistence();
++        LoadUpdateOutcomes();
+         ProbeWinGetCapabilityLight();
+         // Startup reconciliation is strictly passive (process inspection only; never launches WinGet or retries).
+         ReconcileSoftwareUpdatesInternal(allowPackageProbe: false);
+@@ -989,7 +992,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 Progress: _progress,
+                 RecentResults: _recentResults.ToList(),
+                 UnresolvedWinGetOperations: unresolved,
+-                WinGetBacklogReadError: _backlogReadError);
++                WinGetBacklogReadError: _backlogReadError,
++                WinGetRestartNotices: batchActive ? [] : RestartNotices());
+         }
+     }
+ 
+@@ -1105,27 +1109,93 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+             return ambiguousRes;
+         }
+ 
+-        int selectableCount = parsed.Updates.Count(u => !u.IsAmbiguous);
+-        string summary = parsed.Updates.Count == 0
+-            ? "No available software updates were reported by WinGet."
+-            : $"Found {parsed.Updates.Count} available update(s) ({selectableCount} selectable)"
+-              + (parsed.UnknownVersionCount > 0 ? $"; {parsed.UnknownVersionCount} package(s) with unknown versions omitted." : ".");
+-
+-        var result = new WinGetDiscoveryResult(
+-            DiscoveredAtUtc: now,
+-            Succeeded: true,
+-            Capability: cap,
+-            Updates: parsed.Updates,
+-            UnknownVersionCount: parsed.UnknownVersionCount,
+-            PinnedOrFilteredCount: parsed.PinnedCount,
+-            Summary: summary);
+-
+         lock (_stateLock)
+         {
++            if (_outcomesUnavailable) LoadUpdateOutcomes();
+             _winGetCapability = cap;
+-            _latestWinGetDiscovery = result;
++            return _latestWinGetDiscovery = ApplySelectionPolicy(new WinGetDiscoveryResult(
++                now, true, cap, parsed.Updates, parsed.UnknownVersionCount, parsed.PinnedCount, ""));
++        }
++    }
++
++    private void LoadUpdateOutcomes()
++    {
++        if (_persistenceStore is null) return;
++        try
++        {
++            var records = _persistenceStore.QuerySoftwareUpdateOutcomes();
++            _outcomes.Clear();
++            _outcomes.AddRange(records.Where(r => r.IsResolved && r.ExitCode.HasValue
++                && r.ReconciliationState is SoftwareUpdateReconciliationState.Completed
++                    or SoftwareUpdateReconciliationState.RestartRequired or SoftwareUpdateReconciliationState.Failed
++                    or SoftwareUpdateReconciliationState.Skipped or SoftwareUpdateReconciliationState.Inconclusive)
++                .OrderByDescending(r => r.UpdatedAtUtc));
++            _outcomesUnavailable = false;
++        }
++        catch (Exception ex)
++        {
++            _outcomesUnavailable = true;
++            Trace.TraceWarning($"Unable to read WinGet outcome history: {ex.Message}");
+         }
+-        return result;
++    }
++
++    private WinGetDiscoveryResult ApplySelectionPolicy(WinGetDiscoveryResult discovery)
++    {
++        static bool Unknown(string? version) => string.IsNullOrWhiteSpace(version)
++            || version.Equals("Unknown", StringComparison.OrdinalIgnoreCase);
++        var updates = discovery.Updates.Select(u =>
++        {
++            if (u.IsAmbiguous) return u;
++            var last = _outcomes.FirstOrDefault(r =>
++                r.PackageId.Equals(u.PackageId, StringComparison.OrdinalIgnoreCase)
++                && r.Source.Equals(u.Source, StringComparison.OrdinalIgnoreCase)
++                && r.TargetVersion == u.AvailableVersion
++                && (Unknown(r.InstalledVersionBefore) || Unknown(u.InstalledVersion)
++                    || r.InstalledVersionBefore == u.InstalledVersion));
++            var reason = _outcomesUnavailable ? WinGetOutcomeReason.HistoryUnavailable
++                : WinGetOutputParser.OutcomeReason(last?.TerminalStatus, last?.ExitCode);
++            bool retry = reason is WinGetOutcomeReason.NoInstaller or WinGetOutcomeReason.NotApplicable or WinGetOutcomeReason.Integrity;
++            return u with
++            {
++                SelectionReason = retry || reason is WinGetOutcomeReason.InUse or WinGetOutcomeReason.Pinned
++                    or WinGetOutcomeReason.HistoryUnavailable ? reason : null,
++                RetryOperationId = retry ? last!.OperationInstanceId : null
++            };
++        }).ToArray();
++        string summary = updates.Length == 0 ? "No available software updates were reported by WinGet."
++            : $"Found {updates.Length} available update(s) ({updates.Count(u => u.Selectable)} selectable)"
++              + (discovery.UnknownVersionCount > 0 ? $"; {discovery.UnknownVersionCount} package(s) with unknown versions omitted." : ".");
++        return discovery with { Updates = updates, Summary = summary };
++    }
++
++    private WinGetRestartNotice[] RestartNotices()
++    {
++        if (!_outcomes.Any(r => r.RestartRequired) && _unresolvedUpdateOperations.Count == 0) return [];
++        var boot = ReadCurrentBootSessionSafe();
++        var notices = new List<WinGetRestartNotice>();
++        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++        foreach (var r in _unresolvedUpdateOperations.Concat(_outcomes))
++        {
++            bool latest = seen.Add($"{r.Source}/{r.PackageId}");
++            var disposition = r.RestartRequired ? r.RestartDisposition : WindowsRestartDisposition.None;
++            // Mirror the batch's explicit stop codes even with active descendants. Never infer
++            // a deferral or authorize a terminal version check from an uncertain process tree.
++            if (!r.IsResolved && disposition == WindowsRestartDisposition.None)
++            {
++                var stop = WinGetOutputParser.RestartFromExitCode(r.ExitCode);
++                if (stop is WindowsRestartDisposition.Initiated or WindowsRestartDisposition.Prerequisite)
++                    disposition = stop;
++            }
++            bool recoveryReboot = !r.IsResolved && r.RebootEvidenceRequired && r.RebootEvidenceEstablished;
++            if (disposition == WindowsRestartDisposition.None && !recoveryReboot) continue;
++            bool rebooted = WindowsBootSessionProvider.IsConfirmedSubsequentReboot(r, boot, out _);
++            if (!rebooted && disposition == WindowsRestartDisposition.None) continue;
++            // A later install cannot cancel an outstanding reboot. After reboot, only the
++            // most recent attempt for this package/source can be meaningfully checked.
++            if (latest || !rebooted)
++                notices.Add(new(r.OperationInstanceId, r.PackageId, r.TargetVersion, disposition, rebooted));
++        }
++        return notices.ToArray();
+     }
+ 
+     public SecurityActionStartResponse StartDefenderAction(string actionId, bool confirmed)
+@@ -1262,6 +1332,9 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                     $"Package '{discovered.PackageId}' is marked ambiguous ({discovered.AmbiguityReason}) and cannot be updated automatically.");
+             }
+ 
++            if (req.RetryOperationId != discovered.RetryOperationId
++                || (!discovered.Selectable && (packages.Count != 1 || discovered.RetryOperationId is null)))
++                return new(false, "Review the current update and confirm a separate retry.");
+             validatedBatch.Add(discovered);
+         }
+ 
+@@ -1314,8 +1387,49 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+     /// Inspects tracked process/descendant identities and probes fresh installed package versions;
+     /// never automatically retries updates or forcibly terminates processes.
+     /// </summary>
+-    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates() =>
+-        ReconcileSoftwareUpdatesInternal(allowPackageProbe: true);
++    public SoftwareUpdateReconcileResponse ReconcileSoftwareUpdates(string? operationInstanceId = null)
++    {
++        if (operationInstanceId is null) return ReconcileSoftwareUpdatesInternal(allowPackageProbe: true);
++
++        // A terminal restart record is not an interrupted operation. Probe only the explicitly
++        // requested version, never mutate history or release an interrupted-operation lock.
++        if (!_updateCoordinator.TryReserveUpdate("verify-" + Guid.NewGuid().ToString("N"), out var lease, out var reason))
++            return new(false, null, 0, reason ?? "Verification unavailable.");
++        using (lease)
++        {
++            DurableSoftwareUpdateOperationRecord record;
++            lock (_stateLock)
++            {
++                if (_progress.IsRunning || _outcomesUnavailable || _backlogReadError is not null || _unresolvedUpdateOperations.Count != 0
++                    || !RestartNotices().Any(n => n.OperationInstanceId == operationInstanceId && n.RebootVerified
++                        && n.Disposition is WindowsRestartDisposition.Deferred or WindowsRestartDisposition.Initiated))
++                    return new(false, null, 0, "No eligible update after restart.");
++                record = _outcomes.First(r => r.OperationInstanceId == operationInstanceId);
++                if (record.ProcessTreeObservationIncomplete || record.DescendantEvidenceCorrupted
++                    || record.ReconciliationState is not (SoftwareUpdateReconciliationState.RestartRequired
++                        or SoftwareUpdateReconciliationState.Inconclusive))
++                    return new(false, null, 0, "Insufficient terminal evidence.");
++            }
++            try
++            {
++                var identity = _runner.ResolveTrustedWinGetIdentity();
++                if (identity.IsTrusted && !string.IsNullOrWhiteSpace(identity.VerifiedExecutablePath))
++                {
++                    var observation = _packageVersionProvider.QueryInstalledVersion(
++                        identity.VerifiedExecutablePath, record.PackageId, record.Source);
++                    bool match = observation.QuerySucceeded && observation.PackageFound
++                        && !string.IsNullOrWhiteSpace(observation.ObservedVersion)
++                        && string.Equals(observation.ObservedVersion, record.TargetVersion, StringComparison.OrdinalIgnoreCase);
++                    return new(true, 0, 0, match ? "Target version verified." : "Target version unverified.", match);
++                }
++            }
++            catch (Exception ex)
++            {
++                Trace.TraceWarning($"Post-reboot version check failed: {ex.Message}");
++            }
++            return new(false, null, 0, "Version check unavailable.");
++        }
++    }
+ 
+     private sealed record RecoveryEligibilityAssessment(
+         bool Eligible,
+@@ -2378,6 +2492,8 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+         var batchResults = new List<SecurityOperationResult>(total);
+         string finalSummary = string.Empty;
+         bool halted = false;
++        bool refreshed = false;
++        bool installerActive = false;
+         var deferred = new List<string>();
+         string? prerequisite = null, initiated = null, busy = null;
+         string stopReason = string.Empty;
+@@ -2596,10 +2712,14 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                     sw.Stop();
+                     DateTimeOffset finished = DateTimeOffset.UtcNow;
+ 
+-                    // Merge any process identity and descendant observation state returned by the runner into currentRecord.
++                    // Only the post-exit inspection reports still-active children. Timeout and
++                    // communication failures can return identities observed earlier in the run.
++                    installerActive = output.Started && !output.TimedOut && !output.CommunicationFailed
++                        && !output.LaunchUncertain && output.ActiveDescendants is { Count: > 0 };
+                     currentRecord = currentRecord with
+                     {
+                         UpdatedAtUtc = finished,
++                        RecoveryReason = installerActive ? UpdateRecoveryReason.InstallerActive : null,
+                         ProcessId = output.ProcessId ?? currentRecord.ProcessId,
+                         ProcessCreationTime100ns = output.ProcessCreationTime100ns ?? currentRecord.ProcessCreationTime100ns,
+                         ProcessCreationTimeUtc = output.ProcessCreationTimeUtc ?? currentRecord.ProcessCreationTimeUtc,
+@@ -2961,6 +3081,10 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                         rawOutput: WinGetOutputParser.CleanTerminalOutput(CombineOutput(output.StdOut, output.StdErr)),
+                         reconciliationState: terminalState) with { RestartDisposition = classified.Restart };
+ 
++                    lock (_stateLock)
++                    {
++                        _outcomes.Insert(0, terminalRecord);
++                    }
+                     RecordResult(res);
+                     batchResults.Add(res);
+                     completed++;
+@@ -2987,6 +3111,7 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 try
+                 {
+                     _ = DiscoverWinGetUpdates();
++                    refreshed = true;
+                 }
+                 catch
+                 {
+@@ -3031,12 +3156,14 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+                 ["stopPackage"] = halted ? batchResults.LastOrDefault()?.TargetId ?? "" : "",
+                 ["halted"] = halted ? "1" : "0"
+             };
++            if (installerActive) parameters["installerActive"] = "1";
+             finalSummary = $"{verified} succeeded (verified), {failed} failed, {skipped} skipped, "
+                 + $"{inconclusive} inconclusive, {pending} pending reconciliation, {withheld.Length} withheld"
+                 + (withheld.Length > 0 ? $" ({withheldIds})" : "") + "."
+                 + (deferred.Count > 0 ? $" Windows restart required to finish installation of {deferredIds}." : "")
+-                + (prerequisite is not null ? $" Restart Windows before installation of {prerequisite}." : "")
++                + (prerequisite is not null ? $" Windows must restart before installation of {prerequisite}." : "")
+                 + (initiated is not null ? $" The installer for {initiated} initiated a Windows restart." : "")
++                + (installerActive ? " Wait for the active installer to finish and verify update status again." : "")
+                 + (busy is not null ? $" Another installation is already in progress and blocked {busy}." : "")
+                 + (halted ? $" Batch stopped. {finalSummary}".TrimEnd() : "");
+ 
+@@ -3054,6 +3181,9 @@ public sealed class SecurityUpdateService : ISecurityUpdateService
+             }
+             lock (_stateLock)
+             {
++                // Retire stale selections on an early stop or if automatic discovery threw.
++                if (!refreshed && _latestWinGetDiscovery is { Succeeded: true } previous)
++                    _latestWinGetDiscovery = ApplySelectionPolicy(previous);
+                 _progress = new SecurityOperationProgress(
+                     IsRunning: false,
+                     ActiveKind: null,
+diff --git a/src/vergil-ui/src/i18n/domainLocalizer.ts b/src/vergil-ui/src/i18n/domainLocalizer.ts
+index 0346bbb9270ba8600dbed1a6ff821d7df393ab0f..60cbd85f02e6059f657257339a62af4e60755aa3 100644
+--- a/src/vergil-ui/src/i18n/domainLocalizer.ts
++++ b/src/vergil-ui/src/i18n/domainLocalizer.ts
+@@ -317,6 +317,7 @@ export function localizeRuntimeText(language: AppLanguage, text: string | null |
+     'Unable to start maintenance operation.': 'Impossibile avviare l\'operazione di manutenzione.',
+     'Unable to generate maintenance preview.': 'Impossibile generare l\'anteprima di manutenzione.',
+     'Unable to start WinGet package updates.': 'Impossibile avviare gli aggiornamenti pacchetti WinGet.',
++    'Review the current update and confirm a separate retry.': 'Controlla l’elenco aggiornato e conferma separatamente il nuovo tentativo.',
+     'Unable to start Microsoft Defender action.': 'Impossibile avviare l\'azione Microsoft Defender.',
+     'Unable to open native Windows tool from the desktop host.': 'Impossibile aprire lo strumento nativo di Windows dall\'host desktop.',
+     'Opened Windows Event Viewer.': 'Visualizzatore eventi di Windows aperto.',
+diff --git a/src/vergil-ui/src/i18n/translations.ts b/src/vergil-ui/src/i18n/translations.ts
+index 67be77e49712ab32b0fa6c4bae9cb3ab28256fb2..962617d40c12c4629a6a0e10b8f4ad46aa870c23 100644
+--- a/src/vergil-ui/src/i18n/translations.ts
++++ b/src/vergil-ui/src/i18n/translations.ts
+@@ -827,6 +827,42 @@ export const EN_TRANSLATIONS = {
+   'security.winget.manualRestartRequired': 'Manual Windows restart required (never automatic)',
+   'security.winget.rawOutputTitle': 'Bounded Command Output Excerpt',
+   'security.winget.startingUpdates': 'Starting WinGet updates...',
++  'security.winget.NoInstaller': 'No applicable installer is available for this installation.',
++  'security.winget.Integrity': 'Installation blocked. The integrity check failed.',
++  'security.winget.NotApplicable': 'Upgrade not applicable. A manual reinstall may be required.',
++  'security.winget.InUse': 'A required file or application is in use. Close it before retrying.',
++  'security.winget.Pinned': 'Excluded by a WinGet pin.',
++  'security.winget.Cancelled': 'Installation cancelled by the user or installer.',
++  'security.winget.Busy': 'Another installation is in progress. Wait for it to finish.',
++  'security.winget.Agreements': 'Review the source agreements in WinGet.',
++  'security.winget.DifferentVersion': 'The detected version differs from the requested version. Outcome unverified.',
++  'security.winget.ReportedSuccess': 'WinGet reported success. The final version could not be uniquely verified.',
++  'security.winget.HistoryUnavailable': 'Previous outcomes unavailable. Refresh before selecting.',
++  'security.winget.verified': 'Installed version verified.',
++  'security.winget.failure': 'Update failed. Inspect the details for more information.',
++  'security.winget.skipped': 'Update skipped.',
++  'security.winget.uncertain': 'The installation could not be verified.',
++  'security.winget.manual': 'Manual review',
++  'security.winget.blocked': 'Blocked',
++  'security.winget.retryable': 'Failed · Can retry',
++  'security.winget.ambiguous': 'Excluded. Package, source or version is ambiguous.',
++  'security.winget.selection': 'Catalog offers {offered} · Selectable {actionable} (including {retryable} retryable) · Blocked {blocked} · Excluded {excluded}. A listing does not guarantee installation.',
++  'security.winget.omitted': 'WinGet also reports {unknown} unknown versions and {pins} pinned or filtered packages.',
++  'security.winget.retry': 'Review separate retry',
++  'security.winget.retryReview': 'This retries only this update with normal WinGet integrity checks. No forced installation or automatic removal.',
++  'security.winget.later': 'Later',
++  'security.winget.pendingRestart': 'Windows restart pending',
++  'security.winget.howRestart': 'If you have not restarted yet, save your work and choose Start → Power → Restart. VERGIL never restarts Windows automatically.',
++  'security.winget.wasDeferred': 'A restart was required to finish installation.',
++  'security.winget.wasPrerequisite': 'A required restart prevented installation.',
++  'security.winget.wasInitiated': 'The installer initiated a Windows restart. Target version unverified.',
++  'security.winget.recordedRestart': 'Restart requested',
++  'security.winget.rebooted': 'Windows restart verified.',
++  'security.winget.checkedAfter': 'Target version verified after restart.',
++  'security.winget.uncheckedAfter': 'Target version unverified.',
++  'security.winget.checkFailed': 'Check completed without confirming the target version.',
++  'security.winget.retryAfter': 'The update was blocked before installation. Check available updates before retrying.',
++  'security.winget.dismiss': 'Dismiss',
+   'notif.winget.title': 'WinGet update batch',
+   'notif.winget.summary': 'Verified {verified}, failed {failed}, skipped {skipped}, inconclusive {inconclusive}, pending reconciliation {pending}, withheld {withheldCount}.',
+   'notif.winget.halted': 'Batch stopped.',
+@@ -838,7 +874,7 @@ export const EN_TRANSLATIONS = {
+   'notif.winget.observation': 'VERGIL lost contact with the installer or could not verify execution for {stopPackage}.',
+   'notif.winget.descendants': 'VERGIL could not confirm that all installer processes for {stopPackage} had exited.',
+   'notif.winget.unexpected': 'An unexpected error interrupted the updates.',
+-  'notif.winget.restartPending': 'A Windows restart is also required to finish installing {deferred}.',
++  'notif.winget.restartPending': 'A Windows restart is required to finish installing {deferred}.',
+   'notif.winget.deferred': 'Restart Windows manually to finish installing {deferred}.',
+   'notif.winget.prerequisite': 'Windows must restart before installing {prerequisite}.',
+   'notif.winget.initiated': 'The installer for {initiated} initiated a Windows restart.',
+@@ -1709,6 +1745,42 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'security.winget.manualRestartRequired': 'Riavvio manuale di Windows necessario (mai automatico)',
+   'security.winget.rawOutputTitle': 'Estratto limitato dell\'output del comando',
+   'security.winget.startingUpdates': 'Avvio aggiornamenti WinGet...',
++  'security.winget.NoInstaller': 'Nessun installer applicabile disponibile per questa installazione.',
++  'security.winget.Integrity': 'Installazione bloccata. Verifica di integrità non superata.',
++  'security.winget.NotApplicable': 'Aggiornamento non applicabile. Potrebbe essere necessaria una reinstallazione manuale.',
++  'security.winget.InUse': 'Un file o un’applicazione è in uso. Chiudi il programma interessato e riprova.',
++  'security.winget.Pinned': 'Escluso da un vincolo di versione di WinGet.',
++  'security.winget.Cancelled': 'Installazione annullata dall’utente o dal programma di installazione.',
++  'security.winget.Busy': 'Un’altra installazione è in corso. Attendi che termini.',
++  'security.winget.Agreements': 'Verifica gli accordi dell’origine in WinGet.',
++  'security.winget.DifferentVersion': 'La versione rilevata è diversa da quella richiesta. Esito non verificato.',
++  'security.winget.ReportedSuccess': 'WinGet segnala un’installazione riuscita. Impossibile verificare univocamente la versione finale.',
++  'security.winget.HistoryUnavailable': 'Esiti precedenti non disponibili. Aggiorna l’elenco prima di selezionare.',
++  'security.winget.verified': 'Versione installata verificata.',
++  'security.winget.failure': 'Aggiornamento non riuscito. Consulta i dettagli con Ispeziona.',
++  'security.winget.skipped': 'Aggiornamento ignorato.',
++  'security.winget.uncertain': 'Impossibile confermare l’esito dell’installazione.',
++  'security.winget.manual': 'Verifica manuale',
++  'security.winget.blocked': 'Bloccato',
++  'security.winget.retryable': 'Non riuscito · Riprovabile',
++  'security.winget.ambiguous': 'Escluso. Pacchetto, origine o versione non identificabili con certezza.',
++  'security.winget.selection': 'Offerti dal catalogo {offered} · Selezionabili {actionable} (di cui {retryable} riprovabili) · Bloccati {blocked} · Esclusi {excluded}. La presenza in catalogo non garantisce l’installazione.',
++  'security.winget.omitted': 'WinGet segnala anche {unknown} versioni sconosciute e {pins} pacchetti vincolati o filtrati.',
++  'security.winget.retry': 'Esamina nuovo tentativo',
++  'security.winget.retryReview': 'Il nuovo tentativo riguarda solo questo aggiornamento e mantiene i controlli di integrità di WinGet. Nessuna installazione forzata o rimozione automatica.',
++  'security.winget.later': 'Più tardi',
++  'security.winget.pendingRestart': 'Riavvio di Windows in sospeso',
++  'security.winget.howRestart': 'Se non hai già riavviato, salva il lavoro e scegli Start → pulsante di alimentazione → Riavvia il sistema. VERGIL non riavvia mai Windows automaticamente.',
++  'security.winget.wasDeferred': 'Era richiesto un riavvio per completare l’installazione.',
++  'security.winget.wasPrerequisite': 'Installazione non eseguita perché era necessario riavviare Windows.',
++  'security.winget.wasInitiated': 'L’installer ha avviato il riavvio di Windows. Versione richiesta non verificata.',
++  'security.winget.recordedRestart': 'Riavvio richiesto all’installazione',
++  'security.winget.rebooted': 'Riavvio di Windows verificato.',
++  'security.winget.checkedAfter': 'Versione richiesta verificata dopo il riavvio.',
++  'security.winget.uncheckedAfter': 'Versione richiesta non verificata.',
++  'security.winget.checkFailed': 'Il controllo non ha confermato la versione richiesta.',
++  'security.winget.retryAfter': 'Il riavvio era un prerequisito. Controlla gli aggiornamenti disponibili prima di riprovare.',
++  'security.winget.dismiss': 'Chiudi',
+   'notif.winget.title': 'Aggiornamenti WinGet',
+   'notif.winget.summary': 'Verificati {verified}, non riusciti {failed}, ignorati {skipped}, con esito incerto {inconclusive}, in attesa di verifica {pending}, non avviati {withheldCount}.',
+   'notif.winget.halted': 'Sequenza interrotta.',
+@@ -1720,7 +1792,7 @@ export const IT_TRANSLATIONS: Record<TranslationKey, string> = {
+   'notif.winget.observation': 'VERGIL ha perso il contatto con il programma di installazione o non ha potuto verificare l’esecuzione di {stopPackage}.',
+   'notif.winget.descendants': 'VERGIL non ha potuto confermare la chiusura di tutti i processi di installazione di {stopPackage}.',
+   'notif.winget.unexpected': 'Un errore imprevisto ha interrotto gli aggiornamenti.',
+-  'notif.winget.restartPending': 'Il riavvio di Windows è necessario anche per completare l’installazione di {deferred}.',
++  'notif.winget.restartPending': 'È necessario riavviare Windows per completare l’installazione di {deferred}.',
+   'notif.winget.deferred': 'Riavvia Windows manualmente per completare l’installazione di {deferred}.',
+   'notif.winget.prerequisite': 'Windows deve essere riavviato prima di installare {prerequisite}.',
+   'notif.winget.initiated': 'Il programma di installazione di {initiated} ha avviato il riavvio di Windows.',
+@@ -1784,6 +1856,7 @@ export function translateMessage(
+   }
+ 
+   if (key === 'notif.winget.summary') {
++    const installerActive = params.installerActive === '1';
+     if (params.halted === '1') {
+       template += ' ' + dict['notif.winget.halted'];
+       const reasons = ['intentPersistence', 'dispatchPersistence', 'runningPersistence', 'terminalPersistence',
+@@ -1793,10 +1866,14 @@ export function translateMessage(
+     }
+     for (const field of ['initiated', 'prerequisite', 'busy', 'deferred', 'withheld'] as const) {
+       if (params[field]) {
+-        const suffix = field === 'deferred' && params.initiated ? 'restartPending' : field;
++        const suffix = field === 'deferred' && (params.initiated || installerActive) ? 'restartPending' : field;
+         template += ' ' + dict[`notif.winget.${suffix}`];
+       }
+     }
++    if (params.deferred || params.prerequisite) {
++      if (installerActive) template += ' ' + dict['security.winget.InstallerActive'];
++      else if (!params.initiated) template += ' ' + dict['security.winget.howRestart'];
++    }
+   }
+ 
+   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, token: string) => {
+diff --git a/src/vergil-ui/src/pages/SecurityPage.tsx b/src/vergil-ui/src/pages/SecurityPage.tsx
+index 703844d161f68749093cefda9c76876997c711ae..ea41e2a20a9dd9432a4758e67761d3b8164ff130 100644
+--- a/src/vergil-ui/src/pages/SecurityPage.tsx
++++ b/src/vergil-ui/src/pages/SecurityPage.tsx
+@@ -19,7 +19,7 @@ import type {
+   SecurityOperationStatus,
+   WinGetAvailableUpdate
+ } from '../types/telemetry';
+-import { candidateKey, selectedUpdates } from '../utils/winGetSelection';
++import { actionable, candidateKey, selectedUpdates, selectionCounts } from '../utils/winGetSelection';
+ import { PageHeader } from '../components/PageHeader';
+ import { StatusBadge, type BadgeTone } from '../components/StatusBadge';
+ import { useI18n } from '../i18n/I18nContext';
+@@ -118,6 +118,13 @@ export function SecurityPage({
+ 
+   // Explicit WinGet package selection & confirmation state (zero preselected!)
+   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
++  const [retryKey, setRetryKey] = useState<string | null>(null);
++  const [postponed, setPostponed] = useState('');
++  const [versionChecks, setVersionChecks] = useState<Record<string, boolean>>({});
++  const [dismissed, setDismissed] = useState<string[]>(() => {
++    try { return (localStorage.getItem('vergil.rebootNotices') ?? '').split(','); }
++    catch { return []; }
++  });
+   const [reviewingWinGet, setReviewingWinGet] = useState(false);
+   const [winGetConfirmed, setWinGetConfirmed] = useState(false);
+   const [recoveringOpId, setRecoveringOpId] = useState<string | null>(null);
+@@ -129,6 +136,10 @@ export function SecurityPage({
+   const appliedRequest = useRef(0);
+   const [snapshotAvailable, setSnapshotAvailable] = useState(false);
+   const progressBannerRef = useRef<HTMLElement | null>(null);
++  const reviewHeading = useRef<HTMLElement | null>(null);
++  useEffect(() => {
++    if (reviewingWinGet) reviewHeading.current?.focus();
++  }, [reviewingWinGet, retryKey]);
+ 
+   const scrollToProgress = useCallback(() => {
+     window.setTimeout(() => {
+@@ -152,7 +163,11 @@ export function SecurityPage({
+       if (wasRunningRef.current && !snap.progress.isRunning) {
+         const latest = snap.recentResults[0];
+         const batch = snap.progress.batchSummary;
+-        const completionMsg = batch ? t('notif.winget.summary', batch) : snap.progress.statusMessage
++        // The outstanding restart panel below survives navigation and includes earlier batches.
++        const pending = snap.winGetRestartNotices?.some(n => !n.rebootVerified);
++        const completionMsg = batch ? t('notif.winget.summary', pending ? {
++          ...batch, deferred: '', prerequisite: '', initiated: ''
++        } : batch) : snap.progress.statusMessage
+           ? localizeRuntimeText(language, snap.progress.statusMessage)
+           : latest
+             ? localizeRuntimeText(language, latest.summary)
+@@ -211,23 +226,50 @@ export function SecurityPage({
+   const historySummary = (res: SecurityOperationResult) => {
+     if (res.reconciliationState === 'UserAcknowledgedLockCleared') return t('security.winget.recoverStateLabel');
+     if (res.status === 'PendingReconciliation') return t('security.winget.historicalPending');
+-    if (res.restartDisposition === 'Initiated') return t('notif.winget.initiated', { initiated: res.targetId });
+-    if (res.restartDisposition === 'Prerequisite') return t('notif.winget.prerequisite', { prerequisite: res.targetId });
++    if (res.operationKind !== 'WinGetPackageUpdate') return localizeRuntimeText(language, res.summary);
++    if (res.restartDisposition === 'Initiated') return t('security.winget.wasInitiated');
++    if (res.restartDisposition === 'Prerequisite') return t('security.winget.wasPrerequisite');
+     if (res.restartDisposition === 'Deferred') {
+-      return t('notif.winget.deferred', { deferred: res.targetId }) +
+-        (res.status === 'Inconclusive' ? ' ' + t('security.winget.versionUnverified') : '');
++      return t('security.winget.wasDeferred') + ' ' + t(res.status === 'RestartRequired'
++        ? 'security.winget.verified' : 'security.winget.uncheckedAfter');
+     }
+-    return localizeRuntimeText(language, res.summary);
++    if (res.winGetReason) return t(`security.winget.${res.winGetReason}`);
++    if (res.status === 'Completed') return t('security.winget.verified');
++    if (res.status === 'Failed') return t('security.winget.failure');
++    if (res.status === 'Skipped') return t('security.winget.skipped');
++    return t('security.winget.uncertain');
++  };
++
++  const historyStatus = (res: SecurityOperationResult) => {
++    if (res.winGetReason === 'NotApplicable') return t('security.winget.manual');
++    if (res.winGetReason === 'Integrity') return t('security.winget.blocked');
++    if (res.winGetReason === 'InUse') return t('security.winget.retryable');
++    if (res.status === 'RestartRequired' && res.operationKind === 'WinGetPackageUpdate')
++      return t('security.winget.recordedRestart');
++    return localizeOpStatus(res.status);
+   };
+ 
+   const winGetCap = secState?.winGetCapability;
+   const winGetDirectWithheld = winGetCap?.directExecutionWithheld === true;
+   const discovery = secState?.latestWinGetDiscovery ?? null;
+   const updates = discovery?.updates ?? [];
+-  const selectableUpdates = useMemo(() => updates.filter((u) => !u.isAmbiguous), [updates]);
++  const selectableUpdates = useMemo(() => updates.filter(actionable), [updates]);
+   const recentResults = secState?.recentResults ?? [];
+   const unresolvedWinGetOps = secState?.unresolvedWinGetOperations ?? [];
+   const progress = secState?.progress;
++  const locked = !snapshotAvailable || isRunning || busyAction || discovering || !!secState?.winGetBacklogReadError ||
++    unresolvedWinGetOps.length > 0;
++  const notices = secState?.winGetRestartNotices ?? [];
++  const pending = notices.filter(n => !n.rebootVerified);
++  const rebooted = notices.filter(n => n.rebootVerified && !dismissed.includes(n.operationInstanceId));
++  const pendingKey = pending.map(n => n.operationInstanceId).join(',');
++  const restartIds = (kind: typeof pending[number]['disposition']) =>
++    [...new Set(pending.filter(n => n.disposition === kind).map(n => n.packageId))].join(', ');
++  const initiated = restartIds('Initiated');
++  const installerActive = unresolvedWinGetOps.some(op => op.recoveryReason === 'InstallerActive');
++  const manualRestart = !initiated && !installerActive;
++  const deferred = restartIds('Deferred');
++  const prerequisite = restartIds('Prerequisite');
+   const recoveryEligible = (op: DurableSoftwareUpdateOperationRecord) =>
+     snapshotAvailable && !secState?.winGetBacklogReadError && op.recoveryEligible === true &&
+     !op.recoveryReason && !op.recoveryBlockedReason &&
+@@ -308,14 +350,24 @@ export function SecurityPage({
+     }
+   };
+ 
+-  const selectedPackages: WinGetAvailableUpdate[] = useMemo(
+-    () => selectedUpdates(selectableUpdates, selectedKeys),
+-    [selectableUpdates, selectedKeys]
+-  );
++  const selectedPackages: WinGetAvailableUpdate[] = retryKey
++    ? updates.filter(u => !u.isAmbiguous && u.retryOperationId && candidateKey(u) === retryKey)
++    : selectedUpdates(selectableUpdates, selectedKeys);
++
++  const verifyAfterRestart = async (id: string) => {
++    if (locked) return;
++    setBusyAction(true);
++    try {
++      const response = await reconcileSoftwareUpdates(id);
++      setVersionChecks(prev => ({ ...prev, [id]: response.attempted && response.targetVersionVerified === true }));
++      await refreshSecState();
++    } finally { setBusyAction(false); }
++  };
+ 
+   const handleDiscoverUpdates = async () => {
+     if (!hostAvailable || isRunning || discovering) return;
+     setDiscovering(true);
++    setRetryKey(null);
+     setBanner(null);
+     setWinGetInlineFeedback(null);
+     setSelectedKeys([]);
+@@ -340,6 +392,7 @@ export function SecurityPage({
+ 
+   const togglePackage = (key: string) => {
+     if (isRunning) return;
++    setRetryKey(null);
+     setWinGetConfirmed(false);
+     setWinGetInlineFeedback(null);
+     setSelectedKeys((prev) => {
+@@ -358,6 +411,7 @@ export function SecurityPage({
+ 
+   const selectAllSelectable = () => {
+     if (isRunning) return;
++    setRetryKey(null);
+     setWinGetConfirmed(false);
+     setWinGetInlineFeedback(null);
+     const capped = selectableUpdates.slice(0, MAX_WINGET_BATCH).map(candidateKey);
+@@ -394,7 +448,7 @@ export function SecurityPage({
+   };
+ 
+   const handleConfirmWinGet = async () => {
+-    if (selectedPackages.length === 0 || !winGetConfirmed || isRunning || busyAction) return;
++    if (selectedPackages.length === 0 || !winGetConfirmed || locked || winGetDirectWithheld) return;
+     setBusyAction(true);
+     setBanner(null);
+     setWinGetInlineFeedback({ text: t('security.winget.startingUpdates'), tone: 'accent' });
+@@ -402,12 +456,14 @@ export function SecurityPage({
+       const payload = selectedPackages.map((p) => ({
+         packageId: p.packageId,
+         source: p.source,
+-        targetVersion: p.availableVersion
++        targetVersion: p.availableVersion,
++        retryOperationId: p.retryOperationId ?? undefined
+       }));
+       const resp = await startWinGetUpdates(payload, true);
+       const localizedMsg = localizeRuntimeText(language, resp.message);
+       if (resp.started) {
+         wasRunningRef.current = true;
++        setRetryKey(null);
+         setReviewingWinGet(false);
+         setWinGetConfirmed(false);
+         setSelectedKeys([]);
+@@ -442,7 +498,7 @@ export function SecurityPage({
+       />
+ 
+       {/* Active Progress / Status Banner */}
+-      {(isRunning || banner) && (
++      {(isRunning || banner || pendingKey) && (
+         <section ref={progressBannerRef} className="vergil-panel" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+           {isRunning && progress && (
+             <div
+@@ -531,6 +587,27 @@ export function SecurityPage({
+               />
+             </div>
+           )}
++          {pendingKey && !isRunning && (
++            <div role="status" className="vergil-notice warning">
++              {manualRestart && postponed === pendingKey ? (
++                <button type="button" className="vergil-btn vergil-btn-secondary" onClick={() => setPostponed('')}>
++                  {t('security.winget.pendingRestart')}
++                </button>
++              ) : (
++                <>
++                  <span>
++                    {initiated && t('notif.winget.initiated', { initiated })}{' '}
++                    {prerequisite && t('notif.winget.prerequisite', { prerequisite })}{' '}
++                    {deferred && t(manualRestart ? 'notif.winget.deferred' : 'notif.winget.restartPending', { deferred })}{' '}
++                    {installerActive && t('security.winget.InstallerActive')}
++                    {manualRestart && t('security.winget.howRestart')}
++                  </span>
++                  {manualRestart && <button type="button" className="vergil-btn vergil-btn-secondary"
++                    onClick={() => setPostponed(pendingKey)}>{t('security.winget.later')}</button>}
++                </>
++              )}
++            </div>
++          )}
+         </section>
+       )}
+ 
+@@ -849,7 +926,7 @@ export function SecurityPage({
+                   type="button"
+                   className="vergil-btn vergil-btn-secondary"
+                   style={{ height: '28px', fontSize: '12px' }}
+-                  disabled={isRunning || selectableUpdates.length === 0}
++                  disabled={locked || selectableUpdates.length === 0}
+                   onClick={selectAllSelectable}
+                 >
+                   {t('common.all')} ({Math.min(selectableUpdates.length, MAX_WINGET_BATCH)})
+@@ -858,20 +935,21 @@ export function SecurityPage({
+                   type="button"
+                   className="vergil-btn vergil-btn-secondary"
+                   style={{ height: '28px', fontSize: '12px' }}
+-                  disabled={selectedKeys.length === 0 || isRunning}
++                  disabled={selectedPackages.length === 0 || isRunning}
+                   onClick={() => {
++                    setRetryKey(null);
+                     setSelectedKeys([]);
+                     setReviewingWinGet(false);
+                     setWinGetConfirmed(false);
+                   }}
+                 >
+-                  {t('common.clear')} ({selectedKeys.length})
++                  {t('common.clear')} ({selectedPackages.length})
+                 </button>
+                 <button
+                   type="button"
+                   className="vergil-btn vergil-btn-primary"
+                   style={{ height: '28px', fontSize: '12px' }}
+-                  disabled={selectedPackages.length === 0 || isRunning || unresolvedWinGetOps.length > 0}
++                  disabled={selectedPackages.length === 0 || locked}
+                   onClick={() => {
+                     setReviewingWinGet(true);
+                     setWinGetConfirmed(false);
+@@ -1069,7 +1147,11 @@ export function SecurityPage({
+ 
+         {discovery && (
+           <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+-            {t('security.winget.lastChecked')}: {formatDateTime(discovery.discoveredAtUtc)} — {localizeRuntimeText(language, discovery.summary)}
++            {t('security.winget.lastChecked')}: {formatDateTime(discovery.discoveredAtUtc)} — {discovery.succeeded && !winGetDirectWithheld
++              ? t('security.winget.selection', selectionCounts(updates)) : localizeRuntimeText(language, discovery.summary)}
++            {!!(discovery.unknownVersionCount || discovery.pinnedOrFilteredCount) && ' ' + t('security.winget.omitted', {
++              unknown: discovery.unknownVersionCount, pins: discovery.pinnedOrFilteredCount
++            })}
+             {winGetCap?.configuredSources && winGetCap.configuredSources.length > 0
+               ? ` · ${t('security.winget.sourcesLabel')}: ${winGetCap.configuredSources.join(', ')}`
+               : ''}
+@@ -1090,7 +1172,7 @@ export function SecurityPage({
+         )}
+ 
+         {/* Explicit Review & Confirmation Drawer for Selected WinGet Updates */}
+-        {reviewingWinGet && selectedPackages.length > 0 && !isRunning && (
++        {reviewingWinGet && selectedPackages.length > 0 && !isRunning && !winGetDirectWithheld && (
+           <div
+             style={{
+               padding: '12px 14px',
+@@ -1103,7 +1185,7 @@ export function SecurityPage({
+             }}
+           >
+             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+-              <strong style={{ fontSize: '13px' }}>
++              <strong ref={reviewHeading} tabIndex={-1} style={{ fontSize: '13px' }}>
+                 {t('security.winget.reviewHeading', { count: selectedPackages.length })}
+               </strong>
+               <button
+@@ -1112,6 +1194,7 @@ export function SecurityPage({
+                 style={{ height: '26px', fontSize: '12px' }}
+                 onClick={() => {
+                   setReviewingWinGet(false);
++                  setRetryKey(null);
+                   setWinGetConfirmed(false);
+                 }}
+               >
+@@ -1120,6 +1203,7 @@ export function SecurityPage({
+             </div>
+ 
+             <div style={{ fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
++              {retryKey && <p role="status">{t('security.winget.retryReview')}</p>}
+               <strong>{t('security.winget.networkInstallerLabel')}</strong>{' '}
+               {t('security.winget.networkInstallerBody')}
+             </div>
+@@ -1137,7 +1221,9 @@ export function SecurityPage({
+                 <tbody>
+                   {selectedPackages.map((p) => (
+                     <tr key={candidateKey(p)}>
+-                      <td style={{ fontWeight: 500 }}>{p.name}</td>
++                      <td style={{ fontWeight: 500 }}>{p.name}
++                        {p.selectionReason && <div>{t(`security.winget.${p.selectionReason}`)}</div>}
++                      </td>
+                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>{p.packageId}</td>
+                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>
+                         {p.installedVersion} → {p.availableVersion}
+@@ -1175,7 +1261,7 @@ export function SecurityPage({
+               <button
+                 type="button"
+                 className="vergil-btn vergil-btn-primary"
+-                disabled={!winGetConfirmed || busyAction || isRunning}
++                disabled={!winGetConfirmed || locked}
+                 onClick={() => void handleConfirmWinGet()}
+               >
+                 <Download size={13} />
+@@ -1221,8 +1307,8 @@ export function SecurityPage({
+                 </tr>
+               ) : (
+                 updates.map((u) => {
+-                  const checked = selectedKeys.includes(candidateKey(u));
+-                  const manualCmd = !u.isAmbiguous
++                  const checked = actionable(u) && selectedKeys.includes(candidateKey(u));
++                  const manualCmd = actionable(u)
+                     ? `winget upgrade --id ${u.packageId} --exact --source ${u.source} --version ${u.availableVersion}`
+                     : '';
+                   return (
+@@ -1235,7 +1321,8 @@ export function SecurityPage({
+                           <input
+                             type="checkbox"
+                             checked={checked}
+-                            disabled={isRunning || u.isAmbiguous}
++                            disabled={locked || !actionable(u)}
++                            aria-label={`${t('security.winget.colSelect')} ${u.packageId}`}
+                             title={u.ambiguityReason ? localizeRuntimeText(language, u.ambiguityReason) : `${t('security.winget.colSelect')} ${u.packageId}`}
+                             onChange={() => togglePackage(candidateKey(u))}
+                           />
+@@ -1243,8 +1330,21 @@ export function SecurityPage({
+                       )}
+                       <td>
+                         <div style={{ fontWeight: 500 }}>{u.name}</div>
+-                        {u.isAmbiguous && u.ambiguityReason && (
+-                          <div style={{ fontSize: '11px', color: '#D29922' }}>{localizeRuntimeText(language, u.ambiguityReason)}</div>
++                        {(u.isAmbiguous || u.selectionReason) && (
++                          <div style={{ fontSize: '12px', color: '#D29922', whiteSpace: 'normal' }}>
++                            {u.isAmbiguous ? t('security.winget.ambiguous') : t(`security.winget.${u.selectionReason!}`)}
++                          </div>
++                        )}
++                        {!winGetDirectWithheld && !u.isAmbiguous && u.retryOperationId && (
++                          <button type="button" className="vergil-btn vergil-btn-secondary" disabled={locked}
++                            aria-label={`${t('security.winget.retry')} ${u.packageId}`}
++                            onClick={() => {
++                              setSelectedKeys([]);
++                              setRetryKey(candidateKey(u));
++                              setWinGetConfirmed(false);
++                              setWinGetInlineFeedback(null);
++                              setReviewingWinGet(true);
++                            }}>{t('security.winget.retry')}</button>
+                         )}
+                       </td>
+                       <td className="vergil-mono" style={{ fontSize: '11.5px' }}>{u.packageId}</td>
+@@ -1291,6 +1391,35 @@ export function SecurityPage({
+             tone={recentResults.length > 0 ? 'accent' : 'neutral'}
+           />
+         </div>
++        {rebooted.length > 0 && (
++          <div className="vergil-notice" role="status">
++            <div>
++              <strong>{t('security.winget.rebooted')}</strong>
++              {rebooted.map(n => (
++                <div key={n.operationInstanceId}>
++                  {n.packageId} → {n.targetVersion} · {unresolvedWinGetOps.some(op => op.operationInstanceId === n.operationInstanceId)
++                    ? t('security.winget.reconcileBanner')
++                    : n.disposition === 'Prerequisite'
++                    ? t('security.winget.retryAfter')
++                    : versionChecks[n.operationInstanceId] === true ? t('security.winget.checkedAfter') : <>
++                      {t(versionChecks[n.operationInstanceId] === false ? 'security.winget.checkFailed' : 'security.winget.uncheckedAfter')}{' '}
++                      <button type="button" className="vergil-btn vergil-btn-secondary" disabled={locked}
++                        aria-label={`${t('security.winget.reconcileButton')} ${n.packageId}`}
++                        onClick={() => void verifyAfterRestart(n.operationInstanceId)}>
++                        {t('security.winget.reconcileButton')}
++                      </button>
++                    </>}
++                </div>
++              ))}
++            </div>
++            <button type="button" className="vergil-btn vergil-btn-secondary" onClick={() => {
++              const ids = notices.filter(n => n.rebootVerified).map(n => n.operationInstanceId);
++              setDismissed(ids);
++              try { localStorage.setItem('vergil.rebootNotices', ids.join(',')); }
++              catch { /* The notice stays dismissed for this view. */ }
++            }}>{t('security.winget.dismiss')}</button>
++          </div>
++        )}
+         <table className="vergil-table">
+           <thead>
+             <tr>
+@@ -1327,7 +1456,7 @@ export function SecurityPage({
+                       </td>
+                       <td>
+                         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
+-                          <StatusBadge label={localizeOpStatus(res.status)} tone={opStatusTone(res.status)} />
++                          <StatusBadge label={historyStatus(res)} tone={opStatusTone(res.status)} />
+                         </div>
+                       </td>
+                       <td style={{ maxWidth: '380px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+@@ -1373,24 +1502,22 @@ export function SecurityPage({
+                                 <strong>{t('common.source')}:</strong> {res.dataSource}
+                               </span>
+                               <span>
+-                                <strong>{t('common.exitCode')}:</strong> <span className="vergil-mono">{res.exitCode ?? 'n/a'}</span>
++                                <strong>{t('common.exitCode')}:</strong> <span className="vergil-mono">{res.exitCode ?? 'n/a'}
++                                  {res.exitCode != null && ` (0x${(res.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0')})`}
++                                </span>
+                               </span>
+                               {res.installedVersionAfter && (
+                                 <span>
+                                   <strong>{t('security.winget.versionAfter')}:</strong> <span className="vergil-mono">{res.installedVersionAfter}</span>
+                                 </span>
+                               )}
+-                              {res.restartDisposition === 'Deferred' && (
+-                                <span style={{ color: '#D29922' }}>
+-                                  {t('security.winget.manualRestartRequired')}
+-                                </span>
+-                              )}
+                             </div>
++                            <div>{res.summary}</div>
+ 
+                             {res.details.length > 0 && (
+                               <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                                 {res.details.map((line, dIdx) => (
+-                                  <li key={dIdx}>{localizeRuntimeText(language, line)}</li>
++                                  <li key={dIdx}>{line}</li>
+                                 ))}
+                               </ul>
+                             )}
+diff --git a/src/vergil-ui/src/services/hostBridge.ts b/src/vergil-ui/src/services/hostBridge.ts
+index 47ead37dc4f7af06636cb7e839dc76ba34efcc66..8561341ac702abfda88347c8e1d8b167c0f85ed5 100644
+--- a/src/vergil-ui/src/services/hostBridge.ts
++++ b/src/vergil-ui/src/services/hostBridge.ts
+@@ -522,9 +522,9 @@ export async function startWinGetUpdates(
+   };
+ }
+ 
+-export async function reconcileSoftwareUpdates(): Promise<SoftwareUpdateReconcileResponse> {
++export async function reconcileSoftwareUpdates(operationInstanceId?: string): Promise<SoftwareUpdateReconcileResponse> {
+   const resp = await sendHostRequest<SoftwareUpdateReconcileResponse>(
+-    { action: 'updates:reconcile' },
++    { action: 'updates:reconcile', operationInstanceId },
+     45000
+   );
+   if (resp?.payload) {
+diff --git a/src/vergil-ui/src/types/telemetry.ts b/src/vergil-ui/src/types/telemetry.ts
+index 449133d0e4a6c1fd18eee2b5344318da25c1d7d5..43d503929c424a63177096fd2067086f5fa8ff68 100644
+--- a/src/vergil-ui/src/types/telemetry.ts
++++ b/src/vergil-ui/src/types/telemetry.ts
+@@ -889,7 +889,13 @@ export interface WinGetCapabilityInfo {
+   directExecutionWithheldReason?: string | null;
+ }
+ 
++export type WinGetOutcomeReason = 'NoInstaller' | 'Integrity' | 'NotApplicable' | 'InUse'
++  | 'Pinned' | 'Cancelled' | 'Busy' | 'Agreements' | 'DifferentVersion' | 'ReportedSuccess' | 'HistoryUnavailable';
++
+ export interface WinGetAvailableUpdate {
++  selectionReason?: WinGetOutcomeReason | null;
++  selectable?: boolean;
++  retryOperationId?: string | null;
+   name: string;
+   packageId: string;
+   installedVersion: string;
+@@ -911,6 +917,7 @@ export interface WinGetDiscoveryResult {
+ }
+ 
+ export interface WinGetSelectedPackageRequest {
++  retryOperationId?: string;
+   packageId: string;
+   source: string;
+   targetVersion: string;
+@@ -929,6 +936,7 @@ export interface SecurityOperationProgress {
+ }
+ 
+ export interface SecurityOperationResult {
++  winGetReason?: WinGetOutcomeReason | null;
+   restartDisposition?: 'None' | 'Deferred' | 'Initiated' | 'Prerequisite';
+   id: number;
+   operationKind: SecurityOperationKind;
+@@ -982,6 +990,7 @@ export interface DurableSoftwareUpdateOperationRecord {
+ }
+ 
+ export interface SoftwareUpdateReconcileResponse {
++  targetVersionVerified?: boolean | null;
+   attempted: boolean;
+   remainingUnresolvedCount: number | null;
+   resolvedCount: number;
+@@ -1008,7 +1017,16 @@ export interface DefenderActionAvailability {
+   elevatedFallbackUnavailableReason?: string | null;
+ }
+ 
++export interface WinGetRestartNotice {
++  operationInstanceId: string;
++  packageId: string;
++  targetVersion: string;
++  disposition: 'None' | 'Deferred' | 'Prerequisite' | 'Initiated';
++  rebootVerified: boolean;
++}
++
+ export interface SecurityAndUpdatesStateSnapshot {
++  winGetRestartNotices?: WinGetRestartNotice[];
+   defenderStatus?: DefenderStatus | null;
+   defenderAvailability: DefenderActionAvailability;
+   winGetCapability: WinGetCapabilityInfo;
+diff --git a/src/vergil-ui/src/utils/winGetSelection.ts b/src/vergil-ui/src/utils/winGetSelection.ts
+index ad0dc03399777a33151e768633a7f23ad60704fc..5090a6a1598bb7aa0135e407119b21504d686c95 100644
+--- a/src/vergil-ui/src/utils/winGetSelection.ts
++++ b/src/vergil-ui/src/utils/winGetSelection.ts
+@@ -1,9 +1,25 @@
+ import type { WinGetAvailableUpdate } from '../types/telemetry';
+ 
+-export function candidateKey(update: Pick<WinGetAvailableUpdate, 'packageId' | 'source' | 'availableVersion'>): string {
+-  return JSON.stringify([update.packageId.toLowerCase(), update.source.toLowerCase(), update.availableVersion]);
++export function candidateKey(update: WinGetAvailableUpdate): string {
++  return JSON.stringify([update.packageId.toLowerCase(), update.source.toLowerCase(), update.installedVersion,
++    update.availableVersion, update.retryOperationId]);
++}
++
++export function actionable(update: WinGetAvailableUpdate): boolean {
++  return !update.isAmbiguous && update.selectable !== false && !update.retryOperationId &&
++    (!update.selectionReason || update.selectionReason === 'InUse');
++}
++
++export function selectionCounts(updates: WinGetAvailableUpdate[]) {
++  const selectable = updates.filter(actionable);
++  const excluded = updates.filter(u => u.isAmbiguous || u.selectionReason === 'Pinned').length;
++  return {
++    offered: updates.length, actionable: selectable.length, excluded,
++    blocked: updates.length - selectable.length - excluded,
++    retryable: selectable.filter(u => u.selectionReason === 'InUse').length
++  };
+ }
+ 
+ export function selectedUpdates(updates: WinGetAvailableUpdate[], keys: string[]): WinGetAvailableUpdate[] {
+-  return updates.filter(update => keys.includes(candidateKey(update)));
++  return updates.filter(update => actionable(update) && keys.includes(candidateKey(update)));
+ }
+diff --git a/src/vergil-ui/tests/fixtures/winGetRecovery.jsx b/src/vergil-ui/tests/fixtures/winGetRecovery.jsx
+index 42317efcf5446ea2b1626c8129838f11fb7ce9f5..2ca08f99d8d512a76dd6333b4664a41eda5b6fe9 100644
+--- a/src/vergil-ui/tests/fixtures/winGetRecovery.jsx
++++ b/src/vergil-ui/tests/fixtures/winGetRecovery.jsx
+@@ -7,14 +7,20 @@ import { translateMessage } from '../../src/i18n/translations';
+ const transport = new EventTarget();
+ window.chrome ??= {};
+ window.chrome.webview = transport;
+-let state, requests;
++let state, requests, verified;
+ transport.postMessage = raw => {
+   const { action, requestId, operationInstanceId, confirmed } = JSON.parse(raw);
+   const reply = payload => transport.dispatchEvent(new MessageEvent('message', {
+     data: JSON.stringify({ action, requestId, ok: !!payload, payload })
+   }));
+   if (action === 'security:getState') reply(state);
+-  else if (action === 'updates:reconcile') reply({ attempted: true, remainingUnresolvedCount: 1 });
++  else if (action === 'updates:reconcile' && operationInstanceId) {
++    requests.push(operationInstanceId);
++    reply({ attempted: true, remainingUnresolvedCount: 0, targetVersionVerified: verified });
++  } else if (action === 'updates:installSelected') {
++    requests.push(JSON.parse(raw));
++    reply({ started: false, message: 'Fixture' });
++  } else if (action === 'updates:reconcile') reply({ attempted: true, remainingUnresolvedCount: 1 });
+   else if (action === 'updates:recoverInterrupted') {
+     requests.push({ operationInstanceId, confirmed });
+     reply({ cleared: false, cancelledByUser: true });
+@@ -89,8 +95,133 @@ async function exercise(language) {
+   root.unmount();
+ }
+ 
++async function exerciseRestartGuidance(language) {
++  const container = document.getElementById('root');
++  const t = (key, params) => translateMessage(language, key, params);
++  const check = (condition, label) => { if (!condition) throw new Error(language + ' ' + label); };
++  const deferred = { operationInstanceId: 'earlier', packageId: 'Test.Earlier', targetVersion: '2',
++    disposition: 'Deferred', rebootVerified: false };
++  const later = { operationInstanceId: 'later', packageId: 'Test.Later', packageName: 'Later', targetVersion: '2' };
++  for (const kind of ['Prerequisite', 'Initiated', 'RebootRequired', 'InstallerActive']) {
++    const active = kind === 'InstallerActive';
++    const historical = kind === 'RebootRequired';
++    const stopped = active || historical;
++    const root = createRoot(container);
++    state = { winGetCapability: { isAvailable: true }, progress: { isRunning: false, totalCount: 3,
++      batchSummary: { verified: '1', failed: '0', skipped: '0', pending: stopped ? '1' : '0',
++        withheldCount: '1', inconclusive: '0', halted: '1', deferred: deferred.packageId } },
++      recentResults: [], winGetRestartNotices: stopped ? [deferred] : [deferred, { ...later, disposition: kind, rebootVerified: false }],
++      unresolvedWinGetOperations: stopped ? [{ ...later, recoveryReason: kind, recoveryEligible: false,
++        descendantProcesses: [{ processId: 101, creationTime100ns: 500, executableName: 'fixture.exe' }],
++        processTreeObservationIncomplete: historical, rebootEvidenceRequired: historical, rebootEvidenceEstablished: false }] : [] };
++    requests = [];
++    flushSync(() => root.render(<I18nProvider language={language} unitSystem="binary">
++      <SecurityPage hostAvailable defenderStatus={null} onRefreshDefender={() => {}} />
++    </I18nProvider>));
++    const deadline = performance.now() + 3000;
++    let panel;
++    while (!(panel = [...container.querySelectorAll('[role=status]')].find(el => el.textContent.includes(deferred.packageId)))) {
++      check(performance.now() < deadline, kind + ' missing earlier restart requirement');
++      await new Promise(resolve => setTimeout(resolve, 10));
++    }
++    const text = panel.textContent;
++    const manual = historical || kind === 'Prerequisite';
++    check(container.textContent.includes(t('security.winget.howRestart')) === manual, kind + ' manual Start menu guidance');
++    check(text.includes(t('notif.winget.deferred', { deferred: deferred.packageId })) === manual, kind + ' manual restart verb');
++    if (active) check(text.includes(t('security.winget.InstallerActive')) &&
++      text.includes(t('notif.winget.restartPending', { deferred: deferred.packageId })), 'wait and verify with deferral visible');
++    if (historical) check(container.textContent.includes(t('security.winget.RebootRequired')), 'historical recovery');
++    if (!stopped) check(text.includes(later.packageId), kind + ' stop notice');
++    check(!requests.length, 'no mutation');
++    root.unmount();
++  }
++}
++
++async function exerciseBatch(language) {
++  const container = document.getElementById('root');
++  const t = (key, params) => translateMessage(language, key, params);
++  const text = () => container.textContent;
++  const button = (key, params) => [...container.querySelectorAll('button')].find(el => el.textContent === t(key, params));
++  const check = (condition, label) => { if (!condition) throw new Error(language + ' ' + label); };
++  const until = async (condition, label) => {
++    const end = performance.now() + 3000;
++    while (!condition()) {
++      check(performance.now() < end, label);
++      await new Promise(resolve => setTimeout(resolve, 10));
++    }
++  };
++  const row = { name: 'Fixture', packageId: 'Test.App', source: 'winget', installedVersion: '1', availableVersion: '2' };
++  const id = 'op-' + language;
++  const notice = { packageId: row.packageId, targetVersion: '2', operationInstanceId: id,
++    disposition: 'Deferred', rebootVerified: false };
++  state = { winGetCapability: { isAvailable: true }, progress: { isRunning: true, totalCount: 2, completedCount: 1 },
++    recentResults: [{ operationKind: 'WinGetPackageUpdate', targetId: row.packageId, displayName: row.name,
++      status: 'Failed', winGetReason: 'Integrity', exitCode: 0x8A150011 | 0, durationMs: 42, summary: 'RAW SUMMARY',
++      details: ['RAW DETAIL'], rawOutputExcerpt: 'RAW OUTPUT' }],
++    latestWinGetDiscovery: { succeeded: true, summary: 'RAW DISCOVERY', updates: [
++      { ...row, selectionReason: 'Integrity', selectable: false, retryOperationId: 'retry1' },
++      { ...row, packageId: 'Test.File', selectionReason: 'InUse', selectable: true },
++      { ...row, packageId: 'Test.Unknown', isAmbiguous: true }
++    ] }, winGetRestartNotices: [] };
++  requests = [];
++  let root = createRoot(container);
++  const render = () => flushSync(() => root.render(<I18nProvider language={language} unitSystem="binary">
++    <SecurityPage hostAvailable defenderStatus={null} onRefreshDefender={() => {}} onOperationCompleted={() => {}} />
++  </I18nProvider>));
++  render();
++  await until(() => button('security.winget.retry'), 'catalog');
++  check(!button('security.winget.later') && !text().includes('RAW'), 'no premature restart or raw record');
++  state.progress = { isRunning: false, totalCount: 2, batchSummary: { verified: '1', failed: '1', skipped: '0',
++    pending: '0', withheldCount: '0', inconclusive: '0', deferred: row.packageId } };
++  state.winGetRestartNotices = [notice];
++  render();
++  await until(() => button('security.winget.later'), 'terminal restart notice');
++  check(text().split(t('security.winget.howRestart')).length === 2, 'one manual restart instruction');
++  flushSync(() => button('security.winget.later').click());
++  check(button('security.winget.pendingRestart') && !requests.length, 'postpone');
++  flushSync(() => button('common.inspect').click());
++  for (const value of ['0x8A150011', 'RAW SUMMARY', 'RAW DETAIL', 'RAW OUTPUT']) check(text().includes(value), value);
++  const boxes = () => [...container.querySelectorAll('input[type=checkbox]')];
++  const all = [...container.querySelectorAll('button')].find(el => el.textContent === t('common.all') + ' (1)');
++  flushSync(() => all.click());
++  check(boxes().length === 3 && boxes()[1].checked && boxes()[0].disabled && boxes()[2].disabled, 'bulk');
++  flushSync(() => button('security.winget.retry').click());
++  const submit = () => button('security.updateSelected', { count: 1 });
++  check(submit().disabled && text().includes(t('security.winget.retryReview')) && !requests.length, 'retry review');
++  flushSync(() => boxes()[0].click());
++  flushSync(() => submit().click());
++  await until(() => requests.length === 1 && submit()?.disabled === false, 'confirmed retry');
++  check(requests[0].confirmed && requests[0].packages.length === 1 && requests[0].packages[0].retryOperationId === 'retry1',
++    'single confirmed retry');
++  root.unmount();
++  root = createRoot(container);
++  render();
++  await until(() => button('security.winget.later'), 'outstanding after reopen');
++  notice.rebootVerified = true;
++  render();
++  await until(() => text().includes(t('security.winget.rebooted')), 'boot evidence');
++  check(!button('security.winget.later') && !text().includes(t('security.winget.checkedAfter')), 'no invented success');
++  for (verified of [false, true]) {
++    flushSync(() => button('security.winget.reconcileButton').click());
++    await until(() => text().includes(t(verified ? 'security.winget.checkedAfter' : 'security.winget.checkFailed'))
++      && !button('security.winget.retry').disabled, 'version check');
++    check(requests.at(-1) === id, 'scoped read-only verification');
++  }
++  flushSync(() => button('security.winget.dismiss').click());
++  root.unmount();
++  root = createRoot(container);
++  render();
++  await until(() => button('common.inspect'), 'reopened');
++  check(!text().includes(t('security.winget.rebooted')), 'acknowledgement retained');
++  root.unmount();
++}
++
+ (async () => {
+-  for (const language of ['en', 'it']) await exercise(language);
++  for (const language of ['en', 'it']) {
++    await exercise(language);
++    await exerciseBatch(language);
++    await exerciseRestartGuidance(language);
++  }
+   return 'PASS';
+ })().catch(error => error.message + '\n' + error.stack).then(result =>
+   fetch(location.href, { method: 'POST', body: result }));
+diff --git a/src/vergil-ui/tests/winGetSelection.test.ts b/src/vergil-ui/tests/winGetSelection.test.ts
+index 50460e85a2b64922bcb20327452b7793f15c1786..573ae5b777fc69341d0e9dd20f09ab63797d387b 100644
+--- a/src/vergil-ui/tests/winGetSelection.test.ts
++++ b/src/vergil-ui/tests/winGetSelection.test.ts
+@@ -1,7 +1,43 @@
+ import { it } from 'node:test';
+ import assert from 'node:assert/strict';
+ import { translateMessage } from '../src/i18n/translations.ts';
+-import { candidateKey, selectedUpdates } from '../src/utils/winGetSelection.ts';
++import { actionable, candidateKey, selectedUpdates, selectionCounts } from '../src/utils/winGetSelection.ts';
++
++it('keeps catalog counts and bulk selection consistent for the six offered updates', () => {
++  const rows = (['NoInstaller', 'NoInstaller', 'NotApplicable', 'Integrity', 'InUse', null] as const)
++    .map((selectionReason, i) => ({ packageId: 'Test.' + i, name: 'Test', source: 'winget', installedVersion: '1',
++      availableVersion: '2', isAmbiguous: i === 5, selectionReason }));
++  assert.deepEqual(selectionCounts(rows), { offered: 6, actionable: 1, blocked: 4, excluded: 1, retryable: 1 });
++  assert.deepEqual(selectedUpdates(rows, rows.map(candidateKey)), [rows[4]]);
++  assert.equal(actionable({ ...rows[4], selectionReason: 'Pinned' }), false);
++  assert.equal(actionable({ ...rows[4], selectionReason: 'HistoryUnavailable' }), false);
++  assert.equal(actionable({ ...rows[4], selectable: false }), false);
++  assert.notEqual(candidateKey(rows[4]), candidateKey({ ...rows[4], installedVersion: '1.0' }));
++});
++
++it('explains each outcome in Italian and localizes the Windows restart instructions', () => {
++  for (const [reason, expected] of Object.entries({
++    NoInstaller: /Nessun installer applicabile/, Integrity: /integrità non superata/,
++    NotApplicable: /reinstallazione manuale/, InUse: /in uso/, ReportedSuccess: /univocamente/,
++    DifferentVersion: /diversa da quella richiesta/, historicalPending: /Verifica lo stato/,
++    uncertain: /Impossibile confermare/, verified: /installata verificata/
++  })) assert.match(translateMessage('it', 'security.winget.' + reason), expected);
++  for (const field of ['deferred', 'prerequisite', 'initiated', 'failed']) {
++    const text = translateMessage('it', 'notif.winget.summary', { [field]: 'Test.App' });
++    assert.equal(text.includes('Riavvia il sistema'), field === 'deferred' || field === 'prerequisite');
++  }
++});
++
++it('retains deferred restart evidence without prompting a restart during confirmed installer activity', () => {
++  for (const language of ['en', 'it'] as const) {
++    const params = { deferred: 'Test.Earlier', installerActive: '1', halted: '1', stopReason: 'descendants',
++      stopPackage: 'Test.Later', verified: '1', failed: '0', skipped: '0', pending: '1', withheldCount: '1', inconclusive: '0' };
++    const text = translateMessage(language, 'notif.winget.summary', params);
++    assert.doesNotMatch(text, /manually|manualmente|Start →/);
++    assert.ok(text.includes(translateMessage(language, 'notif.winget.restartPending', params)));
++    assert.ok(text.includes(translateMessage(language, 'security.winget.InstallerActive')));
++  }
++});
+ 
+ it('selects only the reviewed source and target version', () => {
+   const first = { packageId: 'Vendor.App', name: 'App', availableVersion: '2', installedVersion: '1', source: 'winget', isAmbiguous: false };
+diff --git a/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs b/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
+index d4f6b16b21c71c817cd6fbd64147fdae7177649a..8d8ac465f8de1cae1a084ad26af34aee2b2f5308 100644
+--- a/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
++++ b/tests/Vergil.Tests/InterruptedUpdateRecovery011CR3Tests.cs
+@@ -478,6 +478,12 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+             Assert.True(snapshotOp.RebootEvidenceRequired);
+             Assert.True(snapshotOp.RebootEvidenceEstablished);
+ 
++            var notice = Assert.Single(service.GetStateSnapshot().WinGetRestartNotices!);
++            Assert.True(notice.RebootVerified);
++            Assert.Equal(snapshotOp.OperationInstanceId, notice.OperationInstanceId);
++            Assert.False(service.ReconcileSoftwareUpdates(notice.OperationInstanceId).Attempted);
++            Assert.Single(service.GetStateSnapshot().UnresolvedWinGetOperations!);
++
+             InterruptedUpdateRecoveryResponse resp = service.AcknowledgeAndClearInterruptedUpdateLock("op-reboot-001", confirmed: true);
+ 
+             Assert.True(resp.Cleared);
+@@ -486,6 +492,7 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+             Assert.Equal(1, authorizer.RecoveryConfirmCalls);
+             Assert.True(authorizer.LastRebootRequired);
+             Assert.True(authorizer.LastRebootEstablished);
++            Assert.Empty(service.GetStateSnapshot().WinGetRestartNotices!);
+ 
+             DurableSoftwareUpdateOperationRecord persisted = Assert.Single(store.QueryRecentSoftwareUpdateOperations(10));
+             Assert.Equal(SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared, persisted.ReconciliationState);
+@@ -949,6 +956,87 @@ public sealed class InterruptedUpdateRecovery011CR3Tests
+         Assert.False(string.IsNullOrWhiteSpace(detail));
+     }
+ 
++    [Theory]
++    [InlineData(true)]
++    [InlineData(false)]
++    public void WinGet015HR1_ReconciliationPreservesAuthoritativeHistory(bool atStartup)
++    {
++        string path = CreateTempDbPath("015hr1-history.db");
++        try
++        {
++            using var store = new SqlitePersistenceStore(path);
++            var now = DateTimeOffset.UtcNow.AddMinutes(-10);
++            var interrupted = CreateUnresolvedRecord("interrupted", "Contoso.AppA", "2.0.0", now,
++                424242, 133800000000000000L, 100,
++                state: SoftwareUpdateReconciliationState.IndeterminatePendingReconciliation) with { ExitCode = 3010 };
++            var failure = interrupted with
++            {
++                OperationInstanceId = "blocked", UpdatedAtUtc = now.AddMinutes(-1), CreatedAtUtc = now.AddMinutes(-2),
++                DispatchedAtUtc = now.AddMinutes(-2), IsResolved = true, ExitCode = unchecked((int)0x8A150011),
++                ReconciliationState = SoftwareUpdateReconciliationState.Failed, TerminalStatus = SecurityOperationStatus.Failed
++            };
++            var deferred = failure with
++            {
++                OperationInstanceId = "deferred", PackageId = "Contoso.AppB", ExitCode = 3010,
++                ReconciliationState = SoftwareUpdateReconciliationState.RestartRequired,
++                TerminalStatus = SecurityOperationStatus.RestartRequired, RestartRequired = true,
++                RestartDisposition = WindowsRestartDisposition.Deferred
++            };
++            var intent = CreateUnresolvedRecord("intent", "Contoso.AppA", "2.0.0", now, null, null, 100,
++                state: SoftwareUpdateReconciliationState.IntentPersisted) with { DispatchedAtUtc = null };
++            Assert.True(store.SaveSoftwareUpdateOperationDurable(failure).Succeeded);
++            Assert.True(store.SaveSoftwareUpdateOperationDurable(deferred).Succeeded);
++            void SeedPending()
++            {
++                Assert.True(store.SaveSoftwareUpdateOperationDurable(intent).Succeeded);
++                Assert.True(store.SaveSoftwareUpdateOperationDurable(interrupted).Succeeded);
++            }
++            var runner = new CountingWinGetCommandRunner();
++            SecurityUpdateService Open() => new(new ActiveDefenderStub(), new InertElevatedClient(),
++                persistenceStore: store, commandRunner: runner,
++                processInspector: new StubProcessInspector(pid => new(UpdateProcessInspectionStatus.ProcessNotFound, pid)),
++                packageVersionProvider: new FixedPackageVersionProvider("2.0.0"),
++                mutationAuthorizer: new RecordingMutationAuthorizer(approveRecovery: true),
++                bootSessionProvider: new FixedBootSessionProvider(new(true, now.AddHours(-1), 100, "fixture")));
++            if (atStartup) SeedPending();
++            using var service = Open();
++            if (!atStartup)
++            {
++                SeedPending();
++                Assert.Equal(1, service.ReconcileSoftwareUpdates().ResolvedCount);
++            }
++            Assert.Equal(SoftwareUpdateReconciliationState.ConfirmedLaunchFailure,
++                store.QueryRecentSoftwareUpdateOperations().Single(r => r.OperationInstanceId == "intent").ReconciliationState);
++            Assert.Equal(0, service.ReconcileSoftwareUpdates().ResolvedCount);
++            var remaining = Assert.Single(service.GetUnresolvedSoftwareUpdateOperations());
++            Assert.Equal("2.0.0", remaining.ObservedInstalledVersionAfter);
++            Assert.False(remaining.IsResolved);
++            void CheckHistory(SecurityUpdateService instance)
++            {
++                var row = Assert.Single(instance.DiscoverWinGetUpdates().Updates);
++                Assert.False(row.Selectable);
++                Assert.Equal(WinGetOutcomeReason.Integrity, row.SelectionReason);
++                Assert.Equal("blocked", row.RetryOperationId);
++                Assert.Equal(new WinGetRestartNotice("deferred", "Contoso.AppB", "2.0.0",
++                    WindowsRestartDisposition.Deferred, false), Assert.Single(instance.GetStateSnapshot().WinGetRestartNotices!));
++                Assert.Equal(["blocked", "deferred"], store.QuerySoftwareUpdateOutcomes().Select(r => r.OperationInstanceId).Order());
++            }
++            CheckHistory(service);
++            using (var pending = Open()) CheckHistory(pending);
++            Assert.True(service.AcknowledgeAndClearInterruptedUpdateLock("interrupted", confirmed: true).Cleared);
++            var acknowledged = store.QueryRecentSoftwareUpdateOperations().Single(r => r.OperationInstanceId == "interrupted");
++            Assert.Equal(SoftwareUpdateReconciliationState.UserAcknowledgedLockCleared, acknowledged.ReconciliationState);
++            Assert.Equal(3010, acknowledged.ExitCode);
++            Assert.False(acknowledged.RestartRequired);
++            Assert.False(store.SaveSoftwareUpdateOperationDurable(deferred with { OperationInstanceId = "interrupted" }).Succeeded);
++            CheckHistory(service);
++            using var reopened = Open();
++            CheckHistory(reopened);
++            Assert.Equal(0, runner.UpgradeCalls);
++        }
++        finally { CleanupDbPath(path); }
++    }
++
+     // =========================================================================
+     // Test helpers & isolated stubs
+     // =========================================================================
+diff --git a/tests/Vergil.Tests/SecurityAndUpdatesTests.cs b/tests/Vergil.Tests/SecurityAndUpdatesTests.cs
+index 585f6d724cab710bc70c0b7f48d1da1739c0c2be..a690f1f9877962d26eecaa8ba8e1d89058851633 100644
+--- a/tests/Vergil.Tests/SecurityAndUpdatesTests.cs
++++ b/tests/Vergil.Tests/SecurityAndUpdatesTests.cs
+@@ -359,6 +359,268 @@ public sealed class SecurityAndUpdatesTests
+ 
+     private static CommandExecutionOutput Command(int code) => new(true, code, "Successfully installed", "");
+ 
++    private sealed class FixtureBoot(WindowsBootSessionInfo boot) : IWindowsBootSessionProvider
++    {
++        public WindowsBootSessionInfo GetCurrentBootSession() => boot;
++    }
++
++    [Theory]
++    [InlineData(0, 1)]
++    [InlineData(WinGetOutputParser.ExitRebootRequiredForInstall, 2)]
++    [InlineData(1641, 2)]
++    public async Task WinGet015H_TerminalRestartNoticesSurviveReopenAndRequireIndependentProbe(int code, int notices)
++    {
++        var dir = Directory.CreateTempSubdirectory("vergil-015h-");
++        try
++        {
++            string path = Path.Combine(dir.FullName, "fixture.db");
++            using (var store = new SqlitePersistenceStore(path))
++            {
++                var state = await Run015DBatch(new FakeSecurityCommandRunner { QueryExit = 1 }, store,
++                    Command(3010), Command(1603), Command(code), Command(0));
++                Assert.Equal(notices, state.WinGetRestartNotices!.Count);
++                Assert.Equal(code == 0 ? "0" : "1", state.Progress.BatchSummary!["withheldCount"]);
++                Assert.Equal("Test.App0", state.Progress.BatchSummary["deferred"]);
++                await store.FlushAsync();
++            }
++            using var reopened = new SqlitePersistenceStore(path);
++            var record = reopened.QueryRecentSoftwareUpdateOperations().Single(r => r.PackageId == "Test.App0");
++            Assert.Equal(SecurityOperationStatus.Inconclusive, record.TerminalStatus);
++            var defender = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active));
++            var runner = new FakeSecurityCommandRunner();
++            SecurityUpdateService Open(DateTimeOffset? boot, int? id) => new(defender, new FakeSecurityElevatedClient(),
++                persistenceStore: reopened, commandRunner: runner,
++                bootSessionProvider: new FixtureBoot(new(boot.HasValue, boot, id, "fixture")));
++            foreach (var time in new DateTimeOffset?[] { null, record.CreatedAtUtc.AddHours(-2) })
++            {
++                using var same = Open(time, record.BootId);
++                Assert.Equal(notices, same.GetStateSnapshot().WinGetRestartNotices!.Count);
++                Assert.All(same.GetStateSnapshot().WinGetRestartNotices!, n => Assert.False(n.RebootVerified));
++                Assert.False(same.ReconcileSoftwareUpdates(record.OperationInstanceId).Attempted);
++            }
++            using var delayed = Open(record.UpdatedAtUtc.AddDays(5), record.BootId + 3);
++            var bridge = new WebViewHostSecurity(new FoundationMetadataProvider(), defenderProvider: defender,
++                securityUpdateService: delayed);
++            JsonElement Request(object body) => JsonSerializer.Deserialize<JsonElement>(
++                bridge.HandleWebMessage(WebViewHostSecurity.EntryPointUrl, JsonSerializer.Serialize(body))).GetProperty("payload");
++            var items = Request(new { action = "security:getState" }).GetProperty("winGetRestartNotices");
++            Assert.Equal(notices, items.GetArrayLength());
++            Assert.All(items.EnumerateArray(), n => Assert.True(n.GetProperty("rebootVerified").GetBoolean()));
++            Assert.Contains(items.EnumerateArray(), n => n.GetProperty("disposition").GetString() == "Deferred");
++            Assert.Empty(runner.Invocations);
++            var probe = new { action = "updates:reconcile", operationInstanceId = record.OperationInstanceId };
++            runner.InstalledVersionByPackageId[record.PackageId] = "2.0.0";
++            Assert.False(Request(probe).GetProperty("targetVersionVerified").GetBoolean());
++            runner.InstalledVersionByPackageId[record.PackageId] = "2.0";
++            Assert.True(Request(probe).GetProperty("targetVersionVerified").GetBoolean());
++            Assert.False(delayed.ReconcileSoftwareUpdates("unrelated").Attempted);
++            if (code == WinGetOutputParser.ExitRebootRequiredForInstall)
++                Assert.False(delayed.ReconcileSoftwareUpdates(reopened.QueryRecentSoftwareUpdateOperations()
++                    .Single(r => r.PackageId == "Test.App2").OperationInstanceId).Attempted);
++            Assert.Equal(2, runner.Invocations.Count);
++            Assert.All(runner.Invocations, i => Assert.Equal("list", i.Args[0]));
++            Assert.Equal(SecurityOperationStatus.Inconclusive, reopened.QueryRecentSoftwareUpdateOperations()
++                .Single(r => r.PackageId == record.PackageId).TerminalStatus);
++        }
++        finally { dir.Delete(recursive: true); }
++    }
++
++    [Fact]
++    public async Task WinGet015H_SelectionUsesLatestExactOutcomeAndSeparateConfirmedRetry()
++    {
++        var dir = Directory.CreateTempSubdirectory("vergil-015h-");
++        try
++        {
++            using var store = new SqlitePersistenceStore(Path.Combine(dir.FullName, "fixture.db"));
++            var runner = new FakeSecurityCommandRunner();
++            var state = await Run015DBatch(runner, store, Command(unchecked((int)0x8A150011)),
++                Command(unchecked((int)0x8A150010)), Command(WinGetOutputParser.ExitUpdateNotApplicable),
++                Command(unchecked((int)0x80070020)), Command(WinGetOutputParser.ExitPackagePinned), Command(0));
++            Assert.Empty(state.WinGetRestartNotices!);
++            var rows = state.LatestWinGetDiscovery!.Updates;
++            Assert.Equal([false, false, false, true, false, true], rows.Select(r => r.Selectable));
++            Assert.Equal([WinGetOutcomeReason.Integrity, WinGetOutcomeReason.NoInstaller, WinGetOutcomeReason.NotApplicable,
++                WinGetOutcomeReason.InUse, WinGetOutcomeReason.Pinned, null], rows.Select(r => r.SelectionReason));
++            Assert.Null(rows[4].RetryOperationId);
++            Assert.All(rows.Take(3), row => Assert.NotNull(row.RetryOperationId));
++            await store.FlushAsync();
++            var defender = new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active));
++            using var service = new SecurityUpdateService(defender, new FakeSecurityElevatedClient(), store, commandRunner: runner);
++            string original = runner.WinGetUpgradeListOutput;
++            foreach (string changed in new[] { original.Replace("1.0", "1.1"), original.Replace("2.0", "2.0.0"),
++                original.Replace("winget", "msstore"), original.Replace("Test.App", "Test.Alt") })
++            {
++                runner.WinGetUpgradeListOutput = changed;
++                Assert.All(service.DiscoverWinGetUpdates().Updates, u => Assert.True(u.Selectable));
++            }
++            runner.WinGetUpgradeListOutput = original;
++            Assert.Equal(rows, service.DiscoverWinGetUpdates().Updates);
++            var ordinary = new WinGetSelectedPackageRequest("Test.App0", "winget", "2.0");
++            var retry = ordinary with { RetryOperationId = rows[0].RetryOperationId };
++            Assert.False(service.StartWinGetUpdates([ordinary], true).Started);
++            Assert.False(service.StartWinGetUpdates([retry], false).Started);
++            Assert.False(service.StartWinGetUpdates([retry with { RetryOperationId = "stale" }], true).Started);
++            Assert.False(service.StartWinGetUpdates([retry, ordinary with { PackageId = "Test.App3" }], true).Started);
++            runner.InstallResultsByPackageId[retry.PackageId] = Command(0);
++            runner.Invocations.Clear();
++            var bridge = new WebViewHostSecurity(new FoundationMetadataProvider(), defenderProvider: defender, securityUpdateService: service);
++            var snapshot = JsonSerializer.Deserialize<JsonElement>(bridge.HandleWebMessage(WebViewHostSecurity.EntryPointUrl,
++                """{"action":"security:getState"}""")).GetProperty("payload");
++            var blocked = snapshot.GetProperty("latestWinGetDiscovery").GetProperty("updates")[0];
++            Assert.False(blocked.GetProperty("selectable").GetBoolean());
++            Assert.Equal("Integrity", blocked.GetProperty("selectionReason").GetString());
++            Assert.Equal(retry.RetryOperationId, blocked.GetProperty("retryOperationId").GetString());
++            var history = snapshot.GetProperty("recentResults").EnumerateArray()
++                .Single(result => result.GetProperty("targetId").GetString() == retry.PackageId);
++            Assert.Equal("Integrity", history.GetProperty("winGetReason").GetString());
++            Assert.Equal(unchecked((int)0x8A150011), history.GetProperty("exitCode").GetInt32());
++            Assert.Equal("Successfully installed", history.GetProperty("rawOutputExcerpt").GetString());
++            var json = JsonSerializer.Serialize(new { action = "updates:installSelected", confirmed = true, packages = new[] { retry } });
++            Assert.True(JsonSerializer.Deserialize<JsonElement>(bridge.HandleWebMessage(WebViewHostSecurity.EntryPointUrl, json))
++                .GetProperty("ok").GetBoolean());
++            await WaitForSecurityIdleAsync(service);
++            var install = Assert.Single(runner.Invocations, i => i.Args[0] == "upgrade" && i.Args.Contains("--id"));
++            Assert.DoesNotContain("--ignore-security-hash", install.Args);
++            Assert.DoesNotContain("--force", install.Args);
++            Assert.True(service.DiscoverWinGetUpdates().Updates[0].Selectable);
++            Assert.False(service.StartWinGetUpdates([retry], true).Started);
++        }
++        finally { dir.Delete(recursive: true); }
++    }
++
++    [Fact]
++    public async Task WinGet015H_FailedRefreshCannotReenableAnIntegrityFailure()
++    {
++        var runner = new FakeSecurityCommandRunner { ThrowOnRefresh = true };
++        var state = await Run015DBatch(runner, Command(unchecked((int)0x8A150011)), Command(0));
++        Assert.False(state.LatestWinGetDiscovery!.Updates[0].Selectable);
++        Assert.Equal(WinGetOutcomeReason.Integrity, state.LatestWinGetDiscovery.Updates[0].SelectionReason);
++        Assert.True(state.LatestWinGetDiscovery.Updates[1].Selectable);
++        Assert.Empty(state.WinGetRestartNotices!);
++    }
++
++    [Theory]
++    [InlineData(3010, WindowsRestartDisposition.None)]
++    [InlineData(1641, WindowsRestartDisposition.Initiated)]
++    [InlineData(WinGetOutputParser.ExitRebootRequiredForInstall, WindowsRestartDisposition.Prerequisite)]
++    public async Task WinGet015H_ActiveChildNeverCreatesDeferralOrSuccess(int code, WindowsRestartDisposition stop)
++    {
++        var state = await Run015DBatch(new FakeSecurityCommandRunner(), Command(3010), Command(code) with
++        {
++            ActiveDescendants = [new TrackedUpdateProcessIdentity(101, 500, "fixture.exe")]
++        }, Command(0));
++        var unresolved = Assert.Single(state.UnresolvedWinGetOperations!);
++        Assert.False(state.Progress.IsRunning);
++        Assert.Equal("Test.App1", unresolved.PackageId);
++        Assert.Equal(UpdateRecoveryReason.InstallerActive, unresolved.RecoveryReason);
++        Assert.Equal("1", state.Progress.BatchSummary!["installerActive"]);
++        Assert.Equal("Test.App2", state.Progress.BatchSummary["withheld"]);
++        Assert.Equal(SecurityOperationStatus.PendingReconciliation, state.RecentResults[0].Status);
++        var notices = state.WinGetRestartNotices!;
++        Assert.Equal("Test.App0", Assert.Single(notices, n => n.Disposition == WindowsRestartDisposition.Deferred).PackageId);
++        Assert.Equal(stop, notices.SingleOrDefault(n => n.PackageId == "Test.App1")?.Disposition ?? WindowsRestartDisposition.None);
++        Assert.All(notices, n => Assert.False(n.RebootVerified));
++    }
++
++    [Theory]
++    [InlineData(false, false)]
++    [InlineData(true, false)]
++    [InlineData(false, true)]
++    public async Task WinGet015HR1_HistoricalObservationsAreNotConfirmedActivity(bool timeout, bool communicationFailed)
++    {
++        var state = await Run015DBatch(new FakeSecurityCommandRunner(), Command(3010), Command(-1) with
++        {
++            ProcessTreeObservationIncomplete = true, TimedOut = timeout, CommunicationFailed = communicationFailed,
++            ActiveDescendants = timeout || communicationFailed ? [new TrackedUpdateProcessIdentity(101, 500, "fixture.exe")] : []
++        });
++        Assert.NotEqual(UpdateRecoveryReason.InstallerActive, Assert.Single(state.UnresolvedWinGetOperations!).RecoveryReason);
++        Assert.False(state.Progress.BatchSummary!.TryGetValue("installerActive", out var active) && active == "1");
++        Assert.Equal("Test.App0", Assert.Single(state.WinGetRestartNotices!).PackageId);
++    }
++
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public async Task WinGet015HR1_OnlyCommittedRetrySupersedesHydratedFailure(bool rejectTerminal)
++    {
++        var dir = Directory.CreateTempSubdirectory("vergil-015hr1-");
++        try
++        {
++            string path = Path.Combine(dir.FullName, "fixture.db");
++            var runner = new FakeSecurityCommandRunner();
++            using (var seed = new SqlitePersistenceStore(path))
++                await Run015DBatch(runner, seed, Command(unchecked((int)0x8A150011)));
++
++            int writes = 0;
++            using var store = new SqlitePersistenceStore(path, 7, 90, 16, 64, 32, beforeOperationHook: op =>
++            {
++                if (rejectTerminal && op == "write:softwareUpdate" && Interlocked.Increment(ref writes) == 3)
++                    throw new IOException("Fixture rejected terminal write");
++            });
++            SecurityUpdateService Open() => new(new StubDefenderProvider(MakeDefenderStatus(DefenderProtectionState.Active)),
++                new FakeSecurityElevatedClient(), persistenceStore: store, commandRunner: runner);
++            using var service = Open();
++            var blocked = Assert.Single(service.DiscoverWinGetUpdates().Updates);
++            Assert.Equal(WinGetOutcomeReason.Integrity, blocked.SelectionReason);
++            Assert.False(blocked.Selectable);
++            Assert.NotNull(blocked.RetryOperationId);
++            runner.InstallResultsByPackageId[blocked.PackageId] = Command(rejectTerminal ? 0 : 3010);
++            var request = new WinGetSelectedPackageRequest(blocked.PackageId, blocked.Source, blocked.AvailableVersion,
++                blocked.RetryOperationId);
++            Assert.True(service.StartWinGetUpdates([request], confirmed: true).Started);
++            await WaitForSecurityIdleAsync(service);
++            var current = service.GetStateSnapshot();
++            var row = Assert.Single(current.LatestWinGetDiscovery!.Updates);
++            var outcomes = store.QuerySoftwareUpdateOutcomes();
++            if (rejectTerminal)
++            {
++                Assert.Equal("terminalPersistence", current.Progress.BatchSummary!["stopReason"]);
++                Assert.Single(current.UnresolvedWinGetOperations!);
++                Assert.Equal(blocked, row);
++                Assert.Equal(blocked.RetryOperationId, Assert.Single(outcomes).OperationInstanceId);
++                Assert.False(service.StartWinGetUpdates([request], confirmed: true).Started);
++                Assert.Empty(current.WinGetRestartNotices!);
++                using var pending = Open();
++                Assert.Single(pending.GetUnresolvedSoftwareUpdateOperations());
++                Assert.Equal(blocked, Assert.Single(pending.DiscoverWinGetUpdates().Updates));
++                Assert.Empty(pending.GetStateSnapshot().WinGetRestartNotices!);
++                return;
++            }
++
++            Assert.Equal(2, outcomes.Count);
++            Assert.Equal(SoftwareUpdateReconciliationState.RestartRequired, outcomes[0].ReconciliationState);
++            Assert.Equal(blocked.RetryOperationId, outcomes[1].OperationInstanceId);
++            Assert.True(row.Selectable);
++            Assert.Null(row.RetryOperationId);
++            var notice = Assert.Single(current.WinGetRestartNotices!);
++            Assert.Equal(outcomes[0].OperationInstanceId, notice.OperationInstanceId);
++            Assert.Equal(WindowsRestartDisposition.Deferred, notice.Disposition);
++            Assert.False(service.ReconcileSoftwareUpdates(notice.OperationInstanceId).Attempted);
++            using var reopened = Open();
++            Assert.Equal(row, Assert.Single(reopened.DiscoverWinGetUpdates().Updates));
++            Assert.Equal(notice, Assert.Single(reopened.GetStateSnapshot().WinGetRestartNotices!));
++            Assert.Equal(notice, Assert.Single(service.GetStateSnapshot().WinGetRestartNotices!));
++        }
++        finally { dir.Delete(recursive: true); }
++    }
++
++    [Fact]
++    public async Task WinGet015H_InconclusiveReasonsRequirePositiveEvidence()
++    {
++        var state = await Run015DBatch(new FakeSecurityCommandRunner { QueryExit = 1 },
++            Command(0), Command(0) with { StdOut = "Unknown output" },
++            Command(3010) with { ProcessTreeObservationIncomplete = true });
++        Assert.Empty(state.WinGetRestartNotices!);
++        Assert.Single(state.UnresolvedWinGetOperations!);
++        Assert.Null(state.RecentResults[0].WinGetReason);
++        Assert.Null(state.RecentResults[1].WinGetReason);
++        Assert.Equal(WinGetOutcomeReason.ReportedSuccess, state.RecentResults[2].WinGetReason);
++        Assert.Equal("Successfully installed", state.RecentResults[2].RawOutputExcerpt);
++        var different = await Run015DBatch(new FakeSecurityCommandRunner { QueryVersion = "2.0.0" }, Command(0));
++        Assert.Equal(WinGetOutcomeReason.DifferentVersion, Assert.Single(different.RecentResults).WinGetReason);
++        Assert.Empty(different.WinGetRestartNotices!);
++    }
++
+     [Theory]
+     [InlineData("Restart your PC to finish installation.", WindowsRestartDisposition.Deferred)]
+     [InlineData("Restart your PC then try again.", WindowsRestartDisposition.Prerequisite)]
+@@ -1085,6 +1347,7 @@ public sealed class SecurityAndUpdatesTests
+         public List<(string Exe, string[] Args)> Invocations { get; } = new();
+         public int QueryExit { get; init; }
+         public string? QueryVersion { get; init; }
++        public bool ThrowOnRefresh { get; init; }
+         public string? WinGetPath { get; set; } = @"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\winget.exe";
+         public string WinGetUpgradeListOutput { get; set; } = "No applicable upgrade found.";
+         public CommandExecutionOutput NextPowerShellOutput { get; set; } = new(true, 0, string.Empty, string.Empty);
+@@ -1117,6 +1380,8 @@ public sealed class SecurityAndUpdatesTests
+ 
+             if (arr.Length >= 2 && arr[0] == "upgrade" && arr[1] == "--disable-interactivity")
+             {
++                if (ThrowOnRefresh && Invocations.Count(i => i.Args.SequenceEqual(arr)) > 1)
++                    throw new IOException("Fixture refresh failed.");
+                 return new CommandExecutionOutput(true, 0, WinGetUpgradeListOutput, string.Empty);
+             }
+ 
+diff --git a/docs/prompts/codex/015H-R1_restart_guidance_and_outcome_cache_verification.md b/docs/prompts/codex/015H-R1_restart_guidance_and_outcome_cache_verification.md
+new file mode 100644
+index 0000000..3a5f66b
+--- /dev/null
++++ b/docs/prompts/codex/015H-R1_restart_guidance_and_outcome_cache_verification.md
+@@ -0,0 +1,41 @@
++VERGIL — Task 015H-R1: Conditional restart guidance and outcome cache verification
++Baseline and objective
++Expected committed baseline: 8448ebc348a97ad21406be1742672c3dcddc8721. Task 015H is implemented but not committed; reported validation: 591 managed tests and 35 frontend tests passed. The independent review identified two potential P2 findings. Neither is to be treated as automatically confirmed.
++
++Preserve all existing 015H changes, untracked prompts and review reports. Verify only the following findings. Do not reopen the WinGet engine or expand the task scope.
++Finding 015H-F01 — Restart guidance while an installer is still active
++Inspect SecurityPage.tsx, SecurityUpdateService.RestartNotices and the existing recovery/boot evidence.
++
++Reproduce a mixed batch where:
++1. An earlier package conclusively finishes with a deferred restart requirement.
++2. A later package has a confirmed still-active installer descendant and the batch stops with unresolved reconciliation.
++3. The consolidated restart notice is rendered after the batch stops.
++Determine whether the UI gives immediate manual restart instructions despite positive evidence of an active installer. Assert that the outstanding restart requirement remains visible, but that immediate restart instructions do not encourage interrupting a confirmed active installation. Show appropriate guidance to wait/check installer status instead.
++
++Include controls for a normal completed batch with deferred restart, a legitimate prerequisite stop, an installer-initiated restart, and unresolved historical evidence for which the existing verified recovery policy may require a reboot. Do not blanket-suppress restart/recovery guidance for all unresolved operations. Distinguish confirmed active installers from historical uncertainty with no currently observed active process. Use existing structured evidence; do not infer safety from absence of messages or from UI state alone. Never change the existing execution/stop/recovery authorization policy.
++Finding 015H-F02 — Outcome cache consistency after reconciliation
++Inspect the newly introduced _outcomes cache, LoadUpdateOutcomes, ApplySelectionPolicy, RestartNotices and the existing durable reconciliation transition paths.
++
++Use deterministic persisted fixtures to determine whether a successfully reconciled operation that reaches an eligible terminal state is reflected immediately in the current service instance, before any application restart. Exercise the same path during startup reconciliation after cache hydration where applicable. Compare current-instance and reopened-instance selection policy and restart notices for the same persisted state. Verify that an older outcome cannot incorrectly remain authoritative after a newer eligible terminal outcome has been durably committed.
++
++Include negative controls for unresolved or user-acknowledged historical uncertainty, rejected/failed durable transitions and unchanged historical records. Do not turn recovery acknowledgement into verified success, manufacture restart evidence, weaken failure handling or expose blocked packages. Preserve the existing authoritative filtering of records. If confirmed, synchronize only the necessary cache entries from successfully committed authoritative records, using the existing synchronization and persistence boundaries; avoid broad queries or cache redesign unless genuinely necessary and separately authorized.
++Decision gate (independent for each finding)
++- Inspect the real implementation and add deterministic regression tests against the current 015H state before changing production code.
++- If a finding is NOT CONFIRMED, do not change production code for it. Keep meaningful additional coverage and explain why it is not reproducible.
++- If CONFIRMED, record the failing test and exact root cause, apply the smallest necessary correction, and demonstrate that the same regression test now passes.
++- Treat a finding that cannot be checked with available evidence as UNVERIFIED, not as PASS. Report the reason and stop rather than inventing a correction.
++Safety and scope restrictions
++- Preserve the validated 17-package batch behavior, exact process identity correlation, restart dispositions, durable uncertainty, recovery guards, native authorization, WinGet hash checks, pin handling and explicit separate retry confirmation.
++- No restart or installer termination, no automatic retry/shutdown, no privileged restart pathway, no live WinGet operations, no packaging, no installation, no version change and no changes to antivirus settings.
++- No unrelated refactoring, no new schema migration or background services, no changes to native snapshot parser, deployment scripts, privileged worker or host privilege boundaries. Do not weaken existing test assertions to pass.
++- No Git staging, commits or pushes. Stop on unexpected conditions.
++Workspace organization (binding)
++Repository: REPO_ROOT. External archive: ARCHIVE_ROOT.
++
++Archive this complete prompt at docs/prompts/codex/015H-R1_restart_guidance_and_outcome_cache_verification.md. Keep review diffs in Vergil Review/, review reports in docs/reviews/, source and tests in their existing locations, and generated external diagnostic evidence (only if needed) in ARCHIVE_ROOT/diagnostic-evidence/ under a unique task-specific directory. Existing packaging output remains in VERGIL/release/; candidate, acceptance, data backup, legacy release and final distribution artifacts stay in their designated VERGIL-archive categories. Do not relocate any existing files or deferred Stage B artifacts, and do not create new top-level VERGIL artifact directories under WORKSPACE_ROOT.
++Validation and final report
++Run focused regression tests, then the complete managed suite and relevant existing frontend validation workflow, including mounted UI tests for F01 and persistence/reconciliation tests for F02. Run git diff --check and inspect the cumulative 015H + 015H-R1 diff. Preserve the original 015H test coverage and report any limitations honestly.
++
++For each finding report: CONFIRMED / NOT CONFIRMED / UNVERIFIED; pre-fix evidence; minimal change, if necessary; post-fix results. Include full test results, modified files, preserved safety invariants, prompt archive path, final Git status and exact commands to generate a uniquely named cumulative review artifact in Vergil Review/ including new relevant source/test files. Stop after validation. Independent review precedes committing or packaging.
++
++Minimize unnecessary token consumption. Do not investigate unrelated issues.
+diff --git a/docs/prompts/codex/015H_restart_notification_and_update_actionability.md b/docs/prompts/codex/015H_restart_notification_and_update_actionability.md
+new file mode 100644
+index 0000000..583b7f0
+--- /dev/null
++++ b/docs/prompts/codex/015H_restart_notification_and_update_actionability.md
+@@ -0,0 +1,79 @@
++VERGIL — Task 015H: Batch restart notification, understandable outcomes and update actionability
++Baseline and acceptance evidence
++The approved and installed Windows x64 acceptance candidate is VERGIL 0.1.1-alpha, source commit 8448ebc348a97ad21406be1742672c3dcddc8721 (Task 015F and 015F-R1 approved; 582 managed tests passed).
++
++Task 015G packaging and payload integrity passed. Owner-controlled installation succeeded and preserved existing application data. The live WinGet acceptance batch processed all 17 selected packages: 9 verified, 4 failed, 1 ignored, 3 inconclusive, 0 pending verification, 0 not started. No premature batch interruption was observed. Controlled recovery of a previously interrupted operation also succeeded after verified reboot evidence.
++
++The subsequent refresh reported 6 available updates (5 selectable; one ambiguous), compared with 18 before the batch. Three inconclusive installations disappeared from the offered-update list; this is not by itself proof of exact installed versions. Live coverage of restart dispositions is not established by this batch. Avast compatibility without temporary exceptions remains pending and is out of scope.
++Objective
++Improve the user experience of the existing, already validated WinGet workflow without redesigning its orchestration, process identity checks, security boundaries, recovery or deployment mechanisms.
++
++Investigate the actual implementation first. Reuse existing restart dispositions, durable records, reconciliation and UI components wherever possible. Distinguish confirmed defects from missing or incomplete user-facing functionality. Do not assume a restart was required in the observed live batch without evidence.
++A — Restart notification at the END of the batch (mandatory)
++- When an update has a verified deferred restart requirement and continuing is safe, continue the batch according to the existing policy. Do not interrupt the batch or display a per-package restart modal merely because a restart is deferred.
++- At the end of the batch, including a legitimate early terminal stop, show a clear, consolidated Italian notification if a restart is actually required. Distinguish a restart needed to complete updates from a prerequisite restart that prevented further execution, and a restart already initiated by Windows or an installer.
++- Offer the user an explicit choice to restart now or later where an existing, appropriately authorized safe restart mechanism is available. If there is no such mechanism, display actionable instructions to restart Windows manually and allow postponement; do not introduce a new privileged execution path or undocumented shell command merely to provide a button.
++- Never restart automatically, force a restart, or bypass user consent. Do not request a reboot solely because an update failed or its version could not be verified.
++- Preserve the indication of an outstanding restart across closing/reopening VERGIL and application restarts. Do not mistake restarting the application for restarting Windows. Reuse the existing boot session evidence and durable operation state.
++- Preserve existing safety distinctions and stop/continue semantics for deferred, prerequisite and initiated restart dispositions, genuine process-tree uncertainty, interrupted operations and failed updates. Do not weaken existing guards.
++B — Understandable localized outcomes (mandatory)
++In Operazioni di Sicurezza e Aggiornamento Recenti, make the primary status and Ultimo risultato concise, understandable, accurate Italian. Apply equivalent summaries in the relevant update and batch UI. Preserve raw WinGet exit codes, original output, technical diagnostics and historical evidence behind Ispeziona or the existing details UI. Do not rewrite or discard recorded evidence.
++
++Use structured status/reason information already available rather than guessing from arbitrary localized output. Prefer clear fallback wording when the reason cannot be verified. Examples from the live acceptance:
++Package / observed result	Suggested user-facing explanation
++Logi Tune / WinRAR: 0x8A150010, no applicable installer	Nessun installer applicabile disponibile per questa installazione.
++WeMod: 0x8A150011, installer hash mismatch	Installazione bloccata: verifica di integrità non superata.
++Microsoft.PowerShell: 0x8A15002B, installer technology mismatch	L'aggiornamento richiede una reinstallazione manuale.
++ODBC Driver 17: 0x80070020, file in use	Un file necessario è in uso da un altro processo. Riprovare dopo aver risolto il conflitto.
++Python Launcher / rekordbox: successful WinGet output, multiple installed-version rows	Installazione segnalata riuscita; impossibile verificare univocamente la versione finale.
++GameInput: requested 4.1.327, observed 4.1.327.0	Versione rilevata differente da quella richiesta; esito non completamente verificato.
++Do not treat every different version string as equivalent; numeric version normalization is outside this task unless already supported by the established policy. Distinguish verified success, definitive failure, skipped/manual-action cases, terminal inconclusive results and unresolved safety-critical reconciliation. Do not misrepresent success or automatically unlock safety-critical operations.
++C — Post-reboot feedback in Recent Operations (mandatory UX requirement, conditional on evidence)
++- When VERGIL is next opened or the relevant view is refreshed after a genuine subsequent Windows reboot, use the existing boot-session evidence and reconciliation workflow to determine the status of relevant previously restart-pending updates.
++- Show a concise, dismissible or appropriately scoped notice in Operazioni di Sicurezza e Aggiornamento Recenti, e.g. Riavvio di Windows verificato. If and only if the relevant updates have also been independently verified by the existing reconciliation policy, say that they were verified after the reboot. If they remain uncertain, state this explicitly and offer the existing status verification/recovery path where appropriate.
++- Do not claim aggiornamenti consolidati merely because a reboot was observed. Do not convert an uncertain installation into verified success without evidence.
++- Support the case in which the user does not open VERGIL immediately after restarting: the next normal launch can observe durable state and present the correct information. Do not add a background service, automatic startup registration, scheduled task, background polling after shutdown or any requirement for VERGIL to be running at reboot. Windows update completion must not depend on VERGIL being open.
++- Avoid repeatedly showing stale or already acknowledged notifications. If verification requires an explicit user action under existing policy, display that action rather than bypassing the policy.
++D — Available versus actionable updates (narrow follow-up from the live acceptance)
++The refresh after the live batch still offered Logi Tune, WinRAR, PowerShell, WeMod, ODBC Driver and an already unselectable ambiguous Zoom version.
++- Clearly distinguish a catalog-offered update from an update currently actionable through VERGIL. The UI must not imply that WinGet can install a package solely because it appears in the available list.
++- Based on the latest authoritative recorded outcome for the same package identity, source and installed/target version where available, mark definitive no-applicable-installer and installer-technology-mismatch cases as currently unavailable for ordinary batch selection or requiring manual intervention. Do not include such rows automatically when selecting all actionable updates. Make the reason visible in the update list.
++- Hash mismatch must remain an integrity failure; never force, bypass or ignore the hash check. Mark the failed attempt clearly and do not silently retry it as part of an ordinary repeated batch. Provide a deliberate, safe user-controlled recheck/retry path that still uses the normal integrity validation. Do not auto-uninstall/reinstall third-party software to resolve installer mismatch.
++- Keep transient failures (such as a file in use) distinguishable as retryable; never automatically run an update again without explicit user approval. Maintain current protections for ambiguous versions and pinned packages.
++- Do not permanently blacklist or silently hide a package. A changed package/source/version/availability or a deliberate new verification/retry must allow the status to be reevaluated. A catalog manifest can change even if the target version does not; a plain refresh must not falsely assume that a previous definitive failure has been resolved. Use existing durable records rather than adding a broad package-management subsystem.
++- Keep counts and bulk selection consistent and honest: available, actionable, unavailable/blocked, excluded/ambiguous, and retryable as appropriate. Do not change the behavior of already validated successful batch execution.
++Required investigation and minimal implementation
++1. Verify branch, approved baseline and current Git status. Preserve all existing untracked review reports and archived prompts from Tasks 015D, 015E-A, 015F-R1 and 015G. If HEAD has advanced only through documentation commits, verify the approved implementation is unchanged; stop on unexpected source changes.
++2. Locate the existing restart dispositions, per-operation and batch summary fields, localization, durable reconciliation/boot identity logic, and update selection UI. Identify any already implemented functionality that only needs wiring or presentation. Inspect current data contracts and tests before editing.
++3. Implement the smallest cohesive correction addressing A–D, using existing structured evidence and state wherever possible. Preserve established UI style and accessibility. No unrelated refactoring. If a persistence schema migration, new privilege boundary, or new restart mechanism is genuinely required, report the narrow necessity and request separate owner authorization rather than inventing it.
++4. Add targeted deterministic regression tests before/with implementation. Include both positive and negative controls for mixed batches with deferred restart at the end, prerequisite/initiated restart, no restart evidence, inactive/active uncertainty, close/reopen without a Windows reboot, genuine reboot with verified and unverified outcomes, delayed next launch, localized summaries/raw details, non-actionable versus retryable selection and re-evaluation of updated package identity. Validate frontend/backend contract consistency. Preserve historical evidence and previous safety tests without weakening assertions.
++5. Run targeted tests, the complete managed test suite and the existing relevant frontend validation workflow (if available). Use existing inert/mocked fixtures; do not run actual WinGet upgrades or reboot Windows. Verify git diff --check, review the cumulative diff and report all relevant build/test limitations. Do not claim live acceptance for this task.
++Permanent workspace organization (binding)
++Repository: REPO_ROOT
++External archive: ARCHIVE_ROOT
++Artifact	Authorized destination
++Source / tests	VERGIL/src/, VERGIL/tests/
++Codex prompts	VERGIL/docs/prompts/codex/
++Antigravity prompts	VERGIL/docs/prompts/antigravity/
++Review diffs	VERGIL/Vergil Review/
++Review reports	VERGIL/docs/reviews/
++Packaging output	VERGIL/release/
++Acceptance payloads	ARCHIVE_ROOT/acceptance/
++Candidate packages	ARCHIVE_ROOT/candidates/
++External diagnostic evidence (if needed)	ARCHIVE_ROOT/diagnostic-evidence/
++Data backups	ARCHIVE_ROOT/data-backups/
++Historical releases	ARCHIVE_ROOT/legacy-releases/
++Final distributions	ARCHIVE_ROOT/distribution/
++Archive this complete prompt verbatim in docs/prompts/codex/015H_restart_notification_and_update_actionability.md. Do not create additional VERGIL artifact directories directly under WORKSPACE_ROOT. Do not move or overwrite existing artifacts, historical reviews, previous prompts, the approved candidate, installed application data or the deferred Stage B items. Any new external evidence must use a uniquely named folder in the designated archive category.
++Binding restrictions
++- No changes to the established WinGet process snapshot parser, handle/identity correlation, privileged worker or trusted deployment controls unless expressly authorized in a separate task.
++- No unsafe restart behavior, forced execution, bypassed hashes, automated uninstallation or automatic retries.
++- No new background service, startup registration, scheduled task or unnecessary architectural layer.
++- No packaging, installation, live updates, reboot, antivirus configuration changes, version bump, publication or release.
++- No unrelated documentation audit, workspace relocation or Stage B cleanup.
++- No Git staging, commits or pushes. Preserve the owner-controlled workflow.
++- Stop on unexpected conditions; report the exact issue and request authorization where needed.
++Final deliverables
++Provide a concise report with: baseline and preflight; findings for A–D (existing / missing / corrected / deferred with justification); exact UX behavior and state transitions; implementation and all changed/new files; targeted test results and full managed/frontend validation results; preserved safety invariants; prompt archival path; external evidence paths if any; final Git status; and remaining acceptance limitations. Provide a command to generate a complete review artifact containing the tracked diff and relevant new untracked source/test files for independent review. Stop after validation. Independent review precedes any commit, packaging or live acceptance.
++
++Minimize unnecessary token consumption and preserve the validated behavior of the 17-package batch.
