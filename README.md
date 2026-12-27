@@ -4,7 +4,7 @@ VERGIL is a local-first hardware monitor and system management desktop applicati
 
 **Published educational pre-release** — [0.1.0-alpha](https://github.com/Andrepava/Vergil/releases/tag/v0.1.0-alpha). The [014D report](docs/reviews/014D-final-acceptance.md) covers its original installer.
 
-**0.1.1-alpha** is planned for educational publication and remains unpublished. The unsigned 015I candidate (`1078031`) passed packaging and received partial owner acceptance on 26 December 2026. See the [exact candidate, checks and open cases](docs/RELEASE_STATUS.md). **Production remains NO-GO.**
+**Current educational pre-release** — [0.1.1-alpha](https://github.com/Andrepava/Vergil/releases/tag/v0.1.1-alpha), published on 27 December 2026. Packaging and owner acceptance passed for source commit `13db7e2`. See the [final acceptance report](docs/reviews/015L_final_release_acceptance.md) and [release evidence](docs/RELEASE_STATUS.md). The application remains unsigned and is not approved for production use.
 
 The Dashboard and Hardware views show live readings and history where Windows, firmware and drivers expose usable measurements. Diagnostics runs read-only checks. Maintenance supports selected temporary-file cleanup, direct Recycle Bin emptying and confirmed Windows servicing. Security & Updates offers Microsoft Defender operations and confirmed, sequential WinGet batches of up to 20 selectable updates and separate retry review. Activity Log and Settings provide local history, export, notifications, startup and tray preferences. The interface supports English and Italian.
 

@@ -1,21 +1,22 @@
 # Release evidence and acceptance
 
-**26 December 2026 — Production remains NO-GO.** The unsigned Windows 11 x64 educational release [0.1.0-alpha](https://github.com/Andrepava/Vergil/releases/tag/v0.1.0-alpha) is published. **0.1.1-alpha is planned for educational publication and has not been published.** Its 015I candidate received partial manual functional acceptance.
+**27 December 2026 — GO for educational alpha distribution.** [0.1.1-alpha](https://github.com/Andrepava/Vergil/releases/tag/v0.1.1-alpha) is published. Final packaging and owner acceptance passed for the approved unsigned Windows 11 x64 candidate. See the [015L final acceptance report](reviews/015L_final_release_acceptance.md). Production use remains NO-GO.
 
 ## Which archive was tested?
 
-The version and filename alone cannot identify a build. Match the complete source commit and SHA-256 with the intended archive through a trusted channel. All three 0.1.1-alpha ZIPs are named `VERGIL-0.1.1-alpha-win-x64.zip`.
+The version and filename alone cannot identify a build. Match the complete source commit and SHA-256 with the intended archive through a trusted channel. All listed 0.1.1-alpha ZIPs are named `VERGIL-0.1.1-alpha-win-x64.zip`.
 
 | Installer ZIP | Source commit | SHA-256 |
 | --- | --- | --- |
 | 0.1.0-alpha · 014D | `3a502f6c6621bcb9b89de961b560f9e656eb5a10` | `5cb3e2f8c0d563214d9e0e8d962632aad633c2103d4f8e9751960bc7157b80bc` |
 | 0.1.1-alpha · earlier primary staging output | `daae17857db54c63cf07182cc80d6e1232b349dc` | `60d05d98cee168e8bae184fbbe6494c84281c773be17b7ed5579888f14ce3858` |
 | 0.1.1-alpha · 015G | `8448ebc348a97ad21406be1742672c3dcddc8721` | `9f5692606acc73ffc2f37d6519550c477bfcacce1c7911f5759684eab5eac44b` |
-| **0.1.1-alpha · 015I** | `10780313d4e3cba9aa15153832c4b1b5cae4e4ee` | `4c0ae6cfbcd8b648cfd670d0dc438608826a05f0d185f88fe8ca8b24890775af` |
+| 0.1.1-alpha · 015I (historical) | `10780313d4e3cba9aa15153832c4b1b5cae4e4ee` | `4c0ae6cfbcd8b648cfd670d0dc438608826a05f0d185f88fe8ca8b24890775af` |
+| **0.1.1-alpha · Final published release (015K/015L)** | `13db7e2ec70da9d34ef7f66624778a7ed82f0f77` | `d2d45582c5239775853ae15afecaecbcf4ac664980a81a96a8fe523722355930` |
 
 The [014D report](reviews/014D-final-acceptance.md) covers the original installer. The local publication tag `v0.1.0-alpha` points to `684ef8107ffed43b2cf61d7363aeeabbbba77e8d` after documentation and licensing changes. The outer `VERGIL-0.1.0-alpha-win-x64-distribution.zip` has SHA-256 `7e8e9c9d8cc386a88a849a9c1d4c274d875d9b8474baa6d95862e81b7cbef3c1`.
 
-## 015I evidence and open cases
+## Historical 015I evidence and open cases
 
 **Packaging and integrity passed.** The 015I records identify a clean clone of `main`, unsigned `win-x64`, built at `2026-12-26T14:51:12.3526183Z`. The ZIP contains 775 manifest entries plus `SHA256SUMS.txt` (776 files). The manifest digest is `9afe383e236f78cd97754895f6713a765df800ec7314faa2cf8dfcacf6f55db8`.
 
@@ -34,7 +35,7 @@ The owner archive holds the ZIP and sidecars under `candidates/VERGIL-candidate-
 
 **Earlier observations.** The [015F baseline](prompts/codex/015F_winget_process_snapshot_race_and_recovery_policy_remediation.md) reports a renewed antivirus detection and an owner-configured exception on the earlier build. The 014D targeted scan applies only to its recorded environment. The [015H baseline](prompts/codex/015H_restart_notification_and_update_actionability.md) reports a 015G batch of 17 packages with nine verified, four failed, one ignored and three inconclusive, plus controlled recovery after verified reboot. That batch did not establish live restart disposition coverage. No present exception state or general antivirus compatibility is inferred.
 
-**Publication gate.** Independent review and commit of the documentation and packaging metadata must precede any new candidate. The existing 015I ZIP retains its original notes and notices. Verify a later archive against its own source, hashes, extracted notices and rendered instructions. Record its own acceptance scope and any owner-approved deferrals before publication. No 015I result transfers automatically.
+**Historical 015I publication gate.** Independent review and commit of the documentation and packaging metadata must precede any new candidate. The existing 015I ZIP retains its original notes and notices. Verify a later archive against its own source, hashes, extracted notices and rendered instructions. Record its own acceptance scope and any owner-approved deferrals before publication. No 015I result transfers automatically.
 
 ## From findings to consolidated source
 
@@ -80,4 +81,4 @@ Missing local records do not establish that work was skipped. Preserve original 
 | Operations and persistence | Verify selected temporary-file cleanup, native Recycle Bin confirmation and outcomes, active/passive Defender, selected WinGet install and interrupted-update recovery. Exercise persistence, clear/export, startup, tray, shutdown and restart with pending work. |
 | UI and accessibility | Walk all seven sections in English and Italian in the installed WebView2 host. Verify nested modal ownership, keyboard focus, Escape, focus restoration and assistive-technology behavior in the live UI. |
 
-Record executed, blocked and unexecuted cases against the specific candidate and environment. Use the 015I observations above for that ZIP and the [014D report](reviews/014D-final-acceptance.md) for the published installer. Other cases remain unverified.
+Record executed, blocked and unexecuted cases against the specific candidate and environment. Use the 015I observations for that historical ZIP, the [014D report](reviews/014D-final-acceptance.md) for 0.1.0-alpha, and the [015L report](reviews/015L_final_release_acceptance.md) for the published 0.1.1-alpha. Cases outside the recorded acceptance scope remain unverified.
